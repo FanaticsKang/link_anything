@@ -1,4 +1,4 @@
-"""数据层：注册表、有向边、三路队列、收件箱、spool、路由器心跳。
+"""数据层：注册表、有向边、三路队列、唤醒请求队列、收件箱、spool、路由器心跳。
 
 全部落文件；写操作持目录锁；控制消息（welcome/bounce/notice）用确定性 id，
 配合 deliver 的同名跳过，router 崩溃重放天然幂等（见 SDD ledger 预检裁定）。
@@ -41,9 +41,11 @@ class Store:
         self.archive_root = self.root / 'archive'
         self.spool_root = self.root / 'spool'
         self.log_dir = self.root / 'log'
+        self.wake_dir = self.root / 'queue' / 'wake'
+        self.wake_state_dir = self.root / 'wakestate'
         for d in [self.agents_dir, self.edges_dir, self.inbox_root,
                   self.archive_root, self.spool_root, self.log_dir,
-                  self.quarantine_dir]:
+                  self.quarantine_dir, self.wake_dir, self.wake_state_dir]:
             d.mkdir(parents=True, exist_ok=True)
         for kind in QUEUE_KINDS:
             (self.queue_dir / kind).mkdir(parents=True, exist_ok=True)
@@ -57,6 +59,9 @@ class Store:
         if '__' in name:
             # '__' 是边文件名的 from__to 分隔符，名字含它会让路由解析静默错乱
             raise ValueError("name may not contain '__': %s" % name)
+        if not valid_key(session_id):
+            # 会话 ID 会被注入值守会话的上下文：只允许 [A-Za-z0-9_-]，堵住换行注入
+            raise ValueError('invalid session id: %r' % (session_id,))
         with locked(self.agents_dir):
             path = self.agents_dir / (name + '.json')
             if path.exists():
@@ -255,3 +260,57 @@ class Store:
         if not hb:
             return False
         return (now() - hb.get('ts', 0)) <= stale
+
+    # ---- 唤醒（请求队列 / 重试状态 / 值守登记） ----
+
+    def request_wake(self, name, session_id):
+        # 一个 agent 一个文件，同名覆盖；只含 agent 名、会话 ID、时间，不含任何消息内容
+        write_json(self.wake_dir / (name + '.json'),
+                   {'name': name, 'session_id': session_id, 'ts': now()})
+
+    def pending_wake(self):
+        """按文件名排序的待唤醒请求；读不出的文件跳过。"""
+        reqs = []
+        for f in sorted(self.wake_dir.glob('*.json')):
+            try:
+                rec = read_json(f)
+            except ValueError:
+                continue  # 不是 JSON
+            if rec:  # None：文件刚被认领走
+                reqs.append(rec)
+        return reqs
+
+    def claim_wake(self):
+        """持目录锁读走全部唤醒请求，改名进 archive/wake/。"""
+        return self._drain(self.wake_dir, self.archive_root / 'wake')
+
+    def wake_state(self, name):
+        """某 agent 的唤醒重试状态；没有记录返回 {}。"""
+        return read_json(self.wake_state_dir / (name + '.json'), default={}) or {}
+
+    def set_wake_state(self, name, state):
+        write_json(self.wake_state_dir / (name + '.json'), state)
+
+    def clear_wake_state(self, name):
+        try:
+            (self.wake_state_dir / (name + '.json')).unlink()
+        except FileNotFoundError:
+            pass  # 没有记录时静默
+
+    def doorkeeper(self):
+        """值守会话登记；没有登记返回 None。"""
+        return read_json(self.root / 'doorkeeper.json')
+
+    def set_doorkeeper(self, session_id):
+        # 新建记录：挂等预算与巡检时间都从 None 起算
+        write_json(self.root / 'doorkeeper.json',
+                   {'session_id': session_id, 'ts': now(), 'wait_started': None, 'last_patrol': None})
+
+    def update_doorkeeper(self, **fields):
+        """持目录锁读改写，只改给定字段；没有记录时静默。"""
+        with locked(self.wake_state_dir):
+            rec = self.doorkeeper()
+            if rec is None:
+                return
+            rec.update(fields)
+            write_json(self.root / 'doorkeeper.json', rec)
