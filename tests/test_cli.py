@@ -209,6 +209,16 @@ class TestCliOperator(_CliTestBase):
         evt = json.loads(topo[0].read_text(encoding='utf-8'))
         self.assertEqual(set(evt['names']), {'A', 'B'})
 
+    def test_connect_unknown_agent_refused(self):
+        # I1：拼错名字的接线不得静默成功——那是消息黑洞
+        self.store.register('A', 'sid-A', 'local', '')
+        rc, out, err = self._run(['connect', 'A', 'Ghost'], sid=None)
+        self.assertEqual(rc, 1)
+        self.assertEqual(self._edges(), [])
+        self.assertEqual(self.store.pending('topo'), [])
+        rc, out, err = self._run(['disconnect', 'A', 'Ghost'], sid=None)
+        self.assertEqual(rc, 1)
+
     def test_connect_both_ways(self):
         self.store.register('A', 'sid-A', 'local', '')
         self.store.register('B', 'sid-B', 'local', '')
