@@ -764,7 +764,7 @@ def test_maybe_sweep_throttles_to_interval(self):
     self.assertEqual(calls, [100.0, 105.0])
 
 def test_maybe_sweep_survives_corrupt_agent_file(self):
-    self.store.register('A', 'sid-A', 'local', '')
+    # setUp 已注册 A，这里直接把它的记录改成坏文件
     (self.store.agents_dir / 'A.json').write_text('坏文件', encoding='utf-8')
     self.assertEqual(maybe_sweep(self.store, {}, ts=100.0), 0)     # 不抛异常
     log = (self.store.log_dir / 'router-errors.log').read_text(encoding='utf-8')
