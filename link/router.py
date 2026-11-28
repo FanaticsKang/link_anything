@@ -6,9 +6,10 @@
 """
 import os
 import time
+import traceback
 from pathlib import Path
 
-from link.ported import now
+from link.ported import now, replace_retry
 from link.store import Store
 
 PY = 'C:/Users/kang/AppData/Local/Programs/Python/Python312/python.exe'
@@ -88,39 +89,73 @@ def _delete(path):
         pass
 
 
+def _log_router_error(store, note):
+    """router 运行日志（spec §5 职责）：错误与异常落 log/router-errors.log。"""
+    try:
+        path = store.log_dir / 'router-errors.log'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, 'a', encoding='utf-8') as f:
+            f.write('%s %s\n%s\n' % (time.strftime('%Y-%m-%d %H:%M:%S'), note,
+                                      traceback.format_exc(limit=3)))
+    except OSError:
+        pass
+
+
+def _quarantine_and_log(store, subdir, path):
+    """单条处理失败：隔离到 quarantine/，写日志——绝不让一条坏消息停摆全网。"""
+    name = Path(path).name
+    for src in (store.processing_dir / subdir / name, Path(path)):
+        if src.exists():
+            dst = store.quarantine_dir / subdir / name
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                replace_retry(src, dst)
+            except OSError:
+                pass
+            break
+    _log_router_error(store, '队列 %s/%s 处理失败，已隔离' % (subdir, name))
+
+
+def _handle_one(store, subdir, path, handler):
+    try:
+        item = store.claim(path)
+        if item is None:
+            return 0
+        handler(item, store)
+    except Exception:  # noqa: BLE001  坏消息隔离后继续
+        _quarantine_and_log(store, subdir, path)
+        return 0
+    _delete(store.processing_dir / subdir / path.name)
+    return 1
+
+
 def run_once(store):
-    """处理一轮：regs → topo → msgs。处理完的 processing 文件删除。"""
+    """处理一轮：regs → topo → msgs。处理完的 processing 文件删除；单条失败隔离。"""
     count = 0
     for subdir, handler in (('regs', process_reg), ('topo', process_topo)):
         for path in store.pending(subdir):
-            item = store.claim(path)
-            if item is None:
-                continue
-            handler(item, store)
-            _delete(store.processing_dir / subdir / path.name)
-            count += 1
+            count += _handle_one(store, subdir, path, handler)
     for path in store.pending('msgs'):
-        msg = store.claim(path)
-        if msg is None:
-            continue
-        process_msg(msg, store)
-        _delete(store.processing_dir / 'msgs' / path.name)
-        count += 1
+        count += _handle_one(store, 'msgs', path, process_msg)
     return count
 
 
 def serve():
-    """常驻路由循环。开局恢复 processing/ 残留；Ctrl+C 干净退出。"""
+    """常驻路由循环。开局恢复 processing/ 残留；Ctrl+C 干净退出；
+    循环内异常记日志继续，不退出。"""
     root = Path(os.environ.get('LINK_DATA') or DATA_ROOT)
     store = Store(root)
     store.reclaim_processing()
     last_hb = 0.0
     try:
         while True:
-            if now() - last_hb >= HEARTBEAT_INTERVAL:
-                store.write_heartbeat()
-                last_hb = now()
-            run_once(store)
+            try:
+                if now() - last_hb >= HEARTBEAT_INTERVAL:
+                    store.write_heartbeat()
+                    last_hb = now()
+                run_once(store)
+            except Exception:  # noqa: BLE001  serve 不因单轮异常退出
+                _log_router_error(store, 'serve 循环异常（已继续）')
             time.sleep(SCAN_INTERVAL)
     except KeyboardInterrupt:
         pass

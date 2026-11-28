@@ -36,12 +36,14 @@ class Store:
         self.edges_dir = self.root / 'edges'
         self.queue_dir = self.root / 'queue'
         self.processing_dir = self.root / 'processing'
+        self.quarantine_dir = self.root / 'quarantine'
         self.inbox_root = self.root / 'inbox'
         self.archive_root = self.root / 'archive'
         self.spool_root = self.root / 'spool'
         self.log_dir = self.root / 'log'
         for d in [self.agents_dir, self.edges_dir, self.inbox_root,
-                  self.archive_root, self.spool_root, self.log_dir]:
+                  self.archive_root, self.spool_root, self.log_dir,
+                  self.quarantine_dir]:
             d.mkdir(parents=True, exist_ok=True)
         for kind in QUEUE_KINDS:
             (self.queue_dir / kind).mkdir(parents=True, exist_ok=True)
