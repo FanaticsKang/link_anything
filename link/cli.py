@@ -75,13 +75,22 @@ def hook(event, payload):
     """hook 逻辑（纯函数，IO 薄壳在 main 的 hook 子命令里）。返回注入文本或 None。
 
     闸门例外：被拦下时返回 wake.Blocked，IO 层把原因写到 stderr 并退出 2。
+    闸门自己出错（登记文件损坏、请求文件读不出等）时，巡检提示照样拦下——宁可拦下，也不让巡检
+    变成每分钟一个模型轮次；普通提示当没事发生，照下面的流程走（hook 仍然永远放行）。
     """
     sid = payload.get('session_id') or ''
     if not valid_key(sid):
         return None
     store = _store()
     if event == 'UserPromptSubmit':
-        verdict = wake.gate(store, sid, payload.get('prompt'), PY, SELF)
+        prompt = payload.get('prompt')
+        try:
+            verdict = wake.gate(store, sid, prompt, PY, SELF)
+        except Exception:  # noqa: BLE001  闸门出错：巡检拦下，普通提示照旧
+            _log_error(event)
+            if wake.is_patrol(prompt):
+                return wake.Blocked('[link] 值守巡检：闸门出错，本轮拦下。')
+            verdict = None
         if verdict is not None:        # Blocked 或要注入的名单
             return verdict
     rec = store.agent_by_session(sid)
@@ -417,8 +426,12 @@ def _cmd_hook(args):
         payload = json.loads(sys.stdin.buffer.read().decode('utf-8'))
         text = hook(args.event, payload)
         if isinstance(text, wake.Blocked):
-            # 闸门拦下：退出 2。return 不经过下面的 except，不会被「永远放行」吞掉
-            sys.stderr.buffer.write((text.reason + '\n').encode('utf-8'))
+            # 闸门拦下：退出 2。原因写不到 stderr（它已关闭等）也照退 2，只记日志。
+            # return 放在 try 外面，不经过下面的 except，不会被「永远放行」吞掉
+            try:
+                sys.stderr.buffer.write((text.reason + '\n').encode('utf-8'))
+            except Exception:  # noqa: BLE001  写不出原因不改变拦下的决定
+                _log_error(args.event)
             return 2
         if text is not None:
             emit(args.event, text)

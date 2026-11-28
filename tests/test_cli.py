@@ -394,6 +394,50 @@ class TestCliHookGate(_CliTestBase):
         self.store.set_doorkeeper('sess_dk')
         self.assertIsNone(self._hook('UserPromptSubmit', {'session_id': 'sess_dk', 'prompt': '你好'}))
 
+    # ---- I3：闸门自身出错 ----
+
+    def _break_doorkeeper_file(self):
+        (self.tmp / 'doorkeeper.json').write_text('不是 JSON', encoding='utf-8')
+
+    def test_gate_error_blocks_patrol(self):
+        # 闸门出错（这里是登记文件损坏）时巡检要拦下：放行的话巡检进模型，每分钟重复一次
+        self._break_doorkeeper_file()
+        r = self._run_hook_subprocess('sess_dk', wake.PATROL_PROMPT)
+        self.assertEqual((r.returncode, r.stdout), (2, b''))
+        self.assertIn('闸门出错', r.stderr.decode('utf-8'))
+        self.assertTrue((self.tmp / 'log' / 'hook-errors.log').exists())   # 日志照记
+
+    def test_gate_error_leaves_ordinary_prompt_unchanged(self):
+        self._break_doorkeeper_file()
+        r = self._run_hook_subprocess('sid-ghost', '随便说点什么')
+        self.assertEqual((r.returncode, r.stdout), (0, b''))
+
+    def test_gate_error_ordinary_prompt_still_runs_normal_flow(self):
+        # 普通提示走不到闸门会出错的那一段（不是巡检就直接返回），上面那条用例碰不到 except 分支。
+        # 这里让闸门本身抛错，钉住「出错也照旧放行，后面的收取与注入一步不少」
+        self.store.register('A', 'sid-A', 'local', '')
+        self.store.deliver('A', {'id': 'm1', 'from': 'B', 'body': '你好', 'ts': 1})
+        with mock.patch.object(wake, 'gate', side_effect=RuntimeError('闸门坏了')):
+            text = self._hook('UserPromptSubmit', {'session_id': 'sid-A', 'prompt': '你好'})
+        self.assertIn('你好', text)
+        self.assertTrue((self.tmp / 'log' / 'hook-errors.log').exists())
+
+    # ---- M1：stderr 写失败不改变「退出 2」 ----
+
+    def test_block_still_exits_2_when_stderr_is_unwritable(self):
+        self.store.set_doorkeeper('sess_dk')
+        payload = json.dumps({'session_id': 'sess_dk', 'prompt': wake.PATROL_PROMPT}).encode('utf-8')
+        broken = mock.Mock()
+        broken.buffer.write.side_effect = OSError('stderr 已关闭')
+        env = {k: v for k, v in os.environ.items() if k != 'ZCODE_SESSION_ID'}
+        env['LINK_DATA'] = str(self.tmp)
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch('sys.stdin', io.TextIOWrapper(io.BytesIO(payload))), \
+                mock.patch('sys.stderr', broken), contextlib.redirect_stdout(io.StringIO()):
+            rc = main(['hook', 'UserPromptSubmit'])
+        self.assertEqual(rc, 2)   # 拦下的决定不因写不出原因而变成放行
+        self.assertTrue((self.tmp / 'log' / 'hook-errors.log').exists())
+
 
 class TestCliWake(_CliTestBase):
 
