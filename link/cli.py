@@ -457,7 +457,7 @@ def main(argv):
     d.add_argument('a')
     d.add_argument('b')
     sub.add_parser('graph', help='（操作者）看整张有向图')
-    sub.add_parser('status', help='（操作者）router 与队列状态')
+    sub.add_parser('status', help='（操作者）router、队列与唤醒状态')
     sub.add_parser('serve', help='（操作者）前台启动 router')
     k = sub.add_parser('hooks', help='（操作者）安装/卸载 zcode hooks')
     k.add_argument('action', choices=['on', 'off'])
