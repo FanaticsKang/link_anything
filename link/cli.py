@@ -11,7 +11,7 @@ import time
 import traceback
 from pathlib import Path
 
-from link.ported import now, valid_key, write_json
+from link.ported import now, read_text_retry, replace_retry, valid_key, write_json
 from link.router import CHANNEL_CN
 from link.store import Store
 
@@ -19,6 +19,10 @@ DATA_ROOT = Path(__file__).resolve().parent.parent / 'data'
 POLL_INTERVAL = 10.0
 PY = Path(sys.executable).as_posix()
 SELF = Path(__file__).resolve().as_posix()
+HOOK_PY = 'C:/Users/kang/AppData/Local/Programs/Python/Python312/python.exe'
+HOOK_CLI = 'C:/Users/kang/Documents/project/link_anything/link/cli.py'
+CONFIG_PATH = Path('C:/Users/kang/.zcode/cli/config.json')
+HOOK_EVENTS = ('UserPromptSubmit', 'PostToolUse')
 
 
 def _data_root():
@@ -161,6 +165,120 @@ def _cmd_me(_args):
     return 0
 
 
+# ---- 操作者侧 ----
+
+def require_operator_terminal():
+    """操作者命令防线：在 zcode 会话内执行一律拒绝。"""
+    if os.environ.get('ZCODE_SESSION_ID'):
+        print('操作者命令，请在自己的终端执行。', file=sys.stderr)
+        raise SystemExit(2)
+
+
+def _hooks_value():
+    def one(event):
+        return [{'hooks': [{'type': 'process', 'command': HOOK_PY,
+                            'args': [HOOK_CLI, 'hook', event],
+                            'timeoutMs': 10000}]}]
+    return {'enabled': True, 'events': {e: one(e) for e in HOOK_EVENTS}}
+
+
+def _patch_config(path, cfg):
+    """一次性读改写并回读校验；序列化失败不落盘；不回显内容（内含 API 密钥）。"""
+    tmp = path.with_name(path.name + '.link-tmp')
+    tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding='utf-8')
+    replace_retry(tmp, path)
+    back = json.loads(read_text_retry(path))
+    if back != cfg:
+        raise RuntimeError('config 回读校验失败：%s' % path)
+
+
+def hooks_on(config_path):
+    path = Path(config_path)
+    cfg = json.loads(read_text_retry(path))  # 不存在 → FileNotFoundError
+    cfg['hooks'] = _hooks_value()
+    _patch_config(path, cfg)
+
+
+def hooks_off(config_path):
+    path = Path(config_path)
+    cfg = json.loads(read_text_retry(path))
+    cfg.pop('hooks', None)
+    _patch_config(path, cfg)
+
+
+def _cmd_agents(_args):
+    store = _store()
+    rows = store.list_agents()
+    if not rows:
+        print('（还没有 agent 注册）')
+        return 0
+    for rec in rows:
+        name = rec['name']
+        pending = len(list(store.inbox_dir(name).glob('*.json')))
+        print('%-8s %-6s %-24s 通道:%s  待收 %d  最近活动 %s' % (
+            name, rec.get('machine', ''), (rec.get('desc') or '')[:24],
+            CHANNEL_CN[store.channel(name)], pending, _stamp(rec.get('last_seen'))))
+    return 0
+
+
+def _cmd_connect(args):
+    store = _store()
+    store.add_edge(args.a, args.b, one_way=args.one_way)
+    store.enqueue_topo([args.a, args.b])
+    print('已接线：%s %s %s' % (args.a, '→' if args.one_way else '↔', args.b))
+    return 0
+
+
+def _cmd_disconnect(args):
+    store = _store()
+    store.remove_edge(args.a, args.b)
+    store.enqueue_topo([args.a, args.b])
+    print('已拆线：%s 与 %s' % (args.a, args.b))
+    return 0
+
+
+def _cmd_graph(_args):
+    store = _store()
+    rows = sorted(store.list_agents(), key=lambda r: r['name'])
+    if not rows:
+        print('（还没有 agent 注册）')
+        return 0
+    for rec in rows:
+        name = rec['name']
+        outs = store.out_edges(name)
+        print('%s → %s' % (name, ', '.join(outs) if outs else '（无出边）'))
+    return 0
+
+
+def _cmd_status(_args):
+    store = _store()
+    print('router：%s' % ('在线' if store.router_alive() else '不在线'))
+    print('队列：msgs=%d regs=%d topo=%d' % (
+        len(store.pending('msgs')), len(store.pending('regs')),
+        len(store.pending('topo'))))
+    return 0
+
+
+def _cmd_serve(_args):
+    from link.router import serve
+    serve()
+    return 0
+
+
+def _cmd_hooks(args):
+    path = Path(args.config) if args.config else CONFIG_PATH
+    try:
+        if args.action == 'on':
+            hooks_on(path)
+        else:
+            hooks_off(path)
+    except FileNotFoundError:
+        print('错误：配置文件不存在：%s' % path, file=sys.stderr)
+        return 1
+    print('hooks %s 完成：%s' % (args.action, path))
+    return 0
+
+
 def _cmd_hook(args):
     try:
         payload = json.loads(sys.stdin.buffer.read().decode('utf-8'))
@@ -189,7 +307,26 @@ def main(argv):
     s.add_argument('--body', default='-', help='消息内容，- 表示从 stdin 读')
     sub.add_parser('inbox', help='收取并打印发给自己的消息')
     sub.add_parser('me', help='查自己的名字与通道方向')
+    sub.add_parser('agents', help='（操作者）列出全部 agent')
+    c = sub.add_parser('connect', help='（操作者）接线')
+    c.add_argument('a')
+    c.add_argument('b')
+    c.add_argument('--one-way', dest='one_way', action='store_true')
+    d = sub.add_parser('disconnect', help='（操作者）拆线')
+    d.add_argument('a')
+    d.add_argument('b')
+    sub.add_parser('graph', help='（操作者）看整张有向图')
+    sub.add_parser('status', help='（操作者）router 与队列状态')
+    sub.add_parser('serve', help='（操作者）前台启动 router')
+    k = sub.add_parser('hooks', help='（操作者）安装/卸载 zcode hooks')
+    k.add_argument('action', choices=['on', 'off'])
+    k.add_argument('--config', default=None)
     args = parser.parse_args(argv)
+
+    operator_cmds = ('agents', 'connect', 'disconnect', 'graph',
+                     'status', 'serve', 'hooks')
+    if args.cmd in operator_cmds:
+        require_operator_terminal()
 
     if args.cmd == 'hook':
         return _cmd_hook(args)
@@ -201,6 +338,20 @@ def main(argv):
         return _cmd_inbox(args)
     if args.cmd == 'me':
         return _cmd_me(args)
+    if args.cmd == 'agents':
+        return _cmd_agents(args)
+    if args.cmd == 'connect':
+        return _cmd_connect(args)
+    if args.cmd == 'disconnect':
+        return _cmd_disconnect(args)
+    if args.cmd == 'graph':
+        return _cmd_graph(args)
+    if args.cmd == 'status':
+        return _cmd_status(args)
+    if args.cmd == 'serve':
+        return _cmd_serve(args)
+    if args.cmd == 'hooks':
+        return _cmd_hooks(args)
     return 0
 
 

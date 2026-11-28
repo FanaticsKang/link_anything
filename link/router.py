@@ -4,6 +4,7 @@
 处理注册请求与接线变更事件；崩溃后从 processing/ 恢复。
 只写 inbox/ 的进程（除本模块外无任何代码投递）。
 """
+import os
 import time
 from pathlib import Path
 
@@ -110,7 +111,8 @@ def run_once(store):
 
 def serve():
     """常驻路由循环。开局恢复 processing/ 残留；Ctrl+C 干净退出。"""
-    store = Store(DATA_ROOT)
+    root = Path(os.environ.get('LINK_DATA') or DATA_ROOT)
+    store = Store(root)
     store.reclaim_processing()
     last_hb = 0.0
     try:

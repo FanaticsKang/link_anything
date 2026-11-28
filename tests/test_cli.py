@@ -1,4 +1,4 @@
-"""cli.py agent 侧测试：register/send/inbox/me 与 hook 注入。
+"""cli.py 测试：agent 侧（register/send/inbox/me 与 hook）+ 操作者侧。
 
 所有用例通过 mock.patch.dict(os.environ, ..., clear=True) 重建环境：
 本进程可能自带 ZCODE_SESSION_ID（在 zcode 会话里跑测试），必须清掉才能测"无会话"分支。
@@ -16,8 +16,11 @@ from link.cli import hook, main
 from link.ported import now, write_json
 from link.store import Store
 
+HOOK_PY = 'C:/Users/kang/AppData/Local/Programs/Python/Python312/python.exe'
+HOOK_CLI = 'C:/Users/kang/Documents/project/link_anything/link/cli.py'
 
-class TestCliAgent(unittest.TestCase):
+
+class _CliTestBase(unittest.TestCase):
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -31,10 +34,14 @@ class TestCliAgent(unittest.TestCase):
         if sid is not None:
             env['ZCODE_SESSION_ID'] = sid
         out = io.StringIO()
+        err = io.StringIO()
         with mock.patch.dict(os.environ, env, clear=True), \
-                contextlib.redirect_stdout(out):
-            rc = main(argv)
-        return rc, out.getvalue()
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                rc = main(argv)
+            except SystemExit as e:
+                rc = e.code if isinstance(e.code, int) else 1
+        return rc, out.getvalue(), err.getvalue()
 
     def _hook(self, event, payload):
         env = {k: v for k, v in os.environ.items() if k != 'ZCODE_SESSION_ID'}
@@ -42,20 +49,23 @@ class TestCliAgent(unittest.TestCase):
         with mock.patch.dict(os.environ, env, clear=True):
             return hook(event, payload)
 
+
+class TestCliAgent(_CliTestBase):
+
     # ---- send ----
 
     def test_send_requires_session_env(self):
-        rc, out = self._run(['send', '--body', 'x'], sid=None)
+        rc, out, _ = self._run(['send', '--body', 'x'], sid=None)
         self.assertEqual(rc, 1)
 
     def test_send_unregistered_session(self):
-        rc, out = self._run(['send', '--body', 'x'], sid='sid-ghost')
+        rc, out, _ = self._run(['send', '--body', 'x'], sid='sid-ghost')
         self.assertEqual(rc, 1)
         self.assertEqual(self.store.pending('msgs'), [])
 
     def test_send_enqueues_and_warns_router_down(self):
         self.store.register('A', 'sid-A', 'local', '')
-        rc, out = self._run(['send', '--body', '你好'], sid='sid-A')
+        rc, out, _ = self._run(['send', '--body', '你好'], sid='sid-A')
         self.assertEqual(rc, 0)
         pending = self.store.pending('msgs')
         self.assertEqual(len(pending), 1)
@@ -69,7 +79,7 @@ class TestCliAgent(unittest.TestCase):
     # ---- register ----
 
     def test_register_enqueues_reg(self):
-        rc, out = self._run(['register', '--desc', '会写代码'], sid='sid-new')
+        rc, out, _ = self._run(['register', '--desc', '会写代码'], sid='sid-new')
         self.assertEqual(rc, 0)
         pending = self.store.pending('regs')
         self.assertEqual(len(pending), 1)
@@ -79,7 +89,7 @@ class TestCliAgent(unittest.TestCase):
         self.assertIn('已入队', out)
         # 占名跳过：已有 s1 时下一个自动编号是 s2
         self.store.register('s1', 'sid-1', 'local', '')
-        rc, out = self._run(['register'], sid='sid-new2')
+        rc, out, _ = self._run(['register'], sid='sid-new2')
         reqs = [json.loads(p.read_text(encoding='utf-8'))
                 for p in self.store.pending('regs')]
         req2 = [r for r in reqs if r['session_id'] == 'sid-new2'][0]
@@ -91,7 +101,7 @@ class TestCliAgent(unittest.TestCase):
         self.store.register('A', 'sid-A', 'local', '')
         self.store.register('B', 'sid-B', 'local', '')
         self.store.add_edge('A', 'B', one_way=True)
-        rc, out = self._run(['me'], sid='sid-A')
+        rc, out, _ = self._run(['me'], sid='sid-A')
         self.assertEqual(rc, 0)
         self.assertIn('A', out)
         self.assertIn('只能发', out)
@@ -99,10 +109,10 @@ class TestCliAgent(unittest.TestCase):
     def test_inbox_prints_messages(self):
         self.store.register('A', 'sid-A', 'local', '')
         self.store.deliver('A', {'id': 'm1', 'from': 'B', 'body': '你好', 'ts': 1})
-        rc, out = self._run(['inbox'], sid='sid-A')
+        rc, out, _ = self._run(['inbox'], sid='sid-A')
         self.assertEqual(rc, 0)
         self.assertIn('你好', out)
-        rc, out = self._run(['inbox'], sid='sid-A')
+        rc, out, _ = self._run(['inbox'], sid='sid-A')
         self.assertIn('没有新消息', out)
 
     # ---- hook ----
@@ -148,6 +158,115 @@ class TestCliAgent(unittest.TestCase):
         write_json(self.store.agents_dir / 'A.json', rec)
         text = self._hook('PostToolUse', {'session_id': 'sid-A'})
         self.assertIn('第二封', text)
+
+
+class TestCliOperator(_CliTestBase):
+
+    def _edges(self):
+        return sorted(p.name for p in self.store.edges_dir.glob('*.json'))
+
+    # ---- 防线 ----
+
+    def test_operator_refused_in_session(self):
+        self.store.register('A', 'sid-A', 'local', '')
+        self.store.register('B', 'sid-B', 'local', '')
+        # 终端里正常执行
+        rc, out, _ = self._run(['graph'], sid=None)
+        self.assertEqual(rc, 0)
+        # 会话内一律拒绝，数据无变化
+        rc, out, err = self._run(['graph'], sid='sid-A')
+        self.assertEqual(rc, 2)
+        rc, out, err = self._run(['connect', 'A', 'B'], sid='sid-A')
+        self.assertEqual(rc, 2)
+        self.assertEqual(self._edges(), [])
+        self.assertEqual(self.store.pending('topo'), [])
+
+    # ---- 接线 ----
+
+    def test_connect_one_way_and_topo_event(self):
+        self.store.register('A', 'sid-A', 'local', '')
+        self.store.register('B', 'sid-B', 'local', '')
+        rc, out, _ = self._run(['connect', 'A', 'B', '--one-way'], sid=None)
+        self.assertEqual(rc, 0)
+        self.assertIn('A__B.json', self._edges())
+        self.assertNotIn('B__A.json', self._edges())
+        topo = self.store.pending('topo')
+        self.assertEqual(len(topo), 1)
+        evt = json.loads(topo[0].read_text(encoding='utf-8'))
+        self.assertEqual(set(evt['names']), {'A', 'B'})
+
+    def test_connect_both_ways(self):
+        self.store.register('A', 'sid-A', 'local', '')
+        self.store.register('B', 'sid-B', 'local', '')
+        rc, out, _ = self._run(['connect', 'A', 'B'], sid=None)
+        self.assertEqual(rc, 0)
+        self.assertIn('A__B.json', self._edges())
+        self.assertIn('B__A.json', self._edges())
+
+    def test_disconnect_removes_both(self):
+        self.store.register('A', 'sid-A', 'local', '')
+        self.store.register('B', 'sid-B', 'local', '')
+        self.store.add_edge('A', 'B')
+        rc, out, _ = self._run(['disconnect', 'A', 'B'], sid=None)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self._edges(), [])
+        self.assertEqual(len(self.store.pending('topo')), 1)
+
+    def test_graph_output(self):
+        for n in ('A', 'B', 'C'):
+            self.store.register(n, 'sid-' + n, 'local', '')
+        self.store.add_edge('A', 'B', one_way=True)
+        self.store.add_edge('A', 'C', one_way=True)
+        rc, out, _ = self._run(['graph'], sid=None)
+        self.assertEqual(rc, 0)
+        self.assertIn('A → B, C', out)
+        self.assertIn('B', out)
+
+    # ---- 状态 ----
+
+    def test_status_router_down_and_up(self):
+        rc, out, _ = self._run(['status'], sid=None)
+        self.assertEqual(rc, 0)
+        self.assertIn('不在线', out)
+        self.store.write_heartbeat()
+        self.store.enqueue_msg('A', 'x')
+        self.store.enqueue_reg('N', 'sid-N', 'local', '')
+        rc, out, _ = self._run(['status'], sid=None)
+        self.assertIn('在线', out)
+        self.assertIn('msgs=1', out)
+        self.assertIn('regs=1', out)
+
+    # ---- hooks 安装 ----
+
+    def test_hooks_on_writes_structure(self):
+        cfg_path = self.tmp / 'config.json'
+        cfg_path.write_text(json.dumps({'other': 'x', 'mcpServers': {'a': {}}}), encoding='utf-8')
+        rc, out, _ = self._run(['hooks', 'on', '--config', str(cfg_path)], sid=None)
+        self.assertEqual(rc, 0)
+        cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
+        self.assertEqual(cfg['other'], 'x')  # 其他键保留
+        hooks = cfg['hooks']
+        self.assertTrue(hooks['enabled'])
+        for event in ('UserPromptSubmit', 'PostToolUse'):
+            entry = hooks['events'][event][0]['hooks'][0]
+            self.assertEqual(entry['command'], HOOK_PY)
+            self.assertEqual(entry['args'], [HOOK_CLI, 'hook', event])
+            self.assertEqual(entry['timeoutMs'], 10000)
+
+    def test_hooks_off_removes_only_hooks(self):
+        cfg_path = self.tmp / 'config.json'
+        cfg_path.write_text(json.dumps({'other': 'x', 'hooks': {'enabled': False}}), encoding='utf-8')
+        rc, out, _ = self._run(['hooks', 'off', '--config', str(cfg_path)], sid=None)
+        self.assertEqual(rc, 0)
+        cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
+        self.assertNotIn('hooks', cfg)
+        self.assertEqual(cfg['other'], 'x')
+
+    def test_hooks_config_missing_errors(self):
+        missing = self.tmp / 'missing.json'
+        rc, out, err = self._run(['hooks', 'on', '--config', str(missing)], sid=None)
+        self.assertNotEqual(rc, 0)
+        self.assertFalse(missing.exists())
 
 
 if __name__ == '__main__':
