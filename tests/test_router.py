@@ -127,6 +127,22 @@ class TestRouter(unittest.TestCase):
     def test_run_once_empty_returns_zero(self):
         self.assertEqual(run_once(self.store), 0)
 
+    def test_run_once_quarantines_corrupt_message(self):
+        # I2：坏消息不得让 router 崩溃循环（reclaim 回队→再崩）——隔离+记日志，
+        # 后续好消息照常处理
+        self.store.add_edge('A', 'B', one_way=True)
+        bad = self.store.queue_dir / 'msgs' / 'bad.json'
+        bad.write_text('根本不是 JSON', encoding='utf-8')
+        count = run_once(self.store)  # 不得抛异常
+        self.assertEqual(count, 0)
+        self.assertTrue((self.store.quarantine_dir / 'msgs' / 'bad.json').exists())
+        self.assertFalse(bad.exists())
+        self.store.enqueue_msg('A', '好消息')
+        self.assertEqual(run_once(self.store), 1)
+        self.assertEqual([m['body'] for m in self.store.poll_inbox('B')], ['好消息'])
+        log = (self.store.log_dir / 'router-errors.log').read_text(encoding='utf-8')
+        self.assertIn('bad.json', log)
+
 
 if __name__ == '__main__':
     unittest.main()
