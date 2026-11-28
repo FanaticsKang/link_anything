@@ -68,11 +68,12 @@ def claim(store, ts=None):
 
 def wait(store, timeout=WAIT_MAX, sleep=time.sleep, clock=now):
     """挂等：每 WAIT_POLL 秒看一眼队列，一有请求立刻认领并返回名单；超时或本轮预算用完返回 []。
-    负数超时按 0 处理；非有限值（NaN、±inf）当作默认值 WAIT_MAX。"""
+    负数超时按 0 处理；NaN 当作默认值 WAIT_MAX（±inf 不另作处理：+inf 被夹到上限，-inf 按负数立刻返回）。"""
     store.update_doorkeeper(last_patrol=clock())  # 值守还活着；未登记时是空操作
-    # 非有限值一律当作默认值：NaN 的任何比较都是假，流到下面的超时判断会让它永不成立，挂等停不下来
+    # NaN 当作默认值：NaN 的任何比较都是假，流到下面的超时判断会让它永不成立，挂等停不下来。
+    # 只拦 NaN、不拦 ±inf：交给下面的夹取就是对的（+inf → WAIT_MAX，-inf → 0），「负数按 0 处理」对 -inf 也成立
     t = float(timeout)
-    if not math.isfinite(t):
+    if math.isnan(t):
         t = WAIT_MAX
     effective = min(max(t, 0.0), WAIT_MAX)
     rec = store.doorkeeper()
