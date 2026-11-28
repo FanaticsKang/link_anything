@@ -1,9 +1,11 @@
 """store.py 数据层测试：注册表、有向边、三路队列、收件箱、spool、心跳。"""
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
+from link.ported import locked
 from link.store import MAX_BODY, Store
 
 
@@ -247,6 +249,28 @@ class TestStore(unittest.TestCase):
                          ('sess_dk1', 7.0, 8.0))        # 只改给定字段
         self.store.set_doorkeeper('sess_dk2')          # 重建值守会话：后来者替换
         self.assertEqual(self.store.doorkeeper()['session_id'], 'sess_dk2')
+
+    def test_set_doorkeeper_mutual_exclusion(self):
+        # set_doorkeeper 与 update_doorkeeper 用同一把锁：登记不得落进一次读改写的中间，
+        # 否则读改写会把刚写下的新登记覆盖回旧记录
+        entered = threading.Event()
+        a_exit = []
+
+        def holder():
+            with locked(self.store.wake_state_dir):
+                entered.set()
+                time.sleep(0.2)
+                a_exit.append(time.time())
+
+        t = threading.Thread(target=holder)
+        t.start()
+        self.assertTrue(entered.wait(5))  # 另一方已持锁，正停在读改写的中间
+        self.store.set_doorkeeper('sess_dk1')
+        b_done = time.time()
+        t.join(5)
+        self.assertEqual(len(a_exit), 1)
+        self.assertGreaterEqual(b_done, a_exit[0])  # 锁释放之后登记才完成
+        self.assertEqual(self.store.doorkeeper()['session_id'], 'sess_dk1')
 
 
 if __name__ == '__main__':
