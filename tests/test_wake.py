@@ -1,4 +1,4 @@
-"""wake.py 测试：巡检三个条件、去重、冷却、重试上限与降频、认领、挂等与每轮预算。"""
+"""wake.py 测试：巡检三个条件、去重、冷却、重试上限与降频、认领、挂等与每轮预算、闸门。"""
 import tempfile
 import unittest
 from pathlib import Path
@@ -147,6 +147,73 @@ class TestWait(_WakeTest):
         box, clock, sleep = self._clock()
         self.assertEqual(wake.wait(self.store, timeout=0, sleep=sleep, clock=clock), [])
         self.assertEqual(self.store.doorkeeper()['last_patrol'], box[0])
+
+
+class TestGate(_WakeTest):
+
+    PY, CLI = 'C:/py.exe', 'C:/cli.py'
+
+    def setUp(self):
+        super().setUp()
+        self.store.set_doorkeeper('sess_dk')
+
+    def gate(self, prompt, sid='sess_dk'):
+        return wake.gate(self.store, sid, prompt, self.PY, self.CLI)
+
+    def request_for_a(self):
+        mail(self.store, 'A')
+        make_idle(self.store, 'A', 1000.0)
+        self.assertEqual(wake.sweep(self.store, ts=1000.0), 1)
+
+    def test_non_patrol_prompts_untouched(self):
+        self.request_for_a()
+        self.assertIsNone(self.gate('你好'))
+        self.assertIsNone(self.gate(None))
+        quoting = '请创建定时任务，prompt 是 ' + wake.PATROL_PROMPT    # 引用了巡检文本，但不是以标记开头
+        self.assertIsNone(self.gate(quoting))
+        self.assertEqual(len(self.store.pending_wake()), 1)           # 请求没被碰
+
+    def test_no_request_blocks_and_stamps_patrol(self):
+        verdict = self.gate(wake.PATROL_PROMPT)
+        self.assertIsInstance(verdict, wake.Blocked)
+        self.assertIsNone(self.store.doorkeeper()['wait_started'])    # 没放行：不起算预算
+        self.assertIsNotNone(self.store.doorkeeper()['last_patrol'])  # 但记下了"值守还在"
+
+    def test_request_is_claimed_and_rendered_without_content(self):
+        self.request_for_a()
+        text = self.gate(wake.PATROL_PROMPT)
+        self.assertIn('有 1 个 agent 待唤醒', text)
+        self.assertIn('A（会话 ID：sid-A）', text)
+        self.assertIn(wake.TRIGGER, text)
+        self.assertIn('%s "%s" wake-wait --timeout 540' % (self.PY, self.CLI), text)
+        self.assertNotIn('秘密内容', text)
+        self.assertEqual(self.store.pending_wake(), [])
+        self.assertIsNotNone(self.store.doorkeeper()['wait_started'])  # 放行即起算本轮预算
+
+    def test_unregistered_session_patrol_is_blocked(self):
+        self.request_for_a()
+        verdict = wake.gate(self.store, 'sess_other', wake.PATROL_PROMPT, self.PY, self.CLI)
+        self.assertIsInstance(verdict, wake.Blocked)
+        self.assertIn('不是登记的值守会话', verdict.reason)
+        self.assertEqual(len(self.store.pending_wake()), 1)           # 请求原地不动
+
+    def test_patrol_stale(self):
+        self.store.update_doorkeeper(ts=1000.0)                      # 登记后从没巡检过
+        self.assertFalse(wake.patrol_stale(self.store, ts=1000.0 + wake.PATROL_STALE_SECONDS))
+        self.assertTrue(wake.patrol_stale(self.store, ts=1000.0 + wake.PATROL_STALE_SECONDS + 1))
+        self.store.update_doorkeeper(last_patrol=2000.0)              # 巡检过：从那次算起
+        self.assertFalse(wake.patrol_stale(self.store, ts=2000.0 + wake.PATROL_STALE_SECONDS))
+        self.assertTrue(wake.patrol_stale(self.store, ts=2000.0 + wake.PATROL_STALE_SECONDS + 1))
+
+    def test_opening_prompt_is_not_a_patrol(self):
+        text = wake.opening_prompt(self.PY, self.CLI)
+        self.assertIsNone(self.gate(text))                           # 开场白不被拦
+        for needle in ('CronCreate', 'cron="* * * * *"', 'recurring=true',
+                       'whoami', wake.PATROL_PROMPT):
+            self.assertIn(needle, text)
+        howto = wake.doorkeeper_howto(self.PY, self.CLI)
+        for needle in ('hooks on', 'doorkeeper --session', '删除旧会话的定时任务'):
+            self.assertIn(needle, howto)
 
 
 if __name__ == '__main__':

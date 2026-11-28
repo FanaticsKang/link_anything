@@ -1,4 +1,4 @@
-"""唤醒域的纯逻辑：巡检（sweep）、认领（claim）、挂等（wait），以及给 status 用的查询。
+"""唤醒域的纯逻辑：巡检（sweep）、认领（claim）、挂等（wait）、闸门（gate），以及给 status 用的查询。
 
 IO 全部经 store，本模块不碰文件、不取锁（认领与值守登记在 store 里各自持锁）。
 唤醒请求与名单只有 agent 名、会话 ID、时间，不含任何消息内容。
@@ -101,3 +101,128 @@ def last_claim(store):
         if claimed_at is not None and (latest is None or claimed_at > latest):
             latest = claimed_at
     return latest
+
+
+# ---- 闸门（值守会话每分钟收到一条巡检，hook 据此决定拦下还是放行）----
+
+# 巡检标记：prompt 以它开头才算一次巡检。只认开头——引用了巡检文本的普通提示（如开场白）不算
+PATROL_MARKER = '【link 值守巡检】'
+PATROL_PROMPT = PATROL_MARKER + '检查有没有需要唤醒的 agent；上下文里没有「【link 值守】」的名单时，只回复 OK，不要调用任何工具。'
+# 触发语：值守会话原样发给待唤醒的会话，不含任何消息内容
+TRIGGER = '【link 值守唤醒】请处理收件箱中的新消息；若没有新消息，无需任何操作。'
+# 失联阈值（秒）：超过这么久没有巡检，就认为值守不在了
+PATROL_STALE_SECONDS = 600.0
+
+
+class Blocked:
+    """闸门裁决：拦下这一轮。reason 由 IO 层以 UTF-8 写到 stderr，进程退出 2。"""
+
+    def __init__(self, reason):
+        self.reason = reason
+
+
+def is_patrol(prompt):
+    """是不是巡检：字符串且去掉行首空白后以巡检标记开头。"""
+    return isinstance(prompt, str) and prompt.lstrip().startswith(PATROL_MARKER)
+
+
+def is_trigger(prompt):
+    """是不是固定触发语（首尾空白不算）。"""
+    return isinstance(prompt, str) and prompt.strip() == TRIGGER
+
+
+def is_doorkeeper(store, sid):
+    """sid 是不是登记的值守会话。"""
+    rec = store.doorkeeper()
+    return bool(rec) and rec.get('session_id') == sid
+
+
+def gate(store, sid, prompt, py, cli, ts=None):
+    """UserPromptSubmit 的闸门。不是巡检返回 None，其余 prompt 的行为完全不变。
+
+    巡检落在未登记的会话：拦下，请求原地不动。
+    落在登记的值守会话：认领并记一笔巡检时间（拦与放都记，供 status 判断值守还在）；
+    没有请求就拦下，有则起算本轮预算（wait_started）并返回要注入的名单。
+    返回 str（注入文本）或 Blocked，由 cli 的 IO 层分别放行、退出 2。
+    """
+    if not is_patrol(prompt):
+        return None
+    if not is_doorkeeper(store, sid):
+        return Blocked('[link] 值守巡检：本会话不是登记的值守会话，本轮拦下。')
+    ts = now() if ts is None else ts
+    roster = claim(store, ts=ts)
+    store.update_doorkeeper(last_patrol=ts)
+    if not roster:
+        return Blocked('[link] 值守巡检：没有待唤醒的 agent，本轮拦下。')
+    store.update_doorkeeper(wait_started=ts)
+    return render_wake(roster, py, cli)
+
+
+def patrol_stale(store, ts=None):
+    """值守是否失联：超过 PATROL_STALE_SECONDS 没有巡检过。
+
+    从没巡检过就从登记时间算起；没有登记返回 False。
+    """
+    rec = store.doorkeeper()
+    if not rec:
+        return False
+    ts = now() if ts is None else ts
+    seen = rec.get('last_patrol') or rec.get('ts')
+    return seen is not None and ts - seen > PATROL_STALE_SECONDS
+
+
+def render_wake(names, py, cli):
+    """注入值守会话的名单：只有 agent 名与会话 ID，外加固定触发语和后续步骤，不含任何消息内容。"""
+    lines = ['【link 值守】有 %d 个 agent 待唤醒：' % len(names)]
+    lines += ['- %s（会话 ID：%s）' % (n['name'], n['session_id']) for n in names]
+    lines += [
+        '',
+        '请对上面每个会话各调用一次 SendToSession，prompt 必须原样使用下面这一句（不要改写、不要附加内容）：',
+        TRIGGER,
+        '',
+        '全部发完后，用 Bash 运行下面这条命令，并把 Bash 的 timeout 设为 600000 毫秒：',
+        '%s "%s" wake-wait --timeout 540' % (py, cli),
+        '它最多等 540 秒，本轮的总挂等预算也是 540 秒。输出非空名单：同样处理后再运行一次这条命令；',
+        '输出 []：本轮预算用完，直接结束本轮。',
+    ]
+    return '\n'.join(lines)
+
+
+def opening_prompt(py, cli):
+    """值守会话的开场白：让它报出会话 ID、建每分钟的定时任务。"""
+    return '\n'.join([
+        '你是 link_anything 的值守会话。你不是 agent：不要注册、不要发消息、不要参与任何拓扑。',
+        '现在只做下面三步，不做任何别的事。',
+        '',
+        '第 1 步：用 Bash 运行下面这条命令，把输出的会话 ID 原样告诉我：',
+        '%s "%s" whoami' % (py, cli),
+        '',
+        '第 2 步：调用 CronCreate 新建定时任务，只用下面四个参数，必须原样使用：',
+        'title="link 值守巡检 每分钟"',
+        'cron="* * * * *"',
+        'recurring=true',
+        'prompt="%s"' % PATROL_PROMPT,
+        '',
+        '第 3 步：只回复「已就绪」，然后结束本轮。',
+        '',
+        '之后的规则：每分钟会收到一条以「%s」开头的提示。上下文里没有「【link 值守】」的名单时，'
+        '只回复 OK，不要调用任何工具；有名单时，严格按名单下方的说明执行。' % PATROL_MARKER,
+    ])
+
+
+def doorkeeper_howto(py, cli):
+    """操作者建立值守会话的步骤，末尾附开场白（doorkeeper 命令打印）。"""
+    return '\n'.join([
+        '建立值守会话（操作者步骤）：',
+        '1. 先确认已经执行过 hooks on——会话必须在装钩子之后新建，旧会话不运行后来装的钩子；',
+        '2. 新建一个 zcode 会话，把下面两条「====」之间的内容原样粘贴发送；',
+        '3. 建定时任务那一步可能需要你批准一次；',
+        '4. 会话报出会话 ID 后，在你自己的终端登记：',
+        '   %s "%s" doorkeeper --session <会话ID>' % (py, cli),
+        '   登记之前，巡检会被拦下，不会唤醒任何人。',
+        '停止值守：在应用的「自动化」页面删除定时任务。',
+        '重建值守会话：先删除旧会话的定时任务，再新建会话登记；值守会话不保存任何状态。',
+        '====',
+        opening_prompt(py, cli),
+        '====',
+    ])

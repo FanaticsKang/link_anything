@@ -14,6 +14,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from link import wake
 from link.cli import hook, main
 from link.ported import now, write_json
 from link.store import Store
@@ -345,6 +346,53 @@ class TestCliOperator(_CliTestBase):
         cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
         self.assertNotIn('hooks', cfg)   # 只剩我们的事件时，整个键消失
         self.assertEqual(cfg['other'], 'x')
+
+
+class TestCliHookGate(_CliTestBase):
+
+    def _run_hook_subprocess(self, sid, prompt):
+        # 真实调用形状：hooks 按绝对路径直调 cli.py，stdin 是 JSON
+        cli = Path(__file__).resolve().parent.parent / 'link' / 'cli.py'
+        env = {k: v for k, v in os.environ.items() if k != 'ZCODE_SESSION_ID'}
+        env['LINK_DATA'] = str(self.tmp)
+        payload = json.dumps({'session_id': sid, 'prompt': prompt}).encode('utf-8')
+        return subprocess.run([sys.executable, str(cli), 'hook', 'UserPromptSubmit'],
+                              input=payload, capture_output=True, env=env)
+
+    def test_gate_exit_codes_and_injection(self):
+        self.store.set_doorkeeper('sess_dk')
+        r = self._run_hook_subprocess('sess_dk', wake.PATROL_PROMPT)
+        self.assertEqual((r.returncode, r.stdout), (2, b''))         # 没有请求 → 拦下，不注入
+        self.store.request_wake('A', 'sid-A')
+        r = self._run_hook_subprocess('sess_dk', wake.PATROL_PROMPT)
+        self.assertEqual(r.returncode, 0)
+        out = json.loads(r.stdout.decode('utf-8'))
+        self.assertEqual(out['hookSpecificOutput']['hookEventName'], 'UserPromptSubmit')
+        self.assertIn('sid-A', out['hookSpecificOutput']['additionalContext'])
+
+    def test_unregistered_patrol_is_blocked_with_reason(self):
+        self.store.request_wake('A', 'sid-A')
+        r = self._run_hook_subprocess('sess_other', wake.PATROL_PROMPT)
+        self.assertEqual((r.returncode, r.stdout), (2, b''))         # 未登记：拦下并说明原因
+        self.assertIn('不是登记的值守会话', r.stderr.decode('utf-8'))
+        self.assertEqual(len(self.store.pending_wake()), 1)
+
+    def test_trigger_with_empty_inbox_is_blocked(self):
+        self.store.register('A', 'sid-A', 'local', '')
+        self.store.deliver('A', {'id': 'm1', 'from': 'B', 'body': '你好', 'ts': 1})
+        r = self._run_hook_subprocess('sid-A', wake.TRIGGER)
+        self.assertEqual(r.returncode, 0)                            # 有信：注入，放行
+        text = json.loads(r.stdout.decode('utf-8'))['hookSpecificOutput']['additionalContext']
+        self.assertIn('你好', text)
+        r = self._run_hook_subprocess('sid-A', wake.TRIGGER)
+        self.assertEqual((r.returncode, r.stdout), (2, b''))         # 收件箱已空：拦下，不空跑
+        self.assertIn('收件箱为空', r.stderr.decode('utf-8'))
+        r = self._run_hook_subprocess('sid-A', '随便说点什么')          # 普通提示不受影响
+        self.assertEqual((r.returncode, r.stdout), (0, b''))
+
+    def test_ordinary_prompt_in_doorkeeper_session_unchanged(self):
+        self.store.set_doorkeeper('sess_dk')
+        self.assertIsNone(self._hook('UserPromptSubmit', {'session_id': 'sess_dk', 'prompt': '你好'}))
 
 
 if __name__ == '__main__':

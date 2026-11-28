@@ -1,6 +1,6 @@
 """cli：link_anything 命令行——agent 侧（register / send / inbox / me）与 hook 入口。
 
-操作者命令见 Task 5。hook 永远放行：任何异常吞掉、写 log/hook-errors.log、exit 0。
+操作者命令见 Task 5。hook 永远放行：任何异常吞掉、写 log/hook-errors.log、exit 0；只有闸门拦下（wake.Blocked）时退出 2。
 数据根：环境变量 LINK_DATA 覆盖，默认 <项目>/data（测试与第二步远端复用同一份代码）。
 """
 import argparse
@@ -16,6 +16,7 @@ _PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
 if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
+from link import wake
 from link.ported import now, read_text_retry, replace_retry, valid_key, write_json
 from link.router import CHANNEL_CN
 from link.store import Store
@@ -70,11 +71,18 @@ def _log_error(event):
 
 
 def hook(event, payload):
-    """hook 逻辑（纯函数，IO 薄壳在 main 的 hook 子命令里）。返回注入文本或 None。"""
+    """hook 逻辑（纯函数，IO 薄壳在 main 的 hook 子命令里）。返回注入文本或 None。
+
+    闸门例外：被拦下时返回 wake.Blocked，IO 层把原因写到 stderr 并退出 2。
+    """
     sid = payload.get('session_id') or ''
     if not valid_key(sid):
         return None
     store = _store()
+    if event == 'UserPromptSubmit':
+        verdict = wake.gate(store, sid, payload.get('prompt'), PY, SELF)
+        if verdict is not None:        # Blocked 或要注入的名单
+            return verdict
     rec = store.agent_by_session(sid)
     if rec is None:
         msgs = store.poll_spool(sid)
@@ -90,7 +98,13 @@ def hook(event, payload):
         msgs = store.poll_inbox(rec['name'])
     else:
         return None
-    return render(msgs) if msgs else None
+    if msgs:
+        return render(msgs)
+    # 目标侧拦截：收到触发语却没有信可注入，不让它空跑一轮。
+    # 未注册会话那一支在前面就返回了，不经过这里
+    if event == 'UserPromptSubmit' and wake.is_trigger(payload.get('prompt')):
+        return wake.Blocked('[link] 值守唤醒：收件箱为空，本轮拦下。')
+    return None
 
 
 def require_session():
@@ -343,6 +357,10 @@ def _cmd_hook(args):
     try:
         payload = json.loads(sys.stdin.buffer.read().decode('utf-8'))
         text = hook(args.event, payload)
+        if isinstance(text, wake.Blocked):
+            # 闸门拦下：退出 2。return 不经过下面的 except，不会被「永远放行」吞掉
+            sys.stderr.buffer.write((text.reason + '\n').encode('utf-8'))
+            return 2
         if text is not None:
             emit(args.event, text)
     except Exception:  # noqa: BLE001  hook 永远放行
