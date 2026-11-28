@@ -1,4 +1,4 @@
-"""cli.py 测试：agent 侧（register/send/inbox/me 与 hook）+ 操作者侧。
+"""cli.py 测试：agent 侧（register/send/inbox/me 与 hook）+ 操作者侧 + 唤醒命令（whoami/wake-wait/doorkeeper 与 status 唤醒信息）。
 
 所有用例通过 mock.patch.dict(os.environ, ..., clear=True) 重建环境：
 本进程可能自带 ZCODE_SESSION_ID（在 zcode 会话里跑测试），必须清掉才能测"无会话"分支。
@@ -393,6 +393,76 @@ class TestCliHookGate(_CliTestBase):
     def test_ordinary_prompt_in_doorkeeper_session_unchanged(self):
         self.store.set_doorkeeper('sess_dk')
         self.assertIsNone(self._hook('UserPromptSubmit', {'session_id': 'sess_dk', 'prompt': '你好'}))
+
+
+class TestCliWake(_CliTestBase):
+
+    def test_whoami(self):
+        rc, out, err = self._run(['whoami'], sid=None)
+        self.assertEqual(rc, 1)
+        rc, out, _ = self._run(['whoami'], sid='sess_x')
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.strip(), 'sess_x')
+
+    def test_wake_wait_refuses_non_doorkeeper(self):
+        self.store.request_wake('A', 'sid-A')
+        rc, out, err = self._run(['wake-wait'], sid='sess_other')
+        self.assertEqual(rc, 1)
+        self.assertIn('不是登记的值守会话', err)
+        self.assertEqual(len(self.store.pending_wake()), 1)      # 没有被认领
+
+    def test_wake_wait_claims_and_prints_json(self):
+        self.store.set_doorkeeper('sess_dk')
+        self.store.request_wake('B', 'sid-B')
+        self.store.request_wake('A', 'sid-A')
+        rc, out, _ = self._run(['wake-wait'], sid='sess_dk')
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out), [{'name': 'A', 'session_id': 'sid-A'},
+                                           {'name': 'B', 'session_id': 'sid-B'}])
+        rc, out, _ = self._run(['wake-wait', '--timeout', '0.2'], sid='sess_dk')
+        self.assertEqual((rc, out.strip()), (0, '[]'))
+
+    def test_wake_wait_bad_timeout(self):
+        self.store.set_doorkeeper('sess_dk')
+        rc, out, _ = self._run(['wake-wait', '--timeout', 'abc'], sid='sess_dk')
+        self.assertEqual(rc, 2)                                  # argparse 用法错误
+        rc, out, _ = self._run(['wake-wait', '--timeout', '-5'], sid='sess_dk')
+        self.assertEqual((rc, out.strip()), (0, '[]'))           # 负数按 0 处理，立刻返回
+
+    def test_doorkeeper_prints_howto_only_in_terminal(self):
+        rc, out, _ = self._run(['doorkeeper'], sid=None)
+        self.assertEqual(rc, 0)
+        self.assertIn(wake.opening_prompt('x', 'y')[:20], out)   # 含开场白
+        rc, out, err = self._run(['doorkeeper'], sid='sess_x')
+        self.assertEqual(rc, 2)                                  # 操作者防线
+
+    def test_doorkeeper_registers_session(self):
+        rc, out, _ = self._run(['doorkeeper', '--session', 'sess_dk'], sid=None)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.store.doorkeeper()['session_id'], 'sess_dk')
+        rc, out, err = self._run(['doorkeeper', '--session', 'bad id'], sid=None)
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.store.doorkeeper()['session_id'], 'sess_dk')
+
+    def test_status_shows_wake_state(self):
+        rc, out, _ = self._run(['status'], sid=None)
+        self.assertIn('唤醒队列=0', out)
+        self.assertIn('值守：未登记', out)
+        self.assertNotIn('叫不醒', out)
+        self.store.register('A', 'sid-A', 'local', '')
+        self.store.set_doorkeeper('sess_dk')
+        self.store.update_doorkeeper(last_patrol=now())
+        self.store.request_wake('A', 'sid-A')
+        self.store.set_wake_state('A', {'claims': wake.MAX_ATTEMPTS, 'claimed_at': now()})
+        rc, out, _ = self._run(['status'], sid=None)
+        self.assertIn('唤醒队列=1', out)
+        self.assertIn('值守：已登记（会话 sess_dk）；最近巡检 ', out)
+        self.assertNotIn('失联', out)
+        self.assertNotIn('最近认领：无', out)
+        self.assertIn('叫不醒：A（每 30 分钟重试一次）', out)
+        self.store.update_doorkeeper(last_patrol=now() - wake.PATROL_STALE_SECONDS - 1)
+        rc, out, _ = self._run(['status'], sid=None)
+        self.assertIn('失联', out)
 
 
 if __name__ == '__main__':
