@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from link import wake
+from link import router, wake
 from link.router import (
     decision,
     maybe_sweep,
@@ -186,6 +186,21 @@ class TestRouter(unittest.TestCase):
         self.assertEqual(log_path.read_text(encoding='utf-8').count('A.json'), 1)   # 一小时内不重复记
         maybe_sweep(self.store, state, ts=100.0 + 3601.0)
         self.assertEqual(log_path.read_text(encoding='utf-8').count('A.json'), 2)   # 过了一小时再记一次
+
+    # ---- serve 循环 ----
+
+    def test_serve_sweeps_after_routing_every_round(self):
+        calls = []
+
+        def stop(_s):
+            if len(calls) >= 4:
+                raise KeyboardInterrupt
+        with mock.patch.object(router, 'Store', return_value=mock.Mock()), \
+                mock.patch.object(router, 'run_once', side_effect=lambda st: calls.append('route')), \
+                mock.patch.object(router, 'maybe_sweep', side_effect=lambda st, state: calls.append('sweep')), \
+                mock.patch.object(router.time, 'sleep', side_effect=stop):
+            router.serve()
+        self.assertEqual(calls, ['route', 'sweep'] * 2)   # 每轮各一次，巡检排在路由之后
 
 
 if __name__ == '__main__':
