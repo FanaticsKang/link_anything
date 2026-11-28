@@ -2,7 +2,7 @@
 
 通过 cli.main 与 router.run_once 编排（run_once 模拟 router 轮次，不起 serve 循环）。
 手动验收（真 zcode 会话、hooks 注入）在自动化之外进行。
-也覆盖自动唤醒的验收流（TestWakeAcceptanceFlow，对照《自动唤醒设计.md》第 9 节的验收 4、5、6）：
+也覆盖自动唤醒的验收流（TestWakeAcceptanceFlow，对照《自动唤醒设计.md》第 9 节的验收 4、5 与验收 6 的前半）：
 巡检由 router.maybe_sweep 触发，值守会话的巡检与发往目标的触发语都经 cli.hook 在进程内触发。
 """
 import json
@@ -158,6 +158,8 @@ class TestWakeAcceptanceFlow(_CliTestBase):
         idle('B')
         self.assertEqual(maybe_sweep(store, {}), 1)
         self.assertEqual([r['name'] for r in store.pending_wake()], ['B'])
+        r = store.pending_wake()[0]
+        self.assertEqual(sorted(r), ['name', 'session_id', 'ts'])  # 请求只有这三个键，不带任何消息内容
 
         # 闸门放行：名单注入值守会话，不含任何消息内容；同时起算本轮预算（验收 4）
         patrol = {'session_id': 'sess_dk', 'prompt': wake.PATROL_PROMPT}
@@ -170,11 +172,15 @@ class TestWakeAcceptanceFlow(_CliTestBase):
         # 没有新请求：下一次巡检被拦
         self.assertIsInstance(self._hook('UserPromptSubmit', patrol), wake.Blocked)
 
-        # 值守会话发出触发语 → B 的 hook 注入真正的消息（验收 6 的后半）
+        # 值守会话发出触发语 → B 的 hook 注入真正的消息（验收 6 的前半）
+        stale = store.agent('B')['last_seen']  # 记下触发语之前的 last_seen，还是 idle('B') 拨回去的旧值
         poke = {'session_id': 'sid2', 'prompt': wake.TRIGGER}
         text = self._hook('UserPromptSubmit', poke)
         for body in bodies:
             self.assertIn(body, text)
+        # 钉住「目标 hook 会写心跳」：last_seen 是空闲判断的唯一数据来源，
+        # hook 不写它，60 秒后所有 agent 都会被判空闲
+        self.assertGreater(store.agent('B')['last_seen'], stale)
         # B 已活动：不再被判空闲，不再产生请求；再来的触发语也不会让它空跑
         self.assertEqual(maybe_sweep(store, {'last_sweep': 0.0}), 0)
         self.assertIsInstance(self._hook('UserPromptSubmit', poke), wake.Blocked)
