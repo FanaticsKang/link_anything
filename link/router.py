@@ -9,6 +9,7 @@ import time
 import traceback
 from pathlib import Path
 
+from link import wake
 from link.ported import now, replace_retry
 from link.store import Store
 
@@ -147,13 +148,30 @@ def run_once(store):
     return count
 
 
+def maybe_sweep(store, state, ts=None):
+    """唤醒巡检：距上次巡检满 wake.SWEEP_INTERVAL 秒才做一轮，返回新写的请求数；间隔内直接返回 0。
+    巡检抛任何异常只记 log/router-errors.log 并返回 0——巡检出问题不能影响消息路由。
+    时间在巡检之前就记进 state['last_sweep']：巡检失败也算巡检过，不会每轮重试。"""
+    ts = now() if ts is None else ts
+    last = state.get('last_sweep')
+    if last is not None and ts - last < wake.SWEEP_INTERVAL:
+        return 0
+    state['last_sweep'] = ts
+    try:
+        return wake.sweep(store, ts)
+    except Exception:  # noqa: BLE001  巡检异常只记日志，不拖垮消息路由
+        _log_router_error(store, '唤醒巡检异常（已跳过本轮）')
+        return 0
+
+
 def serve():
     """常驻路由循环。开局恢复 processing/ 残留；Ctrl+C 干净退出；
-    循环内异常记日志继续，不退出。"""
+    循环内异常记日志继续，不退出。每轮路由之后做一次唤醒巡检（maybe_sweep 自带间隔节流）。"""
     root = Path(os.environ.get('LINK_DATA') or DATA_ROOT)
     store = Store(root)
     store.reclaim_processing()
     last_hb = 0.0
+    sweep_state = {}
     try:
         while True:
             try:
@@ -161,6 +179,7 @@ def serve():
                     store.write_heartbeat()
                     last_hb = now()
                 run_once(store)
+                maybe_sweep(store, sweep_state)
             except Exception:  # noqa: BLE001  serve 不因单轮异常退出
                 _log_router_error(store, 'serve 循环异常（已继续）')
             time.sleep(SCAN_INTERVAL)

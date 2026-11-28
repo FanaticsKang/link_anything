@@ -2,9 +2,12 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from link import wake
 from link.router import (
     decision,
+    maybe_sweep,
     process_msg,
     process_reg,
     process_topo,
@@ -152,6 +155,24 @@ class TestRouter(unittest.TestCase):
         self.assertEqual([m['body'] for m in self.store.poll_inbox('B')], ['好消息'])
         log = (self.store.log_dir / 'router-errors.log').read_text(encoding='utf-8')
         self.assertIn('bad.json', log)
+
+    # ---- 唤醒巡检 ----
+
+    def test_maybe_sweep_throttles_to_interval(self):
+        calls = []
+        with mock.patch.object(wake, 'sweep', side_effect=lambda s, ts: calls.append(ts) or 1):
+            state = {}
+            self.assertEqual(maybe_sweep(self.store, state, ts=100.0), 1)
+            self.assertEqual(maybe_sweep(self.store, state, ts=104.9), 0)
+            self.assertEqual(maybe_sweep(self.store, state, ts=105.0), 1)
+        self.assertEqual(calls, [100.0, 105.0])
+
+    def test_maybe_sweep_survives_corrupt_agent_file(self):
+        # A 已由 setUp 注册；Store.register 拒绝重名，这里不能再注册一次
+        (self.store.agents_dir / 'A.json').write_text('坏文件', encoding='utf-8')
+        self.assertEqual(maybe_sweep(self.store, {}, ts=100.0), 0)     # 不抛异常
+        log = (self.store.log_dir / 'router-errors.log').read_text(encoding='utf-8')
+        self.assertIn('巡检', log)
 
 
 if __name__ == '__main__':
