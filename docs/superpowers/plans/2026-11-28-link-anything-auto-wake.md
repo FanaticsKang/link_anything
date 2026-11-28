@@ -157,7 +157,7 @@ def update_doorkeeper(self, **fields):
         write_json(self.root / 'doorkeeper.json', rec)
 ```
 
-其余五个按 Interfaces 写：`pending_wake` 对每个文件 `read_json`，捕 `ValueError` 跳过；`wake_state` 用 `read_json(path, default={}) or {}`；`set_wake_state` 直接 `write_json`；`clear_wake_state` `unlink`，捕 `FileNotFoundError`；`doorkeeper` 用 `read_json`。模块 docstring 的"三路队列"后补一句唤醒请求队列。
+其余五个按 Interfaces 写：`pending_wake` 对每个文件 `read_json`，捕 `ValueError` 跳过；`wake_state` 用 `read_json(path, default={}) or {}`；`set_wake_state` 直接 `write_json`；`clear_wake_state` `unlink`，捕 `FileNotFoundError` 与 `PermissionError`（后者留着文件不动，下一轮巡检自然重试）；`doorkeeper` 用 `read_json`。模块 docstring 的"三路队列"后补一句唤醒请求队列。
 
 - [ ] **Step 5: 跑测试确认通过**
 
