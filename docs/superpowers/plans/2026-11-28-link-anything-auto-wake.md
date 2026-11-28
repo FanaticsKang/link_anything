@@ -866,7 +866,7 @@ class TestWakeAcceptanceFlow(_CliTestBase):
 - [ ] **Step 2: 跑全量回归**
 
 Run: `<PY> -m unittest discover -s tests`
-Expected: `Ran 102 tests` 且 `OK`（61 + Task 1 的 8 + Task 2 的 13 + Task 3 的 10 + Task 4 的 8 + Task 5 的 2 + 本任务的 1）
+Expected: `Ran 102 tests` 且 `OK`（61 + Task 1 的 7 + Task 2 的 13 + Task 3 的 10 + Task 4 的 8 + Task 5 的 2 + 本任务的 1）
 
 - [ ] **Step 3: Commit**
 
