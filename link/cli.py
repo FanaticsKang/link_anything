@@ -1,6 +1,7 @@
-"""cli：link_anything 命令行——agent 侧（register / send / inbox / me）与 hook 入口。
+"""cli：link_anything 命令行——agent 侧（register / send / inbox / me）、操作者侧（agents / connect /
+disconnect / graph / status / serve / hooks / doorkeeper）、值守会话侧（whoami / wake-wait）与 hook 入口。
 
-操作者命令见 Task 5。hook 永远放行：任何异常吞掉、写 log/hook-errors.log、exit 0；只有闸门拦下（wake.Blocked）时退出 2。
+操作者命令在 zcode 会话内一律拒绝（退出 2）。hook 永远放行：任何异常吞掉、写 log/hook-errors.log、exit 0；只有闸门拦下（wake.Blocked）时退出 2。
 数据根：环境变量 LINK_DATA 覆盖，默认 <项目>/data（测试与第二步远端复用同一份代码）。
 """
 import argparse
@@ -184,6 +185,31 @@ def _cmd_me(_args):
     return 0
 
 
+def _cmd_whoami(_args):
+    """打印本会话的 ID；任何会话可用（值守会话开场白第 1 步靠它报出 ID）。"""
+    sid = require_session()
+    if not sid:
+        return 1
+    print(sid)
+    return 0
+
+
+def _cmd_wake_wait(args):
+    """挂等唤醒请求：只对登记的值守会话开放，认领到的名单以 JSON 打印（空名单打印 []）。
+    wait 内部自己取锁写巡检时间，这里不能包在 locked(...) 里；它抛出的异常原样冒出去。"""
+    sid = require_session()
+    if not sid:
+        return 1
+    store = _store()
+    if not wake.is_doorkeeper(store, sid):
+        # 先验身份再进挂等：未登记的会话不认领，请求原地不动
+        print('错误：本会话不是登记的值守会话，不能认领唤醒请求'
+              '（由操作者在终端执行 doorkeeper --session <会话ID> 登记）。', file=sys.stderr)
+        return 1
+    print(json.dumps(wake.wait(store, timeout=args.timeout), ensure_ascii=False))
+    return 0
+
+
 # ---- 操作者侧 ----
 
 def require_operator_terminal():
@@ -330,6 +356,23 @@ def _cmd_status(_args):
     print('队列：msgs=%d regs=%d topo=%d' % (
         len(store.pending('msgs')), len(store.pending('regs')),
         len(store.pending('topo'))))
+    # 唤醒状态：以下几行格式固定，测试与手动验收按它核对
+    print('唤醒队列=%d' % len(store.pending_wake()))
+    rec = store.doorkeeper()
+    if not rec:
+        print('值守：未登记')
+    else:
+        last_patrol = rec.get('last_patrol')
+        line = '值守：已登记（会话 %s）；最近巡检 %s' % (
+            rec.get('session_id'), _stamp(last_patrol) if last_patrol else '无')
+        if wake.patrol_stale(store):
+            line += '；失联（超过 10 分钟没有巡检）'
+        print(line)
+    claimed_at = wake.last_claim(store)
+    print('最近认领：%s' % (_stamp(claimed_at) if claimed_at is not None else '无'))
+    stuck = wake.stuck(store)
+    if stuck:
+        print('叫不醒：%s（每 30 分钟重试一次）' % ', '.join(stuck))
     return 0
 
 
@@ -350,6 +393,22 @@ def _cmd_hooks(args):
         print('错误：配置文件不存在：%s' % path, file=sys.stderr)
         return 1
     print('hooks %s 完成：%s' % (args.action, path))
+    return 0
+
+
+def _cmd_doorkeeper(args):
+    """不带参数：打印建立值守会话的步骤。--session <ID>：校验后登记为值守会话。"""
+    if args.session is None:
+        print(wake.doorkeeper_howto(PY, SELF))
+        return 0
+    if not valid_key(args.session):
+        print('错误：会话 ID 不合法（只允许字母、数字、下划线、连字符，长度不超过 80）：%r' % args.session,
+              file=sys.stderr)
+        return 1
+    # 换人只改登记记录：各 agent 的重试状态（含「叫不醒」的降频）原样保留
+    store = _store()
+    store.set_doorkeeper(args.session)
+    print('已登记值守会话：%s' % args.session)
     return 0
 
 
@@ -385,6 +444,10 @@ def main(argv):
     s.add_argument('--body', default='-', help='消息内容，- 表示从 stdin 读')
     sub.add_parser('inbox', help='收取并打印发给自己的消息')
     sub.add_parser('me', help='查自己的名字与通道方向')
+    sub.add_parser('whoami', help='打印本会话的 ID（任何会话可用）')
+    w = sub.add_parser('wake-wait', help='（仅登记的值守会话）挂等唤醒请求，认领后打印名单')
+    w.add_argument('--timeout', type=float, default=wake.WAIT_MAX,
+                   help='最多等多少秒，上限 540；负数按 0 处理')
     sub.add_parser('agents', help='（操作者）列出全部 agent')
     c = sub.add_parser('connect', help='（操作者）接线')
     c.add_argument('a')
@@ -399,10 +462,12 @@ def main(argv):
     k = sub.add_parser('hooks', help='（操作者）安装/卸载 zcode hooks')
     k.add_argument('action', choices=['on', 'off'])
     k.add_argument('--config', default=None)
+    dk = sub.add_parser('doorkeeper', help='（操作者）建立值守会话的步骤；--session 登记值守会话')
+    dk.add_argument('--session', default=None)
     args = parser.parse_args(argv)
 
     operator_cmds = ('agents', 'connect', 'disconnect', 'graph',
-                     'status', 'serve', 'hooks')
+                     'status', 'serve', 'hooks', 'doorkeeper')
     if args.cmd in operator_cmds:
         require_operator_terminal()
 
@@ -430,6 +495,12 @@ def main(argv):
         return _cmd_serve(args)
     if args.cmd == 'hooks':
         return _cmd_hooks(args)
+    if args.cmd == 'whoami':
+        return _cmd_whoami(args)
+    if args.cmd == 'wake-wait':
+        return _cmd_wake_wait(args)
+    if args.cmd == 'doorkeeper':
+        return _cmd_doorkeeper(args)
     return 0
 
 
