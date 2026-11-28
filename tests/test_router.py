@@ -1,0 +1,132 @@
+"""router.py 测试：查出边 fan-out、退回、注册裁决、通道通知、崩溃恢复。"""
+import tempfile
+import unittest
+from pathlib import Path
+
+from link.router import (
+    decision,
+    process_msg,
+    process_reg,
+    process_topo,
+    run_once,
+)
+from link.store import Store
+
+
+def make_msg(sender, body='x', mid='m1'):
+    return {'id': mid, 'from': sender, 'body': body, 'ts': 1}
+
+
+def make_reg(name, sid):
+    return {'id': 'r1', 'kind': 'reg', 'name': name, 'session_id': sid,
+            'machine': 'local', 'desc': '', 'ts': 1}
+
+
+class TestRouter(unittest.TestCase):
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.store = Store(Path(self._tmp.name))
+        for n in ('A', 'B', 'C', 'D'):
+            self.store.register(n, 'sid-' + n, 'local', '')
+
+    # ---- 裁决 ----
+
+    def test_decision_fanout_sorted(self):
+        self.store.add_edge('A', 'C', one_way=True)
+        self.store.add_edge('A', 'B', one_way=True)
+        self.assertEqual(decision(make_msg('A'), self.store), (['B', 'C'], None))
+
+    def test_decision_no_channel(self):
+        self.assertEqual(decision(make_msg('D'), self.store), (None, 'no_channel'))
+
+    # ---- 消息处理 ----
+
+    def test_process_msg_delivers_each_target(self):
+        self.store.add_edge('A', 'B', one_way=True)
+        self.store.add_edge('A', 'C', one_way=True)
+        self.assertEqual(process_msg(make_msg('A', '你好', 'm7'), self.store), 2)
+        for name in ('B', 'C'):
+            got = self.store.poll_inbox(name)
+            self.assertEqual([m['id'] for m in got], ['m7'])
+            self.assertEqual(got[0]['from'], 'A')
+            self.assertEqual(got[0]['body'], '你好')
+
+    def test_process_msg_bounces_without_edge(self):
+        self.assertEqual(process_msg(make_msg('D', 'x', 'm9'), self.store), 0)
+        got = self.store.poll_inbox('D')
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]['from'], 'link')
+        self.assertEqual(got[0]['id'], 'bounce-m9')
+        self.assertIn('没有可用的发送通道', got[0]['body'])
+        self.assertIn('m9', got[0]['body'])
+
+    # ---- 注册裁决 ----
+
+    def test_process_reg_welcome(self):
+        process_reg(make_reg('B', 'sid-B'), self.store)
+        self.assertIsNotNone(self.store.agent('B'))
+        got = self.store.poll_inbox('B')
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]['kind'], 'welcome')
+        self.assertEqual(got[0]['from'], 'link')
+        self.assertIn('send --body', got[0]['body'])
+        self.assertIn('未接线', got[0]['body'])
+        self.assertIn('B', got[0]['body'])
+
+    def test_process_reg_duplicate_spools(self):
+        # 名字被别的会话占用 → 拒绝进 spool
+        process_reg(make_reg('B', 'sid-other'), self.store)
+        got = self.store.poll_spool('sid-other')
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]['kind'], 'rejection')
+        self.assertIn('已被占用', got[0]['body'])
+        # 同会话重放 → 按成功处理，不拒绝，欢迎幂等重投
+        process_reg(make_reg('B', 'sid-B'), self.store)
+        self.assertEqual(self.store.poll_spool('sid-B'), [])
+        got = self.store.poll_inbox('B')
+        self.assertEqual([m['id'] for m in got], ['welcome-B'])
+
+    # ---- 通道通知 ----
+
+    def test_process_topo_notices(self):
+        self.store.add_edge('A', 'B', one_way=True)
+        evt = {'id': 't1', 'kind': 'topo', 'names': ['A', 'B'], 'ts': 1}
+        process_topo(evt, self.store)
+        a = self.store.poll_inbox('A')
+        b = self.store.poll_inbox('B')
+        self.assertEqual(a[0]['body'], '你的通道现在是：只能发')
+        self.assertEqual(b[0]['body'], '你的通道现在是：只能收')
+        self.assertNotIn('B', a[0]['body'])
+        self.assertNotIn('A', b[0]['body'])
+        # 确定性 id：同一事件重放不产生第二条
+        process_topo(evt, self.store)
+        self.assertEqual(self.store.poll_inbox('A'), [])
+
+    # ---- run_once 与崩溃恢复 ----
+
+    def test_recover_processing_residue(self):
+        self.store.add_edge('A', 'B', one_way=True)
+        self.store.enqueue_msg('A', '残留消息')
+        path = self.store.pending('msgs')[0]
+        self.store.claim(path)  # 模拟 router 认领后崩溃
+        self.assertEqual(self.store.reclaim_processing(), 1)
+        self.assertEqual(run_once(self.store), 1)
+        got = self.store.poll_inbox('B')
+        self.assertEqual([m['body'] for m in got], ['残留消息'])
+        self.assertEqual(len(list((self.store.processing_dir / 'msgs').glob('*.json'))), 0)
+
+    def test_run_once_full_cycle_deletes_processing(self):
+        self.store.add_edge('A', 'B', one_way=True)
+        self.store.enqueue_msg('A', 'x')
+        self.assertEqual(run_once(self.store), 1)
+        self.assertEqual(len(list((self.store.processing_dir / 'msgs').glob('*.json'))), 0)
+        self.assertEqual([m['body'] for m in self.store.poll_inbox('B')], ['x'])
+
+    def test_run_once_empty_returns_zero(self):
+        self.assertEqual(run_once(self.store), 0)
+
+
+if __name__ == '__main__':
+    unittest.main()

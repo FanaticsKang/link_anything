@@ -96,6 +96,15 @@ class TestStore(unittest.TestCase):
         self.store.deliver('B', msg)
         self.assertEqual(len(list((self.store.inbox_dir('B')).glob('*.json'))), 1)
 
+    def test_deliver_no_redelivery_after_poll(self):
+        # 已被收取（归档）的消息不得重投——崩溃重放不得造成重复（验收 6）
+        self.store.register('B', 'sid-B', 'local', '')
+        msg = {'id': 'm1', 'from': 'A', 'body': 'x', 'ts': 1}
+        self.store.deliver('B', msg)
+        self.assertEqual(len(self.store.poll_inbox('B')), 1)
+        self.store.deliver('B', msg)
+        self.assertEqual(self.store.poll_inbox('B'), [])
+
     def test_poll_inbox_archives(self):
         self.store.register('B', 'sid-B', 'local', '')
         for i in range(2):

@@ -184,11 +184,14 @@ class Store:
         return self.spool_root / sid
 
     def deliver(self, name, msg):
-        """写 inbox/<name>/<msg_id>.json；同名文件已存在则跳过（幂等）。"""
-        dst = self.inbox_dir(name) / (msg['id'] + '.json')
-        if dst.exists():
+        """写 inbox/<name>/<msg_id>.json；inbox 或 archive 已有同名文件则跳过（幂等，
+        覆盖收件方已收取的情况——崩溃重放不得造成重复投递）。"""
+        fname = msg['id'] + '.json'
+        if (self.inbox_dir(name) / fname).exists():
             return
-        write_json(dst, msg)
+        if (self.archive_dir(name) / fname).exists():
+            return
+        write_json(self.inbox_dir(name) / fname, msg)
 
     def spool(self, sid, msg):
         write_json(self.spool_dir(sid) / (msg['id'] + '.json'), msg)
