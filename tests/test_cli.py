@@ -277,13 +277,15 @@ class TestCliOperator(_CliTestBase):
             self.assertEqual(entry['args'], [HOOK_CLI, 'hook', event])
             self.assertEqual(entry['timeoutMs'], 10000)
 
-    def test_hooks_off_removes_only_hooks(self):
+    def test_hooks_off_leaves_foreign_hooks(self):
+        # I3 后语义：非本工具写入的 hooks 结构不动——只摘我们自己的事件
         cfg_path = self.tmp / 'config.json'
-        cfg_path.write_text(json.dumps({'other': 'x', 'hooks': {'enabled': False}}), encoding='utf-8')
+        cfg_path.write_text(json.dumps(
+            {'other': 'x', 'hooks': {'enabled': False}}), encoding='utf-8')
         rc, out, _ = self._run(['hooks', 'off', '--config', str(cfg_path)], sid=None)
         self.assertEqual(rc, 0)
         cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
-        self.assertNotIn('hooks', cfg)
+        self.assertEqual(cfg['hooks'], {'enabled': False})  # 外来结构原样保留
         self.assertEqual(cfg['other'], 'x')
 
     def test_hooks_config_missing_errors(self):
@@ -291,6 +293,58 @@ class TestCliOperator(_CliTestBase):
         rc, out, err = self._run(['hooks', 'on', '--config', str(missing)], sid=None)
         self.assertNotEqual(rc, 0)
         self.assertFalse(missing.exists())
+
+    # ---- I3：用户已有 hooks 保留、幂等、精确卸载、写前备份 ----
+
+    def _config_with_user_hook(self):
+        cfg_path = self.tmp / 'config.json'
+        user_hook = [{'hooks': [{'type': 'process', 'command': 'other.exe',
+                                 'args': ['x'], 'timeoutMs': 5000}]}]
+        cfg_path.write_text(json.dumps(
+            {'other': 'x',
+             'hooks': {'enabled': True, 'events': {'PreToolUse': user_hook}}}),
+            encoding='utf-8')
+        return cfg_path, user_hook
+
+    def test_hooks_on_preserves_user_hooks_and_idempotent(self):
+        cfg_path, user_hook = self._config_with_user_hook()
+        rc, out, _ = self._run(['hooks', 'on', '--config', str(cfg_path)], sid=None)
+        self.assertEqual(rc, 0)
+        cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
+        self.assertEqual(cfg['hooks']['events']['PreToolUse'], user_hook)  # 用户的保留
+        self.assertEqual(len(cfg['hooks']['events']['UserPromptSubmit']), 1)
+        self.assertEqual(len(cfg['hooks']['events']['PostToolUse']), 1)
+        # 写前备份存在，且内容是改前原文
+        bak = self.tmp / 'config.json.link-bak'
+        self.assertTrue(bak.exists())
+        bak_cfg = json.loads(bak.read_text(encoding='utf-8'))
+        self.assertEqual(bak_cfg['hooks']['events'], {'PreToolUse': user_hook})
+        # 重复 on 幂等：不重复插入
+        self._run(['hooks', 'on', '--config', str(cfg_path)], sid=None)
+        cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
+        self.assertEqual(len(cfg['hooks']['events']['UserPromptSubmit']), 1)
+        self.assertEqual(cfg['hooks']['events']['PreToolUse'], user_hook)
+
+    def test_hooks_off_removes_only_our_entries(self):
+        cfg_path, user_hook = self._config_with_user_hook()
+        self._run(['hooks', 'on', '--config', str(cfg_path)], sid=None)
+        rc, out, _ = self._run(['hooks', 'off', '--config', str(cfg_path)], sid=None)
+        self.assertEqual(rc, 0)
+        cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
+        events = cfg['hooks']['events']
+        self.assertNotIn('UserPromptSubmit', events)   # 我们的被摘除
+        self.assertNotIn('PostToolUse', events)
+        self.assertEqual(events['PreToolUse'], user_hook)  # 用户的保留
+
+    def test_hooks_off_all_ours_removes_key(self):
+        cfg_path = self.tmp / 'config.json'
+        cfg_path.write_text(json.dumps({'other': 'x'}), encoding='utf-8')
+        self._run(['hooks', 'on', '--config', str(cfg_path)], sid=None)
+        rc, out, _ = self._run(['hooks', 'off', '--config', str(cfg_path)], sid=None)
+        self.assertEqual(rc, 0)
+        cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
+        self.assertNotIn('hooks', cfg)   # 只剩我们的事件时，整个键消失
+        self.assertEqual(cfg['other'], 'x')
 
 
 if __name__ == '__main__':

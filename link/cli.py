@@ -179,36 +179,78 @@ def require_operator_terminal():
         raise SystemExit(2)
 
 
-def _hooks_value():
-    def one(event):
-        return [{'hooks': [{'type': 'process', 'command': HOOK_PY,
-                            'args': [HOOK_CLI, 'hook', event],
-                            'timeoutMs': 10000}]}]
-    return {'enabled': True, 'events': {e: one(e) for e in HOOK_EVENTS}}
+def _our_matcher(event):
+    """本工具往 config 注入的 hooks 匹配器（用于幂等插入与精确摘除）。"""
+    return {'hooks': [{'type': 'process', 'command': HOOK_PY,
+                       'args': [HOOK_CLI, 'hook', event],
+                       'timeoutMs': 10000}]}
 
 
-def _patch_config(path, cfg):
-    """一次性读改写并回读校验；序列化失败不落盘；不回显内容（内含 API 密钥）。"""
+def _patch_config(path, cfg, backup_raw=None):
+    """写前备份、临时文件替换、回读校验失败时从备份恢复；
+    序列化异常不落盘；不回显内容（内含 API 密钥）。"""
+    if backup_raw is not None:
+        (path.with_name(path.name + '.link-bak')).write_text(
+            backup_raw, encoding='utf-8')
     tmp = path.with_name(path.name + '.link-tmp')
     tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding='utf-8')
     replace_retry(tmp, path)
-    back = json.loads(read_text_retry(path))
-    if back != cfg:
-        raise RuntimeError('config 回读校验失败：%s' % path)
+    try:
+        back = json.loads(read_text_retry(path))
+        if back != cfg:
+            raise RuntimeError('config 回读校验失败：%s' % path)
+    except Exception:
+        if backup_raw is not None:
+            restore = path.with_name(path.name + '.link-tmp')
+            restore.write_text(backup_raw, encoding='utf-8')
+            replace_retry(restore, path)
+        raise
 
 
 def hooks_on(config_path):
+    """幂等插入：保留用户已有的 hooks 与其他事件，只加我们的两个事件。"""
     path = Path(config_path)
-    cfg = json.loads(read_text_retry(path))  # 不存在 → FileNotFoundError
-    cfg['hooks'] = _hooks_value()
-    _patch_config(path, cfg)
+    raw = read_text_retry(path)  # 不存在 → FileNotFoundError
+    cfg = json.loads(raw)
+    hooks = cfg.get('hooks')
+    if not isinstance(hooks, dict):
+        hooks = {}
+    events = hooks.get('events')
+    if not isinstance(events, dict):
+        events = {}
+    for event in HOOK_EVENTS:
+        entries = events.get(event)
+        if not isinstance(entries, list):
+            entries = []
+        if _our_matcher(event) not in entries:
+            entries = entries + [_our_matcher(event)]
+        events[event] = entries
+    hooks['events'] = events
+    hooks['enabled'] = True
+    cfg['hooks'] = hooks
+    _patch_config(path, cfg, backup_raw=raw)
 
 
 def hooks_off(config_path):
+    """精确卸载：只摘除本工具注入的两个事件；用户自己的 hooks 原样保留。"""
     path = Path(config_path)
-    cfg = json.loads(read_text_retry(path))
-    cfg.pop('hooks', None)
-    _patch_config(path, cfg)
+    raw = read_text_retry(path)
+    cfg = json.loads(raw)
+    hooks = cfg.get('hooks')
+    if isinstance(hooks, dict):
+        events = hooks.get('events')
+        if isinstance(events, dict):
+            for event in HOOK_EVENTS:
+                entries = events.get(event)
+                if isinstance(entries, list):
+                    events[event] = [e for e in entries if e != _our_matcher(event)]
+                if not events.get(event):
+                    events.pop(event, None)
+            if not events:
+                cfg.pop('hooks', None)
+            else:
+                hooks['events'] = events
+    _patch_config(path, cfg, backup_raw=raw)
 
 
 def _cmd_agents(_args):
