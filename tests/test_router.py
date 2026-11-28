@@ -88,6 +88,16 @@ class TestRouter(unittest.TestCase):
         got = self.store.poll_inbox('B')
         self.assertEqual([m['id'] for m in got], ['welcome-B'])
 
+    def test_process_reg_same_session_second_name_rejected(self):
+        # I4：一个会话一个身份——同 sid 换名字注册必须被拒，而不是静默双身份
+        process_reg(make_reg('Zed', 'sid-1'), self.store)
+        process_reg(make_reg('Alpha', 'sid-1'), self.store)
+        self.assertIsNone(self.store.agent('Alpha'))       # 第二个身份不建立
+        got = self.store.poll_spool('sid-1')
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]['kind'], 'rejection')
+        self.assertIn('Zed', got[0]['body'])               # 拒绝原因指向已有身份
+
     # ---- 通道通知 ----
 
     def test_process_topo_notices(self):

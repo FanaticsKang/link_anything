@@ -54,6 +54,13 @@ def _welcome_body(name):
 
 def process_reg(req, store):
     name = req.get('name') or ''
+    # 一个会话一个身份：同 sid 换名字注册必须显式拒绝（v1 无改名机制）
+    bound = store.agent_by_session(req.get('session_id') or '')
+    if bound is not None and bound['name'] != name:
+        store.spool(req.get('session_id', ''),
+                    store.rejection_msg('注册被拒绝：本会话已注册为 %s（一个会话只能有一个身份）'
+                                        % bound['name']))
+        return
     existing = store.agent(name)
     if existing is None:
         try:
