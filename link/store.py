@@ -1,0 +1,249 @@
+"""数据层：注册表、有向边、三路队列、收件箱、spool、路由器心跳。
+
+全部落文件；写操作持目录锁；控制消息（welcome/bounce/notice）用确定性 id，
+配合 deliver 的同名跳过，router 崩溃重放天然幂等（见 SDD ledger 预检裁定）。
+processing/ 按队列分子目录（msgs/regs/topo），reclaim 按源队列归还。
+"""
+import json
+import os
+from pathlib import Path
+
+from link.ported import (
+    locked,
+    new_id,
+    now,
+    read_json,
+    read_text_retry,
+    replace_retry,
+    valid_key,
+    write_json,
+)
+
+MAX_BODY = 8000
+RESERVED_NAME = 'link'
+QUEUE_KINDS = ('msgs', 'regs', 'topo')
+
+
+def _edge_file(a, b):
+    return '%s__%s.json' % (a, b)
+
+
+class Store:
+
+    def __init__(self, root):
+        self.root = Path(root)
+        self.agents_dir = self.root / 'agents'
+        self.edges_dir = self.root / 'edges'
+        self.queue_dir = self.root / 'queue'
+        self.processing_dir = self.root / 'processing'
+        self.inbox_root = self.root / 'inbox'
+        self.archive_root = self.root / 'archive'
+        self.spool_root = self.root / 'spool'
+        self.log_dir = self.root / 'log'
+        for d in [self.agents_dir, self.edges_dir, self.inbox_root,
+                  self.archive_root, self.spool_root, self.log_dir]:
+            d.mkdir(parents=True, exist_ok=True)
+        for kind in QUEUE_KINDS:
+            (self.queue_dir / kind).mkdir(parents=True, exist_ok=True)
+            (self.processing_dir / kind).mkdir(parents=True, exist_ok=True)
+
+    # ---- 注册表 ----
+
+    def register(self, name, session_id, machine='', desc=''):
+        if not valid_key(name) or name == RESERVED_NAME:
+            raise ValueError('invalid or reserved name: %s' % name)
+        with locked(self.agents_dir):
+            path = self.agents_dir / (name + '.json')
+            if path.exists():
+                raise ValueError('name unavailable: %s' % name)
+            rec = {'name': name, 'session_id': session_id, 'machine': machine,
+                   'desc': desc, 'enrolled_at': now(), 'last_seen': now(),
+                   'last_poll': 0.0}
+            write_json(path, rec)
+            return dict(rec)
+
+    def agent(self, name):
+        return read_json(self.agents_dir / (name + '.json'))
+
+    def agent_by_session(self, sid):
+        for rec in self.list_agents():
+            if rec['session_id'] == sid:
+                return rec
+        return None
+
+    def list_agents(self):
+        if not self.agents_dir.is_dir():
+            return []
+        return [rec for rec in (read_json(f) for f in sorted(self.agents_dir.glob('*.json'))) if rec]
+
+    def heartbeat(self, name):
+        self._touch(name, 'last_seen')
+
+    def touch_poll(self, name):
+        self._touch(name, 'last_poll')
+
+    def _touch(self, name, field):
+        rec = self.agent(name)
+        if rec:
+            rec[field] = now()
+            write_json(self.agents_dir / (name + '.json'), rec)
+
+    # ---- 拓扑：一个方向一个文件，双向边=两个方向各一文件 ----
+
+    def add_edge(self, a, b, one_way=False):
+        with locked(self.edges_dir):
+            write_json(self.edges_dir / _edge_file(a, b), {'from': a, 'to': b, 'ts': now()})
+            if not one_way:
+                write_json(self.edges_dir / _edge_file(b, a), {'from': b, 'to': a, 'ts': now()})
+
+    def remove_edge(self, a, b):
+        with locked(self.edges_dir):
+            for f in (_edge_file(a, b), _edge_file(b, a)):
+                try:
+                    (self.edges_dir / f).unlink()
+                except FileNotFoundError:
+                    pass
+
+    def out_edges(self, a):
+        files = self.edges_dir.glob(_edge_file(a, '*'))
+        return sorted(p.name[:-5].split('__')[1] for p in files)
+
+    def channel(self, a):
+        has_out = bool(self.out_edges(a))
+        has_in = any(self.edges_dir.glob(_edge_file('*', a)))
+        if has_out and has_in:
+            return 'both'
+        if has_out:
+            return 'send'
+        if has_in:
+            return 'recv'
+        return 'none'
+
+    # ---- 队列（msgs 数据消息 / regs 注册请求 / topo 接线变更事件） ----
+
+    def enqueue_msg(self, sender, body):
+        msg = {'id': new_id(), 'from': sender, 'body': str(body)[:MAX_BODY], 'ts': now()}
+        write_json(self.queue_dir / 'msgs' / (msg['id'] + '.json'), msg)
+        return msg
+
+    def enqueue_reg(self, name, session_id, machine='', desc=''):
+        req = {'id': new_id(), 'kind': 'reg', 'name': name, 'session_id': session_id,
+               'machine': machine, 'desc': desc, 'ts': now()}
+        write_json(self.queue_dir / 'regs' / (req['id'] + '.json'), req)
+        return req
+
+    def enqueue_topo(self, names):
+        evt = {'id': new_id(), 'kind': 'topo', 'names': list(names), 'ts': now()}
+        write_json(self.queue_dir / 'topo' / (evt['id'] + '.json'), evt)
+        return evt
+
+    def pending(self, subdir):
+        d = self.queue_dir / subdir
+        if not d.is_dir():
+            return []
+        return sorted(d.glob('*.json'))
+
+    def claim(self, path):
+        """先读内容，再改名进 processing/<源队列>/；已被认领返回 None。"""
+        path = Path(path)
+        kind = path.parent.name
+        if kind not in QUEUE_KINDS:
+            return None
+        try:
+            text = read_text_retry(path)
+        except FileNotFoundError:
+            return None
+        dst = self.processing_dir / kind / path.name
+        try:
+            replace_retry(path, dst)
+        except (FileNotFoundError, PermissionError):
+            return None  # 另一个收取者已经取走
+        return json.loads(text)
+
+    def reclaim_processing(self):
+        """崩溃恢复：把 processing/ 各子目录的残留移回源队列。"""
+        count = 0
+        for kind in QUEUE_KINDS:
+            src = self.processing_dir / kind
+            if not src.is_dir():
+                continue
+            for f in sorted(src.glob('*.json')):
+                replace_retry(f, self.queue_dir / kind / f.name)
+                count += 1
+        return count
+
+    # ---- 投递与收取 ----
+
+    def inbox_dir(self, name):
+        return self.inbox_root / name
+
+    def archive_dir(self, name):
+        return self.archive_root / name
+
+    def spool_dir(self, sid):
+        return self.spool_root / sid
+
+    def deliver(self, name, msg):
+        """写 inbox/<name>/<msg_id>.json；同名文件已存在则跳过（幂等）。"""
+        dst = self.inbox_dir(name) / (msg['id'] + '.json')
+        if dst.exists():
+            return
+        write_json(dst, msg)
+
+    def spool(self, sid, msg):
+        write_json(self.spool_dir(sid) / (msg['id'] + '.json'), msg)
+
+    def _drain(self, folder, archive):
+        """持目录锁收取：先读内容，再改名认领进 archive。返回认领到的消息。"""
+        if not folder.is_dir():
+            return []
+        archive.mkdir(parents=True, exist_ok=True)
+        got = []
+        with locked(folder):
+            for f in sorted(folder.glob('*.json')):
+                try:
+                    text = read_text_retry(f)
+                except (FileNotFoundError, PermissionError):
+                    continue
+                try:
+                    replace_retry(f, archive / f.name)
+                except (FileNotFoundError, PermissionError):
+                    continue  # 另一个收取者已经取走
+                got.append(json.loads(text))
+        return got
+
+    def poll_inbox(self, name):
+        return self._drain(self.inbox_dir(name), self.archive_dir(name))
+
+    def poll_spool(self, sid):
+        return self._drain(self.spool_dir(sid), self.archive_root / 'spool' / sid)
+
+    # ---- 控制消息（from='link'；确定性 id 保证重放幂等） ----
+
+    def bounce(self, sender, reason, ref_id):
+        msg = {'id': 'bounce-%s' % ref_id, 'from': 'link', 'kind': 'bounce',
+               'body': '退回：%s（原消息编号 %s）' % (reason, ref_id), 'ts': now()}
+        self.deliver(sender, msg)
+
+    def welcome_msg(self, name):
+        return {'id': 'welcome-%s' % name, 'from': 'link', 'kind': 'welcome',
+                'body': '', 'ts': now()}
+
+    def notice_msg(self, text, id=None):
+        return {'id': id or new_id(), 'from': 'link', 'kind': 'notice',
+                'body': text, 'ts': now()}
+
+    def rejection_msg(self, reason):
+        return {'id': new_id(), 'from': 'link', 'kind': 'rejection',
+                'body': reason, 'ts': now()}
+
+    # ---- 路由器心跳 ----
+
+    def write_heartbeat(self):
+        write_json(self.root / 'router.heartbeat', {'pid': os.getpid(), 'ts': now()})
+
+    def router_alive(self, stale=5.0):
+        hb = read_json(self.root / 'router.heartbeat')
+        if not hb:
+            return False
+        return (now() - hb.get('ts', 0)) <= stale

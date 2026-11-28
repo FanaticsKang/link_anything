@@ -1,0 +1,179 @@
+"""store.py 数据层测试：注册表、有向边、三路队列、收件箱、spool、心跳。"""
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+from link.store import MAX_BODY, Store
+
+
+class TestStore(unittest.TestCase):
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.store = Store(Path(self._tmp.name))
+
+    # ---- 注册 ----
+
+    def test_register_and_duplicate_and_reserved(self):
+        rec = self.store.register('A', 'sid1', 'local', '会写代码')
+        self.assertEqual(rec['name'], 'A')
+        self.assertEqual(rec['session_id'], 'sid1')
+        with self.assertRaises(ValueError):
+            self.store.register('A', 'sid2', 'local', '重名')
+        with self.assertRaises(ValueError):
+            self.store.register('link', 'sid3', 'local', '保留名')
+        with self.assertRaises(ValueError):
+            self.store.register('a b', 'sid4', 'local', '非法名')
+
+    def test_agent_by_session(self):
+        self.store.register('A', 'sid1', 'local', '')
+        self.store.register('B', 'sid2', 'local', '')
+        self.assertEqual(self.store.agent_by_session('sid1')['name'], 'A')
+        self.assertIsNone(self.store.agent_by_session('nope'))
+        self.assertEqual(self.store.agent('B')['name'], 'B')
+
+    # ---- 拓扑 ----
+
+    def test_channel_directions(self):
+        for n in ('A', 'B'):
+            self.store.register(n, 'sid-' + n, 'local', '')
+        self.store.add_edge('A', 'B', one_way=True)
+        self.assertEqual(self.store.channel('A'), 'send')
+        self.assertEqual(self.store.channel('B'), 'recv')
+        self.store.add_edge('B', 'A')
+        self.assertEqual(self.store.channel('A'), 'both')
+        self.assertEqual(self.store.channel('B'), 'both')
+        self.store.remove_edge('A', 'B')
+        self.assertEqual(self.store.channel('A'), 'none')
+        self.assertEqual(self.store.channel('B'), 'none')
+
+    def test_out_edges_sorted_fanout(self):
+        for n in ('A', 'B', 'C'):
+            self.store.register(n, 'sid-' + n, 'local', '')
+        self.store.add_edge('A', 'C', one_way=True)
+        self.store.add_edge('A', 'B', one_way=True)
+        self.assertEqual(self.store.out_edges('A'), ['B', 'C'])
+        self.assertEqual(self.store.out_edges('B'), [])
+
+    # ---- 队列 ----
+
+    def test_enqueue_msg_truncates_and_keeps_newlines(self):
+        m1 = self.store.enqueue_msg('A', 'x' * 9000)
+        self.assertEqual(len(m1['body']), MAX_BODY)
+        m2 = self.store.enqueue_msg('A', '行一\n\n行二')
+        self.assertEqual(m2['body'], '行一\n\n行二')
+        self.assertEqual(m1['from'], 'A')
+        self.assertNotIn('to', m1)
+
+    def test_claim_moves_to_processing(self):
+        msg = self.store.enqueue_msg('A', 'hi')
+        path = self.store.pending('msgs')[0]
+        got = self.store.claim(path)
+        self.assertEqual(got['id'], msg['id'])
+        self.assertIsNone(self.store.claim(path))  # 已被认领
+        self.assertTrue((self.store.processing_dir / 'msgs' / (msg['id'] + '.json')).exists())
+
+    def test_reclaim_processing_returns_to_own_queue(self):
+        self.store.enqueue_msg('A', 'm')
+        self.store.enqueue_reg('N', 'sid9', 'local', '')
+        self.store.enqueue_topo(['A'])
+        for subdir in ('msgs', 'regs', 'topo'):
+            for p in self.store.pending(subdir):
+                self.store.claim(p)
+        self.assertEqual(self.store.reclaim_processing(), 3)
+        self.assertEqual(len(self.store.pending('msgs')), 1)
+        self.assertEqual(len(self.store.pending('regs')), 1)
+        self.assertEqual(len(self.store.pending('topo')), 1)
+
+    # ---- 投递与收取 ----
+
+    def test_deliver_idempotent(self):
+        self.store.register('B', 'sid-B', 'local', '')
+        msg = {'id': 'm1', 'from': 'A', 'body': 'x', 'ts': 1}
+        self.store.deliver('B', msg)
+        self.store.deliver('B', msg)
+        self.assertEqual(len(list((self.store.inbox_dir('B')).glob('*.json'))), 1)
+
+    def test_poll_inbox_archives(self):
+        self.store.register('B', 'sid-B', 'local', '')
+        for i in range(2):
+            self.store.deliver('B', {'id': 'm%d' % i, 'from': 'A', 'body': 'b%d' % i, 'ts': 1})
+        got = self.store.poll_inbox('B')
+        self.assertEqual([m['id'] for m in got], ['m0', 'm1'])
+        self.assertEqual(list((self.store.inbox_dir('B')).glob('*.json')), [])
+        self.assertEqual(len(list((self.store.archive_dir('B')).glob('*.json'))), 2)
+        self.assertEqual(self.store.poll_inbox('B'), [])
+
+    def test_poll_inbox_concurrent_no_double_claim(self):
+        self.store.register('B', 'sid-B', 'local', '')
+        for i in range(10):
+            self.store.deliver('B', {'id': 'm%d' % i, 'from': 'A', 'body': 'b', 'ts': 1})
+        results = []
+
+        def worker():
+            results.extend(self.store.poll_inbox('B'))
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        ids = [m['id'] for m in results]
+        self.assertEqual(len(ids), 10)
+        self.assertEqual(len(set(ids)), 10)
+        self.assertEqual(len(list((self.store.archive_dir('B')).glob('*.json'))), 10)
+
+    def test_spool_roundtrip(self):
+        msg = {'id': 'sp1', 'from': 'link', 'kind': 'rejection', 'body': '名字被占用', 'ts': 1}
+        self.store.spool('sid9', msg)
+        got = self.store.poll_spool('sid9')
+        self.assertEqual(got, [msg])
+        self.assertEqual(self.store.poll_spool('sid9'), [])
+
+    def test_bounce_message_shape(self):
+        self.store.register('B', 'sid-B', 'local', '')
+        self.store.bounce('B', '原因甲', 'ref-9')
+        m = self.store.poll_inbox('B')[0]
+        self.assertEqual(m['from'], 'link')
+        self.assertEqual(m['id'], 'bounce-ref-9')
+        self.assertIn('原因甲', m['body'])
+        self.assertIn('ref-9', m['body'])
+
+    # ---- 控制消息 id 确定性（预检裁定：重放幂等） ----
+
+    def test_control_msg_deterministic_ids(self):
+        w1 = self.store.welcome_msg('A')
+        w2 = self.store.welcome_msg('A')
+        self.assertEqual(w1['id'], 'welcome-A')
+        self.assertEqual(w1['id'], w2['id'])
+        self.assertEqual(w1['from'], 'link')
+        self.assertEqual(w1['kind'], 'welcome')
+        n = self.store.notice_msg('你的通道现在是：只能发', id='n1')
+        self.assertEqual(n['id'], 'n1')
+        r = self.store.rejection_msg('拒绝')
+        self.assertEqual(r['kind'], 'rejection')
+
+    # ---- 心跳 ----
+
+    def test_router_alive_heartbeat(self):
+        self.assertFalse(self.store.router_alive())
+        self.store.write_heartbeat()
+        self.assertTrue(self.store.router_alive())
+
+    # ---- 中文全链路 ----
+
+    def test_json_roundtrip_chinese(self):
+        msg = self.store.enqueue_msg('A', '你好，世界\n第二行')
+        path = self.store.pending('msgs')[0]
+        got = self.store.claim(path)
+        self.store.register('B', 'sid-B', 'local', '')
+        self.store.deliver('B', got)
+        polled = self.store.poll_inbox('B')
+        self.assertEqual(polled[0]['body'], '你好，世界\n第二行')
+        self.assertEqual(polled[0]['from'], 'A')
+
+
+if __name__ == '__main__':
+    unittest.main()
