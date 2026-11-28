@@ -1,13 +1,15 @@
 """唤醒域的纯逻辑：巡检（sweep）、认领（claim）、挂等（wait）、闸门（gate），以及给 status 用的查询。
 
-IO 全部经 store，本模块不碰文件、不取锁（认领与值守登记在 store 里各自持锁）。
+IO 全部从 store 的目录出发，文件原语取自 link.ported；本模块不取锁（认领与值守登记在 store 里各自持锁）。
+agent 记录是逐个文件读的，坏文件跳过——不让一个坏文件拖垮整轮（见 _readable_agents）。
 唤醒请求与名单只有 agent 名、会话 ID、时间，不含任何消息内容。
 时间默认取 link.ported.now，休眠默认 time.sleep；wait 把两者作为参数注入，测试用假时钟，不真睡。
 """
+import json
 import math
 import time
 
-from link.ported import now
+from link.ported import now, read_text_retry
 
 # 巡检间隔（秒）：router 多久扫一遍全部 agent
 SWEEP_INTERVAL = 5.0
@@ -25,27 +27,60 @@ WAIT_MAX = 540.0
 WAIT_POLL = 0.3
 
 
-def sweep(store, ts=None):
-    """巡检一轮：给「收件箱有信 + 空闲 + 不在冷却期」的 agent 写唤醒请求。返回新写的请求数。"""
+def _readable_agents(store, on_bad=None):
+    """逐个读 agents/*.json（按文件名排序），返回 [(文件名, 记录)]。
+
+    一个坏文件不能拖垮整轮：FileNotFoundError（刚好被别人拿走）静默跳过；
+    其他 OSError、ValueError（含 json.JSONDecodeError）以及读出来不是字典的算坏记录——
+    on_bad 不为 None 时把文件名交给它——然后跳过。"""
+    recs = []
+    for f in sorted(store.agents_dir.glob('*.json')):
+        try:
+            rec = json.loads(read_text_retry(f))
+        except FileNotFoundError:
+            continue  # 刚好被别人拿走
+        except (OSError, ValueError):
+            # 在 except 里回调：router 的日志带着这次读文件的异常
+            if on_bad is not None:
+                on_bad(f.name)
+            continue
+        if isinstance(rec, dict):
+            recs.append((f.name, rec))
+        elif on_bad is not None:
+            on_bad(f.name)  # 读出来不是字典
+    return recs
+
+
+def sweep(store, ts=None, on_bad=None):
+    """巡检一轮：给「收件箱有信 + 空闲 + 不在冷却期」的 agent 写唤醒请求。返回新写的请求数。
+
+    坏记录（文件读不出、读出来不是字典，或处理这一个 agent 时出错）只跳过它自己，
+    并把它的文件名交给 on_bad（不为 None 时）；其余 agent 照常巡检。"""
     ts = now() if ts is None else ts
     pending = {r.get('name') for r in store.pending_wake()}  # 已有未认领请求的 agent
     count = 0
-    for rec in store.list_agents():
-        name = rec['name']
-        if ts - rec['last_seen'] <= IDLE_SECONDS:
-            store.clear_wake_state(name)  # 不空闲：一有新的活动就重新计数
-            continue
-        # 收件箱里有 *.json 才算有信；投递中的临时文件以 .tmp 结尾，不会被误计
-        if name in pending or not any(store.inbox_dir(name).glob('*.json')):
-            continue
-        state = store.wake_state(name)
-        cooldown = (STUCK_RETRY_SECONDS if state.get('claims', 0) >= MAX_ATTEMPTS
-                    else COOLDOWN_SECONDS)
-        claimed_at = state.get('claimed_at')
-        if claimed_at is not None and ts - claimed_at < cooldown:
-            continue  # 冷却中；叫不醒的按 STUCK_RETRY_SECONDS 降频重试
-        store.request_wake(name, rec['session_id'])
-        count += 1
+    for fname, rec in _readable_agents(store, on_bad):
+        try:
+            name = rec['name']
+            if ts - rec['last_seen'] <= IDLE_SECONDS:
+                store.clear_wake_state(name)  # 不空闲：一有新的活动就重新计数
+                continue
+            # 收件箱里有 *.json 才算有信；投递中的临时文件以 .tmp 结尾，不会被误计
+            if name in pending or not any(store.inbox_dir(name).glob('*.json')):
+                continue
+            state = store.wake_state(name)
+            cooldown = (STUCK_RETRY_SECONDS if state.get('claims', 0) >= MAX_ATTEMPTS
+                        else COOLDOWN_SECONDS)
+            claimed_at = state.get('claimed_at')
+            if claimed_at is not None and ts - claimed_at < cooldown:
+                continue  # 冷却中；叫不醒的按 STUCK_RETRY_SECONDS 降频重试
+            store.request_wake(name, rec['session_id'])
+            count += 1
+        except (KeyError, TypeError, OSError, ValueError):
+            # 这一个 agent 的记录缺字段、字段类型不对，或它的收件箱、重试状态读写失败：跳过它。
+            # 没有 name 的记录报不出名字，所以这里用的是目录里的文件名
+            if on_bad is not None:
+                on_bad(fname)
     return count
 
 
@@ -95,16 +130,24 @@ def wait(store, timeout=WAIT_MAX, sleep=time.sleep, clock=now):
 
 
 def stuck(store):
-    """「叫不醒」的 agent：连续被认领 MAX_ATTEMPTS 次以上。按名字排序。"""
-    return sorted(rec['name'] for rec in store.list_agents()
-                  if store.wake_state(rec['name']).get('claims', 0) >= MAX_ATTEMPTS)
+    """「叫不醒」的 agent：连续被认领 MAX_ATTEMPTS 次以上。按名字排序。
+    坏记录（读不出、不是字典、没有 name）跳过：一个坏文件不能让 status 崩溃。"""
+    names = []
+    for _f, rec in _readable_agents(store):
+        name = rec.get('name')
+        if isinstance(name, str) and store.wake_state(name).get('claims', 0) >= MAX_ATTEMPTS:
+            names.append(name)
+    return sorted(names)
 
 
 def last_claim(store):
-    """全部 agent 中最近的认领时间；都没有返回 None。"""
+    """全部 agent 中最近的认领时间；都没有返回 None。坏记录跳过，理由同 stuck。"""
     latest = None
-    for rec in store.list_agents():
-        claimed_at = store.wake_state(rec['name']).get('claimed_at')
+    for _f, rec in _readable_agents(store):
+        name = rec.get('name')
+        if not isinstance(name, str):
+            continue
+        claimed_at = store.wake_state(name).get('claimed_at')
         if claimed_at is not None and (latest is None or claimed_at > latest):
             latest = claimed_at
     return latest
