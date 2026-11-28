@@ -1,0 +1,83 @@
+"""ported.py 文件原语的测试：移植自 zbridge hub.py 的原语必须行为不变。"""
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+from link.ported import (
+    locked,
+    new_id,
+    now,
+    read_json,
+    read_text_retry,
+    replace_retry,
+    valid_key,
+    write_json,
+)
+
+
+class TestPorted(unittest.TestCase):
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+
+    def test_json_roundtrip_chinese(self):
+        obj = {'名字': '会话一', '嵌套': {'body': '你好，世界\n第二行'}, 'n': 3}
+        path = self.tmp / 'a.json'
+        write_json(path, obj)
+        self.assertEqual(read_json(path), obj)
+
+    def test_new_id_unique(self):
+        ids = [new_id() for _ in range(100)]
+        self.assertEqual(len(set(ids)), 100)
+
+    def test_valid_key(self):
+        self.assertTrue(valid_key('A-b_2'))
+        self.assertTrue(valid_key('x' * 80))
+        self.assertFalse(valid_key('a b'))
+        self.assertFalse(valid_key(''))
+        self.assertFalse(valid_key('x' * 81))
+
+    def test_locked_mutual_exclusion(self):
+        folder = self.tmp / 'box'
+        events = []
+
+        def holder():
+            with locked(folder):
+                events.append(('a_enter', time.time()))
+                time.sleep(0.2)
+                events.append(('a_exit', time.time()))
+
+        t = threading.Thread(target=holder)
+        t.start()
+        time.sleep(0.05)  # 让 A 先拿到锁
+        b_enter = None
+        with locked(folder):
+            b_enter = time.time()
+        t.join()
+        a_exit = next(ts for name, ts in events if name == 'a_exit')
+        self.assertGreaterEqual(b_enter, a_exit)
+
+    def test_replace_retry_moves_file(self):
+        src = self.tmp / 'src.json'
+        dst = self.tmp / 'dst.json'
+        src.write_text('{"ok": 1}', encoding='utf-8')
+        replace_retry(src, dst)
+        self.assertFalse(src.exists())
+        self.assertEqual(read_json(dst), {'ok': 1})
+
+    def test_read_text_retry_reads(self):
+        path = self.tmp / 't.txt'
+        path.write_text('中文内容', encoding='utf-8')
+        self.assertEqual(read_text_retry(path), '中文内容')
+
+    def test_now_is_float(self):
+        self.assertIsInstance(now(), float)
+        self.assertGreater(now(), 0)
+
+
+if __name__ == '__main__':
+    unittest.main()
