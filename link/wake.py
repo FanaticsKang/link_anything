@@ -4,6 +4,7 @@ IO 全部经 store，本模块不碰文件、不取锁（认领与值守登记�
 唤醒请求与名单只有 agent 名、会话 ID、时间，不含任何消息内容。
 时间默认取 link.ported.now，休眠默认 time.sleep；wait 把两者作为参数注入，测试用假时钟，不真睡。
 """
+import math
 import time
 
 from link.ported import now
@@ -66,9 +67,14 @@ def claim(store, ts=None):
 
 
 def wait(store, timeout=WAIT_MAX, sleep=time.sleep, clock=now):
-    """挂等：每 WAIT_POLL 秒看一眼队列，一有请求立刻认领并返回名单；超时或本轮预算用完返回 []。"""
+    """挂等：每 WAIT_POLL 秒看一眼队列，一有请求立刻认领并返回名单；超时或本轮预算用完返回 []。
+    负数超时按 0 处理；非有限值（NaN、±inf）当作默认值 WAIT_MAX。"""
     store.update_doorkeeper(last_patrol=clock())  # 值守还活着；未登记时是空操作
-    effective = min(max(float(timeout), 0.0), WAIT_MAX)
+    # 非有限值一律当作默认值：NaN 的任何比较都是假，流到下面的超时判断会让它永不成立，挂等停不下来
+    t = float(timeout)
+    if not math.isfinite(t):
+        t = WAIT_MAX
+    effective = min(max(t, 0.0), WAIT_MAX)
     rec = store.doorkeeper()
     if rec and rec.get('wait_started') is not None:
         # 本轮预算由闸门放行时起算（wait_started），这里扣掉已经用掉的
