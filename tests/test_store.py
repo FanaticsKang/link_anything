@@ -27,6 +27,13 @@ class TestStore(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.register('a b', 'sid4', 'local', '非法名')
 
+    def test_register_rejects_double_underscore(self):
+        # C1：'__' 是边文件名的分隔符，名字含 '__' 会让路由静默错乱（A__B 接 C
+        # 生成 A__B__C.json，out_edges 解析成 B；且 A 的 glob A__* 也误命中）
+        with self.assertRaises(ValueError):
+            self.store.register('A__B', 'sid-x', 'local', '')
+        self.assertEqual(self.store.list_agents(), [])
+
     def test_agent_by_session(self):
         self.store.register('A', 'sid1', 'local', '')
         self.store.register('B', 'sid2', 'local', '')

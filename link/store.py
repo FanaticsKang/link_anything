@@ -52,6 +52,9 @@ class Store:
     def register(self, name, session_id, machine='', desc=''):
         if not valid_key(name) or name == RESERVED_NAME:
             raise ValueError('invalid or reserved name: %s' % name)
+        if '__' in name:
+            # '__' 是边文件名的 from__to 分隔符，名字含它会让路由解析静默错乱
+            raise ValueError("name may not contain '__': %s" % name)
         with locked(self.agents_dir):
             path = self.agents_dir / (name + '.json')
             if path.exists():
