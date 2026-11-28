@@ -429,6 +429,18 @@ class TestCliWake(_CliTestBase):
         rc, out, _ = self._run(['wake-wait', '--timeout', '-5'], sid='sess_dk')
         self.assertEqual((rc, out.strip()), (0, '[]'))           # 负数按 0 处理，立刻返回
 
+    def test_wake_wait_passes_timeout_to_wait(self):
+        # 评审发现 1：上面两个用例只看 (0, '[]')，透传被删时它们睡满 540 秒照样通过。
+        # 这里直接看 wait 收到了什么。队列里先放一条请求让挂等立刻返回——回归时也是立刻变红，不是先睡满 540 秒
+        self.store.set_doorkeeper('sess_dk')
+        for argv, want in ((['wake-wait', '--timeout', '0.2'], 0.2), (['wake-wait'], wake.WAIT_MAX)):
+            self.store.request_wake('A', 'sid-A')
+            with mock.patch.object(wake, 'wait', wraps=wake.wait) as spy:
+                rc, out, _ = self._run(argv, sid='sess_dk')
+            self.assertEqual((rc, spy.call_count), (0, 1), argv)       # 真实的 wait 跑了一次
+            self.assertEqual(spy.call_args.kwargs.get('timeout'), want, argv)
+            self.assertEqual(self.store.pending_wake(), [])             # 而且确实认领了
+
     def test_doorkeeper_prints_howto_only_in_terminal(self):
         rc, out, _ = self._run(['doorkeeper'], sid=None)
         self.assertEqual(rc, 0)
