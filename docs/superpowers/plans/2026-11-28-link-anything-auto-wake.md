@@ -67,8 +67,8 @@ git commit -m "docs: 自动唤醒设计与实施计划入库"
 
 ```python
 def test_register_rejects_invalid_session_id(self):
-    # 会话 ID 会被注入值守会话的上下文：只允许 [A-Za-z0-9_-]，堵住换行注入
-    for bad in ('sid A', 'sid\nX', '', 'x' * 81):
+    # 会话 ID 会被注入值守会话的上下文：只允许 [A-Za-z0-9_-]，连尾随换行也拒
+    for bad in ('sid A', 'sid\nX', 'sid\n', '', 'x' * 81):
         with self.assertRaises(ValueError, msg=repr(bad)):
             self.store.register('A', bad, 'local', '')
     self.assertEqual(self.store.list_agents(), [])
@@ -144,8 +144,9 @@ def claim_wake(self):
     return self._drain(self.wake_dir, self.archive_root / 'wake')
 
 def set_doorkeeper(self, session_id):
-    write_json(self.root / 'doorkeeper.json',
-               {'session_id': session_id, 'ts': now(), 'wait_started': None, 'last_patrol': None})
+    with locked(self.wake_state_dir):    # 与 update_doorkeeper 同锁：重新登记不得被旧记录的读改写覆盖
+        write_json(self.root / 'doorkeeper.json',
+                   {'session_id': session_id, 'ts': now(), 'wait_started': None, 'last_patrol': None})
 
 def update_doorkeeper(self, **fields):
     with locked(self.wake_state_dir):
@@ -160,7 +161,12 @@ def update_doorkeeper(self, **fields):
 
 - [ ] **Step 5: 跑测试确认通过**
 
-Run: `<PY> -m unittest tests.test_store -v` → PASS（22 个）；再 `<PY> -m unittest discover -s tests` → 全绿（既有用例的会话 ID 都合法）。
+Run: `<PY> -m unittest tests.test_store -v` → PASS（24 个）；再 `<PY> -m unittest discover -s tests` → 全绿（既有用例的会话 ID 都合法）。
+
+**执行中追加（评审后，已落地）：**
+- 回归用例 `test_set_doorkeeper_mutual_exclusion`：`set_doorkeeper` 与 `update_doorkeeper` 同锁互斥，重新登记不得被旧记录的读改写覆盖。
+- `valid_key` 的正则改用 `\A…\Z` 并加非字符串守卫：原来的 `$` 也匹配尾随换行之前，`'sid\n'` 曾能通过校验；`tests/test_ported.py` 的 `test_valid_key` 相应补了断言。
+- `clear_wake_state` 也容忍 `PermissionError`（留着文件，下一轮巡检重试）；新增用例 `test_pending_wake_sorted_and_skips_unreadable`。
 
 - [ ] **Step 6: Commit**
 
@@ -860,7 +866,7 @@ class TestWakeAcceptanceFlow(_CliTestBase):
 - [ ] **Step 2: 跑全量回归**
 
 Run: `<PY> -m unittest discover -s tests`
-Expected: `Ran 98 tests` 且 `OK`（61 + Task 1 的 5 + Task 2 的 12 + Task 3 的 10 + Task 4 的 7 + Task 5 的 2 + 本任务的 1）
+Expected: `Ran 100 tests` 且 `OK`（61 + Task 1 的 8 + Task 2 的 12 + Task 3 的 10 + Task 4 的 7 + Task 5 的 2 + 本任务的 1）
 
 - [ ] **Step 3: Commit**
 
