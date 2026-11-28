@@ -226,8 +226,19 @@ def _cmd_agents(_args):
     return 0
 
 
+def _require_agents(store, *names):
+    """接线命令先校验 agent 存在——拼错名字静默成功等于消息黑洞。"""
+    for n in names:
+        if store.agent(n) is None:
+            print('错误：agent 未注册：%s' % n, file=sys.stderr)
+            return False
+    return True
+
+
 def _cmd_connect(args):
     store = _store()
+    if not _require_agents(store, args.a, args.b):
+        return 1
     store.add_edge(args.a, args.b, one_way=args.one_way)
     store.enqueue_topo([args.a, args.b])
     print('已接线：%s %s %s' % (args.a, '→' if args.one_way else '↔', args.b))
@@ -236,6 +247,8 @@ def _cmd_connect(args):
 
 def _cmd_disconnect(args):
     store = _store()
+    if not _require_agents(store, args.a, args.b):
+        return 1
     store.remove_edge(args.a, args.b)
     store.enqueue_topo([args.a, args.b])
     print('已拆线：%s 与 %s' % (args.a, args.b))
