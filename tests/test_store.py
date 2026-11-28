@@ -190,6 +190,64 @@ class TestStore(unittest.TestCase):
         self.assertEqual(polled[0]['body'], '你好，世界\n第二行')
         self.assertEqual(polled[0]['from'], 'A')
 
+    # ---- 唤醒：请求队列、重试状态、值守登记 ----
+
+    def test_register_rejects_invalid_session_id(self):
+        # 会话 ID 会被注入值守会话的上下文：只允许 [A-Za-z0-9_-]，堵住换行注入
+        for bad in ('sid A', 'sid\nX', '', 'x' * 81):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                self.store.register('A', bad, 'local', '')
+        self.assertEqual(self.store.list_agents(), [])
+
+    def test_wake_request_roundtrip(self):
+        self.store.request_wake('A', 'sid-A')
+        self.store.request_wake('A', 'sid-A')          # 同名覆盖：一个 agent 同时只有一条
+        reqs = self.store.pending_wake()
+        self.assertEqual([(r['name'], r['session_id']) for r in reqs], [('A', 'sid-A')])
+        self.assertEqual(sorted(reqs[0]), ['name', 'session_id', 'ts'])    # 不含消息内容
+        self.assertEqual(len(list(self.store.wake_dir.glob('*.json'))), 1)
+        self.assertEqual(self.store.claim_wake(), reqs)
+        self.assertEqual(self.store.pending_wake(), [])
+        self.assertEqual(self.store.claim_wake(), [])
+        self.assertEqual(len(list((self.store.archive_root / 'wake').glob('*.json'))), 1)
+
+    def test_claim_wake_concurrent_no_double_claim(self):
+        for n in 'ABCD':
+            self.store.request_wake(n, 'sid-' + n)
+        results = []
+
+        def worker():
+            results.extend(self.store.claim_wake())
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(sorted(r['name'] for r in results), ['A', 'B', 'C', 'D'])
+
+    def test_wake_state_roundtrip(self):
+        self.assertEqual(self.store.wake_state('A'), {})
+        self.store.set_wake_state('A', {'claims': 2, 'claimed_at': 5.0})
+        self.assertEqual(self.store.wake_state('A'), {'claims': 2, 'claimed_at': 5.0})
+        self.store.clear_wake_state('A')
+        self.assertEqual(self.store.wake_state('A'), {})
+        self.store.clear_wake_state('A')               # 无文件时静默
+
+    def test_doorkeeper_registration(self):
+        self.assertIsNone(self.store.doorkeeper())
+        self.store.update_doorkeeper(last_patrol=5.0)  # 没有记录时静默
+        self.store.set_doorkeeper('sess_dk1')
+        rec = self.store.doorkeeper()
+        self.assertEqual((rec['session_id'], rec['wait_started'], rec['last_patrol']),
+                         ('sess_dk1', None, None))
+        self.store.update_doorkeeper(wait_started=7.0, last_patrol=8.0)
+        rec = self.store.doorkeeper()
+        self.assertEqual((rec['session_id'], rec['wait_started'], rec['last_patrol']),
+                         ('sess_dk1', 7.0, 8.0))        # 只改给定字段
+        self.store.set_doorkeeper('sess_dk2')          # 重建值守会话：后来者替换
+        self.assertEqual(self.store.doorkeeper()['session_id'], 'sess_dk2')
+
 
 if __name__ == '__main__':
     unittest.main()
