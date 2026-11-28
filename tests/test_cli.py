@@ -390,6 +390,13 @@ class TestCliHookGate(_CliTestBase):
         r = self._run_hook_subprocess('sid-A', '随便说点什么')          # 普通提示不受影响
         self.assertEqual((r.returncode, r.stdout), (0, b''))
 
+    def test_reworded_trigger_with_empty_inbox_is_blocked(self):
+        # M3：值守模型在触发语后面多写一句，目标侧的空触发语拦截照样生效
+        self.store.register('A', 'sid-A', 'local', '')
+        text = self._hook('UserPromptSubmit',
+                          {'session_id': 'sid-A', 'prompt': wake.TRIGGER + '，谢谢。'})
+        self.assertIsInstance(text, wake.Blocked)
+
     def test_ordinary_prompt_in_doorkeeper_session_unchanged(self):
         self.store.set_doorkeeper('sess_dk')
         self.assertIsNone(self._hook('UserPromptSubmit', {'session_id': 'sess_dk', 'prompt': '你好'}))
@@ -483,6 +490,8 @@ class TestCliWake(_CliTestBase):
                 rc, out, _ = self._run(argv, sid='sess_dk')
             self.assertEqual((rc, spy.call_count), (0, 1), argv)       # 真实的 wait 跑了一次
             self.assertEqual(spy.call_args.kwargs.get('timeout'), want, argv)
+            # M6：同时把自己的会话 ID 交下去——wait 靠它在认领前再验一次身份
+            self.assertEqual(spy.call_args.kwargs.get('sid'), 'sess_dk', argv)
             self.assertEqual(self.store.pending_wake(), [])             # 而且确实认领了
 
     def test_doorkeeper_prints_howto_only_in_terminal(self):

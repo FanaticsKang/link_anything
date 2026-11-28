@@ -205,7 +205,8 @@ def _cmd_whoami(_args):
 
 def _cmd_wake_wait(args):
     """挂等唤醒请求：只对登记的值守会话开放，认领到的名单以 JSON 打印（空名单打印 []）。
-    wait 内部自己取锁写巡检时间，这里不能包在 locked(...) 里；它抛出的异常原样冒出去。"""
+    wait 内部自己取锁写巡检时间，这里不能包在 locked(...) 里；它抛出的异常原样冒出去。
+    会话 ID 一并交给 wait：挂等期间换了值守会话，它在每次认领之前会再验一次身份。"""
     sid = require_session()
     if not sid:
         return 1
@@ -215,7 +216,7 @@ def _cmd_wake_wait(args):
         print('错误：本会话不是登记的值守会话，不能认领唤醒请求'
               '（由操作者在终端执行 doorkeeper --session <会话ID> 登记）。', file=sys.stderr)
         return 1
-    print(json.dumps(wake.wait(store, timeout=args.timeout), ensure_ascii=False))
+    print(json.dumps(wake.wait(store, timeout=args.timeout, sid=sid), ensure_ascii=False))
     return 0
 
 

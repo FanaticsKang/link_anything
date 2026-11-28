@@ -209,6 +209,19 @@ class TestWait(_WakeTest):
         self.assertEqual(wake.wait(self.store, timeout=0, sleep=sleep, clock=clock), [])
         self.assertEqual(self.store.doorkeeper()['last_patrol'], box[0])
 
+    def test_wait_stops_when_doorkeeper_is_replaced(self):
+        # M6：挂等期间换了值守会话——旧值守这一次不再认领，也不给新登记盖巡检章
+        self.store.set_doorkeeper('sess_dk')
+        box, clock, sleep = self._clock()
+
+        def swap_then_request(s):
+            sleep(s)
+            self.store.set_doorkeeper('sess_new')        # 操作者换了人
+            self.store.request_wake('A', 'sid-A')        # 同时来了一条请求
+        self.assertEqual(wake.wait(self.store, sleep=swap_then_request, clock=clock, sid='sess_dk'), [])
+        self.assertEqual([r['name'] for r in self.store.pending_wake()], ['A'])   # 请求原地不动
+        self.assertIsNone(self.store.doorkeeper()['last_patrol'])   # 没给新登记盖巡检章
+
 
 class TestGate(_WakeTest):
 
@@ -265,6 +278,13 @@ class TestGate(_WakeTest):
         self.store.update_doorkeeper(last_patrol=2000.0)              # 巡检过：从那次算起
         self.assertFalse(wake.patrol_stale(self.store, ts=2000.0 + wake.PATROL_STALE_SECONDS))
         self.assertTrue(wake.patrol_stale(self.store, ts=2000.0 + wake.PATROL_STALE_SECONDS + 1))
+
+    def test_is_trigger_tolerates_trailing_rewording(self):
+        # M3：值守模型在固定触发语后面润色一两句仍然算数；标记不在开头的不算
+        self.assertTrue(wake.is_trigger(wake.TRIGGER))
+        self.assertTrue(wake.is_trigger(wake.TRIGGER + '，谢谢。'))
+        self.assertFalse(wake.is_trigger('请处理：' + wake.TRIGGER))     # 标记不在开头
+        self.assertFalse(wake.is_trigger(None))
 
     def test_opening_prompt_is_not_a_patrol(self):
         text = wake.opening_prompt(self.PY, self.CLI)
