@@ -2,11 +2,15 @@
 
 通过 cli.main 与 router.run_once 编排（run_once 模拟 router 轮次，不起 serve 循环）。
 手动验收（真 zcode 会话、hooks 注入）在自动化之外进行。
+也覆盖自动唤醒的验收流（TestWakeAcceptanceFlow，对照《自动唤醒设计.md》第 9 节的验收 4、5、6）：
+巡检由 router.maybe_sweep 触发，值守会话的巡检与发往目标的触发语都经 cli.hook 在进程内触发。
 """
 import json
 import unittest
 
-from link.router import run_once
+from link import wake
+from link.ported import now, write_json
+from link.router import maybe_sweep, run_once
 from tests.test_cli import _CliTestBase
 
 
@@ -118,6 +122,62 @@ class TestLocalAcceptanceFlow(_CliTestBase):
         self.assertEqual(rc, 2)
         rc, _, _ = self._run(['connect', 'A', 'B'], sid='sid1')
         self.assertEqual(rc, 2)
+
+
+class TestWakeAcceptanceFlow(_CliTestBase):
+
+    def test_wake_acceptance_flow(self):
+        store = self.store
+
+        def session(argv, sid):
+            return self._run(argv, sid=sid)[0]
+
+        def idle(name):
+            rec = store.agent(name)
+            rec['last_seen'] = now() - 61
+            write_json(store.agents_dir / (name + '.json'), rec)
+
+        # 值守会话登记（操作者终端）；A、B 注册并接线 A→B
+        rc, _, _ = self._run(['doorkeeper', '--session', 'sess_dk'], sid=None)
+        self.assertEqual(rc, 0)
+        self.assertEqual(session(['register', '--name', 'A'], 'sid1'), 0)
+        self.assertEqual(session(['register', '--name', 'B'], 'sid2'), 0)
+        run_once(store)
+        store.poll_inbox('A')
+        store.poll_inbox('B')
+        self.assertEqual(self._run(['connect', 'A', 'B', '--one-way'], sid=None)[0], 0)
+        run_once(store)
+        store.poll_inbox('A')
+        store.poll_inbox('B')
+
+        # A 连发三封，B 空闲：只产生一条唤醒请求（验收 5）
+        bodies = ('现在几点？', '再问一次', '还有呢')
+        for body in bodies:
+            self.assertEqual(session(['send', '--body', body], 'sid1'), 0)
+        run_once(store)
+        idle('B')
+        self.assertEqual(maybe_sweep(store, {}), 1)
+        self.assertEqual([r['name'] for r in store.pending_wake()], ['B'])
+
+        # 闸门放行：名单注入值守会话，不含任何消息内容；同时起算本轮预算（验收 4）
+        patrol = {'session_id': 'sess_dk', 'prompt': wake.PATROL_PROMPT}
+        text = self._hook('UserPromptSubmit', patrol)
+        self.assertIn('B（会话 ID：sid2）', text)
+        self.assertIn(wake.TRIGGER, text)
+        for body in bodies:
+            self.assertNotIn(body, text)
+        self.assertIsNotNone(store.doorkeeper()['wait_started'])
+        # 没有新请求：下一次巡检被拦
+        self.assertIsInstance(self._hook('UserPromptSubmit', patrol), wake.Blocked)
+
+        # 值守会话发出触发语 → B 的 hook 注入真正的消息（验收 6 的后半）
+        poke = {'session_id': 'sid2', 'prompt': wake.TRIGGER}
+        text = self._hook('UserPromptSubmit', poke)
+        for body in bodies:
+            self.assertIn(body, text)
+        # B 已活动：不再被判空闲，不再产生请求；再来的触发语也不会让它空跑
+        self.assertEqual(maybe_sweep(store, {'last_sweep': 0.0}), 0)
+        self.assertIsInstance(self._hook('UserPromptSubmit', poke), wake.Blocked)
 
 
 if __name__ == '__main__':
