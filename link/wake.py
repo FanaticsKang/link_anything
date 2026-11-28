@@ -101,9 +101,11 @@ def claim(store, ts=None):
     return sorted(roster, key=lambda r: r['name'])
 
 
-def wait(store, timeout=WAIT_MAX, sleep=time.sleep, clock=now):
+def wait(store, timeout=WAIT_MAX, sleep=time.sleep, clock=now, sid=None):
     """挂等：每 WAIT_POLL 秒看一眼队列，一有请求立刻认领并返回名单；超时或本轮预算用完返回 []。
-    负数超时按 0 处理；NaN 当作默认值 WAIT_MAX（±inf 不另作处理：+inf 被夹到上限，-inf 按负数立刻返回）。"""
+    负数超时按 0 处理；NaN 当作默认值 WAIT_MAX（±inf 不另作处理：+inf 被夹到上限，-inf 按负数立刻返回）。
+    传了 sid（值守会话的 ID）时，每次认领之前都再验一次身份：挂等期间换了值守会话，
+    旧的这一次直接返回 []——不认领，也不再盖巡检章。"""
     store.update_doorkeeper(last_patrol=clock())  # 值守还活着；未登记时是空操作
     # NaN 当作默认值：NaN 的任何比较都是假，流到下面的超时判断会让它永不成立，挂等停不下来。
     # 只拦 NaN、不拦 ±inf：交给下面的夹取就是对的（+inf → WAIT_MAX，-inf → 0），「负数按 0 处理」对 -inf 也成立
@@ -119,6 +121,8 @@ def wait(store, timeout=WAIT_MAX, sleep=time.sleep, clock=now):
         return []
     deadline = clock() + effective
     while True:
+        if sid is not None and not is_doorkeeper(store, sid):
+            return []  # 挂等期间换了人：这一批留给新的值守会话
         if store.pending_wake():
             roster = claim(store, ts=clock())
             store.update_doorkeeper(last_patrol=clock())
@@ -177,8 +181,8 @@ def is_patrol(prompt):
 
 
 def is_trigger(prompt):
-    """是不是固定触发语（首尾空白不算）。"""
-    return isinstance(prompt, str) and prompt.strip() == TRIGGER
+    """是不是固定触发语：字符串且去掉首尾空白后以它开头（值守模型在后面润色一两句也算）。"""
+    return isinstance(prompt, str) and prompt.strip().startswith(TRIGGER)
 
 
 def is_doorkeeper(store, sid):

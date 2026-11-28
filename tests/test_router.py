@@ -187,6 +187,13 @@ class TestRouter(unittest.TestCase):
         maybe_sweep(self.store, state, ts=100.0 + 3601.0)
         self.assertEqual(log_path.read_text(encoding='utf-8').count('A.json'), 2)   # 过了一小时再记一次
 
+    def test_maybe_sweep_sweeps_after_clock_rollback(self):
+        # M5：回拨后 ts - last 为负，间隔判断不能因此恒真——否则巡检停摆到追平上次的时间戳才恢复
+        with mock.patch.object(wake, 'sweep', return_value=1):
+            state = {'last_sweep': 100.0}
+            self.assertEqual(maybe_sweep(self.store, state, ts=90.0), 1)
+        self.assertEqual(state['last_sweep'], 90.0)
+
     # ---- serve 循环 ----
 
     def test_serve_sweeps_after_routing_every_round(self):

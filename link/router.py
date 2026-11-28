@@ -152,20 +152,22 @@ def run_once(store):
 
 def maybe_sweep(store, state, ts=None):
     """唤醒巡检：距上次巡检满 wake.SWEEP_INTERVAL 秒才做一轮，返回新写的请求数；间隔内直接返回 0。
+    时钟回拨（ts 早于上次巡检）不算间隔内，立刻巡检——否则巡检要停摆到追平上次的时间才恢复。
     巡检抛任何异常只记 log/router-errors.log 并返回 0——巡检出问题不能影响消息路由。
     时间在巡检之前就记进 state['last_sweep']：巡检失败也算巡检过，不会每轮重试。
     巡检跳过的坏 agent 记录由 on_bad 报出文件名，写进同一份日志；同一个文件名最多每
     BAD_AGENT_LOG_INTERVAL 秒记一次，上次记录的时间记在 state['bad_agent_logged']（文件名 → 时间）。"""
     ts = now() if ts is None else ts
     last = state.get('last_sweep')
-    if last is not None and ts - last < wake.SWEEP_INTERVAL:
+    if last is not None and 0 <= ts - last < wake.SWEEP_INTERVAL:
         return 0
     state['last_sweep'] = ts
 
     def on_bad(fname):
         logged = state.setdefault('bad_agent_logged', {})
         seen = logged.get(fname)
-        # 回拨时 ts - seen 为负，照样算间隔内：限流只认「同一个文件名每小时最多一条」
+        # 回拨时 ts - seen 为负，照样算间隔内：这里只认「同一个文件名每小时最多一条」，
+        # 不像上面的巡检间隔那样对回拨放行——多记一行日志不值得，少记一行也无害
         if seen is not None and ts - seen < BAD_AGENT_LOG_INTERVAL:
             return
         logged[fname] = ts
