@@ -364,7 +364,7 @@ def _cmd_status(_args):
     else:
         last_patrol = rec.get('last_patrol')
         line = '值守：已登记（会话 %s）；最近巡检 %s' % (
-            rec.get('session_id'), _stamp(last_patrol) if last_patrol else '无')
+            rec.get('session_id'), _stamp(last_patrol) if last_patrol is not None else '无')
         if wake.patrol_stale(store):
             line += '；失联（超过 10 分钟没有巡检）'
         print(line)
@@ -447,7 +447,7 @@ def main(argv):
     sub.add_parser('whoami', help='打印本会话的 ID（任何会话可用）')
     w = sub.add_parser('wake-wait', help='（仅登记的值守会话）挂等唤醒请求，认领后打印名单')
     w.add_argument('--timeout', type=float, default=wake.WAIT_MAX,
-                   help='最多等多少秒，上限 540；负数按 0 处理')
+                   help='挂等秒数（默认与上限 %d 秒；负数按 0 处理；NaN 按默认值）' % wake.WAIT_MAX)
     sub.add_parser('agents', help='（操作者）列出全部 agent')
     c = sub.add_parser('connect', help='（操作者）接线')
     c.add_argument('a')

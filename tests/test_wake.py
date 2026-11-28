@@ -130,10 +130,10 @@ class TestWait(_WakeTest):
         self.assertEqual(wake.wait(self.store, timeout=-5, sleep=sleep, clock=clock), [])
         self.assertEqual(box[0], 0.0)
 
-    def test_wait_treats_non_finite_as_default(self):
+    def test_wait_treats_nan_as_default(self):
         # NaN 的任何比较都是假：不规范化的话超时判断永不成立，挂等停不下来。
         # 保险：假时钟一旦走过头就直接判失败，不让用例真的挂死
-        for bad in (float('nan'), float('inf'), float('-inf')):
+        for bad in (float('nan'), float('inf')):
             box, clock, sleep = self._clock()
 
             def guarded_sleep(s):
@@ -144,6 +144,9 @@ class TestWait(_WakeTest):
                 wake.wait(self.store, timeout=bad, sleep=guarded_sleep, clock=clock), [],
                 'timeout=%r' % bad)
             self.assertTrue(wake.WAIT_MAX <= box[0] <= wake.WAIT_MAX + wake.WAIT_POLL, 'timeout=%r' % bad)
+        box, clock, sleep = self._clock()                     # -inf 是负数：按 0 处理，立刻返回
+        self.assertEqual(wake.wait(self.store, timeout=float('-inf'), sleep=sleep, clock=clock), [])
+        self.assertEqual(box[0], 0.0)
 
     def test_turn_budget_limits_total_waiting(self):
         self.store.set_doorkeeper('sess_dk')
