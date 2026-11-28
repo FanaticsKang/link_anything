@@ -92,6 +92,49 @@ class TestSweep(_WakeTest):
         self.assertEqual(self.store.wake_state('A'), {'claims': 1, 'claimed_at': 1000.0})
         self.assertEqual(wake.claim(self.store, ts=1000.0), [])
 
+    # ---- I1：一个坏记录不能拖垮整轮巡检 ----
+
+    def test_corrupt_agent_file_is_skipped(self):
+        self.store.register('C', 'sid-C', 'local', '')
+        (self.store.agents_dir / 'B.json').write_text('根本不是 JSON', encoding='utf-8')
+        for n in ('A', 'C'):
+            mail(self.store, n)
+            make_idle(self.store, n, 1000.0)
+        bad = []
+        self.assertEqual(wake.sweep(self.store, ts=1000.0, on_bad=bad.append), 2)
+        self.assertEqual([r['name'] for r in self.store.pending_wake()], ['A', 'C'])
+        self.assertEqual(bad, ['B.json'])
+        wake.stuck(self.store)                     # status 的两个查询也不因坏文件抛错
+        wake.last_claim(self.store)
+
+    def test_unprocessable_agent_record_is_skipped(self):
+        # 读得出但处理不了的记录同样只跳过它，并报出文件名；没有 name 的靠文件名也报得出来
+        self.store.register('C', 'sid-C', 'local', '')
+        write_json(self.store.agents_dir / 'B.json', {'name': 'B', 'session_id': 'sid-B'})   # 缺 last_seen
+        (self.store.agents_dir / 'D.json').write_text('["不是字典"]', encoding='utf-8')
+        (self.store.agents_dir / 'E.json').write_text('{"session_id": "sid-E"}', encoding='utf-8')   # 没有 name
+        for n in ('A', 'C'):
+            mail(self.store, n)
+            make_idle(self.store, n, 1000.0)
+        bad = []
+        self.assertEqual(wake.sweep(self.store, ts=1000.0, on_bad=bad.append), 2)
+        self.assertEqual([r['name'] for r in self.store.pending_wake()], ['A', 'C'])
+        self.assertEqual(sorted(bad), ['B.json', 'D.json', 'E.json'])
+        self.assertEqual(wake.stuck(self.store), [])
+        self.assertIsNone(wake.last_claim(self.store))
+
+    def test_corrupt_wake_state_only_skips_that_agent(self):
+        # 重试状态文件读不出：这一个 agent 这一轮不再被叫，排在它后面的照常
+        self.store.register('C', 'sid-C', 'local', '')
+        (self.store.wake_state_dir / 'B.json').write_text('重试状态坏了', encoding='utf-8')
+        for n in ('A', 'B', 'C'):
+            mail(self.store, n)
+            make_idle(self.store, n, 1000.0)
+        bad = []
+        self.assertEqual(wake.sweep(self.store, ts=1000.0, on_bad=bad.append), 2)
+        self.assertEqual([r['name'] for r in self.store.pending_wake()], ['A', 'C'])
+        self.assertEqual(bad, ['B.json'])
+
 
 class TestWait(_WakeTest):
 

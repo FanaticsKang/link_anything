@@ -160,7 +160,7 @@ class TestRouter(unittest.TestCase):
 
     def test_maybe_sweep_throttles_to_interval(self):
         calls = []
-        with mock.patch.object(wake, 'sweep', side_effect=lambda s, ts: calls.append(ts) or 1):
+        with mock.patch.object(wake, 'sweep', side_effect=lambda s, ts, on_bad=None: calls.append(ts) or 1):
             state = {}
             self.assertEqual(maybe_sweep(self.store, state, ts=100.0), 1)
             self.assertEqual(maybe_sweep(self.store, state, ts=104.9), 0)
@@ -173,6 +173,19 @@ class TestRouter(unittest.TestCase):
         self.assertEqual(maybe_sweep(self.store, {}, ts=100.0), 0)     # 不抛异常
         log = (self.store.log_dir / 'router-errors.log').read_text(encoding='utf-8')
         self.assertIn('巡检', log)
+        self.assertIn('A.json', log)                                   # 而且报得出是哪个文件
+
+    def test_maybe_sweep_logs_bad_agent_file_hourly(self):
+        # I1：坏记录的文件名进日志，同一个文件名每小时最多记一次——否则每 5 秒一条，日志又没有轮转
+        (self.store.agents_dir / 'A.json').write_text('坏文件', encoding='utf-8')
+        log_path = self.store.log_dir / 'router-errors.log'
+        state = {}
+        self.assertEqual(maybe_sweep(self.store, state, ts=100.0), 0)
+        self.assertEqual(log_path.read_text(encoding='utf-8').count('A.json'), 1)
+        maybe_sweep(self.store, state, ts=105.0)
+        self.assertEqual(log_path.read_text(encoding='utf-8').count('A.json'), 1)   # 一小时内不重复记
+        maybe_sweep(self.store, state, ts=100.0 + 3601.0)
+        self.assertEqual(log_path.read_text(encoding='utf-8').count('A.json'), 2)   # 过了一小时再记一次
 
 
 if __name__ == '__main__':
