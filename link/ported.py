@@ -11,7 +11,8 @@ import time
 import uuid
 from pathlib import Path
 
-KEY_RE = re.compile(r'^[A-Za-z0-9_-]+$')
+# 用 \A...\Z 而不是 ^...$：$ 还会匹配尾随换行之前的位置，会放过 'sid\n'
+KEY_RE = re.compile(r'\A[A-Za-z0-9_-]+\Z')
 
 
 def now():
@@ -23,6 +24,9 @@ def new_id():
 
 
 def valid_key(key):
+    # 非字符串按不合法处理，不抛异常：入参可能来自外部 JSON，不保证是字符串
+    if not isinstance(key, str):
+        return False
     return bool(key) and len(key) <= 80 and bool(KEY_RE.match(key))
 
 

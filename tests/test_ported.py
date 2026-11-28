@@ -40,6 +40,12 @@ class TestPorted(unittest.TestCase):
         self.assertFalse(valid_key('a b'))
         self.assertFalse(valid_key(''))
         self.assertFalse(valid_key('x' * 81))
+        # 正则里的 $ 也匹配尾随换行之前的位置：以换行结尾的名字或会话 ID 不得放行
+        self.assertFalse(valid_key('sid\n'))
+        self.assertFalse(valid_key('A\n'))
+        # 非字符串按不合法处理，不抛异常
+        self.assertFalse(valid_key(None))
+        self.assertFalse(valid_key(123))
 
     def test_locked_mutual_exclusion(self):
         folder = self.tmp / 'box'

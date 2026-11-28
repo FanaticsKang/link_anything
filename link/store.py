@@ -60,7 +60,7 @@ class Store:
             # '__' 是边文件名的 from__to 分隔符，名字含它会让路由解析静默错乱
             raise ValueError("name may not contain '__': %s" % name)
         if not valid_key(session_id):
-            # 会话 ID 会被注入值守会话的上下文：只允许 [A-Za-z0-9_-]，堵住换行注入
+            # 会话 ID 会被注入值守会话的上下文：只允许 [A-Za-z0-9_-]，连尾随换行也拒
             raise ValueError('invalid session id: %r' % (session_id,))
         with locked(self.agents_dir):
             path = self.agents_dir / (name + '.json')
@@ -296,6 +296,10 @@ class Store:
             (self.wake_state_dir / (name + '.json')).unlink()
         except FileNotFoundError:
             pass  # 没有记录时静默
+        except PermissionError:
+            # Windows 上文件被别的进程打开着时删不掉。留着不动、也不重试：
+            # 巡检每 5 秒一轮，下一轮自然会再清一次；抛出去反而会让整轮巡检半途出错
+            pass
 
     def doorkeeper(self):
         """值守会话登记；没有登记返回 None。"""
