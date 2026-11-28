@@ -7,6 +7,8 @@ import contextlib
 import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -164,6 +166,18 @@ class TestCliOperator(_CliTestBase):
 
     def _edges(self):
         return sorted(p.name for p in self.store.edges_dir.glob('*.json'))
+
+    def test_script_invocation_by_absolute_path(self):
+        # hooks 配置里的命令是绝对路径直调 cli.py——不能依赖 cwd 在项目根
+        cli = Path(__file__).resolve().parent.parent / 'link' / 'cli.py'
+        env = {k: v for k, v in os.environ.items() if k != 'ZCODE_SESSION_ID'}
+        env['LINK_DATA'] = str(self.tmp)
+        r = subprocess.run([sys.executable, str(cli), '--help'],
+                           capture_output=True, env=env, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = subprocess.run([sys.executable, str(cli), 'me'],
+                           capture_output=True, env=env, text=True)
+        self.assertEqual(r.returncode, 1)  # 无会话环境 → rc 1，而非 import 崩溃
 
     # ---- 防线 ----
 

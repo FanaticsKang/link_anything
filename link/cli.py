@@ -11,6 +11,11 @@ import time
 import traceback
 from pathlib import Path
 
+# hooks 配置按绝对路径直调本脚本：sys.path[0] 是 link/ 而非项目根，先补上根目录
+_PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
+
 from link.ported import now, read_text_retry, replace_retry, valid_key, write_json
 from link.router import CHANNEL_CN
 from link.store import Store
