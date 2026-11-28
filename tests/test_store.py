@@ -1,4 +1,4 @@
-"""store.py 数据层测试：注册表、有向边、三路队列、收件箱、spool、心跳。"""
+"""store.py 数据层测试：注册表、有向边、三路队列、唤醒请求队列、收件箱、spool、心跳。"""
 import tempfile
 import threading
 import time
@@ -195,8 +195,8 @@ class TestStore(unittest.TestCase):
     # ---- 唤醒：请求队列、重试状态、值守登记 ----
 
     def test_register_rejects_invalid_session_id(self):
-        # 会话 ID 会被注入值守会话的上下文：只允许 [A-Za-z0-9_-]，堵住换行注入
-        for bad in ('sid A', 'sid\nX', '', 'x' * 81):
+        # 会话 ID 会被注入值守会话的上下文：只允许 [A-Za-z0-9_-]，连尾随换行也拒
+        for bad in ('sid A', 'sid\nX', 'sid\n', '', 'x' * 81):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 self.store.register('A', bad, 'local', '')
         self.assertEqual(self.store.list_agents(), [])
@@ -271,6 +271,13 @@ class TestStore(unittest.TestCase):
         self.assertEqual(len(a_exit), 1)
         self.assertGreaterEqual(b_done, a_exit[0])  # 锁释放之后登记才完成
         self.assertEqual(self.store.doorkeeper()['session_id'], 'sess_dk1')
+
+    def test_pending_wake_sorted_and_skips_unreadable(self):
+        # 按文件名排序返回；内容不是 JSON 的文件跳过，不拖累其余请求
+        for n in 'CAB':
+            self.store.request_wake(n, 'sid-' + n)
+        (self.store.wake_dir / 'bad.json').write_text('根本不是 JSON', encoding='utf-8')
+        self.assertEqual([r['name'] for r in self.store.pending_wake()], ['A', 'B', 'C'])
 
 
 if __name__ == '__main__':
