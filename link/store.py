@@ -302,9 +302,11 @@ class Store:
         return read_json(self.root / 'doorkeeper.json')
 
     def set_doorkeeper(self, session_id):
-        # 新建记录：挂等预算与巡检时间都从 None 起算
-        write_json(self.root / 'doorkeeper.json',
-                   {'session_id': session_id, 'ts': now(), 'wait_started': None, 'last_patrol': None})
+        # 新建记录：挂等预算与巡检时间都从 None 起算。
+        # 与 update_doorkeeper 同锁：否则登记可能落进它读改写的中间，被写回的旧记录覆盖
+        with locked(self.wake_state_dir):
+            write_json(self.root / 'doorkeeper.json',
+                       {'session_id': session_id, 'ts': now(), 'wait_started': None, 'last_patrol': None})
 
     def update_doorkeeper(self, **fields):
         """持目录锁读改写，只改给定字段；没有记录时静默。"""
