@@ -263,11 +263,14 @@ class TestGate(_WakeTest):
         self.assertNotIn('秘密内容', text)
         self.assertEqual(self.store.pending_wake(), [])
         self.assertIsNotNone(self.store.doorkeeper()['wait_started'])  # 放行即起算本轮预算
-        # R9：值守会话必须读投递的返回值，被拒时加载后重发
-        self.assertIn('admission 是 accepted 才算送达', text)
-        self.assertIn('OpenSession', text)
-        self.assertIn('再对该会话重发一次', text)
-        self.assertIn('重发仍被拒就跳过它', text)
+        # R9：值守会话必须读投递的返回值，被拒时加载后重发——整段锚定，防止措辞被改弱
+        self.assertIn('请先对上面每个会话各调用一次 SendToSession', text)
+        self.assertIn(
+            '然后，逐个检查 SendToSession 的返回值：只有 admission 是 accepted 才算送达。\n'
+            '如果某个会话的 admission 是 rejected（原因多为 sessionNotFound：该会话空闲太久，已被应用卸载），'
+            '就对该会话调用一次 OpenSession。\n'
+            '必须等 OpenSession 的结果返回后，再单独对该会话重发一次同样的 SendToSession，不要把这两步放在同一批调用里。\n'
+            '重发仍被拒就跳过它，继续处理下一个。其它返回值也算未送达：不要重试，直接处理下一个。', text)
 
     def test_unregistered_session_patrol_is_blocked(self):
         self.request_for_a()
