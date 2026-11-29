@@ -17,6 +17,7 @@ http://127.0.0.1:<端口>/#token=<令牌>。只有两个路径：/ 返回页面�
 响应带 Cache-Control: no-store，页面响应另带 CSP。
 """
 import json
+import math
 import secrets
 import sys
 import webbrowser
@@ -97,12 +98,26 @@ def _groups(names, wires) -> list[list[str]]:
     return groups
 
 
+def _text(value, default):
+    """消息记录里的一个文字字段（body、from、kind）：缺失或为 None 用 default，不是字符串的转成字符串。
+    手写或损坏的文件里什么类型都可能有；快照对外承诺这几个字段一定是字符串，页面才不必再防。"""
+    if value is None:
+        return default
+    return value if isinstance(value, str) else str(value)
+
+
+def _finite_number(value):
+    """是不是有限的数字：int 或 float，不含布尔值、NaN、Infinity。"""
+    return type(value) is int or (type(value) is float and math.isfinite(value))
+
+
 def _messages(store, members) -> tuple[list[dict], bool]:
     """一个群的聊天记录 (消息, truncated)：逐个成员读它的收件箱与归档里的 *.json，按 id 去重。
 
     一条消息发给几个人，每人那里一份：to 是持有它的成员，unread 是它还在收件箱里的成员（都排序）。
-    读不出、不是字典、id 不是字符串的跳过。from、body 缺失为 ''，kind 缺失为 'msg'，ts 不是数字按 0.0
-    （显式写成 null 的按缺失处理——页面要拿它们当字符串用）。
+    读不出、不是字典、id 不是字符串的跳过。from、body、kind 一定是字符串（_text：缺失或为 None 时
+    前两个为 ''、kind 为 'msg'，别的类型转成字符串）；ts 不是有限数字（NaN、Infinity、别的类型）按 0.0
+    ——字段类型固定，整份快照也才能按合法 JSON 发出去。
     按 (ts, id) 升序，只留最后 MAX_MESSAGES 条；原总数超过 MAX_MESSAGES 时 truncated 为 True。"""
     found = {}  # id → (记录, 持有它的成员, 它还在收件箱里的成员)
     for member in members:
@@ -123,9 +138,9 @@ def _messages(store, members) -> tuple[list[dict], bool]:
     msgs = []
     for mid, (rec, to, unread) in found.items():
         ts = rec.get('ts')
-        msgs.append({'id': mid, 'ts': ts if isinstance(ts, (int, float)) else 0.0,
-                     'from': rec.get('from') or '', 'kind': rec.get('kind') or 'msg',
-                     'body': rec.get('body') or '', 'to': sorted(to), 'unread': sorted(unread)})
+        msgs.append({'id': mid, 'ts': ts if _finite_number(ts) else 0.0,
+                     'from': _text(rec.get('from'), ''), 'kind': _text(rec.get('kind'), 'msg') or 'msg',
+                     'body': _text(rec.get('body'), ''), 'to': sorted(to), 'unread': sorted(unread)})
     msgs.sort(key=lambda m: (m['ts'], m['id']))
     return msgs[-MAX_MESSAGES:], len(msgs) > MAX_MESSAGES
 
@@ -265,20 +280,23 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _state(self):
         """验过令牌再读快照。令牌：Authorization 头与 'Bearer <令牌>' 整串相等才放行——不做任何解析、
-        容错或大小写处理；不相等 403。snapshot 抛任何异常都回 500，正文是固定的一句，不带异常内容；
-        原因交给 UiServer.report_state_error 在终端留一行。"""
+        容错或大小写处理；不相等 403。snapshot 抛任何异常、或快照序列化不成合法的 JSON（allow_nan=False：
+        混进了 NaN 或 Infinity），都回 500，正文是固定的一句，不带异常内容；原因交给
+        UiServer.report_state_error 在终端留一行。"""
         if self.headers.get('Authorization') != 'Bearer ' + self.server.token:
             self._reply(403, _DENIED)
             return
         try:
             state = snapshot(self.server.store)
+            # allow_nan=False：混进 NaN 或 Infinity 时这里抛 ValueError，走下面 500 的路——
+            # 不能回一份浏览器解析不了的 JSON（那样页面会把整份快照丢掉）
+            body = json.dumps(state, ensure_ascii=False, allow_nan=False).encode('utf-8')
         except Exception as e:  # noqa: BLE001  读数据的错（含路径、文件名）不进正文，只打到终端
             self.server.report_state_error(e)
             self._reply(500, _STATE_ERROR, 'application/json; charset=utf-8')
             return
         self.server.last_state_error = None   # 快照成功：同一个错下次再出现要重新打
-        self._reply(200, json.dumps(state, ensure_ascii=False).encode('utf-8'),
-                    'application/json; charset=utf-8')
+        self._reply(200, body, 'application/json; charset=utf-8')
 
     def _reply(self, status, body, content_type='text/plain; charset=utf-8', csp=False):
         """发一个响应：状态行、Content-Type、Content-Length、Cache-Control: no-store，页面另带 CSP 头。

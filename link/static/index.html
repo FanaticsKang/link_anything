@@ -281,6 +281,13 @@ function updateAgo() {
   }
 }
 
+// 留下没重画的行（syncList 的 refresh）：行里登记的时间戳换成新快照里的，文字由 updateAgo 统一重算。
+// 只动了心跳的行不重画，焦点和悬停都留着；行里没有登记过时间的（显示的是“未知”之类的固定文字）不动
+function retime(node, ts) {
+  const label = node.querySelector('[data-ago]');
+  if (label) label.dataset.ago = ts;
+}
+
 const chip = (kind, text) => el('span', 'chip ' + kind, text);
 
 // ================= 名单的复用 =================
@@ -288,7 +295,8 @@ const chip = (kind, text) => el('span', 'chip ' + kind, text);
 // 每个名单容器记住自己的行：key → { node, sig }
 const lists = new WeakMap();
 
-// 按给定的顺序摆一份名单。rows 是 [[key, sig, build]，…]：build 建出这一行的元素，sig 是这一行要显示内容的摘要。
+// 按给定的顺序摆一份名单。rows 是 [[key, sig, build, refresh]，…]：build 建出这一行的元素，sig 是这一行要显示内容的摘要，
+// refresh 可以省，行留下没重画时被调用，把随时间走的字段按新快照刷新（见 retime）。
 // 页面每 2 秒重画一次，所以 key 还在、sig 没变的行一个字都不碰——鼠标悬停、键盘焦点、选中的文字都留在原处；
 // sig 变了或 key 是新的才重画；不在 rows 里的删掉；顺序变了的挪到位。
 function syncList(container, rows) {
@@ -296,12 +304,14 @@ function syncList(container, rows) {
   if (!entries) lists.set(container, entries = new Map());
   const alive = new Set();
   let anchor = null;   // 已经摆好的上一行
-  for (const [key, sig, build] of rows) {
+  for (const [key, sig, build, refresh] of rows) {
     let entry = entries.get(key);
     if (entry && entry.sig !== sig) { entry.node.remove(); entry = null; }   // 内容变了：重画
     if (!entry) {
       entry = { node: build(), sig };
       entries.set(key, entry);
+    } else if (refresh) {
+      refresh(entry.node);   // 留下的行：随时间走的字段按新快照刷新
     }
     const slot = anchor ? anchor.nextSibling : container.firstChild;   // 这一行该在的位置
     if (slot !== entry.node) container.insertBefore(entry.node, slot);
@@ -459,17 +469,18 @@ function buildHarnessHead(harness) {
   return head;
 }
 
-// 左栏：每个 harness 一个块（标题栏，下面是它的 agent，各一行）
+// 左栏：每个 harness 一个块（标题栏，下面是它的 agent，各一行）。
+// 标题栏的“最近巡检”和行的“最近活动”跟着每一份快照走：重画判据里只放“有没有这个时间”，时间戳本身由 retime 每轮换新
 function renderContacts() {
   groupsEl.hidden = true;
   const rows = [];
   for (const h of state.harnesses) {
     const dk = h.doorkeeper;
     rows.push(['h:' + h.name, JSON.stringify([h.agents.length, dk.registered, isTime(dk.last_patrol), dk.stale]),
-               () => buildHarnessHead(h)]);
+               () => buildHarnessHead(h), (head) => retime(head, dk.last_patrol)]);
     for (const a of h.agents) {
       rows.push(['a:' + a.name, JSON.stringify([a.desc, a.channel, a.pending, a.stuck, isTime(a.last_seen)]),
-                 () => buildAgentRow(a)]);
+                 () => buildAgentRow(a), (row) => retime(row, a.last_seen)]);
     }
   }
   showList(contactsEl, rows, '还没有 agent 注册');
@@ -496,9 +507,10 @@ function renderAgentDetail() {
 
 // ================= 群聊 =================
 
-// 群列表里的预览：最后一条消息正文的前 20 个字（换行、连续空白压成一个空格），更长的话后面加省略号
+// 群列表里的预览：最后一条消息正文的前 20 个字（换行、连续空白压成一个空格），更长的话后面加省略号。
+// body 先 String(...)：一条类型不对的消息不能让群聊这一页失效
 function previewOf(body) {
-  const flat = body.replace(/\s+/g, ' ').trim();
+  const flat = String(body).replace(/\s+/g, ' ').trim();
   const chars = Array.from(flat);   // 按字符数，不按 UTF-16 码元：不把一个字切成两半
   return chars.length > 20 ? chars.slice(0, 20).join('') + '…' : flat;
 }
@@ -534,21 +546,24 @@ function wiresOf(group) {
 }
 
 // 一条消息：发送者、时间（MM-DD HH:MM）、正文；还在收件箱里的标“待收”。
-// link 发来的（欢迎、通道通知、退回、拒绝）是灰色的系统消息：一行“系统消息（发给 C）：正文”，时间跟在后面
+// link 发来的（欢迎、通道通知、退回、拒绝）是灰色的系统消息：一行“系统消息（发给 C）：正文”，时间跟在后面。
+// from、body 先 String(...)：一条类型不对的消息不能让群聊这一页失效
 function buildMessage(m) {
-  const system = m.from === 'link';
+  const from = String(m.from);
+  const body = String(m.body);
+  const system = from === 'link';
   const row = el('div', system ? 'msg system' : 'msg');
   const unread = m.unread.length > 0 ? chip('pending', '待收') : null;
   if (system) {
     const to = m.to.length ? '（发给 ' + m.to.join('、') + '）' : '';
-    row.append(el('span', 'msg-from', '系统消息' + to + '：'), el('span', 'msg-body', m.body),
+    row.append(el('span', 'msg-from', '系统消息' + to + '：'), el('span', 'msg-body', body),
                el('span', 'msg-time', '（' + clock(m.ts) + '）'));
     if (unread) row.append(unread);
   } else {
     const head = el('div', 'msg-head');
-    head.append(el('span', 'msg-from', m.from), el('span', 'msg-time', clock(m.ts)));
+    head.append(el('span', 'msg-from', from), el('span', 'msg-time', clock(m.ts)));
     if (unread) head.append(unread);
-    row.append(head, el('div', 'msg-body', m.body));
+    row.append(head, el('div', 'msg-body', body));
   }
   return row;
 }
