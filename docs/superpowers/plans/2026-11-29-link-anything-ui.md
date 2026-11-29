@@ -264,6 +264,18 @@ class _SnapshotTest(unittest.TestCase):
         g = ui.snapshot(self.store, ts=1000.0)['groups'][0]
         self.assertEqual([m['id'] for m in g['messages']], ['m1'])
 
+    def test_snapshot_normalizes_message_fields(self):
+        # 手写或损坏的消息文件：字段类型不对也要给出合法的 JSON——文字转成字符串，时间不是有限数字按 0
+        inbox = self.store.inbox_dir('C')
+        write_json(inbox / 'm1.json', {'id': 'm1', 'from': 123, 'body': 456, 'ts': 7})
+        write_json(inbox / 'm2.json', {'id': 'm2', 'from': None, 'body': None, 'ts': float('nan')})
+        write_json(inbox / 'm3.json', {'id': 'm3', 'from': 'C', 'body': 'x', 'ts': float('inf'), 'kind': 9})
+        msgs = ui.snapshot(self.store, ts=1000.0)['groups'][0]['messages']
+        self.assertEqual([(m['id'], m['from'], m['body'], m['kind'], m['ts']) for m in msgs],
+                         [('m2', '', '', 'msg', 0.0), ('m3', 'C', 'x', '9', 0.0),
+                          ('m1', '123', '456', 'msg', 7.0)])
+        json.dumps(msgs, allow_nan=False)               # 整份快照是合法 JSON
+
     def test_bad_records_are_reported_not_fatal(self):
         (self.store.agents_dir / 'C.json').write_text('根本不是 JSON', encoding='utf-8')
         write_json(self.store.agents_dir / 'D.json', {'name': '../evil', 'session_id': 'sid-D'})
@@ -345,14 +357,14 @@ def _messages(store, members) -> tuple[list[dict], bool]      # (消息, truncat
 - `channel` = `store.channel(name)`——和 agent 自己执行 `link me` 看到的一致，不从过滤后的线推导（悬空边、自环让两者不同的场合，以 `store.channel` 为准）。
 - `pending` = `inbox/<名>/*.json` 的个数；`stuck` = 名字在 `wake.stuck(store)` 的结果里；`wake.stuck` 抛错时（`OSError`、`ValueError`、`TypeError`、`AttributeError`：读不出或形状不对；Linux 上名字含 `/` 抛的 `NotADirectoryError` 属于 `OSError`）按"没有叫不醒的"处理并往 `errors` 加 `'wakestate'`。
 - 接线：`edges_dir` 里文件名形如 `<a>__<b>.json` 且两个名字都 `valid_key`；两端都在注册表里的线才进群。群号 `','.join(members)`；`wires` 是这个群里的全部线，按 `(from, to)` 排序。
-- 消息：逐个成员读它的收件箱目录和归档目录里的 `*.json`；读不出、不是字典、`id` 不是字符串的跳过。按 `id` 去重；`to` 是持有这条消息的成员（排序），`unread` 是它还在收件箱里的成员（排序）；`kind` 缺失为 `'msg'`；`ts` 不是数字按 `0.0`。按 `(ts, id)` 升序，只留最后 `MAX_MESSAGES` 条，`truncated` = 原总数大于 `MAX_MESSAGES`。
+- 消息：逐个成员读它的收件箱目录和归档目录里的 `*.json`；读不出、不是字典、`id` 不是字符串的跳过。按 `id` 去重；`to` 是持有这条消息的成员（排序），`unread` 是它还在收件箱里的成员（排序）；`kind` 缺失或为 `None` 为 `'msg'`；`body`、`from`、`kind` 是别的类型时转成字符串（`str()`；`body`、`from` 缺失或为 `None` 为 `''`）；`ts` 不是有限数字（含 NaN、Infinity、字符串）按 `0.0`——快照对外承诺每个字段类型固定，页面不必再防。按 `(ts, id)` 升序，只留最后 `MAX_MESSAGES` 条，`truncated` = 原总数大于 `MAX_MESSAGES`。
 - 值守：harness 不是 `DEFAULT_HARNESS` 的一律 `{'registered': False, 'last_patrol': None, 'stale': False}`；是的话读 `store.doorkeeper()`，不是字典按未登记处理，`stale` 用 `wake.patrol_stale(store, ts)`；这一段抛 `ValueError` 或 `TypeError` 时往 `errors` 加 `'doorkeeper.json'` 并按未登记处理。
 - `router_alive`：`store.router_alive()` 抛错时（`OSError`、`ValueError`、`TypeError`、`AttributeError`）为 `False`，并往 `errors` 加 `'router.heartbeat'`。
 - `errors` 的顺序不作要求（测试排序后比较）。
 
 - [ ] **Step 5: 跑测试确认通过**
 
-Run: `<PY> -m unittest tests.test_ui -v` → 14 个 PASS；再 `<PY> -m unittest discover -s tests` → 全绿。
+Run: `<PY> -m unittest tests.test_ui -v` → 15 个 PASS；再 `<PY> -m unittest discover -s tests` → 全绿。
 
 - [ ] **Step 6: 评审时顺手核对**
 
@@ -446,6 +458,15 @@ class _ServerTest(unittest.TestCase):
         self.assertIn('RuntimeError', err.getvalue())
         self.assertIn('数据目录读不了', err.getvalue())
 
+    def test_state_non_finite_number_is_a_500_not_invalid_json(self):
+        # 快照里混进 NaN/Infinity 时不能回"200 + 非法 JSON"（浏览器整份解析失败），要走 500
+        auth = {'Authorization': 'Bearer tok123'}
+        with mock.patch('link.ui.snapshot', return_value={'x': float('nan')}), \
+                contextlib.redirect_stderr(io.StringIO()):
+            status, _h, body = self._get('/api/state', auth)
+        self.assertEqual(status, 500)
+        self.assertEqual(json.loads(body.decode('utf-8')), {'error': '读取数据失败，稍后重试'})
+
     def test_malformed_auth_and_host_headers_rejected(self):
         auth = 'Bearer tok123'
         for bad in ({'Authorization': 'tok123'}, {'Authorization': 'bearer tok123'},   # 不带 Bearer；小写不容错
@@ -524,7 +545,7 @@ class _ServerTest(unittest.TestCase):
 - [ ] **Step 2: 跑测试确认失败**
 
 Run: `<PY> -m unittest tests.test_ui -v`
-Expected: 新增 10 个 ERROR（`_ServerTest.setUp` 里 `AttributeError: module 'link.ui' has no attribute 'make_server'`）；原 14 个仍 PASS。
+Expected: 新增 11 个 ERROR（`_ServerTest.setUp` 里 `AttributeError: module 'link.ui' has no attribute 'make_server'`）；原 14 个仍 PASS。
 
 - [ ] **Step 3: 建占位页面 `link/static/index.html`**
 
@@ -535,7 +556,7 @@ Expected: 新增 10 个 ERROR（`_ServerTest.setUp` 里 `AttributeError: module 
 按 Interfaces 写 `CSP`、`UiServer`、`make_server`、`run`。请求处理类继承 `BaseHTTPRequestHandler`，行为逐条如下（测试逐条对照）：
 
 - 先验 `Host`：不是 `127.0.0.1:<端口>` 或 `localhost:<端口>` → 403，所有路径一视同仁。
-- 路径取**原始请求行** `self.requestline` 里的那一段——不用 `self.path`：标准库会先把开头的 `//` 折成 `/`，那样 `//` 会得到 200。去掉 `#` 与 `?` 之后的部分再比较，只认两个：`/` 返回 `INDEX` 的字节（`text/html; charset=utf-8`，带 `Cache-Control: no-store` 与 `Content-Security-Policy: CSP`）；`/api/state` 验过令牌后返回 `snapshot(self.server.store)` 的 JSON（`application/json; charset=utf-8`，带 `no-store`）。
+- 路径取**原始请求行** `self.requestline` 里的那一段——不用 `self.path`：标准库会先把开头的 `//` 折成 `/`，那样 `//` 会得到 200。去掉 `#` 与 `?` 之后的部分再比较，只认两个：`/` 返回 `INDEX` 的字节（`text/html; charset=utf-8`，带 `Cache-Control: no-store` 与 `Content-Security-Policy: CSP`）；`/api/state` 验过令牌后返回 `snapshot(self.server.store)` 的 JSON（`application/json; charset=utf-8`，带 `no-store`）。序列化用 `allow_nan=False`：快照里混进 NaN 或 Infinity 时抛 `ValueError`，走下面那条 500 的路，不能回一份浏览器解析不了的 JSON。
 - 令牌：`self.headers.get('Authorization')` 与 `'Bearer ' + token` 做**整串相等**比较，不相等 403。不做任何解析、容错或大小写处理。
 - `snapshot` 抛任何异常 → 500，正文是 `{"error": "读取数据失败，稍后重试"}` 的 JSON，不带异常内容。同时往 stderr 打一行异常类型与消息（格式同 `handle_error`；连续相同的消息只打一次，快照成功一次后重新计数）——否则数据目录指错这类系统性故障在终端上不留任何痕迹。
 - 其余路径 404。`POST`、`PUT`、`DELETE`、`PATCH`、`HEAD` 一律 405；这五个以外的方法交给标准库（回 501），同样是拒绝。
@@ -545,7 +566,7 @@ Expected: 新增 10 个 ERROR（`_ServerTest.setUp` 里 `AttributeError: module 
 
 - [ ] **Step 5: 跑测试确认通过**
 
-Run: `<PY> -m unittest tests.test_ui -v` → 24 个 PASS；再 `<PY> -m unittest discover -s tests` → 全绿。
+Run: `<PY> -m unittest tests.test_ui -v` → 26 个 PASS；再 `<PY> -m unittest discover -s tests` → 全绿。
 
 - [ ] **Step 6: Commit**
 
@@ -651,7 +672,8 @@ git commit -m "feat(ui): 操作者命令 link ui；主设计文档同步"
 
 **Files:**
 - Rewrite: `link/static/index.html`
-- Test: `tests/test_ui.py`（追加 `TestPage`）
+- Modify: `link/ui.py`（仅"评审后追加"的两处：`_messages` 的字段规范化、`/api/state` 序列化的 `allow_nan=False`）
+- Test: `tests/test_ui.py`（追加 `TestPage`；"评审后追加"的两条测试分别进 `_SnapshotTest` 与 `_ServerTest`）
 - Modify: `可视化界面设计.md`（末尾追加"验收记录"一节）
 
 **Interfaces:**
@@ -694,16 +716,47 @@ Expected: 新增 3 个中至少 `test_page_polls_only_the_state_api_with_token` 
 
 1. **令牌**：从 `location.hash` 里读 `token=`，存进 `sessionStorage`（键 `link_token`），用 `history.replaceState` 把 `#…` 从地址栏去掉；之后的请求从 `sessionStorage` 取。两处都没有令牌时，页面显示"缺少令牌：请从终端里 `link ui` 打印的地址进入"，不轮询。
 2. **轮询**：唯一一次 `fetch('/api/state', …)`，带 `Authorization: Bearer <令牌>`；间隔 `POLL_MS = 2000`；`document.hidden` 时跳过本轮。HTTP 403 或网络错误 → 顶栏显示"连接断开"；500 → 显示"读取失败"；下一次成功后自动消失。顶栏另显示 router 在线/不在线，以及"刷新：N 秒前"。
-3. **通讯录（默认页）**：每个 harness 一个块，标题栏是 harness 名、`（agent 数）`、值守健康——未登记显示"值守：未登记"；登记了显示"值守：最近巡检 N 前"，`last_patrol` 为空显示"值守：还没巡检过"；`stale` 为真另加"失联"。块内每个 agent 一行：名字、通道方向（`send` 只能发、`recv` 只能收、`both` 双向、`none` 未接线）、有待收时显示待收数、`stuck` 为真显示"叫不醒"。点开一行，右栏显示详情：能力描述、通道、待收数、最近活动（N 前；`last_seen` 为空显示"未知"）、是否叫不醒、会话 ID、注册时间、所在的群。
+3. **通讯录（默认页）**：每个 harness 一个块，标题栏是 harness 名、`（agent 数）`、值守健康——未登记显示"值守：未登记"；登记了显示"值守：最近巡检 N 前"，`last_patrol` 为空显示"值守：还没巡检过"；`stale` 为真另加"失联"。块内每个 agent 一行：名字、通道方向（`send` 只能发、`recv` 只能收、`both` 双向、`none` 未接线）、有待收时显示待收数、`stuck` 为真显示"叫不醒"。点开一行，右栏显示详情：能力描述、通道、待收数、最近活动（N 前；`last_seen` 为空显示"未知"）、是否叫不醒、会话 ID、注册时间、所在的群。行里的"最近活动"和标题栏里的"最近巡检"要跟着每一份快照走：行的重画判据里带上 `last_seen`、`last_patrol` 本身，或在重画之后用新快照刷新没重画的行的时间戳（只动了心跳的行不要丢焦点和悬停）。
 4. **群聊**：左栏每个群一行（成员名用"、"连接；最后一条消息的前 20 个字和它的天数；`truncated` 时右栏消息区顶部显示"只显示最近 200 条"）。点开后右栏上方是成员与权限：列出成员；`wires` 里两个方向都有的显示成 `A ⇄ C`，只有单向的显示 `A → C`。下方是消息：每条显示发送者、时间（`MM-DD HH:MM`）、正文；`from` 是 `link` 的显示为灰色系统消息"系统消息（发给 C）：正文"；`unread` 非空显示"待收"。
-5. **安全**：所有来自快照的文字（名字、描述、消息正文、文件名）只经 `textContent` 或 `document.createElement` 进页面；正文保留换行（`white-space: pre-wrap`），长串可折行。
+5. **安全**：所有来自快照的文字（名字、描述、消息正文、文件名）只经 `textContent` 或 `document.createElement` 进页面；正文保留换行（`white-space: pre-wrap`），长串可折行。`body`、`from`、`kind` 先 `String(...)` 再用：一条类型不对的消息不能让任何视图失效。
 6. **错误行**：`errors` 非空时，页面底部每行一条"读不出的记录：agents/C.json"。
 7. **空状态**：没有任何 agent 时显示"还没有 agent 注册"；没有任何群时显示"还没有群（接着线的 agent 才成群）"。
 8. **文案**：中文用全角标点；列举项分行、左对齐。
 
+评审后追加（Task 4 评审的重要问题 2，控制者裁定：根因在快照对外承诺的字段类型，并入本任务一起修；规则同 Task 1 Step 4 的消息一条与 Task 2 Step 4 的 `/api/state` 一条）：
+
+- `link/ui.py` 的 `_messages`：`body`、`from`、`kind` 是别的类型时转成字符串（缺失或为 `None`：`body`、`from` 为 `''`，`kind` 为 `'msg'`）；`ts` 不是有限数字（含 NaN、Infinity、字符串）按 `0.0`。
+- `/api/state` 的序列化加 `allow_nan=False`：快照里混进 NaN 或 Infinity 时抛 `ValueError`，走 500 的路。
+- 两条测试：第一条放进 `tests/test_ui.py` 的 `_SnapshotTest`（`test_unreadable_or_temp_files_are_ignored` 之后），第二条放进 `_ServerTest`（`test_malformed_auth_and_host_headers_rejected` 之前）。
+
+```python
+    def test_snapshot_normalizes_message_fields(self):
+        # 手写或损坏的消息文件：字段类型不对也要给出合法的 JSON——文字转成字符串，时间不是有限数字按 0
+        inbox = self.store.inbox_dir('C')
+        write_json(inbox / 'm1.json', {'id': 'm1', 'from': 123, 'body': 456, 'ts': 7})
+        write_json(inbox / 'm2.json', {'id': 'm2', 'from': None, 'body': None, 'ts': float('nan')})
+        write_json(inbox / 'm3.json', {'id': 'm3', 'from': 'C', 'body': 'x', 'ts': float('inf'), 'kind': 9})
+        msgs = ui.snapshot(self.store, ts=1000.0)['groups'][0]['messages']
+        self.assertEqual([(m['id'], m['from'], m['body'], m['kind'], m['ts']) for m in msgs],
+                         [('m2', '', '', 'msg', 0.0), ('m3', 'C', 'x', '9', 0.0),
+                          ('m1', '123', '456', 'msg', 7.0)])
+        json.dumps(msgs, allow_nan=False)               # 整份快照是合法 JSON
+```
+
+```python
+    def test_state_non_finite_number_is_a_500_not_invalid_json(self):
+        # 快照里混进 NaN/Infinity 时不能回"200 + 非法 JSON"（浏览器整份解析失败），要走 500
+        auth = {'Authorization': 'Bearer tok123'}
+        with mock.patch('link.ui.snapshot', return_value={'x': float('nan')}), \
+                contextlib.redirect_stderr(io.StringIO()):
+            status, _h, body = self._get('/api/state', auth)
+        self.assertEqual(status, 500)
+        self.assertEqual(json.loads(body.decode('utf-8')), {'error': '读取数据失败，稍后重试'})
+```
+
 - [ ] **Step 4: 跑测试确认通过**
 
-Run: `<PY> -m unittest tests.test_ui -v` → 27 个 PASS；再 `<PY> -m unittest discover -s tests` → 全绿。
+Run: `<PY> -m unittest tests.test_ui -v` → 29 个 PASS；再 `<PY> -m unittest discover -s tests` → 全绿。
 
 - [ ] **Step 5: 浏览器冒烟（用测试数据，由执行者用自动化完成）**
 
@@ -713,20 +766,21 @@ Run: `<PY> -m unittest tests.test_ui -v` → 27 个 PASS；再 `<PY> -m unittest
    - 点 A，右栏详情里的会话 ID 与夹具一致；
    - 切到群聊，点 A、C：权限显示 `A ⇄ C`；五条消息按时间排列，`m1`、`m2` 文字原样，`m3` 显示成文字且页面里执行 `window.__x` 得到 `undefined`，`m4` 折行、不撑出横向滚动条，`m5` 保留三行；`m2` 带"待收"；通道通知是灰色的系统消息；
    - **实时**：页面开着，用一条一次性 `<PY> -c` 命令经 `Store.deliver` 往 A 的收件箱投一条 `m6`，从投递起 5 秒内页面上出现它（用自动化脚本每 0.5 秒读一次页面文字来量）；
+   - **相对时间跟得住**：页面开着，用 `Store.heartbeat('A')` 和 `update_doorkeeper(last_patrol=now())` 推进两个时间，两轮轮询后 A 行的"最近活动"和标题栏的"最近巡检"显示新的相对时间；再往收件箱放一条 `body` 不是字符串（如 `123`）的消息，群聊照常显示、没有报错；
    - 另开一个无痕上下文打开不带令牌的地址：显示"缺少令牌"；`curl -s -o /dev/null -w "%{http_code}" <地址去掉 #…>/api/state` 得到 403。
 3. 执行者没有浏览器自动化工具时，如实报告"浏览器冒烟未做"，由主会话补做；不得写成已通过。
 4. 结束后停掉脚本，删除脚本与临时数据目录。
 
 - [ ] **Step 6: 在 spec 末尾追加"## 12. 验收记录"**
 
-逐条列第 8 节验收 1–9 的结论与证据（自动化项写截图文件名或断言名；第 1 项里"操作者在自己的终端用真实数据启动一次"写"待操作者执行"，并写明操作：在 PowerShell 里执行 `& <PY> link/cli.py ui`）。
+逐条列第 8 节验收 1–9 的结论与证据（自动化项写截图文件名或断言名；第 1 项里"操作者在自己的终端用真实数据启动一次"写"待操作者执行"，并写明操作：在 PowerShell 里执行 `& <PY> link/cli.py ui`）。写明哪些没有自动化验证："标签页不在前台时暂停"只有静态断言和读代码（内嵌浏览器改不了 `document.hidden`），待操作者在独立的 Chrome/Edge 里切走标签页确认；所有浏览器证据都来自内嵌浏览器。
 
 同时在 spec 第 9 节"后续迭代"第 3 条之后加一条（设计文档的评审提出、控制者裁定延后）：`4. **未接线 agent 的控制消息**：欢迎、退回、通道通知这类消息现在只在群里显示；没接线的 agent 收到的它们在页面上看不到，要在通讯录的详情栏加一块消息区。`
 
 - [ ] **Step 7: Commit**
 
 ```bash
-git add link/static/index.html tests/test_ui.py 可视化界面设计.md
+git add link/static/index.html link/ui.py tests/test_ui.py 可视化界面设计.md
 git commit -m "feat(ui): 通讯录与群聊两页（只看）"
 ```
 

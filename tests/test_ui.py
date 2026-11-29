@@ -151,6 +151,18 @@ class _SnapshotTest(unittest.TestCase):
         g = ui.snapshot(self.store, ts=1000.0)['groups'][0]
         self.assertEqual([m['id'] for m in g['messages']], ['m1'])
 
+    def test_snapshot_normalizes_message_fields(self):
+        # 手写或损坏的消息文件：字段类型不对也要给出合法的 JSON——文字转成字符串，时间不是有限数字按 0
+        inbox = self.store.inbox_dir('C')
+        write_json(inbox / 'm1.json', {'id': 'm1', 'from': 123, 'body': 456, 'ts': 7})
+        write_json(inbox / 'm2.json', {'id': 'm2', 'from': None, 'body': None, 'ts': float('nan')})
+        write_json(inbox / 'm3.json', {'id': 'm3', 'from': 'C', 'body': 'x', 'ts': float('inf'), 'kind': 9})
+        msgs = ui.snapshot(self.store, ts=1000.0)['groups'][0]['messages']
+        self.assertEqual([(m['id'], m['from'], m['body'], m['kind'], m['ts']) for m in msgs],
+                         [('m2', '', '', 'msg', 0.0), ('m3', 'C', 'x', '9', 0.0),
+                          ('m1', '123', '456', 'msg', 7.0)])
+        json.dumps(msgs, allow_nan=False)               # 整份快照是合法 JSON
+
     def test_bad_records_are_reported_not_fatal(self):
         (self.store.agents_dir / 'C.json').write_text('根本不是 JSON', encoding='utf-8')
         write_json(self.store.agents_dir / 'D.json', {'name': '../evil', 'session_id': 'sid-D'})
@@ -260,6 +272,15 @@ class _ServerTest(unittest.TestCase):
         self.assertEqual(err.getvalue().count('\n'), 1)        # 两轮只打一行
         self.assertIn('RuntimeError', err.getvalue())
         self.assertIn('数据目录读不了', err.getvalue())
+
+    def test_state_non_finite_number_is_a_500_not_invalid_json(self):
+        # 快照里混进 NaN/Infinity 时不能回"200 + 非法 JSON"（浏览器整份解析失败），要走 500
+        auth = {'Authorization': 'Bearer tok123'}
+        with mock.patch('link.ui.snapshot', return_value={'x': float('nan')}), \
+                contextlib.redirect_stderr(io.StringIO()):
+            status, _h, body = self._get('/api/state', auth)
+        self.assertEqual(status, 500)
+        self.assertEqual(json.loads(body.decode('utf-8')), {'error': '读取数据失败，稍后重试'})
 
     def test_malformed_auth_and_host_headers_rejected(self):
         auth = 'Bearer tok123'
