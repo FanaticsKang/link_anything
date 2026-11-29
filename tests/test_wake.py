@@ -263,6 +263,11 @@ class TestGate(_WakeTest):
         self.assertNotIn('秘密内容', text)
         self.assertEqual(self.store.pending_wake(), [])
         self.assertIsNotNone(self.store.doorkeeper()['wait_started'])  # 放行即起算本轮预算
+        # R9：值守会话必须读投递的返回值，被拒时加载后重发
+        self.assertIn('admission 是 accepted 才算送达', text)
+        self.assertIn('OpenSession', text)
+        self.assertIn('再对该会话重发一次', text)
+        self.assertIn('重发仍被拒就跳过它', text)
 
     def test_unregistered_session_patrol_is_blocked(self):
         self.request_for_a()
