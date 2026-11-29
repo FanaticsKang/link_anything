@@ -148,8 +148,9 @@ def snapshot(store, ts=None) -> dict:
     errors = []
     try:
         router_alive = store.router_alive()
-    except (ValueError, TypeError):
-        router_alive = False  # 心跳文件坏了：按不在线算
+    except (OSError, ValueError, TypeError, AttributeError):
+        # 心跳文件读不出、不是 JSON，或读出来不是字典、ts 不是数字：按不在线算，只报错不外抛
+        router_alive = False
         errors.append('router.heartbeat')
 
     records = _agent_records(store, errors)
@@ -162,8 +163,10 @@ def snapshot(store, ts=None) -> dict:
 
     try:
         stuck = set(wake.stuck(store))
-    except ValueError:
-        stuck = set()  # 重试状态文件坏了：按没有叫不醒的处理
+    except (OSError, ValueError, TypeError, AttributeError):
+        # 重试状态文件读不出、不是 JSON 或读出来形状不对；或某个记录的 name 含文件名非法字符——
+        # wake.stuck 不验名字，拿它拼路径时抛 OSError。都按没有叫不醒的处理，只报错不外抛
+        stuck = set()
         errors.append('wakestate')
 
     by_harness = {}

@@ -175,6 +175,20 @@ class _SnapshotTest(unittest.TestCase):
         snap = ui.snapshot(self.store, ts=1000.0)
         self.assertEqual((snap['router_alive'], snap['errors']), (False, ['router.heartbeat']))
 
+    def test_wrong_shaped_wake_state_and_heartbeat_are_reported_not_fatal(self):
+        # 读得出但形状不对、或名字含文件名非法字符：同样只报错，不往外抛
+        write_json(self.store.wake_state_dir / 'A.json', {'claims': '3'})
+        write_json(Path(self._tmp.name) / 'router.heartbeat', [1])
+        snap = ui.snapshot(self.store, ts=1000.0)
+        self.assertEqual((snap['router_alive'], sorted(snap['errors'])),
+                         (False, ['router.heartbeat', 'wakestate']))
+        (self.store.wake_state_dir / 'A.json').unlink()
+        write_json(self.store.agents_dir / 'G.json', {'name': 'a<b', 'session_id': 'sid-G'})
+        snap = ui.snapshot(self.store, ts=1000.0)
+        self.assertEqual(sorted(snap['errors']),
+                         ['agents/G.json', 'router.heartbeat', 'wakestate'])
+        self.assertEqual([a['name'] for a in snap['harnesses'][0]['agents']], ['A', 'C'])
+
     def test_harness_field_wins_and_groups_cross_harnesses(self):
         rec = self.store.agent('C')
         rec['harness'] = 'chatgpt'
