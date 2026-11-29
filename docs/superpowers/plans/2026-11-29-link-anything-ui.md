@@ -565,7 +565,7 @@ git commit -m "feat(ui): 只听 127.0.0.1、带令牌的 http 服务"
 
 **Interfaces:**
 - Consumes: Task 2 的 `ui.run(data_root, port=0) -> int`。
-- Produces: 操作者命令 `ui [--port <端口>]`；`_cmd_ui(args) -> int`（`from link import ui`，`return ui.run(_data_root(), port=args.port)`）。
+- Produces: 操作者命令 `ui [--port <端口>]`；`_cmd_ui(args) -> int`（`from link import ui`，`return ui.run(data_root=_data_root(), port=args.port)`——两个参数都按关键字传，下面的测试按关键字断言）。
 
 - [ ] **Step 1: 写失败测试（追加到 `tests/test_cli.py` 末尾的 `unittest.main()` 之前）**
 
@@ -587,6 +587,12 @@ class TestCliUi(_CliTestBase):
             rc, out, _ = self._run(['ui', '--port', '8765'], sid=None)
             self.assertEqual((rc, run.call_args.kwargs), (0, {'data_root': self.tmp, 'port': 8765}))
 
+    def test_ui_exit_code_follows_run(self):
+        # run 起不来服务时返回 1：命令的退出码必须跟着走，不能一律 0
+        with mock.patch('link.ui.run', return_value=1):
+            rc, out, _ = self._run(['ui'], sid=None)
+        self.assertEqual(rc, 1)
+
     def test_ui_script_invocation_by_absolute_path(self):
         # 真实调用形状：绝对路径直调 cli.py（终端里就是这样用）；会话内必须被拒绝，而不是 import 崩溃
         cli = Path(__file__).resolve().parent.parent / 'link' / 'cli.py'
@@ -602,7 +608,7 @@ class TestCliUi(_CliTestBase):
 - [ ] **Step 2: 跑测试确认失败**
 
 Run: `<PY> -m unittest tests.test_cli -v`
-Expected: 3 个 FAIL。第一个在 `assertIn('操作者命令', err)` 处失败，第二个在 `assertEqual` 处失败（argparse 不认识 `ui`：退出码是 2 而不是 0，stderr 是用法提示）；第三个的 stderr 同样不含"操作者命令"。
+Expected: 3 个失败。第一个在 `assertIn('操作者命令', err)` 处失败（argparse 不认识 `ui`：退出码是 2，stderr 是用法提示）；第二个是 ERROR（`run` 没被调用，`run.call_args` 为 `None`，取 `.kwargs` 抛 `AttributeError`）；第三个的 stderr 同样不含"操作者命令"。
 
 - [ ] **Step 3: 改 `link/cli.py`**
 
@@ -613,7 +619,7 @@ Expected: 3 个 FAIL。第一个在 `assertIn('操作者命令', err)` 处失败
 
 - [ ] **Step 4: 跑测试确认通过**
 
-Run: `<PY> -m unittest tests.test_cli -v` → 既有用例加 3 个新用例全部 PASS；再 `<PY> -m unittest discover -s tests` → 全绿。
+Run: `<PY> -m unittest tests.test_cli -v` → 既有用例加 4 个新用例全部 PASS；再 `<PY> -m unittest discover -s tests` → 全绿。
 
 - [ ] **Step 5: 同步主设计文档 `link_anything设计.md`**
 
