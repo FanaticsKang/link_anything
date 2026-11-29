@@ -157,9 +157,9 @@ body {
     <button type="button" id="tab-contacts" class="tab" aria-pressed="true">通讯录</button>
     <button type="button" id="tab-groups" class="tab" aria-pressed="false">群聊</button>
   </nav>
-  <div class="status" aria-live="polite">
-    <span id="failure" class="failure" hidden></span>
-    <span id="router" class="router"><span class="dot"></span><span id="router-text"></span></span>
+  <div class="status">
+    <span id="failure" class="failure" aria-live="polite" hidden></span>
+    <span id="router" class="router"><span class="dot"></span><span id="router-text" aria-live="polite"></span></span>
     <span id="refresh"></span>
   </div>
 </header>
@@ -302,7 +302,12 @@ const lists = new WeakMap();
 function syncList(container, rows) {
   let entries = lists.get(container);
   if (!entries) lists.set(container, entries = new Map());
-  const alive = new Set();
+  const alive = new Set(rows.map(([key]) => key));
+  // 不在 rows 里的行先删掉：留到最后再删，摆第一行时它还占着最前面，后面的行会被挨个挪到它前面——每一行都被移走再放回，
+  // 浏览器自己的滚动锚定就失效了（翻上去看的位置会挪一条），选中的文字也被清掉
+  for (const [key, entry] of entries) {
+    if (!alive.has(key)) { entry.node.remove(); entries.delete(key); }
+  }
   let anchor = null;   // 已经摆好的上一行
   for (const [key, sig, build, refresh] of rows) {
     let entry = entries.get(key);
@@ -316,10 +321,6 @@ function syncList(container, rows) {
     const slot = anchor ? anchor.nextSibling : container.firstChild;   // 这一行该在的位置
     if (slot !== entry.node) container.insertBefore(entry.node, slot);
     anchor = entry.node;
-    alive.add(key);
-  }
-  for (const [key, entry] of entries) {
-    if (!alive.has(key)) { entry.node.remove(); entries.delete(key); }
   }
 }
 
@@ -598,12 +599,12 @@ function renderGroupDetail() {
   syncList(groupMembersEl, group.members.map((m) => [m, m, () => el('li', '', m)]));
   syncList(groupWiresEl, wiresOf(group).map((line) => [line, line, () => el('li', '', line)]));
   truncatedEl.hidden = !group.truncated;
-  // 原本贴着底的，画完还贴着底；翻上去看旧消息的不动
+  // 原本贴着底的，画完还贴着底。翻上去看旧消息的不碰 scrollTop：重画后把它设回旧值，最旧一条被移走时视口里的内容
+  // 会整体挪一条，还盖掉了浏览器自己的滚动锚定——靠它，视口顶端的那条原样不动
   const area = groupAreaEl;
   const stick = switched || area.scrollHeight - area.scrollTop - area.clientHeight < 16;
-  const top = area.scrollTop;
   syncList(groupMsgsEl, group.messages.map((m) => [m.id, JSON.stringify(m), () => buildMessage(m)]));
-  area.scrollTop = stick ? area.scrollHeight : top;
+  if (stick) area.scrollTop = area.scrollHeight;
 }
 
 // ================= 启动 =================
