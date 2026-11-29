@@ -547,6 +547,12 @@ class TestCliUi(_CliTestBase):
             rc, out, _ = self._run(['ui', '--port', '8765'], sid=None)
             self.assertEqual((rc, run.call_args.kwargs), (0, {'data_root': self.tmp, 'port': 8765}))
 
+    def test_ui_exit_code_follows_run(self):
+        # run 起不来服务时返回 1：命令的退出码必须跟着走，不能一律 0
+        with mock.patch('link.ui.run', return_value=1):
+            rc, out, _ = self._run(['ui'], sid=None)
+        self.assertEqual(rc, 1)
+
     def test_ui_script_invocation_by_absolute_path(self):
         # 真实调用形状：绝对路径直调 cli.py（终端里就是这样用）；会话内必须被拒绝，而不是 import 崩溃
         cli = Path(__file__).resolve().parent.parent / 'link' / 'cli.py'
