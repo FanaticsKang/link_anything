@@ -11,7 +11,7 @@
     每条消息含 id、ts、from、kind、body、to（持有它的成员）、unread（它还在收件箱里的成员）。
 http 服务：只监听 127.0.0.1；令牌用 secrets 生成，只存在服务进程的内存里，地址形如
 http://127.0.0.1:<端口>/#token=<令牌>。只有两个路径：/ 返回页面本身（不含任何数据）；/api/state 验过令牌后
-返回 snapshot 的 JSON，读数据出错回 500。
+返回 snapshot 的 JSON，读数据出错回 500（原因在终端留一行，连续相同的只打一次）。
 防线（拿不准一律拒绝）：Host 头不是 127.0.0.1:<端口> 或 localhost:<端口> 的 403；Authorization 头与
 'Bearer <令牌>' 不是整串相等的 403；GET 以外的方法 405；其余路径 404；不返回 CORS 头；
 响应带 Cache-Control: no-store，页面响应另带 CSP。
@@ -265,15 +265,18 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _state(self):
         """验过令牌再读快照。令牌：Authorization 头与 'Bearer <令牌>' 整串相等才放行——不做任何解析、
-        容错或大小写处理；不相等 403。snapshot 抛任何异常都回 500，正文是固定的一句，不带异常内容。"""
+        容错或大小写处理；不相等 403。snapshot 抛任何异常都回 500，正文是固定的一句，不带异常内容；
+        原因交给 UiServer.report_state_error 在终端留一行。"""
         if self.headers.get('Authorization') != 'Bearer ' + self.server.token:
             self._reply(403, _DENIED)
             return
         try:
             state = snapshot(self.server.store)
-        except Exception:  # noqa: BLE001  读数据出的错（含路径、文件名）不往外带
+        except Exception as e:  # noqa: BLE001  读数据的错（含路径、文件名）不进正文，只打到终端
+            self.server.report_state_error(e)
             self._reply(500, _STATE_ERROR, 'application/json; charset=utf-8')
             return
+        self.server.last_state_error = None   # 快照成功：同一个错下次再出现要重新打
         self._reply(200, json.dumps(state, ensure_ascii=False).encode('utf-8'),
                     'application/json; charset=utf-8')
 
@@ -295,6 +298,11 @@ class _Handler(BaseHTTPRequestHandler):
         pass  # 不往终端打访问日志：页面每 2 秒轮询一次，一条一条会刷屏
 
 
+def _error_line(exc) -> str:
+    """一个异常在终端上的一行说明：类型与消息。消息里的换行与连续空白压成一个空格，保证只占一行。"""
+    return '界面服务处理请求出错：%s: %s' % (type(exc).__name__, ' '.join(str(exc).split()))
+
+
 class UiServer(ThreadingHTTPServer):
     """界面的 http 服务：只监听 127.0.0.1；令牌只存在本进程的内存里（self.token），不写任何文件。"""
 
@@ -304,6 +312,8 @@ class UiServer(ThreadingHTTPServer):
     def __init__(self, data_root, token, port=0):
         self.token = token
         self.store = Store(data_root)
+        # 上一次快照出错时打到终端的那一行（None：上一次快照是成功的）；report_state_error 拿它去重
+        self.last_state_error = None
         # 绑定失败抛 OSError，原样交给调用方（run 据此报"端口被占用"）
         super().__init__((HOST, port), _Handler)
 
@@ -312,6 +322,15 @@ class UiServer(ThreadingHTTPServer):
         """带令牌的地址：令牌在 # 后面，浏览器不会把它放进请求。"""
         return 'http://127.0.0.1:%d/#token=%s' % (self.server_address[1], self.token)
 
+    def report_state_error(self, exc):
+        """/api/state 读快照出错：往 stderr 留一行原因（响应正文里不带，页面只看到固定的一句）。
+        连续相同的只打一次——页面每 2 秒轮询一次，同一个故障（比如数据目录指错了）不该每轮刷一行；
+        快照成功一次后 _Handler 把 last_state_error 清空，这个错再出现时重新打。"""
+        line = _error_line(exc)
+        if line != self.last_state_error:
+            print(line, file=sys.stderr)
+            self.last_state_error = line
+
     def handle_error(self, request, client_address):
         """请求处理线程里逃出来的异常在这里收尾（socketserver 是在 except 里调它的）。
         客户端中途断开（操作者关标签页、刷新时浏览器取消请求）不算错，静默；
@@ -319,9 +338,7 @@ class UiServer(ThreadingHTTPServer):
         exc = sys.exc_info()[1]
         if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
             return
-        # 消息里的换行与连续空白压成一个空格：保证只占一行
-        print('界面服务处理请求出错：%s: %s' % (type(exc).__name__, ' '.join(str(exc).split())),
-              file=sys.stderr)
+        print(_error_line(exc), file=sys.stderr)
 
 
 def make_server(data_root, token=None, port=0):
