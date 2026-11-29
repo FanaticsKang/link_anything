@@ -890,6 +890,64 @@ git commit -m "test: 自动唤醒端到端流"
 9. 验收 13（可选）：把 B 的会话关掉后让 A 再发一条，`status` 里 B 出现在"叫不醒"一行。
 10. 验收 8：`<PY> -m unittest discover -s tests` 全绿。
 
+### Task 7（验收后追加）：值守会话对已卸载的会话先 `OpenSession` 再重发（R9）
+
+手动验收查明：ZCode 把空闲超过 10 分钟的会话卸载，卸载后 `SendToSession` 返回 `admission: rejected`、`reason: sessionNotFound`（工具调用本身不报错）。自动唤醒的主要场景恰好是这种会话，所以值守会话必须读返回值、被拒时加载后重发。详见 spec 5.8 与第 8 节 F8–F10。
+
+**Files:**
+- Modify: `link/wake.py`（只改 `render_wake` 返回的固定文案）
+- Test: `tests/test_wake.py`（`TestGate.test_request_is_claimed_and_rendered_without_content`）
+
+**Interfaces:**
+- 不变：`render_wake(names, py, cli) -> str` 的签名、闸门规则、认领、挂等都不动，只换注入给值守会话的指令文本。
+
+- [ ] **Step 1: 写失败测试**——在 `TestGate.test_request_is_claimed_and_rendered_without_content` 末尾追加：
+
+```python
+        # R9：值守会话必须读投递的返回值，被拒时加载后重发
+        self.assertIn('admission 是 accepted 才算送达', text)
+        self.assertIn('OpenSession', text)
+        self.assertIn('再对该会话重发一次', text)
+        self.assertIn('重发仍被拒就跳过它', text)
+```
+
+- [ ] **Step 2: 跑测试确认失败**
+
+Run: `<PY> -m unittest tests.test_wake -v`
+Expected: 1 个 FAIL（`AssertionError`，新断言之一）
+
+- [ ] **Step 3: 改 `link/wake.py` 的 `render_wake`**——名单那两行不变，其后的 `lines += [...]` 整体换成：
+
+```python
+    lines += [
+        '',
+        '请对上面每个会话各调用一次 SendToSession，prompt 必须原样使用下面这一句（不要改写、不要附加内容）：',
+        TRIGGER,
+        '',
+        '然后逐个检查返回值：admission 是 accepted 才算送达。如果某个会话的返回值是 rejected',
+        '（原因多为 sessionNotFound：该会话空闲太久，已被应用卸载），就对该会话调用一次 OpenSession，',
+        '等它返回后，再对该会话重发一次同样的 SendToSession；重发仍被拒就跳过它，继续处理下一个。',
+        '',
+        '全部处理完后，用 Bash 运行下面这条命令，并把 Bash 的 timeout 设为 600000 毫秒：',
+        '%s "%s" wake-wait --timeout 540' % (py, cli),
+        '它最多等 540 秒，本轮的总挂等预算也是 540 秒。输出非空名单：同样处理后再运行一次这条命令；',
+        '输出 []：本轮预算用完，直接结束本轮。',
+    ]
+```
+
+- [ ] **Step 4: 跑测试确认通过**
+
+Run: `<PY> -m unittest tests.test_wake tests.test_cli -v`，再 `<PY> -m unittest discover -s tests`（应为 115 个全绿）
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add link/wake.py tests/test_wake.py
+git commit -m "feat(wake): 值守会话读投递返回值，被拒时 OpenSession 加载后重发（R9）"
+```
+
+- [ ] **Step 6: 手动验收 14（控制者执行）**——目标已被应用卸载时仍能被自动叫醒。
+
 ---
 
 ## 收尾
