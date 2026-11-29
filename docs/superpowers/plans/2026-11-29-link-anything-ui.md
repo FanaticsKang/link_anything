@@ -599,8 +599,12 @@ class TestCliUi(_CliTestBase):
         env = {k: v for k, v in os.environ.items() if k != 'ZCODE_SESSION_ID'}
         env['LINK_DATA'] = str(self.tmp)
         env['ZCODE_SESSION_ID'] = 'sid-A'
-        r = subprocess.run([sys.executable, str(cli), 'ui'], capture_output=True, env=env,
-                           encoding='utf-8')
+        try:
+            r = subprocess.run([sys.executable, str(cli), 'ui'], capture_output=True, env=env,
+                               encoding='utf-8', timeout=30)
+        except subprocess.TimeoutExpired:
+            # 防线一旦回归，子进程会真的起服务、永不退出：要让它失败，而不是让整套测试挂死
+            self.fail('会话内的 ui 没被拒绝：子进程没有退出')
         self.assertEqual(r.returncode, 2)
         self.assertIn('操作者命令', r.stderr)
 ```
@@ -608,7 +612,7 @@ class TestCliUi(_CliTestBase):
 - [ ] **Step 2: 跑测试确认失败**
 
 Run: `<PY> -m unittest tests.test_cli -v`
-Expected: 3 个失败。第一个在 `assertIn('操作者命令', err)` 处失败（argparse 不认识 `ui`：退出码是 2，stderr 是用法提示）；第二个是 ERROR（`run` 没被调用，`run.call_args` 为 `None`，取 `.kwargs` 抛 `AttributeError`）；第三个的 stderr 同样不含"操作者命令"。
+Expected: 4 个失败（3 个 failure、1 个 error）。第一个在 `assertIn('操作者命令', err)` 处失败（argparse 不认识 `ui`：退出码是 2，stderr 是用法提示）；第二个是 ERROR（`run` 没被调用，`run.call_args` 为 `None`，取 `.kwargs` 抛 `AttributeError`）；`test_ui_exit_code_follows_run` 失败（argparse 退出 2，不等于 1）；最后一个的 stderr 同样不含"操作者命令"。
 
 - [ ] **Step 3: 改 `link/cli.py`**
 

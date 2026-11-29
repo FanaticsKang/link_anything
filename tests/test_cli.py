@@ -559,8 +559,12 @@ class TestCliUi(_CliTestBase):
         env = {k: v for k, v in os.environ.items() if k != 'ZCODE_SESSION_ID'}
         env['LINK_DATA'] = str(self.tmp)
         env['ZCODE_SESSION_ID'] = 'sid-A'
-        r = subprocess.run([sys.executable, str(cli), 'ui'], capture_output=True, env=env,
-                           encoding='utf-8')
+        try:
+            r = subprocess.run([sys.executable, str(cli), 'ui'], capture_output=True, env=env,
+                               encoding='utf-8', timeout=30)
+        except subprocess.TimeoutExpired:
+            # 防线一旦回归，子进程会真的起服务、永不退出：要让它失败，而不是让整套测试挂死
+            self.fail('会话内的 ui 没被拒绝：子进程没有退出')
         self.assertEqual(r.returncode, 2)
         self.assertIn('操作者命令', r.stderr)
 
