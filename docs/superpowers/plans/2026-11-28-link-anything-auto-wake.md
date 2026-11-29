@@ -901,32 +901,36 @@ git commit -m "test: 自动唤醒端到端流"
 **Interfaces:**
 - 不变：`render_wake(names, py, cli) -> str` 的签名、闸门规则、认领、挂等都不动，只换注入给值守会话的指令文本。
 
-- [ ] **Step 1: 写失败测试**——在 `TestGate.test_request_is_claimed_and_rendered_without_content` 末尾追加：
+- [ ] **Step 1: 写失败测试**——在 `TestGate.test_request_is_claimed_and_rendered_without_content` 末尾追加（整段锚定，防止措辞被改弱）：
 
 ```python
-        # R9：值守会话必须读投递的返回值，被拒时加载后重发
-        self.assertIn('admission 是 accepted 才算送达', text)
-        self.assertIn('OpenSession', text)
-        self.assertIn('再对该会话重发一次', text)
-        self.assertIn('重发仍被拒就跳过它', text)
+        # R9：值守会话必须读投递的返回值，被拒时加载后重发——整段锚定，防止措辞被改弱
+        self.assertIn('请先对上面每个会话各调用一次 SendToSession', text)
+        self.assertIn(
+            '然后，逐个检查 SendToSession 的返回值：只有 admission 是 accepted 才算送达。\n'
+            '如果某个会话的 admission 是 rejected（原因多为 sessionNotFound：该会话空闲太久，已被应用卸载），'
+            '就对该会话调用一次 OpenSession。\n'
+            '必须等 OpenSession 的结果返回后，再单独对该会话重发一次同样的 SendToSession，不要把这两步放在同一批调用里。\n'
+            '重发仍被拒就跳过它，继续处理下一个。其它返回值也算未送达：不要重试，直接处理下一个。', text)
 ```
 
 - [ ] **Step 2: 跑测试确认失败**
 
 Run: `<PY> -m unittest tests.test_wake -v`
-Expected: 1 个 FAIL（`AssertionError`，新断言之一）
+Expected: 1 个 FAIL（`AssertionError`）
 
 - [ ] **Step 3: 改 `link/wake.py` 的 `render_wake`**——名单那两行不变，其后的 `lines += [...]` 整体换成：
 
 ```python
     lines += [
         '',
-        '请对上面每个会话各调用一次 SendToSession，prompt 必须原样使用下面这一句（不要改写、不要附加内容）：',
+        '请先对上面每个会话各调用一次 SendToSession，prompt 必须原样使用下面这一句（不要改写、不要附加内容）：',
         TRIGGER,
         '',
-        '然后逐个检查返回值：admission 是 accepted 才算送达。如果某个会话的返回值是 rejected',
-        '（原因多为 sessionNotFound：该会话空闲太久，已被应用卸载），就对该会话调用一次 OpenSession，',
-        '等它返回后，再对该会话重发一次同样的 SendToSession；重发仍被拒就跳过它，继续处理下一个。',
+        '然后，逐个检查 SendToSession 的返回值：只有 admission 是 accepted 才算送达。',
+        '如果某个会话的 admission 是 rejected（原因多为 sessionNotFound：该会话空闲太久，已被应用卸载），就对该会话调用一次 OpenSession。',
+        '必须等 OpenSession 的结果返回后，再单独对该会话重发一次同样的 SendToSession，不要把这两步放在同一批调用里。',
+        '重发仍被拒就跳过它，继续处理下一个。其它返回值也算未送达：不要重试，直接处理下一个。',
         '',
         '全部处理完后，用 Bash 运行下面这条命令，并把 Bash 的 timeout 设为 600000 毫秒：',
         '%s "%s" wake-wait --timeout 540' % (py, cli),
@@ -934,6 +938,8 @@ Expected: 1 个 FAIL（`AssertionError`，新断言之一）
         '输出 []：本轮预算用完，直接结束本轮。',
     ]
 ```
+
+文案按评审意见加固过一轮：条件与动作写在同一句、主语统一用 `admission`、明确要求等 `OpenSession` 返回后再单独重发、补了其它返回值的兜底。
 
 - [ ] **Step 4: 跑测试确认通过**
 
