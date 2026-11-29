@@ -312,6 +312,17 @@ class UiServer(ThreadingHTTPServer):
         """带令牌的地址：令牌在 # 后面，浏览器不会把它放进请求。"""
         return 'http://127.0.0.1:%d/#token=%s' % (self.server_address[1], self.token)
 
+    def handle_error(self, request, client_address):
+        """请求处理线程里逃出来的异常在这里收尾（socketserver 是在 except 里调它的）。
+        客户端中途断开（操作者关标签页、刷新时浏览器取消请求）不算错，静默；
+        其余只往 stderr 打一行（异常类型与消息）——真有 bug 仍要看得见，但不打整段 traceback。"""
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+            return
+        # 消息里的换行与连续空白压成一个空格：保证只占一行
+        print('界面服务处理请求出错：%s: %s' % (type(exc).__name__, ' '.join(str(exc).split())),
+              file=sys.stderr)
+
 
 def make_server(data_root, token=None, port=0):
     """起服务但不开始服务循环（serve_forever 由调用方或测试另起线程跑）。token 省略时现生成一个。"""
