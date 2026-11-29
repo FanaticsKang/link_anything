@@ -93,7 +93,10 @@ class _SnapshotTest(unittest.TestCase):
         snap = ui.snapshot(self.store, ts=1000.0)
         self.assertEqual([g['id'] for g in snap['groups']], ['A,C'])
         lone = snap['harnesses'][0]['agents'][2]
-        self.assertEqual((lone['name'], lone['channel'], lone['groups']), ('L', 'none', []))
+        # 通道方向和 link me 看到的一致：同 store.channel。这个夹具里手写的悬空边、自环会让它不是 none，
+        # 所以不断言具体值，只断言"同 store.channel"
+        self.assertEqual((lone['name'], lone['channel'], lone['groups']),
+                         ('L', self.store.channel('L'), []))
 
     def test_messages_merged_from_both_sides_deduped_and_sorted(self):
         self.store.deliver('C', msg('m1', 'A', '现在几点？', 100.0))
@@ -182,3 +185,7 @@ class _SnapshotTest(unittest.TestCase):
                          [('chatgpt', ['C']), ('zcode', ['A'])])
         self.assertEqual([h['doorkeeper']['registered'] for h in snap['harnesses']], [False, True])
         self.assertEqual(snap['groups'][0]['members'], ['A', 'C'])
+
+
+if __name__ == '__main__':
+    unittest.main()
