@@ -1,1 +1,628 @@
-<!DOCTYPE html><html lang="zh-CN"><meta charset="utf-8"><title>link</title></html>
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>link</title>
+<style>
+/* ---- 配色与骨架 ---- */
+:root {
+  --line: #e2e2e2;      /* 分隔线 */
+  --text: #1b1b1b;
+  --muted: #8a8a8a;     /* 次要文字：时间、说明 */
+  --green: #07c160;     /* 主色：选中的页签、在线的点 */
+  --picked: #d5e8d4;    /* 名单里选中的一行 */
+  --hover: #e0e0e0;
+  --warn: #a86400;      /* 待收 */
+  --bad: #d5382e;       /* 连接断开、失联、叫不醒、读不出的记录 */
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  display: flex;
+  flex-direction: column;
+  color: var(--text);
+  background: #fff;
+  font: 14px/1.6 system-ui, -apple-system, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+}
+[hidden] { display: none !important; }
+
+/* ---- 顶栏：页签、连接状态、router、刷新 ---- */
+.topbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  height: 48px;
+  padding: 0 16px;
+  background: #2b2b2b;
+  color: #fff;
+}
+.tabs { display: flex; gap: 4px; }
+.tab {
+  padding: 5px 16px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #bbb;
+  font: inherit;
+  cursor: pointer;
+}
+.tab:hover { color: #fff; }
+.tab[aria-pressed="true"] { background: var(--green); color: #fff; }
+.status { display: flex; align-items: center; gap: 16px; font-size: 13px; color: #ccc; white-space: nowrap; }
+.dot { display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%; background: #888; }
+.router.on .dot { background: var(--green); }
+.router.off .dot { background: var(--bad); }
+.failure { padding: 1px 8px; border-radius: 3px; background: var(--bad); color: #fff; font-weight: 600; }
+
+/* ---- 两栏：左名单，右内容 ---- */
+.body { flex: 1; display: flex; min-height: 0; }
+.list {
+  flex: none;
+  width: 280px;
+  overflow-y: auto;
+  background: #ededed;
+  border-right: 1px solid var(--line);
+}
+.note { margin: 0; padding: 24px 16px; color: var(--muted); }
+.pane { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 0; }
+.empty { flex: 1; display: flex; align-items: center; justify-content: center; padding: 24px; color: var(--muted); text-align: center; }
+.empty code { padding: 1px 6px; border-radius: 3px; background: #f0f0f0; color: var(--text); font-family: Consolas, Menlo, monospace; }
+
+/* ---- 左栏的行：harness 标题栏、agent、群 ---- */
+.harness-head { padding: 12px 14px 4px; }
+.harness-title { font-weight: 600; overflow-wrap: anywhere; }
+.harness-health { font-size: 12px; color: var(--muted); }
+.harness-health.stale { color: var(--bad); }
+.row {
+  display: block;
+  width: 100%;
+  padding: 8px 14px;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.row:hover { background: var(--hover); }
+.row.selected { background: var(--picked); }
+.row:focus-visible { outline: 2px solid var(--green); outline-offset: -2px; }
+.row-line { display: flex; align-items: baseline; gap: 6px; }
+.row-line.split { justify-content: space-between; }
+.row-line > span { min-width: 0; overflow-wrap: anywhere; }
+.row-name { font-weight: 600; }
+.row-sub { font-size: 12px; color: var(--muted); }
+.chip {
+  flex: none;
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 3px;
+  background: #dcdcdc;
+  color: #555;
+  font-size: 12px;
+  font-weight: normal;
+  line-height: 18px;
+  white-space: nowrap;
+}
+.row-line .chip { margin-left: 0; }
+.chip.pending { background: #fdebc8; color: var(--warn); }
+.chip.stuck { background: #f8d7d4; color: var(--bad); }
+
+/* ---- 右栏：agent 详情 ---- */
+.detail { flex: 1; overflow-y: auto; padding: 20px 24px; }
+.detail h2 { margin: 0 0 12px; font-size: 20px; overflow-wrap: anywhere; }
+.kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 8px 16px; margin: 0; }
+.kv dt { color: var(--muted); }
+.kv dd { margin: 0; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* ---- 右栏：群聊 ---- */
+.group { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+.group-head { flex: none; max-height: 40%; overflow-y: auto; padding: 14px 24px 12px; border-bottom: 1px solid var(--line); }
+.group-head h2 { margin: 0 0 8px; font-size: 18px; overflow-wrap: anywhere; }
+.perm { display: flex; align-items: flex-start; gap: 48px; }
+.perm > div { min-width: 0; }
+.perm h3 { margin: 0; font-size: 12px; font-weight: normal; color: var(--muted); }
+.perm ul { margin: 2px 0 0; padding: 0; list-style: none; }
+.perm li { min-width: 0; overflow-wrap: anywhere; }
+.msgs { flex: 1; min-height: 0; overflow-y: auto; padding: 12px 24px; }
+.truncated { margin-bottom: 10px; color: var(--muted); font-size: 12px; }
+.msg { margin-bottom: 14px; overflow-wrap: anywhere; }
+.msg-head { font-size: 12px; color: var(--muted); }
+.msg-from { margin-right: 10px; font-size: 13px; font-weight: 600; color: var(--text); }
+.msg-body { white-space: pre-wrap; overflow-wrap: anywhere; }
+.msg.system { color: #999; }
+.msg.system .msg-from { color: #999; font-weight: normal; }
+.msg.system .msg-body { margin-right: 8px; }
+.msg.system .msg-time { font-size: 12px; color: #bbb; }
+
+/* ---- 页面底部：读不出的记录 ---- */
+.errors {
+  flex: none;
+  max-height: 110px;
+  overflow-y: auto;
+  padding: 6px 16px;
+  border-top: 1px solid var(--line);
+  color: var(--bad);
+  font-size: 13px;
+}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <nav class="tabs">
+    <button type="button" id="tab-contacts" class="tab" aria-pressed="true">通讯录</button>
+    <button type="button" id="tab-groups" class="tab" aria-pressed="false">群聊</button>
+  </nav>
+  <div class="status" aria-live="polite">
+    <span id="failure" class="failure" hidden></span>
+    <span id="router" class="router"><span class="dot"></span><span id="router-text"></span></span>
+    <span id="refresh"></span>
+  </div>
+</header>
+<main class="body">
+  <aside id="list" class="list">
+    <p id="list-note" class="note" hidden></p>
+    <div id="contacts"></div>
+    <div id="groups"></div>
+  </aside>
+  <section class="pane">
+    <div id="pane-empty" class="empty"></div>
+    <div id="pane-agent" class="detail" hidden>
+      <h2 id="agent-name"></h2>
+      <dl class="kv">
+        <dt>能力描述：</dt><dd id="agent-desc"></dd>
+        <dt>通道：</dt><dd id="agent-channel"></dd>
+        <dt>待收数：</dt><dd id="agent-pending"></dd>
+        <dt>最近活动：</dt><dd id="agent-seen"></dd>
+        <dt>叫不醒：</dt><dd id="agent-stuck"></dd>
+        <dt>会话 ID：</dt><dd id="agent-session"></dd>
+        <dt>注册时间：</dt><dd id="agent-enrolled"></dd>
+        <dt>所在的群：</dt><dd id="agent-groups"></dd>
+      </dl>
+    </div>
+    <div id="pane-group" class="group" hidden>
+      <div class="group-head">
+        <h2 id="group-title"></h2>
+        <div class="perm">
+          <div><h3>成员</h3><ul id="group-members"></ul></div>
+          <div><h3>权限</h3><ul id="group-wires"></ul></div>
+        </div>
+      </div>
+      <div id="group-area" class="msgs">
+        <div id="group-truncated" class="truncated" hidden>只显示最近 200 条</div>
+        <div id="group-messages"></div>
+      </div>
+    </div>
+  </section>
+</main>
+<footer id="errors" class="errors" hidden></footer>
+<script>
+'use strict';
+
+// ================= 常量与状态 =================
+
+const POLL_MS = 2000;             // 轮询间隔：每 2 秒要一次快照
+const TOKEN_KEY = 'link_token';   // 令牌在 sessionStorage 里的键名
+const CHANNEL = new Map([['send', '只能发'], ['recv', '只能收'], ['both', '双向'], ['none', '未接线']]);
+
+let token = '';         // 令牌：每次请求放进 Authorization 头
+let state = null;       // 最近一次取到的快照；还没取到过是 null
+let failure = '';       // ''：上一轮正常；否则是顶栏要显示的那句（连接断开 / 读取失败）
+let lastOkAt = 0;       // 最近一次取到快照的时刻（浏览器时钟，毫秒）
+let inFlight = false;   // 上一轮的请求还没回来：不叠着发
+let view = 'contacts';                            // 当前页签：通讯录 / 群聊
+const picked = { contacts: null, groups: null };  // 两个页签各自选中的项：agent 名 / 群号
+
+const $ = (id) => document.getElementById(id);
+const listEl = $('list'), noteEl = $('list-note'), contactsEl = $('contacts'), groupsEl = $('groups');
+const emptyEl = $('pane-empty'), agentPaneEl = $('pane-agent'), groupPaneEl = $('pane-group');
+const groupTitleEl = $('group-title'), groupMembersEl = $('group-members'), groupWiresEl = $('group-wires');
+const groupAreaEl = $('group-area'), truncatedEl = $('group-truncated'), groupMsgsEl = $('group-messages');
+const failureEl = $('failure'), routerEl = $('router'), routerTextEl = $('router-text'), refreshEl = $('refresh');
+const errorsEl = $('errors');
+
+// ================= 小工具 =================
+
+// 建一个元素，可以带 class 和文字。文字只经 textContent 进页面：快照里的任何内容都不当 HTML 解析
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+// 改一个元素的文字：变了才动它。没变的节点原样留着，操作者选中的文字不会每 2 秒被刷掉一次
+function setText(node, text) {
+  if (node.textContent !== text) node.textContent = text;
+}
+
+// 快照里可为空的字段（最近活动、注册时间、巡检时间）：是数字才当时间用
+const isTime = (value) => typeof value === 'number' && Number.isFinite(value);
+
+const pad = (n) => String(n).padStart(2, '0');
+
+// 相对时间：N 秒前 / N 分钟前 / N 小时前 / N 天前（差值按服务端的时钟算）
+function ago(seconds) {
+  seconds = Math.max(0, seconds);
+  if (seconds < 60) return Math.floor(seconds) + ' 秒前';
+  if (seconds < 3600) return Math.floor(seconds / 60) + ' 分钟前';
+  if (seconds < 86400) return Math.floor(seconds / 3600) + ' 小时前';
+  return Math.floor(seconds / 86400) + ' 天前';
+}
+
+// 绝对时间，按浏览器本地时区：消息是 MM-DD HH:MM，注册时间前面再加年份
+function clock(ts, withYear) {
+  const d = new Date(ts * 1000);
+  return (withYear ? d.getFullYear() + '-' : '') + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) +
+         ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+}
+
+// 一个相对时间的元素：data-ago 记下时间戳，文字等每次取到快照后由 updateAgo 填
+function agoLabel(ts, className) {
+  const node = el('span', className);
+  node.dataset.ago = ts;
+  return node;
+}
+
+// 右栏里固定位置的一个相对时间：是时间就登记下来等重算，不是就显示 fallback
+function setAgo(node, ts, fallback) {
+  if (isTime(ts)) node.dataset.ago = ts;
+  else { delete node.dataset.ago; node.textContent = fallback; }
+}
+
+// 页面上所有登记过的相对时间重算一遍（基准是快照里的 now）
+function updateAgo() {
+  for (const node of document.querySelectorAll('[data-ago]')) {
+    setText(node, ago(state.now - Number(node.dataset.ago)));
+  }
+}
+
+const chip = (kind, text) => el('span', 'chip ' + kind, text);
+
+// ================= 名单的复用 =================
+
+// 每个名单容器记住自己的行：key → { node, sig }
+const lists = new WeakMap();
+
+// 按给定的顺序摆一份名单。rows 是 [[key, sig, build]，…]：build 建出这一行的元素，sig 是这一行要显示内容的摘要。
+// 页面每 2 秒重画一次，所以 key 还在、sig 没变的行一个字都不碰——鼠标悬停、键盘焦点、选中的文字都留在原处；
+// sig 变了或 key 是新的才重画；不在 rows 里的删掉；顺序变了的挪到位。
+function syncList(container, rows) {
+  let entries = lists.get(container);
+  if (!entries) lists.set(container, entries = new Map());
+  const alive = new Set();
+  let anchor = null;   // 已经摆好的上一行
+  for (const [key, sig, build] of rows) {
+    let entry = entries.get(key);
+    if (entry && entry.sig !== sig) { entry.node.remove(); entry = null; }   // 内容变了：重画
+    if (!entry) {
+      entry = { node: build(), sig };
+      entries.set(key, entry);
+    }
+    const slot = anchor ? anchor.nextSibling : container.firstChild;   // 这一行该在的位置
+    if (slot !== entry.node) container.insertBefore(entry.node, slot);
+    anchor = entry.node;
+    alive.add(key);
+  }
+  for (const [key, entry] of entries) {
+    if (!alive.has(key)) { entry.node.remove(); entries.delete(key); }
+  }
+}
+
+function clearList(container) {
+  container.textContent = '';
+  lists.delete(container);
+}
+
+// 名单里标出选中的一行（行的 data-pick 是 agent 名或群号）
+function markPicked(container, key) {
+  for (const row of container.querySelectorAll('.row')) row.classList.toggle('selected', row.dataset.pick === key);
+}
+
+// ================= 令牌 =================
+
+// 令牌的两个来处：地址栏 #token=…（刚从终端里打开；服务可能换了新令牌，所以它优先），其次 sessionStorage。
+// 从地址栏读到后存进 sessionStorage，并把 #… 从地址栏去掉——之后的请求都从 sessionStorage 取。
+function readToken() {
+  const m = /(?:^|[#&])token=([^&]*)/.exec(location.hash);
+  if (m && m[1]) {
+    token = m[1];
+    sessionStorage.setItem(TOKEN_KEY, token);
+    history.replaceState(null, '', location.pathname + location.search);
+  } else {
+    token = sessionStorage.getItem(TOKEN_KEY) || '';
+  }
+}
+
+// ================= 轮询 =================
+
+// 整个页面唯一的外发请求：GET /api/state，带 Authorization: Bearer <令牌>。
+// 没有令牌（页面只提示、不轮询）、标签页不在前台、上一轮还没回来：都不发。
+async function poll() {
+  if (!token || document.hidden || inFlight) return;
+  inFlight = true;
+  let got = null;
+  let problem = '';
+  try {
+    const res = await fetch('/api/state', { headers: { Authorization: 'Bearer ' + token } });
+    if (res.ok) got = await res.json();
+    else problem = res.status === 500 ? '读取失败' : '连接断开';   // 403 与别的状态码都算连接断开
+  } catch (e) {
+    problem = '连接断开';   // 网络错误：服务停了、连接被拒
+  } finally {
+    inFlight = false;
+  }
+  if (got) { state = got; failure = ''; lastOkAt = Date.now(); }   // 成功一次，顶栏的提示就自动消失
+  else failure = problem;
+  render();   // 画页面放在 try 的外面：画错了是页面的 bug，要原样报在控制台里，不能混成“连接断开”
+}
+
+// ================= 顶栏与错误行 =================
+
+function renderStatus() {
+  failureEl.hidden = failure === '';
+  setText(failureEl, failure);
+  const on = state ? state.router_alive : null;
+  routerEl.className = 'router ' + (on === null ? '' : on ? 'on' : 'off');
+  setText(routerTextEl, on === null ? 'router 未知' : on ? 'router 在线' : 'router 不在线');
+  renderRefresh();
+}
+
+// “刷新：N 秒前”：离最近一次取到快照多久了。它每秒走一次，不用等下一轮请求
+function renderRefresh() {
+  if (document.hidden) return;
+  setText(refreshEl, lastOkAt ? '刷新：' + ago((Date.now() - lastOkAt) / 1000) : '刷新：—');
+}
+
+// 页面底部：读不出的记录，每个文件一行
+function renderErrors() {
+  const files = state ? state.errors : [];
+  errorsEl.hidden = files.length === 0;
+  syncList(errorsEl, files.map((f) => [f, f, () => el('div', '', '读不出的记录：' + f)]));
+}
+
+// ================= 总览：一次重画 =================
+
+// 右栏三种内容只显示一种：一句提示、agent 详情、群聊
+function showPane(which) {
+  emptyEl.hidden = which !== 'empty';
+  agentPaneEl.hidden = which !== 'agent';
+  groupPaneEl.hidden = which !== 'group';
+}
+
+function showEmpty(text) {
+  showPane('empty');
+  setText(emptyEl, text);
+}
+
+function render() {
+  renderStatus();
+  renderErrors();
+  if (!token) {   // 没有令牌：不轮询，左栏空着，右栏只有一句提示
+    listEl.hidden = true;
+    showPane('empty');
+    emptyEl.textContent = '';
+    emptyEl.append('缺少令牌：请从终端里 ', el('code', '', 'link ui'), ' 打印的地址进入');
+    return;
+  }
+  listEl.hidden = !state;
+  if (!state) { showEmpty('还没取到数据'); return; }
+  if (view === 'contacts') renderContacts(); else renderGroups();
+  updateAgo();
+}
+
+// 左栏的名单：有行就摆名单，一行都没有就只留一句说明
+function showList(container, rows, emptyText) {
+  container.hidden = rows.length === 0;
+  noteEl.hidden = rows.length > 0;
+  setText(noteEl, emptyText);
+  syncList(container, rows);
+}
+
+// ================= 通讯录 =================
+
+// 最近活动：有时间的显示相对时间（每轮重算），没有的显示“未知”
+function seenLabel(ts) {
+  return isTime(ts) ? agoLabel(ts, 'row-sub') : el('span', 'row-sub', '未知');
+}
+
+// 一行 agent：第一行是名字、通道方向、有待收时的待收数、叫不醒；第二行是能力描述，右端是最近活动
+function buildAgentRow(agent) {
+  const row = el('button', 'row');
+  row.type = 'button';
+  row.dataset.pick = agent.name;
+  const top = el('span', 'row-line');
+  top.append(el('span', 'row-name', agent.name), chip('channel', CHANNEL.get(agent.channel) || agent.channel));
+  if (agent.pending > 0) top.append(chip('pending', '待收 ' + agent.pending));
+  if (agent.stuck) top.append(chip('stuck', '叫不醒'));
+  const bottom = el('span', 'row-line split');
+  bottom.append(el('span', 'row-sub', agent.desc), seenLabel(agent.last_seen));
+  row.append(top, bottom);
+  return row;
+}
+
+// harness 的标题栏：名字、（agent 数）、值守健康；失联另加一个标记
+function buildHarnessHead(harness) {
+  const dk = harness.doorkeeper;
+  const head = el('div', 'harness-head');
+  head.append(el('div', 'harness-title', harness.name + '（' + harness.agents.length + '）'));
+  const health = el('div', 'harness-health');
+  if (!dk.registered) health.textContent = '值守：未登记';
+  else if (!isTime(dk.last_patrol)) health.textContent = '值守：还没巡检过';
+  else health.append('值守：最近巡检 ', agoLabel(dk.last_patrol));
+  if (dk.stale) { health.classList.add('stale'); health.append(chip('stuck', '失联')); }
+  head.append(health);
+  return head;
+}
+
+// 左栏：每个 harness 一个块（标题栏，下面是它的 agent，各一行）
+function renderContacts() {
+  groupsEl.hidden = true;
+  const rows = [];
+  for (const h of state.harnesses) {
+    const dk = h.doorkeeper;
+    rows.push(['h:' + h.name, JSON.stringify([h.agents.length, dk.registered, isTime(dk.last_patrol), dk.stale]),
+               () => buildHarnessHead(h)]);
+    for (const a of h.agents) {
+      rows.push(['a:' + a.name, JSON.stringify([a.desc, a.channel, a.pending, a.stuck, isTime(a.last_seen)]),
+                 () => buildAgentRow(a)]);
+    }
+  }
+  showList(contactsEl, rows, '还没有 agent 注册');
+  markPicked(contactsEl, picked.contacts);
+  renderAgentDetail();
+}
+
+// 右栏的 agent 详情；选中的 agent 不在了（记录被删）就回到提示
+function renderAgentDetail() {
+  const agent = state.harnesses.flatMap((h) => h.agents).find((a) => a.name === picked.contacts);
+  if (!agent) { showEmpty('点左边的一个 agent，看它的详情'); return; }
+  showPane('agent');
+  setText($('agent-name'), agent.name);
+  setText($('agent-desc'), agent.desc);
+  setText($('agent-channel'), CHANNEL.get(agent.channel) || agent.channel);
+  setText($('agent-pending'), String(agent.pending));
+  setAgo($('agent-seen'), agent.last_seen, '未知');
+  setText($('agent-stuck'), agent.stuck ? '是' : '否');
+  setText($('agent-session'), agent.session_id == null ? '未知' : String(agent.session_id));
+  setText($('agent-enrolled'), isTime(agent.enrolled_at) ? clock(agent.enrolled_at, true) : '未知');
+  const groups = agent.groups.map((id) => id.split(',').join('、'));
+  setText($('agent-groups'), groups.length ? groups.join('、') : '不在任何群里');
+}
+
+// ================= 群聊 =================
+
+// 群列表里的预览：最后一条消息正文的前 20 个字（换行、连续空白压成一个空格），更长的话后面加省略号
+function previewOf(body) {
+  const flat = body.replace(/\s+/g, ' ').trim();
+  const chars = Array.from(flat);   // 按字符数，不按 UTF-16 码元：不把一个字切成两半
+  return chars.length > 20 ? chars.slice(0, 20).join('') + '…' : flat;
+}
+
+// 最后一条消息是几天前：不到一天算今天
+function daysAgo(seconds) {
+  const days = Math.floor(Math.max(0, seconds) / 86400);
+  return days ? days + ' 天前' : '今天';
+}
+
+// 一行群：第一行是成员名（用“、”连接），右端是最后一条消息几天前；第二行是最后一条消息的前 20 个字
+function buildGroupRow(group, preview, when) {
+  const row = el('button', 'row');
+  row.type = 'button';
+  row.dataset.pick = group.id;
+  const top = el('span', 'row-line split');
+  top.append(el('span', 'row-name', group.members.join('、')), el('span', 'row-sub', when));
+  const bottom = el('span', 'row-line');
+  bottom.append(el('span', 'row-sub', preview));
+  row.append(top, bottom);
+  return row;
+}
+
+// 权限线：两个方向都有的并成一行 A ⇄ C（名字小的在前），只有单向的照原样 A → C
+function wiresOf(group) {
+  const has = new Set(group.wires.map((w) => w.from + '|' + w.to));
+  const lines = [];
+  for (const w of group.wires) {
+    if (!has.has(w.to + '|' + w.from)) lines.push(w.from + ' → ' + w.to);
+    else if (w.from < w.to) lines.push(w.from + ' ⇄ ' + w.to);
+  }
+  return lines;
+}
+
+// 一条消息：发送者、时间（MM-DD HH:MM）、正文；还在收件箱里的标“待收”。
+// link 发来的（欢迎、通道通知、退回、拒绝）是灰色的系统消息：一行“系统消息（发给 C）：正文”，时间跟在后面
+function buildMessage(m) {
+  const system = m.from === 'link';
+  const row = el('div', system ? 'msg system' : 'msg');
+  const unread = m.unread.length > 0 ? chip('pending', '待收') : null;
+  if (system) {
+    const to = m.to.length ? '（发给 ' + m.to.join('、') + '）' : '';
+    row.append(el('span', 'msg-from', '系统消息' + to + '：'), el('span', 'msg-body', m.body),
+               el('span', 'msg-time', '（' + clock(m.ts) + '）'));
+    if (unread) row.append(unread);
+  } else {
+    const head = el('div', 'msg-head');
+    head.append(el('span', 'msg-from', m.from), el('span', 'msg-time', clock(m.ts)));
+    if (unread) head.append(unread);
+    row.append(head, el('div', 'msg-body', m.body));
+  }
+  return row;
+}
+
+// 左栏：每个群一行
+function renderGroups() {
+  contactsEl.hidden = true;
+  const groups = state.groups;
+  const rows = groups.map((g) => {
+    const last = g.messages[g.messages.length - 1];
+    const preview = last ? previewOf(last.body) : '还没有消息';
+    const when = last ? daysAgo(state.now - last.ts) : '';
+    return [g.id, JSON.stringify([g.members, preview, when]), () => buildGroupRow(g, preview, when)];
+  });
+  showList(groupsEl, rows, '还没有群（接着线的 agent 才成群）');
+  markPicked(groupsEl, picked.groups);
+  renderGroupDetail();
+}
+
+// 右栏的群聊：上方是成员与权限，下方是消息；选中的群不在了就回到提示
+function renderGroupDetail() {
+  const group = state.groups.find((g) => g.id === picked.groups);
+  if (!group) { showEmpty('点左边的一个群，看成员、权限和聊天记录'); return; }
+  showPane('group');
+  setText(groupTitleEl, group.members.join('、'));
+  // 换了一个群：三份名单清空重画，消息区直接滚到底（最新的消息在最后）
+  const switched = groupPaneEl.dataset.group !== group.id;
+  if (switched) {
+    for (const c of [groupMembersEl, groupWiresEl, groupMsgsEl]) clearList(c);
+    groupPaneEl.dataset.group = group.id;
+  }
+  syncList(groupMembersEl, group.members.map((m) => [m, m, () => el('li', '', m)]));
+  syncList(groupWiresEl, wiresOf(group).map((line) => [line, line, () => el('li', '', line)]));
+  truncatedEl.hidden = !group.truncated;
+  // 原本贴着底的，画完还贴着底；翻上去看旧消息的不动
+  const area = groupAreaEl;
+  const stick = switched || area.scrollHeight - area.scrollTop - area.clientHeight < 16;
+  const top = area.scrollTop;
+  syncList(groupMsgsEl, group.messages.map((m) => [m.id, JSON.stringify(m), () => buildMessage(m)]));
+  area.scrollTop = stick ? area.scrollHeight : top;
+}
+
+// ================= 启动 =================
+
+function switchView(name) {
+  view = name;
+  $('tab-contacts').setAttribute('aria-pressed', String(name === 'contacts'));
+  $('tab-groups').setAttribute('aria-pressed', String(name === 'groups'));
+  render();
+}
+
+$('tab-contacts').addEventListener('click', () => switchView('contacts'));
+$('tab-groups').addEventListener('click', () => switchView('groups'));
+
+// 点名单里的一行：记下选中的是谁，右栏换成它的内容
+for (const [container, which] of [[contactsEl, 'contacts'], [groupsEl, 'groups']]) {
+  container.addEventListener('click', (event) => {
+    const row = event.target.closest('.row');
+    if (!row) return;
+    picked[which] = row.dataset.pick;
+    render();
+  });
+}
+
+// 回到前台立刻要一次，不用等下一个 2 秒
+document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
+
+readToken();
+render();
+if (token) {   // 没有令牌就不轮询：render 已经把提示画上了
+  poll();
+  setInterval(poll, POLL_MS);
+  setInterval(renderRefresh, 1000);
+}
+</script>
+</body>
+</html>
