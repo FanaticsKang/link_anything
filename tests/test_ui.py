@@ -1,5 +1,6 @@
 """ui 测试：快照导出（只读）、http 服务与防线、页面静态约束。"""
 import contextlib
+import http.client
 import io
 import json
 import re
@@ -212,6 +213,38 @@ class _SnapshotTest(unittest.TestCase):
         self.assertEqual([h['doorkeeper']['registered'] for h in snap['harnesses']], [False, True])
         self.assertEqual(snap['groups'][0]['members'], ['A', 'C'])
 
+    def test_snapshot_normalizes_agent_and_doorkeeper_fields(self):
+        # 手写或损坏的 agent 记录、值守记录：时间字段不是有限数字（NaN、Infinity、别的类型）按空值，
+        # 能力描述不是字符串的转成字符串——整份快照是合法 JSON，页面也不必再防
+        rec = self.store.agent('A')
+        rec.update(last_seen=float('nan'), enrolled_at='x', desc={'a': 1})
+        write_json(self.store.agents_dir / 'A.json', rec)
+        self.store.set_doorkeeper('sess_dk')
+        self.store.update_doorkeeper(last_patrol=float('inf'))
+        snap = ui.snapshot(self.store, ts=1000.0)
+        a = snap['harnesses'][0]['agents'][0]
+        self.assertEqual((a['last_seen'], a['enrolled_at'], a['desc']), (None, None, "{'a': 1}"))
+        dk = snap['harnesses'][0]['doorkeeper']
+        self.assertEqual((dk['registered'], dk['last_patrol']), (True, None))
+        json.dumps(snap, allow_nan=False)                 # 整份快照是合法 JSON
+
+    def test_snapshot_huge_message_ts_is_zero(self):
+        # 任意大的整数是合法 JSON，但浏览器会把它读成 Infinity，时间显示成 NaN-NaN NaN:NaN：按 0.0
+        write_json(self.store.inbox_dir('C') / 'm1.json',
+                   {'id': 'm1', 'from': 'A', 'body': 'huge', 'ts': 10**400})
+        g = ui.snapshot(self.store, ts=1000.0)['groups'][0]
+        self.assertEqual([(m['id'], m['ts']) for m in g['messages']], [('m1', 0.0)])
+
+    def test_snapshot_survives_unreadable_doorkeeper_file(self):
+        # 值守文件读不出（比如正被别的进程占着）：只报错、按未登记处理，不让这一轮整页"读取失败"
+        self.store.set_doorkeeper('sess_dk')
+        with mock.patch.object(self.store, 'doorkeeper', side_effect=PermissionError):
+            snap = ui.snapshot(self.store, ts=1000.0)
+        self.assertEqual(snap['harnesses'][0]['doorkeeper'],
+                         {'registered': False, 'last_patrol': None, 'stale': False})
+        self.assertEqual(sorted(snap['errors']), ['doorkeeper.json'])
+        self.assertEqual([a['name'] for a in snap['harnesses'][0]['agents']], ['A', 'C'])
+
 
 class _ServerTest(unittest.TestCase):
 
@@ -355,6 +388,68 @@ class _ServerTest(unittest.TestCase):
         hits = [p for p in Path(self._tmp.name).rglob('*')
                 if p.is_file() and b'tok123' in p.read_bytes()]
         self.assertEqual(hits, [])                 # 令牌不写进任何文件
+
+    def _raw_get(self, path, headers):
+        """绕开 urllib 发一个 GET：headers 是 [(名字, [值, …]), …]，每个值单独一行头（urllib 发不出重复的头）。
+        同名头要发两行必须调两次 putheader：putheader(名字, 值1, 值2) 发出的是一行折叠的头，不是重复的头。"""
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+        try:
+            conn.putrequest('GET', path, skip_host=True, skip_accept_encoding=True)
+            for name, values in headers:
+                for value in values:
+                    conn.putheader(name, value)
+            conn.endheaders()
+            res = conn.getresponse()
+            return res.status, res.read()
+        finally:
+            conn.close()
+
+    def test_duplicate_host_and_authorization_headers_rejected(self):
+        # 重复的 Host 或 Authorization 头：第一个对了也不放行（拿不准一律拒绝）
+        host = ['127.0.0.1:%d' % self.port]
+        auth = ['Bearer tok123']
+        self.assertEqual(self._raw_get('/api/state', [('Host', host + ['evil.example']),
+                                                      ('Authorization', auth)])[0], 403)
+        self.assertEqual(self._raw_get('/api/state', [('Host', host),
+                                                      ('Authorization', auth + auth)])[0], 403)
+        # 各只有一个且都对时这条路照常放行：上面的 403 确实是因为头重复了
+        self.assertEqual(self._raw_get('/api/state', [('Host', host), ('Authorization', auth)])[0], 200)
+
+    def test_empty_token_is_refused(self):
+        # 空令牌时 "Bearer "（尾随空格）就能通过校验：服务不许用空令牌构造
+        self.assertRaises(ValueError, ui.UiServer, self._tmp.name, '')
+
+    def test_run_rejects_out_of_range_and_port_80(self):
+        # 越界的端口会从 bind() 抛 OverflowError；80 上浏览器发的 Host 头不带端口号，服务的 Host 校验会拒绝
+        # 所有请求。都在起服务之前拦下：只往 stderr 报一行原因，不打印地址、不开浏览器
+        for port, reason in ((-1, '65535'), (99999, '65535'), (80, 'Host')):
+            with self.subTest(port=port), \
+                    mock.patch('link.ui.webbrowser.open') as opened, \
+                    mock.patch.object(ui.UiServer, 'serve_forever', side_effect=KeyboardInterrupt):
+                # serve_forever 一进去就停：万一校验没了（回归），这条测试是失败，而不是挂在 80 端口上不退出
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    self.assertEqual(ui.run(self._tmp.name, port=port), 1)
+                opened.assert_not_called()
+                self.assertEqual(out.getvalue(), '')
+                self.assertEqual(err.getvalue().count('\n'), 1, repr(err.getvalue()))
+                self.assertIn(reason, err.getvalue())
+
+    def test_run_warns_when_browser_does_not_open(self):
+        # 浏览器没打开（返回 False，或抛异常——消息里有换行也只占一行）：往 stderr 留一行、带着地址，
+        # 照常服务，退出码仍是 0
+        for opened, why in (({'return_value': False}, ''),
+                            ({'side_effect': OSError('x')}, '（OSError: x）'),
+                            ({'side_effect': OSError('第一行\n第二行')}, '（OSError: 第一行 第二行）')):
+            with self.subTest(opened=opened), \
+                    mock.patch('link.ui.webbrowser.open', **opened), \
+                    mock.patch.object(ui.UiServer, 'serve_forever', side_effect=KeyboardInterrupt):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    self.assertEqual(ui.run(self._tmp.name), 0)
+                url = out.getvalue()[len('link 界面：'):-len('（Ctrl+C 停止）\n')]
+                self.assertEqual(err.getvalue().count('\n'), 1, repr(err.getvalue()))
+                self.assertEqual(err.getvalue(), '没能自动打开浏览器%s，请手动访问：%s\n' % (why, url))
 
 
 class TestPage(unittest.TestCase):

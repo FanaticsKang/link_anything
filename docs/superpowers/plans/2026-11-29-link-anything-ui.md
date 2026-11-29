@@ -791,3 +791,37 @@ git commit -m "feat(ui): 通讯录与群聊两页（只看）"
 - [ ] `<PY> -m unittest discover -s tests` → 全绿，记录用例数。
 - [ ] `git status --short` → 只剩 `?? .zcode/`（客户端生成，不入库）。
 - [ ] 按 spec 第 8 节留给操作者的那一步请操作者执行；操作者看过两页后，把结果补进 spec 的"验收记录"。
+
+---
+
+## 终审修复波（2026-11-30）
+
+整分支终审之后的一轮修复（任务书 `final-fix-brief.md`，起点 `4489d06`）。这一节只是记录，不改写上面的任务；条目与实际做法如下。与任务书原文字不同的四处（A9、B1、E1、E3）都是执行中发现后经控制器裁定改的，写明了原因。
+
+- A1 `link/ui.py` 模块 docstring："GET 以外的方法 405"改成 `POST`、`PUT`、`DELETE`、`PATCH`、`HEAD` 回 405，其余方法由标准库回 501，同样是拒绝。
+- A2 模块 docstring 补一句：`Store(data_root)` 在新的或空的数据根下会建出标准骨架目录，除此之外不写、不改名、不删除任何文件。
+- A3 `MAX_MESSAGES` 旁的注释改成实情：只限制响应的条数，`_messages` 每轮仍读取并解析归档里的每一个文件（约 0.14 毫秒一个文件），读取的优化留待后续迭代。
+- A4 新增 `_time_or_none`（放在 `_finite_number` 旁边）：agent 的 `enrolled_at`、`last_seen` 与值守的 `last_patrol` 过它，消息的 `ts` 以同样的界（有限的数字且绝对值小于 `1e15`）判断、超出按 `0.0`，agent 的 `desc` 过 `_text(…, '')`。
+- A5 `_doorkeeper` 先算出 `stale` 再组装返回值；异常清单改成 `(OSError, ValueError, TypeError, AttributeError)`。
+- A6 重复的 `Host`、`Authorization` 头一律 403（`get_all` 之后要求恰好一行且内容正确）。
+- A7 `UiServer.__init__` 开头拒绝空令牌（`ValueError`）。
+- A8 `run` 校验端口：必须是 `int`（`bool` 不算）且在 0 到 65535 之间，不能是 80；不满足时往 stderr 打一行原因、返回 1，不打印地址、不开浏览器。
+- A9 `webbrowser.open` 返回 `False` 或抛异常时各往 stderr 打一行、带着地址，照常服务。与任务书原文字不同：异常那一行用它自己的措辞（形如 `没能自动打开浏览器（<异常类型>: <消息>），请手动访问：<地址>`），不借用 `_error_line` 的"处理请求出错"前缀（控制器裁定）；压空白的部分抽成 `_exc_brief`，与 `_error_line` 共用。
+- B1 超过 200 条的群里翻上去看旧消息时阅读位置挪一条，两处一起改：重画之后只在 `stick` 为真时给 `scrollTop` 赋值；`syncList` 先把不在名单里的行删掉、再摆留下的行。与任务书原文字不同：只做第一处在真实浏览器里不够（无界面的 Chrome 158 实测照样挪一条）。根因是 `syncList` 把被移走的最旧一行留到最后才删，摆第一行时它还占着最前面，后面每一行都被挪到它前面——来一条新消息是 400 次 DOM 变更，浏览器选中的滚动锚点也在被挪的行里，锚定无从补偿，选中的文字同时被清掉。两处都改之后来一条新消息只有 2 次 DOM 变更，位置不动（控制器裁定）。
+- B2 `aria-live="polite"` 从状态区容器移走，只放在 `#failure` 与 `#router-text` 上。
+- C1 spec 第 10 节风险表"归档很大，轮询变慢"一行如实写：200 条只限制响应的条数，读取随归档线性增长。
+- C2 spec 第 5.6 节补两句：重复的 `Host` 或 `Authorization` 头一律 403；不能用空令牌构造服务。
+- C3 spec 第 7 节补一句：`--port` 必须在 0 到 65535 之间（0 表示自动）；80 会被拒绝并说明原因。
+- C4 spec 第 10 节"令牌泄露给 agent"一行补一句：默认浏览器带着完整地址被启动，令牌在该浏览器进程存活期间可以从它的命令行里读到，属同一类已接受的缺口。
+- C5 spec 第 9 节："后续迭代"补 7 条（大归档的读取优化；读不出的 agent 保留为带标记的成员；页面的请求超时；服务端给空闲连接设 `timeout`；`sessionStorage` 被禁用时的说明；名单行截断过长的能力描述；逐个报出损坏的重试状态文件）；"移植到别的平台之前要先处理的"补 2 条（一条测试的期望只在 Windows 上成立；`allow_reuse_address = False` 在 Linux/macOS 上可能撞上 TIME_WAIT）。
+- C6 spec 第 12 节：测试计数改成整分支口径（原有 115 个不受影响，新增 40 个：`tests/test_ui.py` 36 个、`tests/test_cli.py` 4 个；全量 155 个），并加一段记录这一轮修复及其证据。
+- D 本节。
+- E1 `test_snapshot_normalizes_agent_and_doorkeeper_fields`。与任务书原文字不同：`desc` 是字典时断言它是字符串 `"{'a': 1}"`，不是 `''`（原文的 `''` 与 A4 的 `_text` 冲突，控制器裁定按 A4）。
+- E2 `test_snapshot_survives_unreadable_doorkeeper_file`。
+- E3 `test_duplicate_host_and_authorization_headers_rejected`。与任务书原文字不同：同名头要调两次 `putheader` 才发得成两行（原文的 `putheader(名字, 值1, 值2)` 发出的是一行折叠的头，修复前本来也是 403，那样写是假绿）；另加一个对照，两个头各一行且都对时仍是 200。
+- E4 `test_empty_token_is_refused`。
+- E5 `test_run_rejects_out_of_range_and_port_80`。
+- E6 `test_run_warns_when_browser_does_not_open`：按 A9 的措辞断言整行内容，异常消息里有换行也只占一行。
+- E7 `test_snapshot_huge_message_ts_is_zero`（另写的一条小测试）。
+- 验证：`tests.test_ui` 36 个、全量 155 个全绿，七条新测试都是先在未修改的代码上失败、再实现到通过；B1 的浏览器核对在单独起的无界面 Chrome 158 里做（后台会话里的内嵌浏览器不出帧，看不到滚动锚定），脚本与截图都放在仓库外。
+- 提交：`fix(ui): 终审修复波——重复头与空令牌拒绝、端口校验、时间字段规范化、滚动位置、文档对齐`。
