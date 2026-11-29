@@ -1,5 +1,5 @@
 """cli：link_anything 命令行——agent 侧（register / send / inbox / me）、操作者侧（agents / connect /
-disconnect / graph / status / serve / hooks / doorkeeper）、值守会话侧（whoami / wake-wait）与 hook 入口。
+disconnect / graph / status / serve / hooks / doorkeeper / ui）、值守会话侧（whoami / wake-wait）与 hook 入口。
 
 操作者命令在 zcode 会话内一律拒绝（退出 2）。hook 永远放行：任何异常吞掉、写 log/hook-errors.log、exit 0；只有闸门拦下（wake.Blocked）时退出 2。
 数据根：环境变量 LINK_DATA 覆盖，默认 <项目>/data（测试与第二步远端复用同一份代码）。
@@ -422,6 +422,13 @@ def _cmd_doorkeeper(args):
     return 0
 
 
+def _cmd_ui(args):
+    """打开可视化界面（只看）：前台服务到 Ctrl+C，退出码是 ui.run 的返回值。
+    会话内走不到这里（前面已被操作者防线拒绝），link.ui 也就不会加载。"""
+    from link import ui
+    return ui.run(data_root=_data_root(), port=args.port)
+
+
 def _cmd_hook(args):
     try:
         payload = json.loads(sys.stdin.buffer.read().decode('utf-8'))
@@ -478,10 +485,12 @@ def main(argv):
     k.add_argument('--config', default=None)
     dk = sub.add_parser('doorkeeper', help='（操作者）建立值守会话的步骤；--session 登记值守会话')
     dk.add_argument('--session', default=None)
+    u = sub.add_parser('ui', help='（操作者）打开可视化界面（只看）')
+    u.add_argument('--port', type=int, default=0, help='省略时自动挑一个空闲端口')
     args = parser.parse_args(argv)
 
     operator_cmds = ('agents', 'connect', 'disconnect', 'graph',
-                     'status', 'serve', 'hooks', 'doorkeeper')
+                     'status', 'serve', 'hooks', 'doorkeeper', 'ui')
     if args.cmd in operator_cmds:
         require_operator_terminal()
 
@@ -515,6 +524,8 @@ def main(argv):
         return _cmd_wake_wait(args)
     if args.cmd == 'doorkeeper':
         return _cmd_doorkeeper(args)
+    if args.cmd == 'ui':
+        return _cmd_ui(args)
     return 0
 
 
