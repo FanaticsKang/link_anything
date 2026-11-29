@@ -20,7 +20,7 @@
 - 新代码不写死绝对路径：页面位置由 `ui.py` 自己的位置推出；数据根沿用 `LINK_DATA` 覆盖规则。
 - **只读**：界面进程不改名、不删除、不持目录锁；绝不调用 `poll_inbox`、`poll_spool`、`claim`、`claim_wake`、`reclaim_processing`。待收消息必须留在收件箱里等 agent 自己收取。
 - router、store、wake 的行为一行不变；`agents`、`graph`、`status` 的输出不变。
-- **防线**：只监听 `127.0.0.1`；令牌用 `secrets.token_urlsafe(32)`，只存在服务进程内存里；地址形如 `http://127.0.0.1:<端口>/#token=<令牌>`；`/api/state` 必须带 `Authorization: Bearer <令牌>`，否则 403；`Host` 头不是 `127.0.0.1:<端口>` 或 `localhost:<端口>` 的 403；GET 以外的方法 405；只有 `/` 与 `/api/state` 两个路径，其余 404；不返回任何 CORS 头；响应带 `Cache-Control: no-store`，页面响应另带 CSP 头。**防线自己拿不准时一律拒绝。**
+- **防线**：只监听 `127.0.0.1`；令牌用 `secrets.token_urlsafe(32)`，只存在服务进程内存里；地址形如 `http://127.0.0.1:<端口>/#token=<令牌>`；`/api/state` 必须带 `Authorization: Bearer <令牌>`，否则 403；`Host` 头不是 `127.0.0.1:<端口>` 或 `localhost:<端口>` 的 403；GET 以外的方法一律拒绝（`POST`、`PUT`、`DELETE`、`PATCH`、`HEAD` 回 405，其余方法回 501）；只有 `/` 与 `/api/state` 两个路径，其余 404；不返回任何 CORS 头；响应带 `Cache-Control: no-store`，页面响应另带 CSP 头。**防线自己拿不准时一律拒绝。**
 - `link ui` 是操作者命令：检测到环境变量 `ZCODE_SESSION_ID` 即拒绝退出 2。
 - 轮询间隔 `2s`，标签页不在前台时暂停；每群只返回最近 `200` 条；失联判定沿用 `wake.patrol_stale`（阈值 `600s`）；记录里没有 `harness` 字段的 agent 算 `zcode`，现有的那一份值守记录算 `zcode` 的。验收"5 秒内出现"的下界是 2 秒轮询加一次请求，可达。
 - 页面：动态文本一律用 `textContent` 或 DOM 创建，不用 `innerHTML`、`outerHTML`、`insertAdjacentHTML`、`document.write`、`eval`；中文用全角标点；列举项分行、左对齐。
@@ -454,6 +454,24 @@ class _ServerTest(unittest.TestCase):
             self._get('/nope')
         self.assertEqual(err.getvalue(), '')        # 每 2 秒一条访问日志会刷屏
 
+    def test_handle_error_quiet_on_disconnect_one_line_otherwise(self):
+        # 操作者关掉标签页时客户端会中途断开：终端不能冒出整段 traceback
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            try:
+                raise ConnectionResetError
+            except ConnectionResetError:
+                self.server.handle_error(None, None)
+        self.assertEqual(err.getvalue(), '')
+        with contextlib.redirect_stderr(err):
+            try:
+                raise RuntimeError('处理出错了')
+            except RuntimeError:
+                self.server.handle_error(None, None)
+        self.assertEqual(err.getvalue().count('\n'), 1)        # 只打一行
+        self.assertIn('RuntimeError', err.getvalue())
+        self.assertNotIn('Traceback', err.getvalue())
+
     def test_explicit_port_in_use_fails_loudly(self):
         with self.assertRaises(OSError):
             ui.make_server(self._tmp.name, port=self.port)        # self.server 正占着它
@@ -491,7 +509,7 @@ class _ServerTest(unittest.TestCase):
 - [ ] **Step 2: 跑测试确认失败**
 
 Run: `<PY> -m unittest tests.test_ui -v`
-Expected: 新增 8 个 ERROR（`_ServerTest.setUp` 里 `AttributeError: module 'link.ui' has no attribute 'make_server'`）；原 14 个仍 PASS。
+Expected: 新增 9 个 ERROR（`_ServerTest.setUp` 里 `AttributeError: module 'link.ui' has no attribute 'make_server'`）；原 14 个仍 PASS。
 
 - [ ] **Step 3: 建占位页面 `link/static/index.html`**
 
@@ -502,16 +520,17 @@ Expected: 新增 8 个 ERROR（`_ServerTest.setUp` 里 `AttributeError: module '
 按 Interfaces 写 `CSP`、`UiServer`、`make_server`、`run`。请求处理类继承 `BaseHTTPRequestHandler`，行为逐条如下（测试逐条对照）：
 
 - 先验 `Host`：不是 `127.0.0.1:<端口>` 或 `localhost:<端口>` → 403，所有路径一视同仁。
-- 路径去掉 `#` 与 `?` 之后的部分再比较，只认两个：`/` 返回 `INDEX` 的字节（`text/html; charset=utf-8`，带 `Cache-Control: no-store` 与 `Content-Security-Policy: CSP`）；`/api/state` 验过令牌后返回 `snapshot(self.server.store)` 的 JSON（`application/json; charset=utf-8`，带 `no-store`）。
+- 路径取**原始请求行** `self.requestline` 里的那一段——不用 `self.path`：标准库会先把开头的 `//` 折成 `/`，那样 `//` 会得到 200。去掉 `#` 与 `?` 之后的部分再比较，只认两个：`/` 返回 `INDEX` 的字节（`text/html; charset=utf-8`，带 `Cache-Control: no-store` 与 `Content-Security-Policy: CSP`）；`/api/state` 验过令牌后返回 `snapshot(self.server.store)` 的 JSON（`application/json; charset=utf-8`，带 `no-store`）。
 - 令牌：`self.headers.get('Authorization')` 与 `'Bearer ' + token` 做**整串相等**比较，不相等 403。不做任何解析、容错或大小写处理。
 - `snapshot` 抛任何异常 → 500，正文是 `{"error": "读取数据失败，稍后重试"}` 的 JSON，不带异常内容。
-- 其余路径 404。`POST`、`PUT`、`DELETE`、`PATCH`、`HEAD` 一律 405。
+- 其余路径 404。`POST`、`PUT`、`DELETE`、`PATCH`、`HEAD` 一律 405；这五个以外的方法交给标准库（回 501），同样是拒绝。
 - 覆盖 `log_message` 为空操作：不往终端打访问日志。
+- 覆盖 `handle_error`：客户端中途断开（`ConnectionResetError`、`ConnectionAbortedError`、`BrokenPipeError`）时静默；其它异常只往 stderr 打一行（异常类型与消息），不打印整段 traceback——否则操作者一关标签页，终端就会冒出一段堆栈。
 - `UiServer.__init__` 里先设 `self.token`、`self.store = Store(data_root)`，再调父类构造绑定 `(HOST, port)`；绑定失败让 `OSError` 原样抛出。
 
 - [ ] **Step 5: 跑测试确认通过**
 
-Run: `<PY> -m unittest tests.test_ui -v` → 22 个 PASS；再 `<PY> -m unittest discover -s tests` → 全绿。
+Run: `<PY> -m unittest tests.test_ui -v` → 23 个 PASS；再 `<PY> -m unittest discover -s tests` → 全绿。
 
 - [ ] **Step 6: Commit**
 
@@ -659,7 +678,7 @@ Expected: 新增 3 个中至少 `test_page_polls_only_the_state_api_with_token` 
 
 - [ ] **Step 4: 跑测试确认通过**
 
-Run: `<PY> -m unittest tests.test_ui -v` → 25 个 PASS；再 `<PY> -m unittest discover -s tests` → 全绿。
+Run: `<PY> -m unittest tests.test_ui -v` → 26 个 PASS；再 `<PY> -m unittest discover -s tests` → 全绿。
 
 - [ ] **Step 5: 浏览器冒烟（用测试数据，由执行者用自动化完成）**
 

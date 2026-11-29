@@ -269,6 +269,24 @@ class _ServerTest(unittest.TestCase):
             self._get('/nope')
         self.assertEqual(err.getvalue(), '')        # 每 2 秒一条访问日志会刷屏
 
+    def test_handle_error_quiet_on_disconnect_one_line_otherwise(self):
+        # 操作者关掉标签页时客户端会中途断开：终端不能冒出整段 traceback
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            try:
+                raise ConnectionResetError
+            except ConnectionResetError:
+                self.server.handle_error(None, None)
+        self.assertEqual(err.getvalue(), '')
+        with contextlib.redirect_stderr(err):
+            try:
+                raise RuntimeError('处理出错了')
+            except RuntimeError:
+                self.server.handle_error(None, None)
+        self.assertEqual(err.getvalue().count('\n'), 1)        # 只打一行
+        self.assertIn('RuntimeError', err.getvalue())
+        self.assertNotIn('Traceback', err.getvalue())
+
     def test_explicit_port_in_use_fails_loudly(self):
         with self.assertRaises(OSError):
             ui.make_server(self._tmp.name, port=self.port)        # self.server 正占着它
