@@ -57,7 +57,7 @@
 2. **`--port` 指定的端口已被占用**（Windows 上 `SO_REUSEADDR` 会让两个进程绑同一端口、请求被抢）→ 明确报错、退出码 1、不开浏览器 → Task 2 `test_explicit_port_in_use_fails_loudly`。
 3. **消息正文带 `<script>`、长达 8000 字符、多行**→ 页面原样显示成文字，不被执行、不撑坏布局 → Task 4 `test_page_never_renders_data_as_html` + 冒烟第 3 项。
 4. **读文件撞上别的进程在写、在挪**（`.tmp` 临时文件、空文件、半截 JSON）→ 当它不存在，不抛错，不把临时文件当消息 → Task 1 `test_unreadable_or_temp_files_are_ignored`。
-5. **记录读得出但字段残缺或类型不对**（名字不合法或与文件名不符、缺 `last_seen`、值守的 `last_patrol` 不是数字、重试状态文件损坏）→ 这一条报错或显示空值，其余照常，接口不返回 500 → Task 1 `test_bad_records_are_reported_not_fatal`。
+5. **记录读得出但字段残缺或类型不对**（名字不合法或与文件名不符、缺 `last_seen`、值守的 `last_patrol` 不是数字、重试状态文件损坏）→ 这一条报错或显示空值，其余照常，接口不返回 500 → Task 1 `test_bad_records_are_reported_not_fatal`、`test_wrong_shaped_wake_state_and_heartbeat_are_reported_not_fatal`。
 
 ---
 
@@ -288,6 +288,20 @@ class _SnapshotTest(unittest.TestCase):
         snap = ui.snapshot(self.store, ts=1000.0)
         self.assertEqual((snap['router_alive'], snap['errors']), (False, ['router.heartbeat']))
 
+    def test_wrong_shaped_wake_state_and_heartbeat_are_reported_not_fatal(self):
+        # 读得出但形状不对、或名字含文件名非法字符：同样只报错，不往外抛
+        write_json(self.store.wake_state_dir / 'A.json', {'claims': '3'})
+        write_json(Path(self._tmp.name) / 'router.heartbeat', [1])
+        snap = ui.snapshot(self.store, ts=1000.0)
+        self.assertEqual((snap['router_alive'], sorted(snap['errors'])),
+                         (False, ['router.heartbeat', 'wakestate']))
+        (self.store.wake_state_dir / 'A.json').unlink()
+        write_json(self.store.agents_dir / 'G.json', {'name': 'a<b', 'session_id': 'sid-G'})
+        snap = ui.snapshot(self.store, ts=1000.0)
+        self.assertEqual(sorted(snap['errors']),
+                         ['agents/G.json', 'router.heartbeat', 'wakestate'])
+        self.assertEqual([a['name'] for a in snap['harnesses'][0]['agents']], ['A', 'C'])
+
     def test_harness_field_wins_and_groups_cross_harnesses(self):
         rec = self.store.agent('C')
         rec['harness'] = 'chatgpt'
@@ -329,16 +343,16 @@ def _messages(store, members) -> tuple[list[dict], bool]      # (消息, truncat
 
 - `_agent_records` 经 `wake._readable_agents(store, on_bad)` 读记录：`on_bad` 收到文件名时往 `errors` 加 `'agents/<文件名>'`；记录的 `name` 不是字符串、不过 `valid_key`、或与文件名（去掉 `.json`）不一致，同样报 `'agents/<文件名>'` 并跳过。`harness` 是非空字符串才算它的值，否则 `DEFAULT_HARNESS`。`desc` 缺失为 `''`；`session_id`、`enrolled_at`、`last_seen` 缺失为 `None`。
 - `channel` = `store.channel(name)`——和 agent 自己执行 `link me` 看到的一致，不从过滤后的线推导（悬空边、自环让两者不同的场合，以 `store.channel` 为准）。
-- `pending` = `inbox/<名>/*.json` 的个数；`stuck` = 名字在 `wake.stuck(store)` 的结果里；`wake.stuck` 抛 `ValueError` 时按"没有叫不醒的"处理并往 `errors` 加 `'wakestate'`。
+- `pending` = `inbox/<名>/*.json` 的个数；`stuck` = 名字在 `wake.stuck(store)` 的结果里；`wake.stuck` 抛错时（`OSError`、`ValueError`、`TypeError`、`AttributeError`：读不出或形状不对；Linux 上名字含 `/` 抛的 `NotADirectoryError` 属于 `OSError`）按"没有叫不醒的"处理并往 `errors` 加 `'wakestate'`。
 - 接线：`edges_dir` 里文件名形如 `<a>__<b>.json` 且两个名字都 `valid_key`；两端都在注册表里的线才进群。群号 `','.join(members)`；`wires` 是这个群里的全部线，按 `(from, to)` 排序。
 - 消息：逐个成员读它的收件箱目录和归档目录里的 `*.json`；读不出、不是字典、`id` 不是字符串的跳过。按 `id` 去重；`to` 是持有这条消息的成员（排序），`unread` 是它还在收件箱里的成员（排序）；`kind` 缺失为 `'msg'`；`ts` 不是数字按 `0.0`。按 `(ts, id)` 升序，只留最后 `MAX_MESSAGES` 条，`truncated` = 原总数大于 `MAX_MESSAGES`。
 - 值守：harness 不是 `DEFAULT_HARNESS` 的一律 `{'registered': False, 'last_patrol': None, 'stale': False}`；是的话读 `store.doorkeeper()`，不是字典按未登记处理，`stale` 用 `wake.patrol_stale(store, ts)`；这一段抛 `ValueError` 或 `TypeError` 时往 `errors` 加 `'doorkeeper.json'` 并按未登记处理。
-- `router_alive`：`store.router_alive()` 抛 `ValueError` 或 `TypeError` 时为 `False`，并往 `errors` 加 `'router.heartbeat'`。
+- `router_alive`：`store.router_alive()` 抛错时（`OSError`、`ValueError`、`TypeError`、`AttributeError`）为 `False`，并往 `errors` 加 `'router.heartbeat'`。
 - `errors` 的顺序不作要求（测试排序后比较）。
 
 - [ ] **Step 5: 跑测试确认通过**
 
-Run: `<PY> -m unittest tests.test_ui -v` → 13 个 PASS；再 `<PY> -m unittest discover -s tests` → 全绿。
+Run: `<PY> -m unittest tests.test_ui -v` → 14 个 PASS；再 `<PY> -m unittest discover -s tests` → 全绿。
 
 - [ ] **Step 6: 评审时顺手核对**
 
@@ -477,7 +491,7 @@ class _ServerTest(unittest.TestCase):
 - [ ] **Step 2: 跑测试确认失败**
 
 Run: `<PY> -m unittest tests.test_ui -v`
-Expected: 新增 8 个 ERROR（`_ServerTest.setUp` 里 `AttributeError: module 'link.ui' has no attribute 'make_server'`）；原 13 个仍 PASS。
+Expected: 新增 8 个 ERROR（`_ServerTest.setUp` 里 `AttributeError: module 'link.ui' has no attribute 'make_server'`）；原 14 个仍 PASS。
 
 - [ ] **Step 3: 建占位页面 `link/static/index.html`**
 
@@ -497,7 +511,7 @@ Expected: 新增 8 个 ERROR（`_ServerTest.setUp` 里 `AttributeError: module '
 
 - [ ] **Step 5: 跑测试确认通过**
 
-Run: `<PY> -m unittest tests.test_ui -v` → 21 个 PASS；再 `<PY> -m unittest discover -s tests` → 全绿。
+Run: `<PY> -m unittest tests.test_ui -v` → 22 个 PASS；再 `<PY> -m unittest discover -s tests` → 全绿。
 
 - [ ] **Step 6: Commit**
 
@@ -645,7 +659,7 @@ Expected: 新增 3 个中至少 `test_page_polls_only_the_state_api_with_token` 
 
 - [ ] **Step 4: 跑测试确认通过**
 
-Run: `<PY> -m unittest tests.test_ui -v` → 24 个 PASS；再 `<PY> -m unittest discover -s tests` → 全绿。
+Run: `<PY> -m unittest tests.test_ui -v` → 25 个 PASS；再 `<PY> -m unittest discover -s tests` → 全绿。
 
 - [ ] **Step 5: 浏览器冒烟（用测试数据，由执行者用自动化完成）**
 
