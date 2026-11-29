@@ -336,5 +336,27 @@ class _ServerTest(unittest.TestCase):
         self.assertEqual(hits, [])                 # 令牌不写进任何文件
 
 
+class TestPage(unittest.TestCase):
+
+    def setUp(self):
+        self.html = ui.INDEX.read_text(encoding='utf-8')
+
+    def test_page_uses_no_external_resources(self):
+        self.assertEqual(re.findall(r'\b(?:src|href)\s*=\s*["\'](?:https?:)?//', self.html), [])
+        for needle in ('@import', 'url(http', 'cdn.'):
+            self.assertNotIn(needle, self.html.lower())
+
+    def test_page_never_renders_data_as_html(self):
+        for needle in ('innerHTML', 'outerHTML', 'insertAdjacentHTML', 'document.write', 'eval('):
+            self.assertNotIn(needle, self.html)
+
+    def test_page_polls_only_the_state_api_with_token(self):
+        self.assertEqual(self.html.count('fetch('), 1)
+        self.assertIn('/api/state', self.html)
+        self.assertIn('POLL_MS = 2000', self.html)        # 2 秒一轮；验收"5 秒内出现"靠它
+        for needle in ('sessionStorage', 'Authorization', 'document.hidden', 'token='):
+            self.assertIn(needle, self.html)
+
+
 if __name__ == '__main__':
     unittest.main()
