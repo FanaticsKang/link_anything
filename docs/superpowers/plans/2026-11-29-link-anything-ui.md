@@ -206,7 +206,10 @@ class _SnapshotTest(unittest.TestCase):
         snap = ui.snapshot(self.store, ts=1000.0)
         self.assertEqual([g['id'] for g in snap['groups']], ['A,C'])
         lone = snap['harnesses'][0]['agents'][2]
-        self.assertEqual((lone['name'], lone['channel'], lone['groups']), ('L', 'none', []))
+        # 通道方向和 link me 看到的一致：同 store.channel。这个夹具里手写的悬空边、自环会让它不是 none，
+        # 所以不断言具体值，只断言"同 store.channel"
+        self.assertEqual((lone['name'], lone['channel'], lone['groups']),
+                         ('L', self.store.channel('L'), []))
 
     def test_messages_merged_from_both_sides_deduped_and_sorted(self):
         self.store.deliver('C', msg('m1', 'A', '现在几点？', 100.0))
@@ -295,7 +298,13 @@ class _SnapshotTest(unittest.TestCase):
                          [('chatgpt', ['C']), ('zcode', ['A'])])
         self.assertEqual([h['doorkeeper']['registered'] for h in snap['harnesses']], [False, True])
         self.assertEqual(snap['groups'][0]['members'], ['A', 'C'])
+
+
+if __name__ == '__main__':
+    unittest.main()
 ```
+
+文件末尾的 `unittest.main()` 页脚是本仓库测试文件的惯例；Task 2、Task 4 追加测试类时插在页脚之前。
 
 - [ ] **Step 3: 跑测试确认失败**
 
@@ -319,6 +328,7 @@ def _messages(store, members) -> tuple[list[dict], bool]      # (消息, truncat
 必须钉住的取值（测试逐项对照）：
 
 - `_agent_records` 经 `wake._readable_agents(store, on_bad)` 读记录：`on_bad` 收到文件名时往 `errors` 加 `'agents/<文件名>'`；记录的 `name` 不是字符串、不过 `valid_key`、或与文件名（去掉 `.json`）不一致，同样报 `'agents/<文件名>'` 并跳过。`harness` 是非空字符串才算它的值，否则 `DEFAULT_HARNESS`。`desc` 缺失为 `''`；`session_id`、`enrolled_at`、`last_seen` 缺失为 `None`。
+- `channel` = `store.channel(name)`——和 agent 自己执行 `link me` 看到的一致，不从过滤后的线推导（悬空边、自环让两者不同的场合，以 `store.channel` 为准）。
 - `pending` = `inbox/<名>/*.json` 的个数；`stuck` = 名字在 `wake.stuck(store)` 的结果里；`wake.stuck` 抛 `ValueError` 时按"没有叫不醒的"处理并往 `errors` 加 `'wakestate'`。
 - 接线：`edges_dir` 里文件名形如 `<a>__<b>.json` 且两个名字都 `valid_key`；两端都在注册表里的线才进群。群号 `','.join(members)`；`wires` 是这个群里的全部线，按 `(from, to)` 排序。
 - 消息：逐个成员读它的收件箱目录和归档目录里的 `*.json`；读不出、不是字典、`id` 不是字符串的跳过。按 `id` 去重；`to` 是持有这条消息的成员（排序），`unread` 是它还在收件箱里的成员（排序）；`kind` 缺失为 `'msg'`；`ts` 不是数字按 `0.0`。按 `(ts, id)` 升序，只留最后 `MAX_MESSAGES` 条，`truncated` = 原总数大于 `MAX_MESSAGES`。

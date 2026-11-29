@@ -154,7 +154,7 @@ def snapshot(store, ts=None) -> dict:
 
     records = _agent_records(store, errors)
     names = {name for name, _rec in records}
-    # 两端都在注册表里的线才算接线：对端已不在的边文件不进群，也不算通道
+    # 两端都在注册表里的线才进群：对端已不在的边文件不算群里的线
     wires = [w for w in _wires(store) if w[0] in names and w[1] in names]
     blocks = _groups(names, wires)
     # 连通块互不相交，一个 agent 最多在一个群里
@@ -166,17 +166,11 @@ def snapshot(store, ts=None) -> dict:
         stuck = set()  # 重试状态文件坏了：按没有叫不醒的处理
         errors.append('wakestate')
 
-    senders = {a for a, _b in wires}
-    receivers = {b for _a, b in wires}
     by_harness = {}
     for name, rec in records:
-        # 通道方向的四种取值同 store.channel，但只认上面过滤过的线
-        has_out, has_in = name in senders, name in receivers
         harness = rec.get('harness')
         if not isinstance(harness, str) or not harness:
             harness = DEFAULT_HARNESS
-        channel = ('both' if has_out and has_in else 'send' if has_out
-                   else 'recv' if has_in else 'none')
         by_harness.setdefault(harness, []).append({
             'name': name,
             'harness': harness,
@@ -184,7 +178,7 @@ def snapshot(store, ts=None) -> dict:
             'session_id': rec.get('session_id'),
             'enrolled_at': rec.get('enrolled_at'),
             'last_seen': rec.get('last_seen'),
-            'channel': channel,
+            'channel': store.channel(name),  # 同 agent 自己执行 link me 看到的一致
             'pending': len(list(store.inbox_dir(name).glob('*.json'))),
             'stuck': name in stuck,
             'groups': [group_of[name]] if name in group_of else [],
