@@ -1,0 +1,184 @@
+"""ui 测试：快照导出（只读）、http 服务与防线、页面静态约束。"""
+import contextlib
+import io
+import json
+import re
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest import mock
+
+from link import ui, wake
+from link.ported import now, write_json
+from link.store import Store
+
+
+def msg(mid, sender, body, ts, **extra):
+    m = {'id': mid, 'from': sender, 'body': body, 'ts': ts}
+    m.update(extra)
+    return m
+
+
+class _SnapshotTest(unittest.TestCase):
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.store = Store(Path(self._tmp.name))
+        self.store.register('A', 'sid-A', 'local', '验收提问方')
+        self.store.register('C', 'sid-C', 'local', '验收回答方')
+        self.store.add_edge('A', 'C')                  # 双向：A ⇄ C
+
+    def _tree(self):
+        root = Path(self._tmp.name)
+        return {str(p.relative_to(root)): p.read_bytes()
+                for p in sorted(root.rglob('*')) if p.is_file()}
+
+    def test_contacts_grouped_by_harness_with_doorkeeper(self):
+        t0 = now()
+        self.store.set_doorkeeper('sess_dk')
+        self.store.update_doorkeeper(last_patrol=t0 - 3)
+        snap = ui.snapshot(self.store, ts=t0)
+        self.assertEqual(snap['now'], t0)
+        self.assertEqual(snap['router_alive'], False)
+        self.store.write_heartbeat()
+        self.assertTrue(ui.snapshot(self.store, ts=t0)['router_alive'])
+        self.assertEqual([h['name'] for h in snap['harnesses']], ['zcode'])
+        dk = snap['harnesses'][0]['doorkeeper']
+        self.assertEqual((dk['registered'], dk['last_patrol'], dk['stale']),
+                         (True, t0 - 3, False))
+        agents = snap['harnesses'][0]['agents']
+        self.assertEqual([a['name'] for a in agents], ['A', 'C'])
+        a = agents[0]
+        self.assertEqual((a['harness'], a['desc'], a['session_id']), ('zcode', '验收提问方', 'sid-A'))
+        self.assertEqual((a['channel'], a['pending'], a['stuck'], a['groups']),
+                         ('both', 0, False, ['A,C']))
+        self.assertEqual(a['enrolled_at'], self.store.agent('A')['enrolled_at'])
+
+    def test_agent_flags_pending_and_stuck(self):
+        self.store.deliver('A', msg('m1', 'C', '在吗', 1))
+        self.store.set_wake_state('A', {'claims': wake.MAX_ATTEMPTS, 'claimed_at': 1.0})
+        a, c = ui.snapshot(self.store, ts=1000.0)['harnesses'][0]['agents']
+        self.assertEqual((a['pending'], a['stuck']), (1, True))
+        self.assertEqual((c['pending'], c['stuck']), (0, False))
+
+    def test_doorkeeper_absent_stale_and_never_patrolled(self):
+        snap = ui.snapshot(self.store, ts=1000.0)
+        self.assertEqual(snap['harnesses'][0]['doorkeeper'],
+                         {'registered': False, 'last_patrol': None, 'stale': False})
+        self.store.set_doorkeeper('sess_dk')
+        self.store.update_doorkeeper(ts=1000.0)          # 登记后从没巡检过
+        dk = ui.snapshot(self.store, ts=1000.0 + wake.PATROL_STALE_SECONDS + 1)['harnesses'][0]['doorkeeper']
+        self.assertEqual((dk['registered'], dk['last_patrol'], dk['stale']), (True, None, True))
+        self.store.update_doorkeeper(last_patrol=2000.0)  # 巡检过：从那次算起
+        fresh = ui.snapshot(self.store, ts=2000.0 + wake.PATROL_STALE_SECONDS)
+        self.assertEqual(fresh['harnesses'][0]['doorkeeper']['stale'], False)
+
+    def test_group_is_the_connected_set_with_wires(self):
+        self.store.register('B', 'sid-B', 'local', '')
+        (self.store.edges_dir / 'C__A.json').unlink()    # 拆掉 C → A，只剩 A → C
+        self.store.add_edge('A', 'B', one_way=True)
+        self.assertEqual(len(ui.snapshot(self.store, ts=1000.0)['groups']), 1)   # A、B、C 连在一起
+        g = ui.snapshot(self.store, ts=1000.0)['groups'][0]
+        self.assertEqual((g['id'], g['members']), ('A,B,C', ['A', 'B', 'C']))
+        self.assertEqual(g['wires'], [{'from': 'A', 'to': 'B'}, {'from': 'A', 'to': 'C'}])
+
+    def test_unwired_agent_is_in_no_group_and_dangling_wires_ignored(self):
+        self.store.register('L', 'sid-L', 'local', '')   # 没接线
+        write_json(self.store.edges_dir / 'L__Ghost.json', {'from': 'L', 'to': 'Ghost'})  # 对端不在注册表
+        write_json(self.store.edges_dir / 'L__L.json', {'from': 'L', 'to': 'L'})          # 自己接自己
+        snap = ui.snapshot(self.store, ts=1000.0)
+        self.assertEqual([g['id'] for g in snap['groups']], ['A,C'])
+        lone = snap['harnesses'][0]['agents'][2]
+        self.assertEqual((lone['name'], lone['channel'], lone['groups']), ('L', 'none', []))
+
+    def test_messages_merged_from_both_sides_deduped_and_sorted(self):
+        self.store.deliver('C', msg('m1', 'A', '现在几点？', 100.0))
+        self.store.poll_inbox('C')                        # C 收走了 → 归档
+        self.store.deliver('C', msg('notice-1-C', 'link', '你的通道现在是：双向', 90.0, kind='notice'))
+        self.store.deliver('A', msg('m2', 'C', '10 点 02 分', 110.0))   # A 还没收：待收
+        g = ui.snapshot(self.store, ts=1000.0)['groups'][0]
+        self.assertEqual([(m['id'], m['ts'], m['from'], m['kind']) for m in g['messages']],
+                         [('notice-1-C', 90.0, 'link', 'notice'),
+                          ('m1', 100.0, 'A', 'msg'),
+                          ('m2', 110.0, 'C', 'msg')])
+        by_id = {m['id']: m for m in g['messages']}
+        self.assertEqual(by_id['m1']['body'], '现在几点？')
+        self.assertEqual((by_id['m1']['to'], by_id['m1']['unread']), (['C'], []))
+        self.assertEqual((by_id['m2']['to'], by_id['m2']['unread']), (['A'], ['A']))
+        self.assertEqual(by_id['notice-1-C']['to'], ['C'])
+        self.assertEqual(g['truncated'], False)
+
+    def test_fanout_copies_are_one_message(self):
+        self.store.register('B', 'sid-B', 'local', '')
+        self.store.add_edge('A', 'B', one_way=True)
+        m = msg('m9', 'A', '广播', 100.0)
+        self.store.deliver('C', m)
+        self.store.deliver('B', m)
+        self.store.poll_inbox('B')                        # B 收走了，C 还没有
+        hits = [m for m in ui.snapshot(self.store, ts=1000.0)['groups'][0]['messages'] if m['id'] == 'm9']
+        self.assertEqual([(m['to'], m['unread']) for m in hits], [(['B', 'C'], ['C'])])
+
+    def test_only_latest_200_messages_per_group(self):
+        for i in range(ui.MAX_MESSAGES + 50):
+            self.store.deliver('C', msg('m%04d' % i, 'A', '第 %d 条' % i, float(i)))
+        g = ui.snapshot(self.store, ts=1000.0)['groups'][0]
+        self.assertEqual(len(g['messages']), ui.MAX_MESSAGES)
+        self.assertEqual((g['truncated'], g['messages'][0]['id'], g['messages'][-1]['id']),
+                         (True, 'm0050', 'm0249'))
+
+    def test_snapshot_changes_nothing_on_disk(self):
+        self.store.set_doorkeeper('sess_dk')
+        self.store.deliver('C', msg('m1', 'A', '待收', 100.0))
+        self.store.request_wake('C', 'sid-C')
+        before = self._tree()
+        ui.snapshot(self.store, ts=1000.0)
+        self.assertEqual(self._tree(), before)
+        self.assertEqual(len(list(self.store.inbox_dir('C').glob('*.json'))), 1)   # 信还在收件箱
+
+    def test_unreadable_or_temp_files_are_ignored(self):
+        self.store.deliver('C', msg('m1', 'A', '正文', 100.0))
+        inbox = self.store.inbox_dir('C')
+        (inbox / 'm1.json.abc12345.tmp').write_text('写了一半', encoding='utf-8')
+        (inbox / 'm2.json').write_text('{', encoding='utf-8')
+        (inbox / 'm3.json').write_text('"不是字典"', encoding='utf-8')
+        g = ui.snapshot(self.store, ts=1000.0)['groups'][0]
+        self.assertEqual([m['id'] for m in g['messages']], ['m1'])
+
+    def test_bad_records_are_reported_not_fatal(self):
+        (self.store.agents_dir / 'C.json').write_text('根本不是 JSON', encoding='utf-8')
+        write_json(self.store.agents_dir / 'D.json', {'name': '../evil', 'session_id': 'sid-D'})
+        write_json(self.store.agents_dir / 'E.json', {'name': 'E'})
+        write_json(self.store.agents_dir / 'F.json', {'name': 'A', 'session_id': 'sid-A'})
+        write_json(Path(self._tmp.name) / 'doorkeeper.json',
+                   {'session_id': 'sess_dk', 'last_patrol': 'abc'})
+        (self.store.wake_state_dir / 'A.json').write_text('重试状态坏了', encoding='utf-8')
+        snap = ui.snapshot(self.store, ts=1000.0)
+        self.assertEqual([a['name'] for a in snap['harnesses'][0]['agents']], ['A', 'E'])
+        self.assertEqual(snap['groups'], [])               # C 的记录坏了：A、C 不再成群
+        e = snap['harnesses'][0]['agents'][1]
+        self.assertEqual((e['session_id'], e['last_seen'], e['desc'], e['channel']), (None, None, '', 'none'))
+        self.assertEqual(snap['harnesses'][0]['doorkeeper'],
+                         {'registered': False, 'last_patrol': None, 'stale': False})
+        self.assertEqual(sorted(snap['errors']),
+                         ['agents/C.json', 'agents/D.json', 'agents/F.json', 'doorkeeper.json', 'wakestate'])
+        self.assertEqual(snap['harnesses'][0]['agents'][0]['stuck'], False)
+
+    def test_corrupt_heartbeat_reports_router_down(self):
+        (Path(self._tmp.name) / 'router.heartbeat').write_text('坏', encoding='utf-8')
+        snap = ui.snapshot(self.store, ts=1000.0)
+        self.assertEqual((snap['router_alive'], snap['errors']), (False, ['router.heartbeat']))
+
+    def test_harness_field_wins_and_groups_cross_harnesses(self):
+        rec = self.store.agent('C')
+        rec['harness'] = 'chatgpt'
+        write_json(self.store.agents_dir / 'C.json', rec)
+        self.store.set_doorkeeper('sess_dk')
+        snap = ui.snapshot(self.store, ts=1000.0)
+        self.assertEqual([(h['name'], [a['name'] for a in h['agents']]) for h in snap['harnesses']],
+                         [('chatgpt', ['C']), ('zcode', ['A'])])
+        self.assertEqual([h['doorkeeper']['registered'] for h in snap['harnesses']], [False, True])
+        self.assertEqual(snap['groups'][0]['members'], ['A', 'C'])
