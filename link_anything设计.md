@@ -29,7 +29,7 @@
 - 智能路由（能力匹配、LLM 决策）——只在代码里留 `decision()` 插口，行为仍是查出边；
 - 自动转发（系统不搬运 agent 的对话产出；消息必须由 agent 显式 `send`，边只决定流向）；
 - 指定收件人（盲发模型下没有 `--to`；“只回其中一人”靠精确接线解决，将来需要再加 reply 语义）；
-- 网页界面、MCP 封装；
+- MCP 封装；网页界面里的发送与接线（只看的界面见《可视化界面设计.md》）；
 - 第二台 Windows 对端与共享目录（folder）通道——v1 远端只做 171docker，其余按需再加；
 - 既无 ssh 又无共享目录的机器。
 
@@ -93,9 +93,11 @@
 | 组件 | 职责 |
 |---|---|
 | `router.py` | 唯一裁决与投递执行点：扫队列→`decision()`→按出边 fan-out 投递（本机 inbox 或对端 relay）或退回；处理注册请求；接线变更时向涉事 agent 投通道变更通知；周期推拉各对端 relay；维护对端状态与心跳文件；写运行日志 |
-| `cli.py` | hook 入口（收取+注入+心跳）；agent 命令 `register` / `send` / `inbox` / `me`；操作者命令 `agents` / `connect` / `disconnect` / `graph` / `status` / `serve`（第二步加 `deploy`） |
+| `cli.py` | hook 入口（收取+注入+心跳）；agent 命令 `register` / `send` / `inbox` / `me`；操作者命令 `agents` / `connect` / `disconnect` / `graph` / `status` / `ui` / `serve`（第二步加 `deploy`） |
 | 远端 cli | 同一份代码，数据路径指向本机 relay 目录；不知道中心拓扑的存在 |
 | 部署命令 | 第二步：把 cli 推到对端、写对端 hooks 配置、自测一个来回 |
+| `ui.py` | 可视化界面的快照与 http 服务（只看），见《可视化界面设计.md》 |
+| `static/index.html` | 可视化界面的页面 |
 
 ## 6. agent 的世界
 
@@ -151,6 +153,7 @@ agent 对网络结构只知一件事：**自己与 link_anything 之间的通道
 | 操作者 | `graph` | 看整张有向图 |
 | 操作者 | `status` | router 存活、队列深度、各对端连接状态 |
 | 操作者 | `serve` | 启动 router（前台；Ctrl+C 停止，队列不丢） |
+| 操作者 | `ui [--port <端口>]` | 打开可视化界面（只看；前台，Ctrl+C 停止），见《可视化界面设计.md》 |
 | 操作者（第二步） | `deploy --peer <名>` | 部署远端 cli + hooks + 自测 |
 
 **操作者命令的防线**：上表所有操作者命令检测到运行环境存在 `ZCODE_SESSION_ID`（即在 zcode 会话内执行）时一律拒绝，提示“请在操作者自己的终端执行”。agent 命令（`register` / `send` / `inbox` / `me`）不受限。直接伪造数据目录文件不在防护范围（单用户机器防不住，接受）。

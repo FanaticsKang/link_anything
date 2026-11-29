@@ -530,5 +530,34 @@ class TestCliWake(_CliTestBase):
         self.assertIn('失联', out)
 
 
+class TestCliUi(_CliTestBase):
+
+    def test_ui_refused_in_session(self):
+        with mock.patch('link.ui.run') as run, mock.patch('link.ui.webbrowser.open') as opened:
+            rc, out, err = self._run(['ui'], sid='sid-A')
+        self.assertEqual(rc, 2)
+        self.assertIn('操作者命令', err)
+        run.assert_not_called()
+        opened.assert_not_called()
+
+    def test_ui_passes_data_root_and_port(self):
+        with mock.patch('link.ui.run', return_value=0) as run:
+            rc, out, _ = self._run(['ui'], sid=None)
+            self.assertEqual((rc, run.call_args.kwargs), (0, {'data_root': self.tmp, 'port': 0}))
+            rc, out, _ = self._run(['ui', '--port', '8765'], sid=None)
+            self.assertEqual((rc, run.call_args.kwargs), (0, {'data_root': self.tmp, 'port': 8765}))
+
+    def test_ui_script_invocation_by_absolute_path(self):
+        # 真实调用形状：绝对路径直调 cli.py（终端里就是这样用）；会话内必须被拒绝，而不是 import 崩溃
+        cli = Path(__file__).resolve().parent.parent / 'link' / 'cli.py'
+        env = {k: v for k, v in os.environ.items() if k != 'ZCODE_SESSION_ID'}
+        env['LINK_DATA'] = str(self.tmp)
+        env['ZCODE_SESSION_ID'] = 'sid-A'
+        r = subprocess.run([sys.executable, str(cli), 'ui'], capture_output=True, env=env,
+                           encoding='utf-8')
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('操作者命令', r.stderr)
+
+
 if __name__ == '__main__':
     unittest.main()
