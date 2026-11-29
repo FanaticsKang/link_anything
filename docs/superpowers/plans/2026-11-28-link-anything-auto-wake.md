@@ -952,7 +952,7 @@ git add link/wake.py tests/test_wake.py
 git commit -m "feat(wake): 值守会话读投递返回值，被拒时 OpenSession 加载后重发（R9）"
 ```
 
-- [ ] **Step 6: 手动验收 14（控制者执行）**——目标已被应用卸载时仍能被自动叫醒。
+- [x] **Step 6: 手动验收 14（控制者执行，2026-11-29 通过）**——目标已被应用卸载时仍能被自动叫醒：值守会话 `SendToSession` 被拒 → `OpenSession` → 重发被接受，目标回合同一秒开始。
 
 ---
 
