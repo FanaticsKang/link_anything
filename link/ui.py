@@ -1,4 +1,5 @@
-"""可视化界面的数据层：snapshot 把 data/ 组装成一份 JSON 快照，供页面轮询。
+"""可视化界面：snapshot 把 data/ 组装成一份 JSON 快照（数据层），UiServer 起只听 127.0.0.1 的 http 服务
+（页面本身与带令牌的 /api/state），run 是 link ui 的入口。
 
 只读：本模块只读文件——不改名、不删除、不持目录锁，不调用任何收取类函数（poll_inbox、poll_spool、claim*）；
 待收的消息留在收件箱里，等 agent 自己收取。正在被写、被挪走的文件读不到就当它不存在，下一轮刷新再看。
@@ -8,15 +9,25 @@
     每个 agent 含 name、harness、desc、session_id、enrolled_at、last_seen、channel、pending、stuck、groups；
   groups：接着线的 agent 连成的一组，含 id（成员名用逗号连接）、members、wires（from / to）、truncated、messages；
     每条消息含 id、ts、from、kind、body、to（持有它的成员）、unread（它还在收件箱里的成员）。
-http 服务（页面本身与带令牌的 /api/state）由实施计划 Task 2 追加到本模块。
+http 服务：只监听 127.0.0.1；令牌用 secrets 生成，只存在服务进程的内存里，地址形如
+http://127.0.0.1:<端口>/#token=<令牌>。只有两个路径：/ 返回页面本身（不含任何数据）；/api/state 验过令牌后
+返回 snapshot 的 JSON，读数据出错回 500。
+防线（拿不准一律拒绝）：Host 头不是 127.0.0.1:<端口> 或 localhost:<端口> 的 403；Authorization 头与
+'Bearer <令牌>' 不是整串相等的 403；GET 以外的方法 405；其余路径 404；不返回 CORS 头；
+响应带 Cache-Control: no-store，页面响应另带 CSP。
 """
 import json
+import secrets
+import sys
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from link import wake
 from link.ported import now, read_text_retry, valid_key
+from link.store import Store
 
-# http 服务只监听本机回环地址（Task 2 用）
+# http 服务只监听本机回环地址：别的机器连不上
 HOST = '127.0.0.1'
 # 每个群只返回最近这么多条消息：归档越来越大，轮询不能跟着变慢
 MAX_MESSAGES = 200
@@ -203,3 +214,126 @@ def snapshot(store, ts=None) -> dict:
         })
     return {'now': ts, 'router_alive': router_alive, 'errors': errors,
             'harnesses': harnesses, 'groups': groups}
+
+
+# ---- http 服务与防线 ----
+
+# 页面响应的内容安全策略：页面是单个文件，脚本与样式都内联，数据请求只发往本服务，所以只放开这三样；
+# 其余来源一概不许
+CSP = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+       "connect-src 'self'; base-uri 'none'; form-action 'none'")
+# 拒绝时的正文：各一句中文说明（text/plain），不带请求里的任何内容
+_DENIED = '拒绝访问\n'.encode('utf-8')         # 403：Host 不对或令牌不对，正文不区分是哪一个
+_NOT_FOUND = '没有这个路径\n'.encode('utf-8')   # 404
+_GET_ONLY = '只接受 GET\n'.encode('utf-8')      # 405
+# /api/state 读数据出错时的正文：固定一句说明，不带异常内容（页面显示"读取失败"，下一轮重试）
+_STATE_ERROR = json.dumps({'error': '读取数据失败，稍后重试'}, ensure_ascii=False).encode('utf-8')
+
+
+class _Handler(BaseHTTPRequestHandler):
+    """只处理两个请求：GET /（页面本身，不含任何数据）与 GET /api/state（验过令牌后的快照 JSON）。
+    其余一律拒绝；拿不准的请求（头缺失、畸形、对不上）也一律拒绝。"""
+
+    def do_GET(self):
+        if not self._host_ok():   # 先验 Host：不对的请求连页面也不给
+            self._reply(403, _DENIED)
+            return
+        # 路径取请求行里原样的目标，不用 self.path：标准库会先把开头的 // 折成 /（防开放重定向），
+        # 而 // 不是我们认的两个路径之一，应当 404
+        target = self.requestline.split()[1]
+        path = target.split('#', 1)[0].split('?', 1)[0]   # 去掉 # 与 ? 之后的部分再比较
+        if path == '/':
+            self._reply(200, INDEX.read_bytes(), 'text/html; charset=utf-8', csp=True)
+        elif path == '/api/state':
+            self._state()
+        else:
+            self._reply(404, _NOT_FOUND)
+
+    def do_POST(self):
+        """POST、PUT、DELETE、PATCH、HEAD 都走这里（后四个是它的别名）：Host 不对 403，否则 405。"""
+        if not self._host_ok():
+            self._reply(403, _DENIED)
+        else:
+            self._reply(405, _GET_ONLY)
+
+    do_PUT = do_DELETE = do_PATCH = do_HEAD = do_POST
+
+    def _host_ok(self):
+        """Host 头恰好是 127.0.0.1:<端口> 或 localhost:<端口>；缺失、为空、别的域名或别的端口都算不对。"""
+        port = self.server.server_address[1]
+        return self.headers.get('Host') in ('127.0.0.1:%d' % port, 'localhost:%d' % port)
+
+    def _state(self):
+        """验过令牌再读快照。令牌：Authorization 头与 'Bearer <令牌>' 整串相等才放行——不做任何解析、
+        容错或大小写处理；不相等 403。snapshot 抛任何异常都回 500，正文是固定的一句，不带异常内容。"""
+        if self.headers.get('Authorization') != 'Bearer ' + self.server.token:
+            self._reply(403, _DENIED)
+            return
+        try:
+            state = snapshot(self.server.store)
+        except Exception:  # noqa: BLE001  读数据出的错（含路径、文件名）不往外带
+            self._reply(500, _STATE_ERROR, 'application/json; charset=utf-8')
+            return
+        self._reply(200, json.dumps(state, ensure_ascii=False).encode('utf-8'),
+                    'application/json; charset=utf-8')
+
+    def _reply(self, status, body, content_type='text/plain; charset=utf-8', csp=False):
+        """发一个响应：状态行、Content-Type、Content-Length、Cache-Control: no-store，页面另带 CSP 头。
+        HEAD 的响应不带正文（HTTP 的规定），Content-Length 记 0。"""
+        if self.command == 'HEAD':
+            body = b''
+        self.send_response(status)
+        self.send_header('Content-Type', content_type)
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        if csp:
+            self.send_header('Content-Security-Policy', CSP)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):
+        pass  # 不往终端打访问日志：页面每 2 秒轮询一次，一条一条会刷屏
+
+
+class UiServer(ThreadingHTTPServer):
+    """界面的 http 服务：只监听 127.0.0.1；令牌只存在本进程的内存里（self.token），不写任何文件。"""
+
+    # Windows 上 SO_REUSEADDR 会让两个进程绑同一个端口、请求被抢：关掉它，端口被占就报错
+    allow_reuse_address = False
+
+    def __init__(self, data_root, token, port=0):
+        self.token = token
+        self.store = Store(data_root)
+        # 绑定失败抛 OSError，原样交给调用方（run 据此报"端口被占用"）
+        super().__init__((HOST, port), _Handler)
+
+    @property
+    def url(self):
+        """带令牌的地址：令牌在 # 后面，浏览器不会把它放进请求。"""
+        return 'http://127.0.0.1:%d/#token=%s' % (self.server_address[1], self.token)
+
+
+def make_server(data_root, token=None, port=0):
+    """起服务但不开始服务循环（serve_forever 由调用方或测试另起线程跑）。token 省略时现生成一个。"""
+    return UiServer(data_root, token or secrets.token_urlsafe(32), port)
+
+
+def run(data_root, port=0):
+    """`link ui` 的入口：起服务，打印一行地址并打开浏览器，服务到 Ctrl+C；返回退出码。
+
+    起服务出错（多半是 --port 指定的端口已被占用，也可能是数据目录建不了）：往 stderr 报一句
+    （带系统给出的原因）、不开浏览器，返回 1。"""
+    try:
+        server = make_server(data_root, port=port)
+    except OSError as e:
+        print('错误：界面服务起不来（端口可能已被占用，换一个端口再试）：%s' % e, file=sys.stderr)
+        return 1
+    print('link 界面：%s（Ctrl+C 停止）' % server.url)
+    try:
+        webbrowser.open(server.url)
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
