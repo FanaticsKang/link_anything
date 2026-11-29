@@ -201,5 +201,107 @@ class _SnapshotTest(unittest.TestCase):
         self.assertEqual(snap['groups'][0]['members'], ['A', 'C'])
 
 
+class _ServerTest(unittest.TestCase):
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.store = Store(Path(self._tmp.name))
+        self.store.register('A', 'sid-A', 'local', '')
+        self.server = ui.make_server(self._tmp.name, token='tok123', port=0)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.base = 'http://127.0.0.1:%d' % self.server.server_address[1]
+        self.port = self.server.server_address[1]
+
+    def _get(self, path, headers=None, method='GET'):
+        req = urllib.request.Request(self.base + path, headers=headers or {}, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status, dict(r.headers), r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, dict(e.headers), e.read()
+
+    def test_page_served_locally_only_with_headers(self):
+        self.assertEqual(self.server.socket.getsockname()[0], '127.0.0.1')
+        self.assertEqual(self.server.url, self.base + '/#token=tok123')
+        status, headers, body = self._get('/')
+        self.assertEqual(status, 200)
+        self.assertEqual(body, ui.INDEX.read_bytes())
+        self.assertTrue(headers['Content-Type'].startswith('text/html'))
+        self.assertEqual(headers['Cache-Control'], 'no-store')
+        self.assertIn("default-src 'none'", headers['Content-Security-Policy'])
+        self.assertNotIn('Access-Control-Allow-Origin', headers)
+
+    def test_state_requires_token(self):
+        self.assertEqual(self._get('/api/state')[0], 403)
+        self.assertEqual(self._get('/api/state', {'Authorization': 'Bearer wrong'})[0], 403)
+        with mock.patch('link.ui.now', return_value=1000.0):
+            status, headers, body = self._get('/api/state', {'Authorization': 'Bearer tok123'})
+            expected = ui.snapshot(self.server.store)
+        self.assertEqual((status, json.loads(body.decode('utf-8'))), (200, expected))
+        self.assertEqual(headers['Cache-Control'], 'no-store')
+        self.assertTrue(headers['Content-Type'].startswith('application/json'))
+        self.assertEqual(self._get('/api/state', {'Authorization': 'Bearer tok123',
+                                                  'Host': 'localhost:%d' % self.port})[0], 200)
+
+    def test_malformed_auth_and_host_headers_rejected(self):
+        auth = 'Bearer tok123'
+        for bad in ({'Authorization': 'tok123'}, {'Authorization': 'bearer tok123'},   # 不带 Bearer；小写不容错
+                    {'Authorization': ''}, {'Authorization': auth, 'Host': 'evil.example'},
+                    {'Authorization': auth, 'Host': 'evil.example:%d' % self.port}):
+            self.assertEqual(self._get('/api/state', bad)[0], 403, msg=repr(bad))
+        self.assertEqual(self._get('/', {'Host': 'evil.example'})[0], 403)   # Host 不对时连页面也不给
+
+    def test_only_two_get_paths_exist(self):
+        auth = {'Authorization': 'Bearer tok123'}
+        self.assertEqual(self._get('/api/state', auth, method='POST')[0], 405)
+        self.assertEqual(self._get('/', auth, method='PUT')[0], 405)
+        for path in ('/index.html', '/static/index.html', '/data/agents/A.json',
+                     '/api/', '/api/state/x', '//'):
+            self.assertEqual(self._get(path, auth)[0], 404, msg=path)
+
+    def test_no_access_log_noise(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self._get('/api/state', {'Authorization': 'Bearer tok123'})
+            self._get('/nope')
+        self.assertEqual(err.getvalue(), '')        # 每 2 秒一条访问日志会刷屏
+
+    def test_explicit_port_in_use_fails_loudly(self):
+        with self.assertRaises(OSError):
+            ui.make_server(self._tmp.name, port=self.port)        # self.server 正占着它
+        with mock.patch('link.ui.webbrowser.open') as opened, \
+                contextlib.redirect_stdout(io.StringIO()) as out, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(ui.run(self._tmp.name, port=self.port), 1)
+        opened.assert_not_called()
+        self.assertEqual(out.getvalue(), '')
+        self.assertIn('占用', err.getvalue())
+
+    def test_run_prints_url_opens_browser_and_stops_cleanly(self):
+        out = io.StringIO()
+        with mock.patch('link.ui.webbrowser.open') as opened, \
+                mock.patch.object(ui.UiServer, 'serve_forever', side_effect=KeyboardInterrupt), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(ui.run(self._tmp.name), 0)
+        line = out.getvalue()
+        self.assertTrue(re.fullmatch(r'link 界面：http://127\.0\.0\.1:\d+/#token=[A-Za-z0-9_-]{43}（Ctrl\+C 停止）\n',
+                                     line), repr(line))
+        opened.assert_called_once_with(line[len('link 界面：'):-len('（Ctrl+C 停止）\n')])
+
+    def test_token_is_random_and_not_on_disk(self):
+        a = ui.make_server(self._tmp.name, port=0)
+        b = ui.make_server(self._tmp.name, port=0)
+        for s in (a, b):
+            s.server_close()
+        self.assertNotEqual(a.token, b.token)
+        self.assertTrue(re.fullmatch(r'[A-Za-z0-9_-]{43}', a.token))
+        hits = [p for p in Path(self._tmp.name).rglob('*')
+                if p.is_file() and b'tok123' in p.read_bytes()]
+        self.assertEqual(hits, [])                 # 令牌不写进任何文件
+
+
 if __name__ == '__main__':
     unittest.main()
