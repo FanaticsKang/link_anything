@@ -246,6 +246,21 @@ class _ServerTest(unittest.TestCase):
         self.assertEqual(self._get('/api/state', {'Authorization': 'Bearer tok123',
                                                   'Host': 'localhost:%d' % self.port})[0], 200)
 
+    def test_state_500_logs_one_line_and_hides_exception(self):
+        # 快照出错：页面只看到固定文案；终端上要留下原因，连续相同的消息只打一次
+        auth = {'Authorization': 'Bearer tok123'}
+        err = io.StringIO()
+        with mock.patch('link.ui.snapshot', side_effect=RuntimeError('数据目录读不了')), \
+                contextlib.redirect_stderr(err):
+            status, _h, body = self._get('/api/state', auth)
+            self._get('/api/state', auth)
+        self.assertEqual(status, 500)
+        self.assertEqual(json.loads(body.decode('utf-8')), {'error': '读取数据失败，稍后重试'})
+        self.assertNotIn('数据目录读不了', body.decode('utf-8'))
+        self.assertEqual(err.getvalue().count('\n'), 1)        # 两轮只打一行
+        self.assertIn('RuntimeError', err.getvalue())
+        self.assertIn('数据目录读不了', err.getvalue())
+
     def test_malformed_auth_and_host_headers_rejected(self):
         auth = 'Bearer tok123'
         for bad in ({'Authorization': 'tok123'}, {'Authorization': 'bearer tok123'},   # 不带 Bearer；小写不容错

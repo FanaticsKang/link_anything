@@ -431,6 +431,21 @@ class _ServerTest(unittest.TestCase):
         self.assertEqual(self._get('/api/state', {'Authorization': 'Bearer tok123',
                                                   'Host': 'localhost:%d' % self.port})[0], 200)
 
+    def test_state_500_logs_one_line_and_hides_exception(self):
+        # 快照出错：页面只看到固定文案；终端上要留下原因，连续相同的消息只打一次
+        auth = {'Authorization': 'Bearer tok123'}
+        err = io.StringIO()
+        with mock.patch('link.ui.snapshot', side_effect=RuntimeError('数据目录读不了')), \
+                contextlib.redirect_stderr(err):
+            status, _h, body = self._get('/api/state', auth)
+            self._get('/api/state', auth)
+        self.assertEqual(status, 500)
+        self.assertEqual(json.loads(body.decode('utf-8')), {'error': '读取数据失败，稍后重试'})
+        self.assertNotIn('数据目录读不了', body.decode('utf-8'))
+        self.assertEqual(err.getvalue().count('\n'), 1)        # 两轮只打一行
+        self.assertIn('RuntimeError', err.getvalue())
+        self.assertIn('数据目录读不了', err.getvalue())
+
     def test_malformed_auth_and_host_headers_rejected(self):
         auth = 'Bearer tok123'
         for bad in ({'Authorization': 'tok123'}, {'Authorization': 'bearer tok123'},   # 不带 Bearer；小写不容错
@@ -509,7 +524,7 @@ class _ServerTest(unittest.TestCase):
 - [ ] **Step 2: 跑测试确认失败**
 
 Run: `<PY> -m unittest tests.test_ui -v`
-Expected: 新增 9 个 ERROR（`_ServerTest.setUp` 里 `AttributeError: module 'link.ui' has no attribute 'make_server'`）；原 14 个仍 PASS。
+Expected: 新增 10 个 ERROR（`_ServerTest.setUp` 里 `AttributeError: module 'link.ui' has no attribute 'make_server'`）；原 14 个仍 PASS。
 
 - [ ] **Step 3: 建占位页面 `link/static/index.html`**
 
@@ -522,7 +537,7 @@ Expected: 新增 9 个 ERROR（`_ServerTest.setUp` 里 `AttributeError: module '
 - 先验 `Host`：不是 `127.0.0.1:<端口>` 或 `localhost:<端口>` → 403，所有路径一视同仁。
 - 路径取**原始请求行** `self.requestline` 里的那一段——不用 `self.path`：标准库会先把开头的 `//` 折成 `/`，那样 `//` 会得到 200。去掉 `#` 与 `?` 之后的部分再比较，只认两个：`/` 返回 `INDEX` 的字节（`text/html; charset=utf-8`，带 `Cache-Control: no-store` 与 `Content-Security-Policy: CSP`）；`/api/state` 验过令牌后返回 `snapshot(self.server.store)` 的 JSON（`application/json; charset=utf-8`，带 `no-store`）。
 - 令牌：`self.headers.get('Authorization')` 与 `'Bearer ' + token` 做**整串相等**比较，不相等 403。不做任何解析、容错或大小写处理。
-- `snapshot` 抛任何异常 → 500，正文是 `{"error": "读取数据失败，稍后重试"}` 的 JSON，不带异常内容。
+- `snapshot` 抛任何异常 → 500，正文是 `{"error": "读取数据失败，稍后重试"}` 的 JSON，不带异常内容。同时往 stderr 打一行异常类型与消息（格式同 `handle_error`；连续相同的消息只打一次，快照成功一次后重新计数）——否则数据目录指错这类系统性故障在终端上不留任何痕迹。
 - 其余路径 404。`POST`、`PUT`、`DELETE`、`PATCH`、`HEAD` 一律 405；这五个以外的方法交给标准库（回 501），同样是拒绝。
 - 覆盖 `log_message` 为空操作：不往终端打访问日志。
 - 覆盖 `handle_error`：客户端中途断开（`ConnectionResetError`、`ConnectionAbortedError`、`BrokenPipeError`）时静默；其它异常只往 stderr 打一行（异常类型与消息），不打印整段 traceback——否则操作者一关标签页，终端就会冒出一段堆栈。
@@ -530,7 +545,7 @@ Expected: 新增 9 个 ERROR（`_ServerTest.setUp` 里 `AttributeError: module '
 
 - [ ] **Step 5: 跑测试确认通过**
 
-Run: `<PY> -m unittest tests.test_ui -v` → 23 个 PASS；再 `<PY> -m unittest discover -s tests` → 全绿。
+Run: `<PY> -m unittest tests.test_ui -v` → 24 个 PASS；再 `<PY> -m unittest discover -s tests` → 全绿。
 
 - [ ] **Step 6: Commit**
 
@@ -678,7 +693,7 @@ Expected: 新增 3 个中至少 `test_page_polls_only_the_state_api_with_token` 
 
 - [ ] **Step 4: 跑测试确认通过**
 
-Run: `<PY> -m unittest tests.test_ui -v` → 26 个 PASS；再 `<PY> -m unittest discover -s tests` → 全绿。
+Run: `<PY> -m unittest tests.test_ui -v` → 27 个 PASS；再 `<PY> -m unittest discover -s tests` → 全绿。
 
 - [ ] **Step 5: 浏览器冒烟（用测试数据，由执行者用自动化完成）**
 
