@@ -193,7 +193,7 @@ def serve():
     sweep_state = {}
     try:
         while True:
-            if store.stop_requested():  # 在内层 try 之外：退出不是错误，不进日志
+            if store.stop_requested():  # 在内层 try 之外：查、删标记时抛的 OSError 不被单轮异常处理吞掉，原样让 serve() 退出
                 store.clear_stop()
                 break
             try:
