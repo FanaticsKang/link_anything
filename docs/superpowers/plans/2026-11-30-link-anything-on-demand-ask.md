@@ -576,7 +576,7 @@ class TestRouting(_AskTest):
         self.store.enqueue_answer('B', 's9', '答了也送不到', 'a5')
         run_once(self.store)
         self.assertIn('通道已经拆了', self.store.poll_inbox('B')[0]['body'])
-        self.assertEqual(self._files('A'), ['a3.json'])               # 提问方没有新信
+        self.assertEqual(self._files('A'), [])                       # 提问方没有新信：a3 刚才取走了，a5 不该进来
 
 
 class TestRender(_AskTest):
