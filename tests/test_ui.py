@@ -950,6 +950,7 @@ class TestPage(unittest.TestCase):
         self.assertEqual(self.html.count('fetch('), 1)
         for needle in ('/api/department/name', "method: 'POST'"):
             self.assertIn(needle, self.html)
+        self.assertIn('isComposing', self.html)   # 改名框：输入法组合中的回车不当提交
 
     def test_page_remembers_collapsed_departments_in_the_browser(self):
         self.assertIn("'link_collapsed'", self.html)

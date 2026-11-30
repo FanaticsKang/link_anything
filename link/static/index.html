@@ -608,6 +608,7 @@ function startEdit(key) {
 }
 
 function onEditKey(event) {
+  if (event.isComposing) return;   // 组合中的回车是确认输入法候选，不是提交——没上屏的中间值不能存
   if (event.key === 'Enter') {
     event.preventDefault();
     submitEdit();
@@ -634,7 +635,7 @@ function submitEdit() {
     submitting = false;
     if (editingKey !== key) return;   // 期间已经取消：这次的结果不再动页面，下一轮轮询见分晓
     if (res.ok) {
-      saveFailedKey = null;
+      if (saveFailedKey === key) saveFailedKey = null;   // 只清本部门的失败提示；别的部门挂着的提示不跟着清
       endEdit();
       poll();   // 取一次快照：新名字随下一份快照上屏
     } else if (res.status === 400) {
