@@ -1,5 +1,6 @@
 """数据层：注册表、有向边、四路队列、唤醒请求队列、收件箱、归档、spool、路由器心跳、
-能力项（caps/）、提问登记（asks/）与提问方的本地记录（outbox/）。
+能力项（caps/）、提问登记（asks/）、提问方的本地记录（outbox/）与请求目录（requests/：
+可视化界面写 pending，巡检闸门认领进 claimed，值守执行后消费）。
 
 全部落文件；写操作持目录锁；控制消息（welcome/bounce/notice）用确定性 id，
 配合 deliver 的同名跳过，router 崩溃重放天然幂等（见 SDD ledger 预检裁定）。
@@ -53,10 +54,13 @@ class Store:
         self.caps_dir = self.root / 'caps'
         self.asks_dir = self.root / 'asks'
         self.outbox_root = self.root / 'outbox'
+        self.requests_dir = self.root / 'requests'
         for d in [self.agents_dir, self.edges_dir, self.inbox_root,
                   self.archive_root, self.spool_root, self.log_dir,
                   self.quarantine_dir, self.wake_dir, self.wake_state_dir,
-                  self.caps_dir, self.asks_dir, self.outbox_root]:
+                  self.caps_dir, self.asks_dir, self.outbox_root,
+                  self.requests_dir, self.requests_dir / 'pending',
+                  self.requests_dir / 'claimed']:
             d.mkdir(parents=True, exist_ok=True)
         for kind in QUEUE_KINDS:
             (self.queue_dir / kind).mkdir(parents=True, exist_ok=True)
@@ -564,3 +568,119 @@ class Store:
             (self.outbox_root / name / (ask_id + '.json')).unlink()
         except (FileNotFoundError, PermissionError):
             pass
+
+    # ---- 请求目录（requests/pending/：界面写；requests/claimed/：巡检闸门认领后） ----
+
+    def write_request(self, rec: dict) -> dict:
+        """可视化界面侧写一条请求（建 agent／建部门）：补上编号与时间后落 requests/pending/<id>.json，
+        返回完整记录。不校验 kind 与字段——写它的人（ops 函数）与消费它的值守各自把关，
+        这一层只管存取。"""
+        rec = dict(rec)
+        rec['id'] = new_id()
+        rec['ts'] = now()
+        write_json(self.requests_dir / 'pending' / (rec['id'] + '.json'), rec)
+        return rec
+
+    def _requests_in(self, folder) -> list[dict]:
+        """folder（pending 或 claimed）里的请求，按文件名排序；读不出（不是 JSON、解不成 UTF-8、
+        被占着）、读出来不是对象（手改过、写一半）的跳过。pending_requests 与 claimed_requests
+        共用这一个读法，只有目录不同；坏文件要不要报错是闸门和快照自己的事，这里只求不拖垮清单。"""
+        if not folder.is_dir():
+            return []
+        recs = []
+        for f in sorted(folder.glob('*.json')):
+            try:
+                rec = read_json(f)
+            except (ValueError, OSError):
+                continue  # 读不出
+            if isinstance(rec, dict):
+                recs.append(rec)
+        return recs
+
+    def pending_requests(self) -> list[dict]:
+        """待值守认领的请求（requests/pending/），按文件名排序。"""
+        return self._requests_in(self.requests_dir / 'pending')
+
+    def claimed_requests(self) -> list[dict]:
+        """已交值守、尚未执行的请求（requests/claimed/），按文件名排序。"""
+        return self._requests_in(self.requests_dir / 'claimed')
+
+    def claim_requests(self, harness: str) -> list[dict]:
+        """持 requests 目录锁（pending 与 claimed 共用一把），把 pending 里属于本部门的请求逐个改名进
+        claimed/ 并返回：kind=='harness'（建部门请求——还没有部门值守在，哪个部门的值守先巡到哪个
+        认领，认领后由 doorkeeper-join 对部门与令牌），或 harness 字段等于本部门的。
+        别部门的原地不动，留给它们的值守。认领与 claim 同路数：先读内容再 replace_retry 改名，
+        抢不到（被取消、被别的认领者拿走）算没认领。"""
+        folder = self.requests_dir / 'pending'
+        if not folder.is_dir():
+            return []
+        got = []
+        with locked(self.requests_dir):
+            for f in sorted(folder.glob('*.json')):
+                try:
+                    text = read_text_retry(f)
+                except (FileNotFoundError, PermissionError):
+                    continue
+                try:
+                    rec = json.loads(text)
+                except ValueError:
+                    continue  # 读不出内容：认不出是哪个部门的，原地不动
+                if not isinstance(rec, dict):
+                    continue
+                if rec.get('kind') != 'harness' and rec.get('harness') != harness:
+                    continue  # 别部门的：留给它的值守
+                try:
+                    replace_retry(f, self.requests_dir / 'claimed' / f.name)
+                except (FileNotFoundError, PermissionError):
+                    continue  # 已被取消或被别的认领者取走
+                got.append(rec)
+        return got
+
+    def request(self, rid: str) -> dict | None:
+        """编号为 rid 的请求（只在 claimed 里找）：没有、读不出、读出来不是对象（手改过）都返回
+        None。pending 里的读不到：请求还没交到值守手里，界面该看的是 pending_requests。
+        编号来自页面与命令行参数：不合法的（valid_key 不过）也当成没有，不拿去拼路径。"""
+        if not valid_key(rid):
+            return None  # 带路径的编号会读到请求目录之外的文件
+        try:
+            rec = read_json(self.requests_dir / 'claimed' / (rid + '.json'))
+        except (ValueError, OSError):
+            return None  # 读不出
+        return rec if isinstance(rec, dict) else None
+
+    def consume_request(self, rid: str) -> None:
+        """值守执行完删掉这条请求（claimed/<rid>.json）；没有文件时静默，编号不合法时同样静默。"""
+        if not valid_key(rid):
+            return
+        try:
+            (self.requests_dir / 'claimed' / (rid + '.json')).unlink()
+        except (FileNotFoundError, PermissionError):
+            pass  # 没有文件时静默；被别的进程占着删不掉也不抛，留给下一次清理
+
+    def cancel_request(self, rid: str) -> bool:
+        """取消一条请求：pending、claimed 里各找一遍，删到哪个都算取消成功；两处都没有返回 False。
+        编号不合法时也返回 False（不拿去拼路径）。"""
+        if not valid_key(rid):
+            return False
+        for f in (self.requests_dir / 'pending' / (rid + '.json'),
+                  self.requests_dir / 'claimed' / (rid + '.json')):
+            try:
+                f.unlink()
+                return True
+            except FileNotFoundError:
+                continue
+            except PermissionError:
+                return False  # 文件被别的进程占着删不掉：没取消成，不抛
+        return False
+
+    def resend_request(self, rid: str) -> bool:
+        """把已交值守的请求挑回 pending（值守迟迟不执行时用户重发）：claimed/<rid>.json 改名回
+        pending/<rid>.json，内容不动。不在 claimed（还没被认领、或已被消费/取消）返回 False。"""
+        if not valid_key(rid):
+            return False
+        try:
+            replace_retry(self.requests_dir / 'claimed' / (rid + '.json'),
+                          self.requests_dir / 'pending' / (rid + '.json'))
+        except (FileNotFoundError, PermissionError):
+            return False  # 不在 claimed，或改名抢输了
+        return True
