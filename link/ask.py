@@ -206,8 +206,12 @@ def find_provider(store: Store, asker: str, cap: str) -> str | None:
 def process_ask(msg: dict, store: Store) -> int:
     """router 调用：处理一条提问，返回投出的消息数（设计 6.3）。
     找到提供方：登记这一项，问题只进它的收件箱。找不到（没人声明、不是双向接着、或是提问方自己声明的）：
-    登记成已回答，中心代答投给提问方——代答是控制消息，不受通道方向约束。
-    登记不覆盖已回答的、投递按编号跳过：同一条提问被重复处理（崩溃重放）不多投，也不重置登记。"""
+    登记成已回答，中心代答投给提问方——代答是控制消息，不受通道方向约束，且先投递、后登记。
+    已结案的提问（登记已在且已回答）再进来是空操作：崩溃重放不重投，哪怕这之后才出现提供方。
+    没结案的重复处理照常走：登记照写、投递按编号跳过，两步各自幂等，中途崩溃后重跑就能补齐。"""
+    old = store.ask_record(msg['id'])
+    if old is not None and old.get('answered'):
+        return 0
     asker, cap = msg['from'], msg['cap']
     provider = find_provider(store, asker, cap)
     rec = {'id': msg['id'], 'ask': msg['ask'], 'cap': cap, 'from': asker,
@@ -232,10 +236,11 @@ def process_ask(msg: dict, store: Store) -> int:
     answer = {'id': 'noans-%s' % msg['id'], 'kind': 'answer', 'from': 'link', 'ask': msg['ask'],
               'reply_to': msg['id'], 'cap': cap, 'question': msg['body'], 'ok': False,
               'body': '「%s」现在问不到：%s。用 link caps 看当前清单。' % (cap, reason), 'ts': now()}
-    # 中心代答就是这一项的答案：登记直接是已回答
+    # 中心代答就是这一项的答案：登记直接是已回答。先投递、后登记（与回答的路由同一个次序）——
+    # 已回答的登记再被重放时是空操作，所以登记说“已回答”时代答必须已经在提问方的收件箱或归档里
+    store.deliver(asker, answer)
     store.register_ask(dict(rec, to=None, answered=True,
                             answer_id=answer['id'], answered_ts=answer['ts']))
-    store.deliver(asker, answer)
     return 1
 
 
@@ -243,11 +248,14 @@ def process_answer(msg: dict, store: Store) -> int:
     """router 调用：处理一条回答，返回投出的消息数（设计 6.4）。
     登记在、回答的人就是登记里的提供方、提供方到提问方的管还在、这一项还没被回答过：
     答案只进提问方的收件箱，带上提问编号、能力项与问题原文。其余四种情况退回给回答的人并说明原因。
-    先投递、后标记：等待的一方看到“已回答”时，答案一定已经在收件箱或归档里。"""
+    先投递、后标记：等待的一方看到“已回答”时，答案一定已经在收件箱或归档里。
+    登记里记的回答编号就是这条回答：它已经处理完（崩溃重放），什么都不做、返回 0。"""
     rec = store.ask_record(msg['reply_to'])
     if rec is None:
         store.bounce(msg['from'], '这条回答对不上任何提问（编号不对，或提问登记已过期清理）', msg['id'])
         return 0
+    if rec.get('answered') and rec.get('answer_id') == msg['id']:
+        return 0  # 这条回答已经处理过：不再投递，也不给回答的人发“已经回答过”
     if rec.get('to') != msg['from']:
         store.bounce(msg['from'], '这个提问不是问你的', msg['id'])
         return 0

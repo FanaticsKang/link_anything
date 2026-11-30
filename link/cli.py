@@ -287,12 +287,18 @@ def _cmd_answer(args) -> int:
     if rec is None:
         print('错误：本会话尚未注册。', file=sys.stderr)
         return 1
+    # 编号会被拿去拼登记文件的路径：不合法的在这里就拦下，不入队
+    sub_id = args.id.strip()
+    if not valid_key(sub_id):
+        print('错误：提问编号不合法（只允许字母、数字、下划线、连字符，长度不超过 80）：%r' % (sub_id,),
+              file=sys.stderr)
+        return 1
     body = sys.stdin.read() if args.body == '-' else args.body
     body = body.strip()
     if not body:
         print('错误：回答内容为空。', file=sys.stderr)
         return 1
-    msg = store.enqueue_answer(rec['name'], args.id, body, new_id())
+    msg = store.enqueue_answer(rec['name'], sub_id, body, new_id())
     print('回答已入队（编号 %s）。' % msg['id'])
     _warn_router(store)
     return 0
