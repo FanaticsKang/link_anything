@@ -134,7 +134,7 @@ class Store:
             return 'recv'
         return 'none'
 
-    # ---- 队列（msgs 数据消息 / regs 注册请求 / topo 接线变更事件） ----
+    # ---- 队列（msgs 数据消息 / regs 注册请求 / topo 接线变更事件 / caps 能力变更请求） ----
 
     def enqueue_msg(self, sender, body):
         msg = {'id': new_id(), 'from': sender, 'body': str(body)[:MAX_BODY], 'ts': now()}
@@ -349,27 +349,40 @@ class Store:
                               'caps': [{'name': c['name'], 'desc': c['desc']} for c in caps],
                               'ts': now()})
 
-    def caps(self, name: str) -> list[dict]:
-        """某 agent 的能力项；没有文件或读不出返回 []。"""
+    def _read_caps(self, path) -> list[dict] | None:
+        """严格读一个能力项文件（router 裁决用）：没有文件返回 None；有文件却读不出，或内容不成形
+        （不是对象、caps 不是列表、某一项不是带名字的对象），抛 ValueError。
+        “什么算读得出一份能力项”只在这里定；宽容的 caps() 与 all_caps() 建立在它上面。"""
         try:
-            rec = read_json(self.caps_dir / (name + '.json'))
-        except (ValueError, OSError):
-            return []  # 读不出：不是 JSON，或被别的进程占着打不开
-        # 内容不像能力项记录（不是对象、没有 caps 列表）也算读不出
+            rec = read_json(path)
+            if rec is None and not Path(path).exists():
+                return None  # 没有文件（read_json 对没有文件与文件里写着 null 都返回 None）
+        except (ValueError, OSError) as e:
+            raise ValueError('能力项文件读不出') from e
         if not isinstance(rec, dict) or not isinstance(rec.get('caps'), list):
-            return []
+            raise ValueError('能力项文件不成形')
+        for c in rec['caps']:
+            if not isinstance(c, dict) or not isinstance(c.get('name'), str):
+                raise ValueError('能力项文件不成形')
         return rec['caps']
 
+    def caps(self, name: str) -> list[dict]:
+        """某 agent 的能力项（钩子与命令用的宽容读法）；没有文件或读不出返回 []。"""
+        try:
+            return self._read_caps(self.caps_dir / (name + '.json')) or []
+        except ValueError:
+            return []  # 读不出
+
     def all_caps(self) -> dict[str, list[dict]]:
-        """全部 agent 的能力项：agent 名 → 能力项，按文件名排序；读不出的文件跳过。"""
+        """全部 agent 的能力项：agent 名 → 能力项，按文件名排序（宽容读法）；读不出的文件跳过。"""
         out = {}
         for f in sorted(self.caps_dir.glob('*.json')):
             try:
-                rec = read_json(f)
-            except (ValueError, OSError):
+                caps = self._read_caps(f)
+            except ValueError:
                 continue  # 读不出
-            if isinstance(rec, dict) and isinstance(rec.get('caps'), list):
-                out[f.name[:-5]] = rec['caps']
+            if caps is not None:
+                out[f.name[:-5]] = caps
         return out
 
     def enqueue_caps(self, name: str, session_id: str, add: list[tuple[str, str]],
