@@ -449,6 +449,16 @@ class TestRouting(_AskTest):
         rec = self.store.ask_record('s1')
         self.assertEqual((rec['to'], rec['answered']), ('B', False))
 
+    def test_process_answer_tolerates_non_dict_registry_file(self):
+        # 手改过的登记文件内容是 []：不成形的登记当作不在（ask_record 返回 None），
+        # 回答按“对不上任何提问”退回，不在路由里抛异常
+        write_json(self.store.asks_dir / 's1.json', [])
+        self.assertEqual(ask.process_answer(
+            {'id': 'a1', 'kind': 'answer', 'reply_to': 's1', 'from': 'B', 'body': 'x', 'ts': 1},
+            self.store), 0)
+        self.assertIn('对不上任何提问', self.store.poll_inbox('B')[0]['body'])
+        self.assertIsNone(self.store.ask_record('s1'))
+
     def test_long_bodies_are_cut_to_max_body(self):
         self.assertEqual(len(self.store.enqueue_answer('B', 's1', '长' * 9000, 'a1')['body']), store.MAX_BODY)
         self.assertEqual(len(self.store.enqueue_ask('A', 'q1', '查合同', '题' * 9000, 's2')['body']), store.MAX_BODY)
