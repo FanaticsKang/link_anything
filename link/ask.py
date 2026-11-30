@@ -143,3 +143,42 @@ def process_caps(req: dict, store: Store) -> None:
     else:
         body = '能力已更新，你现在没有声明任何能力项'
     store.deliver(name, store.notice_msg(body, id=receipt))
+
+
+# ---- 清单：A 能问什么（设计 6.2）----
+
+def catalog(store: Store, name: str) -> list[dict]:
+    """name 的清单：与它双向接着、注册记录还在的 agent 的全部能力项，合并后按名字排序；不含自己的。
+    纯读盘，不经 router。all_caps() 是宽容读法，读不出的文件已经跳过；单向接着的不算——只能发，等不到回答。"""
+    outs = store.out_edges(name)
+    items = []
+    for provider, caps in store.all_caps().items():
+        if provider == name or store.agent(provider) is None:
+            continue
+        if provider not in outs or name not in store.out_edges(provider):
+            continue
+        items += caps
+    return sorted(items, key=lambda c: c['name'])
+
+
+def render_catalog(items: list[dict], py: str, cli: str) -> str:
+    """把清单排成注入的文字（设计 6.2）。items 要非空：空清单不注入，由调用方先判。
+    只有能力项的名字和说明：不写提供方是谁、有几家。"""
+    lines = ['[link 能力清单] 你的通道那头能问这些：']
+    lines += ['  %s   %s' % (c['name'], c['desc']) for c in items]
+    lines.append('什么时候问：干活时碰到自己不清楚的数据或知识，上面正好有对应的能力、确有必要，才去问；'
+                 '没有对应能力就不要问，自己想办法或告诉操作者。一次问一项还是几项，由你判断。')
+    lines.append('问一项："%s" "%s" ask "%s" "<问题>"。' % (py, cli, items[0]['name']))
+    if len(items) > 1:
+        lines.append('问几项："%s" "%s" ask "%s","%s" "<问题>"（同一个问题同时发给每一项的提供方）。'
+                     % (py, cli, items[0]['name'], items[1]['name']))
+    lines.append('调用时把 Bash 的 timeout 设为 360000 毫秒：对方空闲时要先被叫醒，通常要等一两分钟。'
+                 '提问前用一句话告诉操作者你要问什么。')
+    lines.append('清单会变，每次你开口都会带上最新的；拿不准可以先运行 "%s" "%s" caps。' % (py, cli))
+    return '\n'.join(lines)
+
+
+def render_message(m: dict, py: str, cli: str) -> str | None:
+    """一条消息的注入文字；返回 None 表示这条按普通消息排（cli.render 原来的两行格式）。
+    现在恒返回 None：提问与回答的文案在后面的任务里填。"""
+    return None

@@ -351,7 +351,7 @@ class Store:
 
     def _read_caps(self, path) -> list[dict] | None:
         """严格读一个能力项文件（router 裁决用）：没有文件返回 None；有文件却读不出，或内容不成形
-        （不是对象、caps 不是列表、某一项不是带名字的对象），抛 ValueError。
+        （不是对象、caps 不是列表、某一项不是带名字和说明的对象），抛 ValueError。
         “什么算读得出一份能力项”只在这里定；宽容的 caps() 与 all_caps() 建立在它上面。"""
         try:
             rec = read_json(path)
@@ -362,7 +362,9 @@ class Store:
         if not isinstance(rec, dict) or not isinstance(rec.get('caps'), list):
             raise ValueError('能力项文件不成形')
         for c in rec['caps']:
-            if not isinstance(c, dict) or not isinstance(c.get('name'), str):
+            # 说明必填（设计 6.1）：少了一项说明的文件按 --mine、排清单时都会缺键
+            if (not isinstance(c, dict) or not isinstance(c.get('name'), str)
+                    or not isinstance(c.get('desc'), str)):
                 raise ValueError('能力项文件不成形')
         return rec['caps']
 
