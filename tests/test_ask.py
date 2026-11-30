@@ -1,5 +1,7 @@
 """ask.py 测试：能力项、清单、提问与回答的路由、等待与再取；对照《按需提问设计.md》第 9 节单元测试 1–10。"""
 import json
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -28,6 +30,12 @@ class _AskTest(_CliTestBase):
 
     def _files(self, name):
         return sorted(p.name for p in self.store.inbox_dir(name).glob('*.json'))
+
+    def _asked(self, caps=('查合同', '翻译'), body='问题', ask_id='q1', subs=None):
+        """替 A 发起一次提问；编号钉死，便于断言。"""
+        subs = subs or ['s%d' % i for i in range(len(caps))]
+        with mock.patch.object(ask, 'new_id', side_effect=[ask_id] + subs):
+            return ask.start_ask(self.store, 'A', list(caps), body)
 
 
 class TestCaps(_AskTest):
@@ -430,6 +438,14 @@ class TestRouting(_AskTest):
         ask.process_ask(make_ask(sub='s9', cap='没人声明'), self.store)  # 重放：之后才有提供方
         self.assertEqual(self._files('B') + self._files('A'), [])    # 已结案的提问不再投出去
 
+    def test_process_ask_tolerates_non_dict_registry_file(self):
+        # 手改过的登记文件内容是 []：读出来是假值但不是字典，重放检查不能因此抛异常，这条提问照常处理
+        write_json(self.store.asks_dir / 's1.json', [])
+        self.assertEqual(ask.process_ask(make_ask(), self.store), 1)
+        self.assertEqual(self._files('B'), ['s1.json'])
+        rec = self.store.ask_record('s1')
+        self.assertEqual((rec['to'], rec['answered']), ('B', False))
+
     def test_long_bodies_are_cut_to_max_body(self):
         self.assertEqual(len(self.store.enqueue_answer('B', 's1', '长' * 9000, 'a1')['body']), store.MAX_BODY)
         self.assertEqual(len(self.store.enqueue_ask('A', 'q1', '查合同', '题' * 9000, 's2')['body']), store.MAX_BODY)
@@ -545,3 +561,256 @@ class TestAnswer(_AskTest):
         self.assertEqual(self._run(['answer', 's1', '--body', 'x'], sid='sid-ghost')[0], 1)
         self.assertEqual(self._run(['answer', 's1', '--body', '  \n '], sid='sid-B')[0], 1)   # 正文为空
         self.assertEqual(self.store.pending('msgs'), [])
+
+
+class _Clock:
+    """假时钟：每睡一次走 step 秒。"""
+
+    def __init__(self, step=0.3):
+        self.t, self.step, self.sleeps = 1000.0, step, []
+
+    def now(self):
+        return self.t
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.t += self.step
+
+
+class TestWait(_AskTest):
+
+    def test_parse_ask_args_and_clamp_timeout(self):
+        self.assertEqual(ask.parse_ask_args('查合同, 翻译,,查合同', '  问题\n'), (['查合同', '翻译'], '问题'))
+        for caps_spec, body, word in (('', 'x', '至少'), ('a,b,c,d,e,f', 'x', '最多'),
+                                      ('a b', 'x', '不合法'), ('查合同', '   ', '不能为空')):
+            with self.assertRaises(ValueError) as cm:
+                ask.parse_ask_args(caps_spec, body)
+            self.assertIn(word, str(cm.exception))
+        self.assertEqual(ask.clamp_timeout(-5), 0.0)
+        self.assertEqual(ask.clamp_timeout(10 ** 9), ask.ASK_TIMEOUT_MAX)
+        self.assertEqual(ask.clamp_timeout(float('nan')), ask.ASK_TIMEOUT)
+        self.assertEqual(ask.clamp_timeout(200), 200.0)
+
+    def test_start_ask_writes_outbox_and_one_message_per_cap(self):
+        rec = self._asked()
+        self.assertEqual((rec['ask'], rec['from'], rec['body']), ('q1', 'A', '问题'))
+        self.assertEqual([(i['id'], i['cap'], i['given']) for i in rec['items']],
+                         [('s0', '查合同', None), ('s1', '翻译', None)])
+        self.assertEqual(self.store.outbox('A', 'q1'), rec)
+        msgs = [json.loads(p.read_text(encoding='utf-8')) for p in self.store.pending('msgs')]
+        self.assertEqual([(m['kind'], m['ask'], m['cap']) for m in msgs],
+                         [('ask', 'q1', '查合同'), ('ask', 'q1', '翻译')])
+        run_once(self.store)
+        self.assertEqual((self._files('B'), self._files('C')), (['s0.json'], ['s1.json']))   # 两家同时收到
+
+    def test_wait_returns_all_answers(self):
+        self._asked()
+        run_once(self.store)
+        self.store.enqueue_answer('B', 's0', '一百二十万', 'a0')
+        self.store.enqueue_answer('C', 's1', 'Bonjour', 'a1')
+        run_once(self.store)
+        clock = _Clock()
+        result = ask.wait_answers(self.store, 'A', 'q1', timeout=5, sleep=clock.sleep, clock=clock.now)
+        self.assertTrue(result['complete'])
+        self.assertEqual([(i['cap'], i['answer']['body'], i['via_archive']) for i in result['items']],
+                         [('查合同', '一百二十万', False), ('翻译', 'Bonjour', False)])
+        self.assertEqual((clock.sleeps, result['pending_in_queue']), ([], []))
+        self.assertEqual(self._files('A'), [])                  # 答案被认领走
+        self.assertEqual([i['given'] for i in self.store.outbox('A', 'q1')['items']], ['a0', 'a1'])
+
+    def test_wait_polls_until_answered_and_keeps_heartbeat(self):
+        self._asked(caps=('查合同',), subs=['s0'])
+        run_once(self.store)
+        clock = _Clock(step=ask.ASK_HEARTBEAT)                 # 每睡一次 10 秒：每一轮都该报心跳
+
+        def answer_on_third_sleep(seconds):
+            clock.sleep(seconds)
+            if len(clock.sleeps) == 3:
+                self.store.enqueue_answer('B', 's0', '来了', 'a0')
+                run_once(self.store)
+
+        with mock.patch.object(self.store, 'heartbeat', wraps=self.store.heartbeat) as beat:
+            result = ask.wait_answers(self.store, 'A', 'q1', timeout=60, sleep=answer_on_third_sleep, clock=clock.now)
+        self.assertTrue(result['complete'])
+        self.assertEqual(len(clock.sleeps), 3)
+        self.assertGreaterEqual(beat.call_count, 3)
+
+    def test_wait_times_out_and_reports_missing(self):
+        self._asked()
+        run_once(self.store)
+        self.store.enqueue_answer('C', 's1', 'Bonjour', 'a1')   # B 一直不答
+        run_once(self.store)
+        clock = _Clock(step=1.0)
+        result = ask.wait_answers(self.store, 'A', 'q1', timeout=5, sleep=clock.sleep, clock=clock.now)
+        self.assertFalse(result['complete'])
+        self.assertEqual(result['items'][0]['answer'], None)
+        self.assertEqual(result['items'][1]['answer']['body'], 'Bonjour')
+        self.assertEqual((len(clock.sleeps), result['pending_in_queue'], self._files('A')), (5, [], []))
+
+    def test_wait_finds_answer_taken_by_hook_and_leaves_other_mail(self):
+        self._asked(caps=('查合同',), subs=['s0'])
+        run_once(self.store)
+        self.store.enqueue_answer('B', 's0', '来了', 'a0')
+        run_once(self.store)
+        self.store.deliver('A', {'id': 'm9', 'from': 'C', 'body': '别的来信', 'ts': 1})
+        self.store.poll_inbox('A')                              # 同一次开口里别的工具触发了钩子，整箱收走
+        clock = _Clock()
+        result = ask.wait_answers(self.store, 'A', 'q1', timeout=5, sleep=clock.sleep, clock=clock.now)
+        self.assertTrue(result['complete'])
+        self.assertTrue(result['items'][0]['via_archive'])      # 从归档里认出来，不算没到
+        self.assertEqual(clock.sleeps, [])
+        self._asked(caps=('翻译',), body='第二个问题', ask_id='q2', subs=['s9'])
+        run_once(self.store)
+        self.store.deliver('A', {'id': 'm10', 'from': 'C', 'body': '别的来信', 'ts': 2})
+        clock = _Clock()
+        result = ask.wait_answers(self.store, 'A', 'q2', timeout=0, sleep=clock.sleep, clock=clock.now)
+        self.assertFalse(result['complete'])
+        self.assertEqual((clock.sleeps, self._files('A')), ([], ['m10.json']))   # 别的来信原地不动
+
+    def test_two_waiters_in_one_session_take_only_their_own(self):
+        with mock.patch.object(ask, 'new_id', side_effect=['q1', 's0', 'q2', 's1']):
+            ask.start_ask(self.store, 'A', ['查合同'], '问题一')
+            ask.start_ask(self.store, 'A', ['翻译'], '问题二')
+        run_once(self.store)
+        self.store.enqueue_answer('B', 's0', '答一', 'a0')
+        self.store.enqueue_answer('C', 's1', '答二', 'a1')
+        run_once(self.store)
+        results = []
+
+        def waiter(ask_id):
+            results.append((ask_id, ask.wait_answers(self.store, 'A', ask_id, timeout=5,
+                                                     sleep=lambda s: None, clock=now)))
+
+        threads = [threading.Thread(target=waiter, args=(q,)) for q in ('q1', 'q2')]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        for ask_id, cap, body in (('q1', '查合同', '答一'), ('q2', '翻译', '答二')):
+            result = dict(results)[ask_id]
+            self.assertTrue(result['complete'])
+            self.assertEqual([(i['cap'], i['answer']['ask'], i['answer']['body']) for i in result['items']],
+                             [(cap, ask_id, body)])
+        self.assertEqual(self._files('A'), [])
+        self.assertEqual(len(list(self.store.archive_dir('A').glob('*.json'))), 2)
+
+    def test_render_result_texts(self):
+        done = {'ask': 'q1', 'body': '问题', 'waited': 83.0, 'complete': True, 'pending_in_queue': [],
+                'items': [{'id': 's0', 'cap': '查合同', 'via_archive': False, 'waited': 80.0,
+                           'answer': {'from': 'B', 'ok': True, 'body': '一百二十万'}},
+                          {'id': 's1', 'cap': '翻译', 'via_archive': True, 'waited': 82.0,
+                           'answer': {'from': 'C', 'ok': True, 'body': 'Bonjour'}}]}
+        text = ask.render_result(done, 'py', 'cli')
+        self.assertIn('都有答案', text)
+        self.assertIn('--- 查合同（来自 B，等了 80 秒）---', text)
+        self.assertIn('一百二十万', text)
+        self.assertIn('已经随上下文注入过', text)
+        self.assertNotIn('collect', text)
+        missing = {'id': 's1', 'cap': '翻译', 'via_archive': False, 'waited': None, 'answer': None}
+        partial = dict(done, complete=False, waited=300.0, items=[done['items'][0], missing])
+        text = ask.render_result(partial, 'py', 'cli')
+        self.assertIn('等了 300 秒', text)
+        self.assertIn('还没回：翻译', text)
+        self.assertIn('"py" "cli" collect q1 --timeout 240', text)
+        self.assertIn('link inbox', text)
+        refused = {'from': 'link', 'ok': False, 'body': '「查合同」现在问不到：没有人声明这项能力。'}
+        self.assertIn('问不到', ask.render_result(dict(done, items=[dict(done['items'][0], answer=refused)]), 'py', 'cli'))
+        self.assertIn('中心还没处理', ask.render_result(dict(partial, pending_in_queue=['s1']), 'py', 'cli'))
+
+
+class TestCollect(_AskTest):
+
+    def test_collect_returns_late_answer_once(self):
+        self._asked(caps=('查合同',), subs=['s0'])
+        run_once(self.store)
+        clock = _Clock()
+        first = ask.collect(self.store, 'A', 'q1', timeout=1, sleep=clock.sleep, clock=clock.now)
+        self.assertEqual((first['complete'], first['items']), (False, []))        # 还没人答
+        self.store.enqueue_answer('B', 's0', '迟到的回答', 'a0')
+        run_once(self.store)
+        result = ask.collect(self.store, 'A', 'q1')
+        self.assertEqual([(i['cap'], i['answer']['body']) for i in result['items']], [('查合同', '迟到的回答')])
+        self.assertTrue(result['complete'])
+        again = ask.collect(self.store, 'A', 'q1')
+        self.assertEqual((again['items'], again['complete']), ([], True))          # 已给过的不重复
+        with self.assertRaises(KeyError):
+            ask.collect(self.store, 'C', 'q1')                                      # 不是本会话问的
+
+    def test_list_outstanding_and_prune(self):
+        self._asked()                                    # q1：查合同 s0、翻译 s1
+        self._asked(caps=('查合同',), body='第二个问题', ask_id='q2', subs=['s9'])
+        run_once(self.store)
+        self.store.enqueue_answer('B', 's0', '答一', 'a0')
+        run_once(self.store)
+        self.assertEqual(ask.list_outstanding(self.store, 'A'),
+                         [{'ask': 'q1', 'waiting': ['查合同'], 'unanswered': ['翻译']},
+                          {'ask': 'q2', 'waiting': [], 'unanswered': ['查合同']}])
+        self.assertEqual(ask.list_outstanding(self.store, 'C'), [])
+        self.assertEqual(ask.prune(self.store), 0)
+        self.assertEqual(ask.prune(self.store, ts=now() + ask.ASK_TTL + 1), 5)      # 两条本地记录、三条登记
+        self.assertEqual(self.store.outbox('A'), [])
+        self.assertEqual([self.store.ask_record(s) for s in ('s0', 's1', 's9')], [None, None, None])
+
+
+class TestAskCli(_AskTest):
+
+    def _router_and_provider(self, body):
+        """后台线程扮演 router 加提供方 B：提问进了 B 的收件箱就回答。返回的函数用来让它停下。"""
+        stop = threading.Event()
+
+        def work():
+            while not stop.is_set():
+                run_once(self.store)
+                for m in self.store.poll_inbox('B'):
+                    self.store.enqueue_answer('B', m['id'], body, 'a-' + m['id'])
+                time.sleep(0.05)
+
+        thread = threading.Thread(target=work)
+        thread.start()
+
+        def finish():
+            stop.set()
+            thread.join()
+
+        return finish
+
+    def test_ask_cli_round_trip(self):
+        self.store.write_heartbeat()                      # router 在线
+        finish = self._router_and_provider('一百二十万，期限到 2027 年')
+        try:
+            rc, out, err = self._run(['ask', '查合同', '--body', 'XX 合同多少钱？', '--timeout', '20'], sid='sid-A')
+        finally:
+            finish()
+        self.assertEqual(rc, 0, err)
+        self.assertIn('[link 提问结果]', out)
+        self.assertIn('查合同', out)
+        self.assertIn('一百二十万', out)
+
+    def test_ask_cli_router_down_fails_fast(self):
+        rc, out, err = self._run(['ask', '查合同', '--body', '问题'], sid='sid-A')
+        self.assertEqual(rc, 1)
+        self.assertIn('不在线', err)
+        self.assertEqual((self.store.pending('msgs'), list(self.store.outbox_root.iterdir())), ([], []))
+
+    def test_ask_cli_validates_input(self):
+        self.store.write_heartbeat()
+        self.assertEqual(self._run(['ask', '查合同', '--body', '问题'], sid=None)[0], 1)
+        self.assertEqual(self._run(['ask', '查合同', '--body', '问题'], sid='sid-ghost')[0], 1)
+        self.assertEqual(self._run(['ask', '查合同', '--body', '   '], sid='sid-A')[0], 1)       # 正文为空
+        self.assertEqual(self._run(['ask', 'a,b,c,d,e,f', '--body', 'x'], sid='sid-A')[0], 1)  # 超过 5 项
+        self.assertEqual(self._run(['ask', '-坏名', '--body', 'x'], sid='sid-A')[0], 2)         # 开头的连字符被当成选项
+        self.assertEqual(self.store.pending('msgs'), [])
+
+    def test_collect_cli(self):
+        with mock.patch.object(ask, 'new_id', side_effect=['q1', 's0']):
+            ask.start_ask(self.store, 'A', ['查合同'], '问题')
+        rc, out, _ = self._run(['collect'], sid='sid-A')
+        self.assertEqual(rc, 0)
+        self.assertIn('q1', out)
+        self.assertIn('查合同', out)
+        rc, out, err = self._run(['collect', 'q1'], sid='sid-C')
+        self.assertEqual(rc, 1)
+        self.assertIn('不是本会话', err)
+        self.assertEqual(self._run(['collect', 'q-nope'], sid='sid-A')[0], 1)
+        self.assertEqual(self._run(['collect', '../agents/A'], sid='sid-A')[0], 1)   # 编号不合法：不拼路径
+        self.assertEqual(self._run(['collect', 'q1'], sid='sid-ghost')[0], 1)

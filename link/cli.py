@@ -1,5 +1,6 @@
-"""cli：link_anything 命令行——agent 侧（register / send / inbox / me）、操作者侧（agents / connect /
-disconnect / graph / status / serve / hooks / doorkeeper / ui）、值守会话侧（whoami / wake-wait）与 hook 入口。
+"""cli：link_anything 命令行——agent 侧（register / send / inbox / me / caps / ask / answer / collect）、
+操作者侧（agents / connect / disconnect / graph / status / serve / hooks / doorkeeper / ui）、
+值守会话侧（whoami / wake-wait）与 hook 入口。
 
 操作者命令在 zcode 会话内一律拒绝（退出 2）。hook 永远放行：任何异常吞掉、写 log/hook-errors.log、exit 0；只有闸门拦下（wake.Blocked）时退出 2。
 数据根：环境变量 LINK_DATA 覆盖，默认 <项目>/data（测试与第二步远端复用同一份代码）。
@@ -304,6 +305,62 @@ def _cmd_answer(args) -> int:
     return 0
 
 
+def _cmd_ask(args) -> int:
+    """ask：问别的 agent 的能力项，等到答案到齐或超时。超时也返回 0：结果里列出已到与没到的，并给出再取的命令。
+    router 不在线就直接失败，不白等。"""
+    sid = require_session()
+    if not sid:
+        return 1
+    store = _store()
+    rec = store.agent_by_session(sid)
+    if rec is None:
+        print('错误：本会话尚未注册（先执行 register）。', file=sys.stderr)
+        return 1
+    body = sys.stdin.read() if args.body == '-' else args.body
+    try:
+        caps, body = ask.parse_ask_args(args.caps, body)
+    except ValueError as e:
+        print('错误：%s' % e, file=sys.stderr)  # 什么都不入队
+        return 1
+    if not store.router_alive():
+        print('router 不在线，提问不会被处理。', file=sys.stderr)
+        return 1
+    try:
+        ask.prune(store)
+    except Exception:  # noqa: BLE001  清理过期记录出错不影响这次提问
+        pass
+    ask_id = ask.start_ask(store, rec['name'], caps, body)['ask']
+    result = ask.wait_answers(store, rec['name'], ask_id, timeout=args.timeout)
+    print(ask.render_result(result, PY, SELF))
+    return 0
+
+
+def _cmd_collect(args) -> int:
+    """collect：不带编号列出本会话还没到齐的提问；带编号取回这次提问还没交还的回答。"""
+    sid = require_session()
+    if not sid:
+        return 1
+    store = _store()
+    rec = store.agent_by_session(sid)
+    if rec is None:
+        print('错误：本会话尚未注册。', file=sys.stderr)
+        return 1
+    name = rec['name']
+    if args.ask_id is None:
+        print(ask.render_listing(ask.list_outstanding(store, name), PY, SELF))
+        return 0
+    try:
+        result = ask.collect(store, name, args.ask_id, timeout=args.timeout)
+    except KeyError:
+        print('没有这个提问编号（不是本会话问的，或编号不对）。', file=sys.stderr)
+        return 1
+    if result['items']:
+        print(ask.render_result(result, PY, SELF))
+    else:
+        print('没有新的回答。')
+    return 0
+
+
 # ---- 操作者侧 ----
 
 def require_operator_terminal():
@@ -560,6 +617,15 @@ def main(argv):
     a = sub.add_parser('answer', help='回答一条提问（编号与命令见注入的 [link 提问]）')
     a.add_argument('id', help='要回答的那条提问的编号')
     a.add_argument('--body', default='-', help='回答内容，- 表示从 stdin 读')
+    q = sub.add_parser('ask', help='问别的 agent 的能力项，等到答案到齐或超时（超时也会返回，并说明怎么再取）')
+    q.add_argument('caps', help='要问的能力项，多项用半角逗号隔开')
+    q.add_argument('--body', default='-', help='问题，- 表示从 stdin 读')
+    q.add_argument('--timeout', type=float, default=ask.ASK_TIMEOUT,
+                   help='最多等多少秒（默认 %.0f；最长 %.0f；负数按 0，NaN 按默认值）'
+                        % (ask.ASK_TIMEOUT, ask.ASK_TIMEOUT_MAX))
+    co = sub.add_parser('collect', help='取回提问还没交还的回答；不带编号时列出还没到齐的提问')
+    co.add_argument('ask_id', nargs='?', default=None, help='提问编号')
+    co.add_argument('--timeout', type=float, default=0.0, help='最多等多少秒（默认 0：看一眼就走）')
     sub.add_parser('agents', help='（操作者）列出全部 agent')
     c = sub.add_parser('connect', help='（操作者）接线')
     c.add_argument('a')
@@ -617,6 +683,10 @@ def main(argv):
         return _cmd_caps(args)
     if args.cmd == 'answer':
         return _cmd_answer(args)
+    if args.cmd == 'ask':
+        return _cmd_ask(args)
+    if args.cmd == 'collect':
+        return _cmd_collect(args)
     if args.cmd == 'doorkeeper':
         return _cmd_doorkeeper(args)
     if args.cmd == 'ui':
