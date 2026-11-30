@@ -266,9 +266,12 @@ class TestCapsCli(_AskTest):
 class TestCatalog(_AskTest):
 
     def test_catalog_merges_two_way_providers_sorted(self):
+        # B 存两项：文件里的顺序（查合同在前）和按名字排序的结果（审计在前）不一样，才测得到排序
+        self.store.set_caps('B', [{'name': '查合同', 'desc': '能查合同台账'}, {'name': '审计', 'desc': '能审预算'}])
         self.store.set_caps('A', [{'name': '写代码', 'desc': '会写'}])
         self.assertEqual(ask.catalog(self.store, 'A'),
-                         [{'name': '查合同', 'desc': '能查合同台账'}, {'name': '翻译', 'desc': '法文互译'}])
+                         [{'name': '审计', 'desc': '能审预算'}, {'name': '查合同', 'desc': '能查合同台账'},
+                          {'name': '翻译', 'desc': '法文互译'}])
         # 自己的能力项不在自己的清单里，但在对方的清单里
         self.assertIn({'name': '写代码', 'desc': '会写'}, ask.catalog(self.store, 'B'))
         self.assertNotIn({'name': '查合同', 'desc': '能查合同台账'}, ask.catalog(self.store, 'B'))
@@ -289,8 +292,8 @@ class TestCatalog(_AskTest):
         self.assertTrue(text.startswith('[link 能力清单]'), text)
         self.assertIn('查合同   能查合同台账', text)
         self.assertIn('翻译   法文互译', text)
-        self.assertIn('"py" "cli" ask "查合同" "<问题>"', text)        # 问一项
-        self.assertIn('"py" "cli" ask "查合同","翻译" "<问题>"', text)  # 问几项
+        self.assertIn('"py" "cli" ask "查合同" --body "<问题>"', text)        # 问一项（与 ask 命令的真实参数一致）
+        self.assertIn('"py" "cli" ask "查合同","翻译" --body "<问题>"', text)  # 问几项
         self.assertIn('问几项：', text)
         self.assertIn('才去问', text)
         self.assertIn('由你判断', text)
@@ -334,6 +337,9 @@ class TestCatalogHook(_AskTest):
         text = self._hook('UserPromptSubmit', {'session_id': 'sid-A', 'prompt': '干活'})
         self.assertTrue(text.startswith('[link 能力清单]'), text)       # 只有清单、没有消息：不得多出别的字
         self.assertIsNone(self._hook('UserPromptSubmit', {'session_id': 'sid-D', 'prompt': '干活'}))  # 清单为空
+        rec = self.store.agent('A')
+        rec['last_poll'] = 0.0                                   # 绕过 PostToolUse 的 10 秒节流，才走得到“不注入”那一步
+        write_json(self.store.agents_dir / 'A.json', rec)
         self.assertIsNone(self._hook('PostToolUse', {'session_id': 'sid-A'}))                          # 工具调用之间不注入
 
     def test_hook_catalog_error_keeps_messages_and_never_fails(self):
@@ -354,4 +360,5 @@ class TestCatalogHook(_AskTest):
         body = self.store.poll_inbox('N')[0]['body']
         self.assertIn('caps --add', body)
         self.assertIn('不要写路径', body)
+        self.assertIn('自动带上清单', body)                       # 接线之后清单会自己出现
         self.assertIn('send --body', body)                        # 原有的说明还在
