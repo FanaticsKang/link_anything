@@ -196,7 +196,7 @@ git checkout -b ui-3 && git add docs/superpowers/specs/2026-11-30-link-anything-
 
 ```
 【link 值守】有 {N} 项操作待执行：
-- 请求编号 {id}（创建 agent {name}）：调用 CreateSession，project 参数传你所在的项目（可用 ListProjects 查到），prompt 必须原样使用下面这一段（别的参数都不要传）：
+- 请求编号 {id}（创建 agent）：调用 CreateSession，project 参数传你所在的项目（可用 ListProjects 查到），prompt 必须原样使用下面这一段（别的参数都不要传）：
 {agent_prompt}
 - 请求编号 {id}（建立部门 {harness} 的值守）：调用 CreateSession，project 参数传你所在的项目（可用 ListProjects 查到），prompt 必须原样使用下面这一段（别的参数都不要传）：
 {opening_prompt_harness}
