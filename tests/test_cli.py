@@ -372,6 +372,7 @@ class TestCliHookGate(_CliTestBase):
                               input=payload, capture_output=True, env=env)
 
     def test_gate_exit_codes_and_injection(self):
+        self.store.register('A', 'sid-A', 'local', '')   # ui3：认领按部门——请求得挂在注册过的（zcode）agent 名下才认得出部门
         self.store.set_doorkeeper('sess_dk')
         r = self._run_hook_subprocess('sess_dk', wake.PATROL_PROMPT)
         self.assertEqual((r.returncode, r.stdout), (2, b''))         # 没有请求 → 拦下，不注入
