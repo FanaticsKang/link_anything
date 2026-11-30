@@ -310,9 +310,12 @@ git commit -m "feat(ask): 能力项的数据层、caps 命令与中心裁决"
 class TestCatalog(_AskTest):
 
     def test_catalog_merges_two_way_providers_sorted(self):
+        # B 存两项：文件里的顺序（查合同在前）和按名字排序的结果（审计在前）不一样，才测得到排序
+        self.store.set_caps('B', [{'name': '查合同', 'desc': '能查合同台账'}, {'name': '审计', 'desc': '能审预算'}])
         self.store.set_caps('A', [{'name': '写代码', 'desc': '会写'}])
         self.assertEqual(ask.catalog(self.store, 'A'),
-                         [{'name': '查合同', 'desc': '能查合同台账'}, {'name': '翻译', 'desc': '法文互译'}])
+                         [{'name': '审计', 'desc': '能审预算'}, {'name': '查合同', 'desc': '能查合同台账'},
+                          {'name': '翻译', 'desc': '法文互译'}])
         # 自己的能力项不在自己的清单里，但在对方的清单里
         self.assertIn({'name': '写代码', 'desc': '会写'}, ask.catalog(self.store, 'B'))
         self.assertNotIn({'name': '查合同', 'desc': '能查合同台账'}, ask.catalog(self.store, 'B'))
@@ -333,8 +336,8 @@ class TestCatalog(_AskTest):
         self.assertTrue(text.startswith('[link 能力清单]'), text)
         self.assertIn('查合同   能查合同台账', text)
         self.assertIn('翻译   法文互译', text)
-        self.assertIn('"py" "cli" ask "查合同" "<问题>"', text)        # 问一项
-        self.assertIn('"py" "cli" ask "查合同","翻译" "<问题>"', text)  # 问几项
+        self.assertIn('"py" "cli" ask "查合同" --body "<问题>"', text)        # 问一项（与 ask 命令的真实参数一致）
+        self.assertIn('"py" "cli" ask "查合同","翻译" --body "<问题>"', text)  # 问几项
         self.assertIn('问几项：', text)
         self.assertIn('才去问', text)
         self.assertIn('由你判断', text)
@@ -371,6 +374,9 @@ class TestCatalogHook(_AskTest):
         text = self._hook('UserPromptSubmit', {'session_id': 'sid-A', 'prompt': '干活'})
         self.assertTrue(text.startswith('[link 能力清单]'), text)       # 只有清单、没有消息：不得多出别的字
         self.assertIsNone(self._hook('UserPromptSubmit', {'session_id': 'sid-D', 'prompt': '干活'}))  # 清单为空
+        rec = self.store.agent('A')
+        rec['last_poll'] = 0.0                                   # 绕过 PostToolUse 的 10 秒节流，才走得到“不注入”那一步
+        write_json(self.store.agents_dir / 'A.json', rec)
         self.assertIsNone(self._hook('PostToolUse', {'session_id': 'sid-A'}))                          # 工具调用之间不注入
 
     def test_hook_catalog_error_keeps_messages_and_never_fails(self):
@@ -391,6 +397,7 @@ class TestCatalogHook(_AskTest):
         body = self.store.poll_inbox('N')[0]['body']
         self.assertIn('caps --add', body)
         self.assertIn('不要写路径', body)
+        self.assertIn('自动带上清单', body)                       # 接线之后清单会自己出现
         self.assertIn('send --body', body)                        # 原有的说明还在
 ```
 
@@ -402,7 +409,7 @@ Expected: FAIL / ERROR，原因是 `ask` 没有 `catalog`、`render_catalog`。
 - [ ] **Step 3: 实现 `ask.catalog`、`ask.render_catalog` 与 `ask.render_message` 的空壳**
 
 - `catalog`：遍历 `store.all_caps()`，留下注册记录还在、不是自己、`P in store.out_edges(name)` 且 `name in store.out_edges(P)` 的 agent，合并后按 `name` 排序。
-- `render_catalog` 的正文（spec 6.2 的示例即基准）：首行 `[link 能力清单] 你的通道那头能问这些：`；每项一行 `  <名字>   <说明>`（名字和说明之间三个空格）；然后是四层意思——什么时候问（有对应能力、确有必要才去问；没有就不要问，自己想办法或告诉操作者；一次问一项还是几项，由你判断）；怎么问，两行固定写法——`问一项："<py>" "<cli>" ask "<第一项>" "<问题>"。` 与 `问几项："<py>" "<cli>" ask "<第一项>","<第二项>" "<问题>"（同一个问题同时发给每一项的提供方）。`，只有一项时不写“问几项”这一行；把 Bash 的 timeout 设为 `360000` 毫秒，提问前用一句话告诉操作者你要问什么；清单会变，`caps` 可随时看。
+- `render_catalog` 的正文（spec 6.2 的示例即基准）：首行 `[link 能力清单] 你的通道那头能问这些：`；每项一行 `  <名字>   <说明>`（名字和说明之间三个空格）；然后是四层意思——什么时候问（有对应能力、确有必要才去问；没有就不要问，自己想办法或告诉操作者；一次问一项还是几项，由你判断）；怎么问，两行固定写法——`问一项："<py>" "<cli>" ask "<第一项>" --body "<问题>"。` 与 `问几项："<py>" "<cli>" ask "<第一项>","<第二项>" --body "<问题>"（同一个问题同时发给每一项的提供方）。`（与 Task 4 的 `ask` 命令行一致：能力项是位置参数，问题走 `--body`，照抄就能跑），只有一项时不写“问几项”这一行；把 Bash 的 timeout 设为 `360000` 毫秒，提问前用一句话告诉操作者你要问什么；清单会变，`caps` 可随时看。
 - `render_message`：本任务只放函数，恒返回 `None`。
 
 - [ ] **Step 4: 改 `cli.hook` 的末尾与 `cli.render`（活代码，按此原样改）**
@@ -440,7 +447,7 @@ def _with_catalog(store, name, text):
 
 - [ ] **Step 5: 欢迎消息与 `caps` 视图**
 
-- `router._welcome_body`：在“收取并查看”之后加三行——`声明能力项（接着你的 agent 才能问你；说明里不要写路径、会话 ID 之类）：`、`%s "%s" caps --add "查合同=能查合同台账"`、`看你能问什么：%s "%s" caps`。
+- `router._welcome_body`：在“收取并查看”之后加三行——`声明能力项（接着你的 agent 才能问你；说明里不要写路径、会话 ID 之类）：`、`%s "%s" caps --add "查合同=能查合同台账"`、`看你能问什么（接线之后，每次你开口都会自动带上清单）：%s "%s" caps`。
 - `_cmd_caps`：不带 `--mine`、没有改动时打印 `ask.catalog(...)`（“名字  说明”各一行），为空时打印“（清单为空：还没有双向接着的提供方声明能力项）”。
 
 - [ ] **Step 6: 跑测试到全绿，再跑全量回归**
