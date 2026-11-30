@@ -738,7 +738,7 @@ git commit -m "feat(ask): 提问与回答的路由、渲染与 answer 命令"
   - `ask.list_outstanding(store: Store, name: str) -> list[dict]`——每项 `{'ask', 'waiting': [能力项], 'unanswered': [能力项]}`；`waiting` 是答案已经到了、还没交还的；两项都空的提问不列
   - `ask.render_result(result: dict, py: str, cli: str) -> str`、`ask.render_listing(listing: list[dict], py: str, cli: str) -> str`
   - `ask.prune(store: Store, ts: float | None = None) -> int`——删掉过期（早于 `ts - ASK_TTL`）的提问登记与本地记录，返回删掉的条数；读不出的文件跳过
-  - 结果的形状：`{'ask', 'body', 'waited', 'complete', 'pending_in_queue': list[str], 'items': [{'id', 'cap', 'answer', 'via_archive', 'waited'}]}`。`wait_answers` 的 `items` 列出每一项（没到的 `answer` 是 `None`）；`collect` 的 `items` 只列这一次新交还的。`via_archive` 为真表示这条是被本会话的钩子先认领走的（已经随上下文注入过）。`pending_in_queue` 是还没被中心处理的那些条目的编号。
+  - 结果的形状：`{'ask', 'body', 'waited', 'complete', 'pending_in_queue': list[str], 'items': [{'id', 'cap', 'answer', 'via_archive', 'waited'}]}`。`wait_answers` 的 `items` 列出每一项（没到的 `answer` 是 `None`）；`collect` 的 `items` 只列这一次新交还的，另带 `missing`（还没回的能力项）。`via_archive` 为真表示这条是被本会话的钩子先认领走的（已经随上下文注入过）。`pending_in_queue` 是还没被中心处理的那些条目的编号。
   - `wait_answers` 与 `collect` 在本地记录不存在、或不属于这个会话时抛 `KeyError`。
 
 - [ ] **Step 1: 写失败测试（加进 `tests/test_ask.py`；import 加上 `import threading` 和 `import time`；`_AskTest` 里加一个夹具方法）**
@@ -825,8 +825,8 @@ class TestWait(_AskTest):
         with mock.patch.object(self.store, 'heartbeat', wraps=self.store.heartbeat) as beat:
             result = ask.wait_answers(self.store, 'A', 'q1', timeout=60, sleep=answer_on_third_sleep, clock=clock.now)
         self.assertTrue(result['complete'])
-        self.assertEqual(len(clock.sleeps), 3)
-        self.assertGreaterEqual(beat.call_count, 3)
+        self.assertEqual(clock.sleeps, [ask.ASK_POLL] * 3)      # 每轮睡一个轮询间隔
+        self.assertEqual(beat.call_count, 3)                    # 开头一次，之后每满 10 秒一次，不少也不多
 
     def test_wait_times_out_and_reports_missing(self):
         self._asked()
@@ -884,8 +884,40 @@ class TestWait(_AskTest):
             self.assertTrue(result['complete'])
             self.assertEqual([(i['cap'], i['answer']['ask'], i['answer']['body']) for i in result['items']],
                              [(cap, ask_id, body)])
+            self.assertEqual([i['via_archive'] for i in result['items']], [False])   # 各自从收件箱认领，不是从归档里捡到别人的
         self.assertEqual(self._files('A'), [])
         self.assertEqual(len(list(self.store.archive_dir('A').glob('*.json'))), 2)
+
+    def test_claim_answers_takes_only_its_own_ask(self):
+        self._asked(caps=('查合同',), subs=['s0'])
+        self._asked(caps=('翻译',), body='第二个问题', ask_id='q2', subs=['s9'])
+        run_once(self.store)
+        self.store.enqueue_answer('B', 's0', '答一', 'a0')
+        self.store.enqueue_answer('C', 's9', '答二', 'a9')
+        run_once(self.store)
+        self.assertEqual([m['id'] for m in self.store.claim_answers('A', 'q1')], ['a0'])
+        self.assertEqual(self._files('A'), ['a9.json'])          # 另一次提问的回答原地不动
+        self.store.deliver('A', {'id': 'm7', 'from': 'C', 'body': '别的来信', 'ts': 1})
+        self.assertEqual([m['id'] for m in self.store.claim_answers('A', 'q2')], ['a9'])
+        self.assertEqual(self._files('A'), ['m7.json'])          # 普通来信也原地不动
+
+    def test_lock_timeout_does_not_crash_the_waiter(self):
+        self._asked(caps=('查合同',), subs=['s0'])
+        run_once(self.store)
+        self.store.enqueue_answer('B', 's0', '来了', 'a0')
+        run_once(self.store)
+        with mock.patch.object(self.store, 'claim_answers', side_effect=OSError('锁被占着')):
+            result = ask.wait_answers(self.store, 'A', 'q1', timeout=0, sleep=lambda s: None, clock=now)
+        self.assertEqual((result['complete'], result['items'][0]['answer']), (False, None))   # 没有带着回溯退出
+        self.assertEqual(self._files('A'), ['a0.json'])          # 答案还在收件箱里，之后 collect 取得到
+        self.assertEqual(ask.collect(self.store, 'A', 'q1')['items'][0]['answer']['body'], '来了')
+
+    def test_wait_reports_asks_the_centre_has_not_processed(self):
+        self._asked()                                    # 发出了提问，但 router 一直没处理
+        clock = _Clock()
+        result = ask.wait_answers(self.store, 'A', 'q1', timeout=0, sleep=clock.sleep, clock=clock.now)
+        self.assertEqual((result['complete'], result['pending_in_queue']), (False, ['s0', 's1']))
+        self.assertIn('中心还没处理', ask.render_result(result, 'py', 'cli'))
 
     def test_render_result_texts(self):
         done = {'ask': 'q1', 'body': '问题', 'waited': 83.0, 'complete': True, 'pending_in_queue': [],
@@ -928,6 +960,16 @@ class TestCollect(_AskTest):
         self.assertEqual((again['items'], again['complete']), ([], True))          # 已给过的不重复
         with self.assertRaises(KeyError):
             ask.collect(self.store, 'C', 'q1')                                      # 不是本会话问的
+
+    def test_invalid_ids_never_reach_a_path_in_the_outbox(self):
+        with mock.patch.object(ask, 'new_id', side_effect=['q1', 's0']):
+            ask.start_ask(self.store, 'A', ['查合同'], '问题')
+        self.assertIsNone(self.store.outbox('A', '../A/q1'))     # 文件其实在（outbox/A/../A/q1），编号不合法也不给
+        self.assertIsNone(self.store.outbox('A', 'C:/x'))
+        self.store.delete_ask('../agents/A')                     # 不合法的编号不会被当成路径去删
+        self.store.delete_outbox('A', '../A/q1')
+        self.assertTrue((self.store.agents_dir / 'A.json').exists())
+        self.assertIsNotNone(self.store.outbox('A', 'q1'))
 
     def test_list_outstanding_and_prune(self):
         self._asked()                                    # q1：查合同 s0、翻译 s1
@@ -1006,6 +1048,28 @@ class TestAskCli(_AskTest):
         self.assertIn('不是本会话', err)
         self.assertEqual(self._run(['collect', 'q-nope'], sid='sid-A')[0], 1)
         self.assertEqual(self._run(['collect', '../agents/A'], sid='sid-A')[0], 1)   # 编号不合法：不拼路径
+
+    def test_collect_prints_still_missing_and_hint(self):
+        self._asked()                                    # q1：查合同 s0、翻译 s1
+        run_once(self.store)
+        self.store.enqueue_answer('B', 's0', '答一', 'a0')
+        run_once(self.store)                             # C 一直不答
+        rc, out, _ = self._run(['collect', 'q1'], sid='sid-A')
+        self.assertEqual(rc, 0)
+        self.assertIn('答一', out)
+        self.assertIn('还没回：翻译', out)                 # 取到一部分：剩下哪一项、怎么再取都写清楚
+        self.assertIn('collect q1 --timeout 240', out)
+        rc, out, _ = self._run(['collect', 'q1'], sid='sid-A')   # 没有新的、也没到齐
+        self.assertEqual(rc, 0)
+        self.assertIn('还没回：翻译', out)
+        self.assertIn('collect q1 --timeout 240', out)
+        self.store.enqueue_answer('C', 's1', '答二', 'a1')
+        run_once(self.store)
+        self._run(['collect', 'q1'], sid='sid-A')
+        rc, out, _ = self._run(['collect', 'q1'], sid='sid-A')   # 没有新的、已经齐了
+        self.assertEqual(rc, 0)
+        self.assertIn('没有新的回答', out)
+        self.assertIn('都齐了', out)
         self.assertEqual(self._run(['collect', 'q1'], sid='sid-ghost')[0], 1)
 ```
 
@@ -1017,21 +1081,23 @@ Expected: ERROR / FAIL，原因是 `start_ask`、`wait_answers` 等不存在。
 - [ ] **Step 3: 实现 store 的五个方法与 `ask.py` 的等待逻辑**
 
 - `start_ask`：生成本地记录并先存盘；再对每一项调 `store.enqueue_ask(name, ask_id, cap, body, item_id)`。
-- `wait_answers` 与 `collect` 共用一个内部函数 `_gather(store, name, rec) -> tuple[list[dict], list[dict]]`（这次交还的项，仍未交还的项）：
+- `wait_answers` 与 `collect` 共用两个内部函数，不许各写一份：`_wait`（开头报一次心跳；循环——登记全部 `answered` 就停，到截止时间就停，距上次心跳满 `ASK_HEARTBEAT` 就报一次，然后 `sleep(ASK_POLL)`）和 `_gather(store, name, rec) -> tuple[list[dict], list[dict]]`（这次交还的项，仍未交还的项）：
   - 对本地记录里 `given` 为空的每一项：在 `claim_answers` 刚认领到的和 `archived_answers` 里的回答中按 `reply_to` 找；找到就交还——来自归档的标 `via_archive`，并把回答编号写回本地记录的 `given`（`store.save_outbox`）。
+  - `claim_answers` 拿不到收件箱的锁（`locked` 两秒后抛 `OSError`，比如本会话的钩子正占着）时，当作这一轮什么都没认领到、只看归档，不让等待进程带着回溯退出——答案还在收件箱里，之后 `collect` 取得到。
   - “已给过”只认本地记录里的 `given`：这是不重复交还的唯一依据。
-- `wait_answers`：开头报一次心跳；循环——登记全部 `answered` 就停，到截止时间就停，距上次心跳满 `ASK_HEARTBEAT` 就报一次，然后 `sleep(ASK_POLL)`。之后 `_gather`；对没有回答的项查 `<id>.json` 是否还在 `queue/msgs` 或 `processing/msgs`，记进 `pending_in_queue`。每项的 `waited` 取登记里的 `answered_ts` 减去本地记录的 `ts`，没有回答是 `None`。
-- `collect`：`clamp_timeout` 之后同样等、同样 `_gather`；`items` 只放这次交还的；`complete` 表示已无未交还的项。
+- `wait_answers`：`_wait` 之后 `_gather`；对没有回答的项查 `<id>.json` 是否还在 `queue/msgs` 或 `processing/msgs`，记进 `pending_in_queue`。每项的 `waited` 取登记里的 `answered_ts` 减去本地记录的 `ts`，没有回答是 `None`。
+- `collect`：`clamp_timeout` 之后同样 `_wait`、同样 `_gather`；`items` 只放这次交还的，`missing` 放还没回的能力项（按本地记录的顺序）；`complete` 表示已无未交还的项。
+- 读不出按没有处理：`Store.outbox` 给编号时读不出返回 `None`（与它自己的说明一致）；`Store.ask_record` 遇到解析不了的登记文件返回 `None`（当作登记不在，等待的一方就等到超时）；`Store.register_ask` 对不是对象的旧登记按不存在处理。`Store.inbox_answers` 与 `Store.archived_answers` 共用一个按目录读回答的内部函数。
 - `list_outstanding`：对本会话的每条本地记录，登记未回答的能力项进 `unanswered`，登记已回答且回答还在收件箱里（`inbox_answers`）的进 `waiting`。
 - `prune`：逐个读 `store.asks_dir` 与 `store.outbox_root/*` 下的记录，`ts` 早于 `ts_now - ASK_TTL` 的删掉。
-- `render_result`：齐了——首行 `[link 提问结果] 提问编号 <ask>，<n> 项都有答案：`；每项一行 `--- <能力项>（来自 <from>，等了 <waited> 秒）---` 接回答原文；中心代答写成 `--- <能力项>（问不到）---`；`via_archive` 的加一句“（这一条之前已经随上下文注入过）”。没齐——首行写等了多少秒、几项里有答案；已到的照列；一行 `还没回：<能力项>。` 加可能的原因（对方空闲时要先被叫醒；可能用普通消息回了，可以看看 link inbox）；最后给再取的命令 `"<py>" "<cli>" collect <ask> --timeout 240`。`pending_in_queue` 非空时加一句“中心还没处理这条提问（router 不在线？）”。
+- `render_result`：齐了——首行 `[link 提问结果] 提问编号 <ask>，<n> 项都有答案：`；每项一行 `--- <能力项>（来自 <from>，等了 <waited> 秒）---` 接回答原文；中心代答写成 `--- <能力项>（问不到）---`；`via_archive` 的加一句“（这一条之前已经随上下文注入过）”。没齐——首行写等了多少秒、几项里有答案；已到的照列；一行 `还没回：<能力项>。` 加可能的原因（对方空闲时要先被叫醒；可能用普通消息回了，可以看看 link inbox）；最后给再取的命令 `"<py>" "<cli>" collect <ask> --timeout 240`。`pending_in_queue` 非空时加一句“中心还没处理这条提问（router 不在线？）”。再取的结果（带 `missing`）没到齐时是另一种首行：`[link 提问结果] 提问编号 <ask>，这次取到 <n> 条回答，还没到齐。`，接着列这次取到的回答，再是 `还没回：…` 与再取的命令。
 - `render_listing`：没有未到齐的提问时一句“没有还没到齐的提问。”；否则每条一行 `提问编号 <ask>：还没回：…；有回答待取：…`，末尾给 `collect` 的用法。
 
 - [ ] **Step 4: 接上 CLI**
 
 - 子命令：`ask`（位置参数 `caps`；`--body` 默认 `-`；`--timeout` 默认 `ask.ASK_TIMEOUT`）、`collect`（可选位置参数 `ask_id`；`--timeout` 默认 `0.0`）。
-- `_cmd_ask(args) -> int`：会话环境缺失或没注册返回 1；`--body` 是 `-` 时读标准输入；`ask.parse_ask_args` 抛 `ValueError` 就写 stderr 返回 1；router 不在线就写一句“router 不在线，提问不会被处理。”返回 1、什么都不写；否则 `ask.prune(store)`（包在自己的 try/except 里），`start_ask`，`wait_answers(..., timeout=args.timeout)`，打印 `render_result`，返回 0（超时也是 0）。
-- `_cmd_collect(args) -> int`：会话环境缺失或没注册返回 1；不带编号打印 `render_listing(list_outstanding(...))`；带编号时 `KeyError` 写一句“没有这个提问编号（不是本会话问的，或编号不对）。”返回 1，否则打印 `render_result(collect(...))`——`items` 为空时打印“没有新的回答。”；返回 0。
+- `_cmd_ask(args) -> int`：会话环境缺失或没注册返回 1；`--body` 是 `-` 时读标准输入；`ask.parse_ask_args` 抛 `ValueError` 就写 stderr 返回 1；router 不在线就写一句“router 不在线，提问不会被处理。”返回 1、什么都不写；否则 `ask.prune(store)`（包在自己的 try/except 里；出错写 `log/hook-errors.log`，不影响这次提问），`start_ask`，`wait_answers(..., timeout=args.timeout)`，打印 `render_result`，返回 0（超时也是 0）。
+- `_cmd_collect(args) -> int`：会话环境缺失或没注册返回 1；不带编号打印 `render_listing(list_outstanding(...))`；带编号时 `KeyError` 写一句“没有这个提问编号（不是本会话问的，或编号不对）。”返回 1，否则打印 `render_result(collect(...))`——`items` 为空且已到齐时只打印“没有新的回答。这次提问的答案都齐了。”；没到齐时照常打印结果（列出这次取到的、还没回的与再取的命令）；返回 0。
 - 更新 `cli.py` 模块 docstring 里的命令清单，加上 `caps` / `ask` / `answer` / `collect`。
 
 - [ ] **Step 5: 跑测试到全绿，再跑全量回归**
