@@ -4,6 +4,7 @@ import http.client
 import io
 import json
 import re
+import struct
 import tempfile
 import threading
 import unittest
@@ -12,7 +13,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
-from link import ui, wake
+from link import ops, ui, wake
 from link.ported import now, write_json
 from link.store import Store
 
@@ -32,6 +33,9 @@ class _SnapshotTest(unittest.TestCase):
         self.store.register('A', 'sid-A', 'local', '验收提问方')
         self.store.register('C', 'sid-C', 'local', '验收回答方')
         self.store.add_edge('A', 'C')                  # 双向：A ⇄ C
+        patcher = mock.patch('link.ops.this_machine', return_value='ZHUANZ')   # 快照里的机器名不随机器变
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def _tree(self):
         root = Path(self._tmp.name)
@@ -47,11 +51,11 @@ class _SnapshotTest(unittest.TestCase):
         self.assertEqual(snap['router_alive'], False)
         self.store.write_heartbeat()
         self.assertTrue(ui.snapshot(self.store, ts=t0)['router_alive'])
-        self.assertEqual([h['name'] for h in snap['harnesses']], ['zcode'])
-        dk = snap['harnesses'][0]['doorkeeper']
+        self.assertEqual([h['harness'] for h in snap['departments']], ['zcode'])
+        dk = snap['departments'][0]['doorkeeper']
         self.assertEqual((dk['registered'], dk['last_patrol'], dk['stale']),
                          (True, t0 - 3, False))
-        agents = snap['harnesses'][0]['agents']
+        agents = snap['departments'][0]['agents']
         self.assertEqual([a['name'] for a in agents], ['A', 'C'])
         a = agents[0]
         self.assertEqual((a['harness'], a['desc'], a['session_id']), ('zcode', '验收提问方', 'sid-A'))
@@ -62,21 +66,21 @@ class _SnapshotTest(unittest.TestCase):
     def test_agent_flags_pending_and_stuck(self):
         self.store.deliver('A', msg('m1', 'C', '在吗', 1))
         self.store.set_wake_state('A', {'claims': wake.MAX_ATTEMPTS, 'claimed_at': 1.0})
-        a, c = ui.snapshot(self.store, ts=1000.0)['harnesses'][0]['agents']
+        a, c = ui.snapshot(self.store, ts=1000.0)['departments'][0]['agents']
         self.assertEqual((a['pending'], a['stuck']), (1, True))
         self.assertEqual((c['pending'], c['stuck']), (0, False))
 
     def test_doorkeeper_absent_stale_and_never_patrolled(self):
         snap = ui.snapshot(self.store, ts=1000.0)
-        self.assertEqual(snap['harnesses'][0]['doorkeeper'],
+        self.assertEqual(snap['departments'][0]['doorkeeper'],
                          {'registered': False, 'last_patrol': None, 'stale': False})
         self.store.set_doorkeeper('sess_dk')
         self.store.update_doorkeeper(ts=1000.0)          # 登记后从没巡检过
-        dk = ui.snapshot(self.store, ts=1000.0 + wake.PATROL_STALE_SECONDS + 1)['harnesses'][0]['doorkeeper']
+        dk = ui.snapshot(self.store, ts=1000.0 + wake.PATROL_STALE_SECONDS + 1)['departments'][0]['doorkeeper']
         self.assertEqual((dk['registered'], dk['last_patrol'], dk['stale']), (True, None, True))
         self.store.update_doorkeeper(last_patrol=2000.0)  # 巡检过：从那次算起
         fresh = ui.snapshot(self.store, ts=2000.0 + wake.PATROL_STALE_SECONDS)
-        self.assertEqual(fresh['harnesses'][0]['doorkeeper']['stale'], False)
+        self.assertEqual(fresh['departments'][0]['doorkeeper']['stale'], False)
 
     def test_group_is_the_connected_set_with_wires(self):
         self.store.register('B', 'sid-B', 'local', '')
@@ -93,7 +97,7 @@ class _SnapshotTest(unittest.TestCase):
         write_json(self.store.edges_dir / 'L__L.json', {'from': 'L', 'to': 'L'})          # 自己接自己
         snap = ui.snapshot(self.store, ts=1000.0)
         self.assertEqual([g['id'] for g in snap['groups']], ['A,C'])
-        lone = snap['harnesses'][0]['agents'][2]
+        lone = snap['departments'][0]['agents'][2]
         # 通道方向和 link me 看到的一致：同 store.channel。这个夹具里手写的悬空边、自环会让它不是 none，
         # 所以不断言具体值，只断言"同 store.channel"
         self.assertEqual((lone['name'], lone['channel'], lone['groups']),
@@ -147,6 +151,7 @@ class _SnapshotTest(unittest.TestCase):
         self.store.set_doorkeeper('sess_dk')
         self.store.deliver('C', msg('m1', 'A', '待收', 100.0))
         self.store.request_wake('C', 'sid-C')
+        write_json(Path(self._tmp.name) / 'departments.json', {'zcode': {'ZHUANZ': '研发部'}})
         before = self._tree()
         ui.snapshot(self.store, ts=1000.0)
         self.assertEqual(self._tree(), before)
@@ -182,15 +187,15 @@ class _SnapshotTest(unittest.TestCase):
                    {'session_id': 'sess_dk', 'last_patrol': 'abc'})
         (self.store.wake_state_dir / 'A.json').write_text('重试状态坏了', encoding='utf-8')
         snap = ui.snapshot(self.store, ts=1000.0)
-        self.assertEqual([a['name'] for a in snap['harnesses'][0]['agents']], ['A', 'E'])
+        self.assertEqual([a['name'] for a in snap['departments'][0]['agents']], ['A', 'E'])
         self.assertEqual(snap['groups'], [])               # C 的记录坏了：A、C 不再成群
-        e = snap['harnesses'][0]['agents'][1]
+        e = snap['departments'][0]['agents'][1]
         self.assertEqual((e['session_id'], e['last_seen'], e['desc'], e['channel']), (None, None, '', 'none'))
-        self.assertEqual(snap['harnesses'][0]['doorkeeper'],
+        self.assertEqual(snap['departments'][0]['doorkeeper'],
                          {'registered': False, 'last_patrol': None, 'stale': False})
         self.assertEqual(sorted(snap['errors']),
                          ['agents/C.json', 'agents/D.json', 'agents/F.json', 'doorkeeper.json', 'wakestate'])
-        self.assertEqual(snap['harnesses'][0]['agents'][0]['stuck'], False)
+        self.assertEqual(snap['departments'][0]['agents'][0]['stuck'], False)
 
     def test_corrupt_heartbeat_reports_router_down(self):
         (Path(self._tmp.name) / 'router.heartbeat').write_text('坏', encoding='utf-8')
@@ -209,7 +214,7 @@ class _SnapshotTest(unittest.TestCase):
         snap = ui.snapshot(self.store, ts=1000.0)
         self.assertEqual(sorted(snap['errors']),
                          ['agents/G.json', 'router.heartbeat', 'wakestate'])
-        self.assertEqual([a['name'] for a in snap['harnesses'][0]['agents']], ['A', 'C'])
+        self.assertEqual([a['name'] for a in snap['departments'][0]['agents']], ['A', 'C'])
 
     def test_harness_field_wins_and_groups_cross_harnesses(self):
         rec = self.store.agent('C')
@@ -217,9 +222,10 @@ class _SnapshotTest(unittest.TestCase):
         write_json(self.store.agents_dir / 'C.json', rec)
         self.store.set_doorkeeper('sess_dk')
         snap = ui.snapshot(self.store, ts=1000.0)
-        self.assertEqual([(h['name'], [a['name'] for a in h['agents']]) for h in snap['harnesses']],
-                         [('chatgpt', ['C']), ('zcode', ['A'])])
-        self.assertEqual([h['doorkeeper']['registered'] for h in snap['harnesses']], [False, True])
+        self.assertEqual([(d['harness'], d['machine'], [a['name'] for a in d['agents']])
+                          for d in snap['departments']],
+                         [('chatgpt', 'ZHUANZ', ['C']), ('zcode', 'ZHUANZ', ['A'])])
+        self.assertEqual([d['doorkeeper']['registered'] for d in snap['departments']], [False, True])
         self.assertEqual(snap['groups'][0]['members'], ['A', 'C'])
 
     def test_snapshot_normalizes_agent_and_doorkeeper_fields(self):
@@ -231,9 +237,9 @@ class _SnapshotTest(unittest.TestCase):
         self.store.set_doorkeeper('sess_dk')
         self.store.update_doorkeeper(last_patrol=float('inf'))
         snap = ui.snapshot(self.store, ts=1000.0)
-        a = snap['harnesses'][0]['agents'][0]
+        a = snap['departments'][0]['agents'][0]
         self.assertEqual((a['last_seen'], a['enrolled_at'], a['desc']), (None, None, "{'a': 1}"))
-        dk = snap['harnesses'][0]['doorkeeper']
+        dk = snap['departments'][0]['doorkeeper']
         self.assertEqual((dk['registered'], dk['last_patrol']), (True, None))
         json.dumps(snap, allow_nan=False)                 # 整份快照是合法 JSON
 
@@ -249,10 +255,49 @@ class _SnapshotTest(unittest.TestCase):
         self.store.set_doorkeeper('sess_dk')
         with mock.patch.object(self.store, 'doorkeeper', side_effect=PermissionError):
             snap = ui.snapshot(self.store, ts=1000.0)
-        self.assertEqual(snap['harnesses'][0]['doorkeeper'],
+        self.assertEqual(snap['departments'][0]['doorkeeper'],
                          {'registered': False, 'last_patrol': None, 'stale': False})
         self.assertEqual(sorted(snap['errors']), ['doorkeeper.json'])
-        self.assertEqual([a['name'] for a in snap['harnesses'][0]['agents']], ['A', 'C'])
+        self.assertEqual([a['name'] for a in snap['departments'][0]['agents']], ['A', 'C'])
+
+    def test_departments_are_harness_on_a_machine(self):
+        self.store.register('B', 'sid-B', '171docker', '')            # zcode 在另一台机器上
+        rec = self.store.agent('C')
+        rec['harness'] = 'chatgpt'
+        write_json(self.store.agents_dir / 'C.json', rec)
+        snap = ui.snapshot(self.store, ts=1000.0)
+        self.assertEqual([(d['harness'], d['machine'], d['name'], d['renamed'], [a['name'] for a in d['agents']])
+                          for d in snap['departments']],
+                         [('chatgpt', 'ZHUANZ', 'ZHUANZ', False, ['C']),
+                          ('zcode', '171docker', '171docker', False, ['B']),
+                          ('zcode', 'ZHUANZ', 'ZHUANZ', False, ['A'])])
+        self.store.set_doorkeeper('sess_dk')                          # 值守记录只算 zcode@这台机器 的
+        snap = ui.snapshot(self.store, ts=1000.0)
+        self.assertEqual([d['doorkeeper']['registered'] for d in snap['departments']], [False, False, True])
+
+    def test_department_names_come_from_departments_json(self):
+        write_json(Path(self._tmp.name) / 'departments.json', {'zcode': {'ZHUANZ': '研发部'}})
+        d = ui.snapshot(self.store, ts=1000.0)['departments'][0]
+        self.assertEqual((d['harness'], d['machine'], d['name'], d['renamed']),
+                         ('zcode', 'ZHUANZ', '研发部', True))
+
+    def test_corrupt_departments_file_shows_default_names(self):
+        (Path(self._tmp.name) / 'departments.json').write_text('坏了', encoding='utf-8')
+        snap = ui.snapshot(self.store, ts=1000.0)
+        self.assertEqual([(d['name'], d['renamed']) for d in snap['departments']], [('ZHUANZ', False)])
+        self.assertEqual(snap['errors'], ['departments.json'])
+
+    def test_department_logo_in_snapshot(self):
+        rec = self.store.agent('C')
+        rec['harness'] = 'a b'                                     # 名字里有别的字符：永远没有 logo
+        write_json(self.store.agents_dir / 'C.json', rec)
+        self.store.register('B', 'sid-B', 'local', '')
+        rec = self.store.agent('B')
+        rec['harness'] = 'chatgpt'                                 # 名字合法，但目录里没有它的图
+        write_json(self.store.agents_dir / 'B.json', rec)
+        snap = ui.snapshot(self.store, ts=1000.0)
+        self.assertEqual([(d['harness'], d['logo']) for d in snap['departments']],
+                         [('a b', None), ('chatgpt', None), ('zcode', '/logo/zcode.png')])
 
 
 class _ServerTest(unittest.TestCase):
@@ -287,6 +332,23 @@ class _ServerTest(unittest.TestCase):
         self.assertEqual(headers['Cache-Control'], 'no-store')
         self.assertIn("default-src 'none'", headers['Content-Security-Policy'])
         self.assertNotIn('Access-Control-Allow-Origin', headers)
+        self.assertIn("img-src 'self'", headers['Content-Security-Policy'])
+
+    def test_logo_route(self):
+        status, headers, body = self._get('/logo/zcode.png')
+        self.assertEqual((status, headers['Content-Type'], headers['Cache-Control']),
+                         (200, 'image/png', 'no-store'))
+        self.assertEqual(body, (ui.LOGO_DIR / 'zcode.png').read_bytes())
+        for bad in ('/logo/nope.png', '/logo/zcode.txt', '/logo/zcode.png/x', '/logo/..%2Fcli',
+                    '/logo/..%2F..%2Fcli.py.png', '/logo/' + 'a' * 65 + '.png', '/logo/a%20b.png',
+                    '/logo/', '/logo/.png'):
+            self.assertEqual(self._get(bad)[0], 404, msg=bad)
+        self.assertEqual(self._get('/logo/zcode.png', {'Host': 'evil.example'})[0], 403)   # Host 照旧先验
+
+    def test_logo_unreadable_is_404(self):
+        # 判过"是文件"之后、读之前文件刚好被删了，或者被占用读不出：拿不准一律拒绝，回 404
+        with mock.patch.object(Path, 'read_bytes', side_effect=OSError('读不出')):
+            self.assertEqual(self._get('/logo/zcode.png')[0], 404)
 
     def test_state_requires_token(self):
         self.assertEqual(self._get('/api/state')[0], 403)
@@ -332,9 +394,9 @@ class _ServerTest(unittest.TestCase):
             self.assertEqual(self._get('/api/state', bad)[0], 403, msg=repr(bad))
         self.assertEqual(self._get('/', {'Host': 'evil.example'})[0], 403)   # Host 不对时连页面也不给
 
-    def test_only_two_get_paths_exist(self):
+    def test_only_listed_get_paths_exist(self):
         auth = {'Authorization': 'Bearer tok123'}
-        self.assertEqual(self._get('/api/state', auth, method='POST')[0], 405)
+        self.assertEqual(self._post('/api/state', b'', auth)[0], 404)
         self.assertEqual(self._get('/', auth, method='PUT')[0], 405)
         for path in ('/index.html', '/static/index.html', '/data/agents/A.json',
                      '/api/', '/api/state/x', '//'):
@@ -460,6 +522,438 @@ class _ServerTest(unittest.TestCase):
                 self.assertEqual(err.getvalue().count('\n'), 1, repr(err.getvalue()))
                 self.assertEqual(err.getvalue(), '没能自动打开浏览器%s，请手动访问：%s\n' % (why, url))
 
+    def _post(self, path, data=b'', headers=None):
+        req = urllib.request.Request(self.base + path, data=data, headers=headers or {}, method='POST')
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status, dict(r.headers), r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, dict(e.headers), e.read()
+
+    def _post_json(self, path, headers):
+        status, _h, body = self._post(path, b'', headers)
+        return status, json.loads(body.decode('utf-8'))
+
+    def _json_headers(self):
+        return {'Authorization': 'Bearer tok123', 'Content-Type': 'application/json'}
+
+    def test_rename_department_through_http(self):
+        body = {'harness': 'zcode', 'machine': ops.this_machine(), 'name': '研发部'}
+        status, headers, raw = self._post('/api/department/name', json.dumps(body).encode('utf-8'),
+                                          self._json_headers())
+        self.assertEqual((status, json.loads(raw.decode('utf-8'))),
+                         (200, {'ok': True, 'name': '研发部', 'renamed': True}))
+        self.assertTrue(headers['Content-Type'].startswith('application/json'))
+        self.assertNotIn('Access-Control-Allow-Origin', headers)
+        dept = ui.snapshot(self.server.store)['departments'][0]
+        self.assertEqual((dept['name'], dept['renamed']), ('研发部', True))
+        # 改名不挪动部门的位置：部门按 (harness, machine) 排序，不按显示名
+        self.store.register('Zed', 'sid-Zed', 'BOX2', '')
+        body['name'] = 'AAA'                      # 按显示名排，它会跑到 BOX2 的前面
+        self.assertEqual(self._rename(body)[0], 200)
+        self.assertEqual([d['machine'] for d in ui.snapshot(self.server.store)['departments']],
+                         ['BOX2', ops.this_machine()])
+
+    def test_rename_requires_token_and_host(self):
+        raw = json.dumps({'harness': 'zcode', 'machine': 'x', 'name': 'y'}).encode('utf-8')
+        self.assertEqual(self._post('/api/department/name', raw)[0], 403)
+        self.assertEqual(self._post('/api/department/name', raw,
+                                    {'Authorization': 'Bearer wrong'})[0], 403)
+        self.assertEqual(self._post('/api/department/name', raw,
+                                    {**self._json_headers(), 'Host': 'evil.example'})[0], 403)
+        self.assertFalse((self.server.store.root / 'departments.json').exists())
+
+    def test_rename_rejects_bad_requests(self):
+        ok = {'harness': 'zcode', 'machine': ops.this_machine()}
+        self.assertEqual(self._rename({**ok, 'machine': 'NOWHERE', 'name': 'x'})[0], 404)
+        self.assertEqual(self._rename({**ok, 'name': 'x' * 41})[0], 400)
+        self.assertEqual(self._rename({**ok, 'name': 'a\nb'})[0], 400)
+        self.assertEqual(self._rename({**ok, 'name': 5})[0], 400)
+        self.assertEqual(self._post('/api/department/name',
+                                    json.dumps({**ok, 'name': 'a\ud800b'}).encode('utf-8'),
+                                    self._json_headers())[0], 400)             # 孤立的代理项
+        self.assertEqual(self._rename(['不是', '对象'])[0], 400)
+        raw = json.dumps({**ok, 'name': 'x'}).encode('utf-8')
+        self.assertEqual(self._post('/api/department/name', raw,
+                                    {'Authorization': 'Bearer tok123',
+                                     'Content-Type': 'text/plain'})[0], 415)
+        self.assertEqual(self._post('/api/department/name', b'{', self._json_headers())[0], 400)
+        self.assertEqual(self._post('/api/department/name', '"字符串"'.encode('utf-8'),
+                                    self._json_headers())[0], 400)
+        self.assertEqual(self._post('/api/department/name', b'\xff\xfe', self._json_headers())[0], 400)
+        self.assertFalse((self.server.store.root / 'departments.json').exists())   # 全被拒：什么都没写
+
+    def _rename(self, body):
+        return self._post('/api/department/name', json.dumps(body).encode('utf-8'), self._json_headers())
+
+    def test_rename_without_content_length_is_rejected(self):
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+        try:
+            conn.putrequest('POST', '/api/department/name')
+            conn.putheader('Authorization', 'Bearer tok123')
+            conn.putheader('Content-Type', 'application/json')
+            conn.putheader('Transfer-Encoding', 'chunked')
+            conn.endheaders(message_body=b'10\r\n{"harness": "z"}\r\n0\r\n\r\n')   # 头和体一次发出
+            res = conn.getresponse()
+            res.read()
+            self.assertEqual(res.status, 400)
+        finally:
+            conn.close()
+        self.assertFalse((self.server.store.root / 'departments.json').exists())
+
+    def test_oversized_body_is_drained_so_the_reply_arrives(self):
+        # 不读完请求体就关连接，客户端有一定概率收不到回应：连发 30 次都必须拿到 413
+        raw = b'{"name": "' + b'x' * 5000 + b'"}'
+        for _ in range(30):
+            self.assertEqual(self._post('/api/department/name', raw, self._json_headers())[0], 413)
+
+    def test_post_routes_and_methods(self):
+        auth = {'Authorization': 'Bearer tok123'}
+        self.assertEqual(self._post('/api/state', b'', auth)[0], 404)             # POST 只认列出的路径
+        self.assertEqual(self._post('/', b'', auth)[0], 404)
+        self.assertEqual(self._post('/api/nope', b'', auth)[0], 404)
+        self.assertEqual(self._get('/api/department/name', auth, method='PUT')[0], 405)
+        self.assertEqual(self._get('/api/department/name', auth)[0], 404)          # GET 不认 POST 路径
+        status, headers, _b = self._get('/api/department/name', auth, method='OPTIONS')
+        self.assertEqual(status, 501)                                             # 不实现 OPTIONS
+        self.assertNotIn('Access-Control-Allow-Origin', headers)
+
+    def _put(self, path, data):
+        req = urllib.request.Request(self.base + path, data=data, method='PUT')
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status, dict(r.headers), r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, dict(e.headers), e.read()
+
+    def test_put_with_body_is_drained_so_the_405_arrives(self):
+        # PUT 带着请求体回 405 时同样要先读完请求体再关连接：连发 30 次都必须拿到 405
+        for _ in range(30):
+            self.assertEqual(self._put('/api/department/name', b'x' * 5000)[0], 405)
+
+    def test_rename_reports_save_failure(self):
+        # departments.json 坏了：写接口自己出错时一律拒绝——500，页面只看到固定的一句，原因在终端留一行，
+        # 坏文件原样留着、不留半截文件；文件修好后改名照常
+        body = {'harness': 'zcode', 'machine': ops.this_machine(), 'name': '研发部'}
+        path = self.server.store.root / 'departments.json'
+        broken = '{"zcode": {"ZHUANZ": "研发"'                          # 截断的 JSON
+        path.write_text(broken, encoding='utf-8')
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            status, headers, raw = self._rename(body)
+        self.assertEqual(status, 500)
+        self.assertEqual(json.loads(raw.decode('utf-8')), {'error': '保存失败，稍后重试'})
+        self.assertEqual(headers['Content-Type'], 'application/json; charset=utf-8')
+        self.assertEqual(headers['Cache-Control'], 'no-store')
+        self.assertNotIn('Access-Control-Allow-Origin', headers)
+        self.assertEqual(err.getvalue().count('\n'), 1)        # 终端留一行，带着原因
+        self.assertIn('Corrupt', err.getvalue())
+        self.assertEqual(path.read_text(encoding='utf-8'), broken)                # 原样
+        self.assertEqual(list(self.server.store.root.glob('*.tmp')), [])          # 不留半截文件
+        path.write_text('{}', encoding='utf-8')                # 操作者把文件修好
+        self.assertEqual(self._rename(body)[0], 200)
+
+    def test_rename_reports_known_set_failure(self):
+        # known 集合的计算也在统一兜底之内：_agent_records 抛的不只是 OSError（agent 记录嵌套得太深时
+        # json.loads 抛 RecursionError），同样回 500 固定正文、原因只打到终端——不能让连接就这么断掉
+        body = {'harness': 'zcode', 'machine': ops.this_machine(), 'name': '研发部'}
+        err = io.StringIO()
+        with mock.patch('link.ui._agent_records', side_effect=RecursionError('嵌套太深')), \
+                contextlib.redirect_stderr(err):
+            status, headers, raw = self._rename(body)
+        self.assertEqual(status, 500)
+        self.assertEqual(json.loads(raw.decode('utf-8')), {'error': '保存失败，稍后重试'})
+        self.assertEqual(headers['Content-Type'], 'application/json; charset=utf-8')
+        self.assertEqual(err.getvalue().count('\n'), 1)        # 终端留一行，带着原因
+        self.assertIn('RecursionError', err.getvalue())
+
+    def test_post_route_without_handler_is_404(self):
+        # POST_ROUTES 里出现了没有处理函数的路径：要回 404，不能不回应就让连接关掉
+        with mock.patch('link.ui.POST_ROUTES', ui.POST_ROUTES + ('/api/nope',)):
+            self.assertEqual(self._post('/api/nope', b'', {'Authorization': 'Bearer tok123'})[0], 404)
+
+    def test_router_start_and_stop_routes(self):
+        auth = {'Authorization': 'Bearer tok123'}
+        with mock.patch('link.ops.start_router', return_value='started') as start:
+            self.assertEqual(self._post_json('/api/router/start', auth), (200, {'outcome': 'started'}))
+        start.assert_called_once_with(self.server.store)
+        with mock.patch('link.ops.stop_router', return_value='stopped') as stop:
+            self.assertEqual(self._post_json('/api/router/stop', auth), (200, {'outcome': 'stopped'}))
+        stop.assert_called_once_with(self.server.store)
+
+    def test_router_start_outcomes_and_errors(self):
+        auth = {'Authorization': 'Bearer tok123'}
+        for outcome, expected in (('already_running', (200, {'outcome': 'already_running'})),
+                                  ('no_heartbeat', (500, {'error': 'no_heartbeat'}))):
+            with self.subTest(outcome=outcome), mock.patch('link.ops.start_router', return_value=outcome), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(self._post_json('/api/router/start', auth), expected)
+        with mock.patch('link.ops.start_router', side_effect=OSError('起不来')), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self._post_json('/api/router/start', auth), (500, {'error': 'spawn_failed'}))
+        self.assertIn('起不来', err.getvalue())
+
+    def test_router_stop_outcomes_and_errors(self):
+        auth = {'Authorization': 'Bearer tok123'}
+        for outcome, expected in (('stopped', (200, {'outcome': 'stopped'})),
+                                  ('not_running', (200, {'outcome': 'not_running'})),
+                                  ('still_running', (500, {'error': 'still_running'}))):
+            with self.subTest(outcome=outcome), mock.patch('link.ops.stop_router', return_value=outcome):
+                self.assertEqual(self._post_json('/api/router/stop', auth), expected)
+        with mock.patch('link.ops.stop_router', side_effect=OSError('写不了标记')), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self._post_json('/api/router/stop', auth), (500, {'error': 'stop_failed'}))
+        self.assertIn('写不了标记', err.getvalue())
+
+    def _raw_post(self, path, headers=(('Authorization', 'Bearer tok123'),), body=None):
+        """绕开 urllib 发一个 POST：可以不带 Content-Length。返回 (状态码, 正文)。"""
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+        try:
+            conn.putrequest('POST', path, skip_host=True, skip_accept_encoding=True)
+            conn.putheader('Host', '127.0.0.1:%d' % self.port)
+            for name, value in headers:
+                conn.putheader(name, value)
+            conn.endheaders(message_body=body)
+            res = conn.getresponse()
+            return res.status, res.read()
+        finally:
+            conn.close()
+
+    def test_router_start_refuses_second_start_and_bodies(self):
+        auth = {'Authorization': 'Bearer tok123'}
+        self.assertTrue(self.server.start_lock.acquire(blocking=False))
+        try:
+            with mock.patch('link.ops.start_router') as start:
+                self.assertEqual(self._post_json('/api/router/start', auth), (409, {'error': 'starting'}))
+            start.assert_not_called()
+        finally:
+            self.server.start_lock.release()
+        chunked = (('Authorization', 'Bearer tok123'), ('Transfer-Encoding', 'chunked'))
+        for path in ('/api/router/start', '/api/router/stop'):
+            with self.subTest(path=path):
+                self.assertEqual(self._post(path, b'{}', self._json_headers())[0], 400)   # 带了请求体
+                self.assertEqual(self._raw_post(path, chunked, b'0\r\n\r\n')[0], 400)     # 没有长度
+        with mock.patch('link.ops.start_router', return_value='started') as start:
+            status, body = self._raw_post('/api/router/start')
+            self.assertEqual((status, json.loads(body)), (200, {'outcome': 'started'}))
+        start.assert_called_once_with(self.server.store)          # 不带 Content-Length 照常放行
+        self.assertEqual(self._raw_post('/api/router/start', headers=())[0], 403)   # 没有令牌
+        self.assertEqual(self._post('/api/router/stop')[0], 403)
+
+    def test_router_start_without_heartbeat_leaves_a_line(self):
+        # 没等到心跳：页面只看到固定的一句，终端留一行、指到 log/router-stderr.log
+        err = io.StringIO()
+        with mock.patch('link.ops.start_router', return_value='no_heartbeat'), \
+                contextlib.redirect_stderr(err):
+            status, body = self._post_json('/api/router/start', {'Authorization': 'Bearer tok123'})
+        self.assertEqual((status, body), (500, {'error': 'no_heartbeat'}))
+        self.assertEqual(err.getvalue().count('\n'), 1)
+        self.assertIn('router-stderr.log', err.getvalue())
+
+    def test_router_start_lock_is_released_after_a_failure(self):
+        # ops.start_router 抛错之后锁也要放开：留着不放的话，这一次启动失败之后怎么点都是 409
+        auth = {'Authorization': 'Bearer tok123'}
+        with mock.patch('link.ops.start_router', side_effect=OSError('起不来')), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self._post_json('/api/router/start', auth), (500, {'error': 'spawn_failed'}))
+        self.assertTrue(self.server.start_lock.acquire(blocking=False))
+        self.server.start_lock.release()
+
+    def test_router_posts_report_a_broken_heartbeat_as_a_500(self):
+        # 心跳文件坏了：router_alive() 抛的不是 OSError。页面仍要拿到固定的一句，终端留一行原因；
+        # 拉起进程与写标记都排在它后面，所以什么都没做
+        (self.server.store.root / 'router.heartbeat').write_text('{"pid": 1, "ts": ', encoding='utf-8')   # 截断的 JSON
+        auth = {'Authorization': 'Bearer tok123'}
+        for path, body in (('/api/router/start', {'error': 'spawn_failed'}),
+                           ('/api/router/stop', {'error': 'stop_failed'})):
+            with self.subTest(path=path):
+                # 同一个坏文件、同一个异常：report_state_error 的去重（连续相同只打一次）会把第二行吞掉，
+                # 先清掉它——这里验的是每个端点各自把错误送进终端，去重本身另有测试
+                self.server.last_state_error = None
+                err = io.StringIO()
+                with mock.patch('link.ops.spawn_router') as spawn, contextlib.redirect_stderr(err):
+                    self.assertEqual(self._post_json(path, auth), (500, body))
+                spawn.assert_not_called()
+                self.assertEqual(err.getvalue().count('\n'), 1)
+                self.assertIn('JSONDecodeError', err.getvalue())
+        self.assertFalse(self.server.store.stop_requested())
+
+    def test_rename_reports_any_save_error_as_a_500(self):
+        # save_department_name 抛的任何异常都一样处理（嵌套太深的 departments.json 会让 json.loads 抛 RecursionError）：
+        # 页面只看到固定的一句，终端留一行原因
+        err = io.StringIO()
+        with mock.patch('link.ops.save_department_name', side_effect=RecursionError('嵌套太深')), \
+                contextlib.redirect_stderr(err):
+            status, _h, raw = self._rename({'harness': 'zcode', 'machine': ops.this_machine(), 'name': '研发部'})
+        self.assertEqual((status, json.loads(raw.decode('utf-8'))), (500, {'error': '保存失败，稍后重试'}))
+        self.assertEqual(err.getvalue().count('\n'), 1)
+        self.assertIn('RecursionError', err.getvalue())
+
+
+class _FakeSocket:
+    """_drain_left 用的假 connection：gettimeout 给回当前的超时，settimeout 记下每次收到的值。"""
+
+    def __init__(self, timeout=None):
+        self.timeout = timeout
+        self.timeouts = []                 # settimeout 收到的值，按调用顺序
+
+    def gettimeout(self):
+        return self.timeout
+
+    def settimeout(self, value):
+        self.timeouts.append(value)
+        self.timeout = value
+
+
+class _FakeReader:
+    """_drain_left 用的假 rfile：数据按脚本（可迭代）一份一份地到——字节就是读到的，异常就地抛；脚本走完就是对端关了。
+    read1 每次只收一份（真 read1 每次至多向套接字读一次，对端慢慢发时循环才守得住总时长），read 凑够字节数才停
+    （真 read 是这样：对端不停手就一直读）。sizes 记下每次读取被要的字节数，got 记下每次读到的。"""
+
+    def __init__(self, script):
+        self.script = iter(script)
+        self.pending = b''                 # 到了、还没被读走的字节
+        self.sizes = []                    # 每次读取被要的字节数
+        self.got = []                      # 每次读到的字节（读到对端关了的那次 b'' 不算）
+
+    def _take(self, size):
+        self.sizes.append(size)
+        while not self.pending:
+            try:
+                chunk = next(self.script)
+            except StopIteration:
+                return b''                 # 对端关了
+            if isinstance(chunk, Exception):
+                raise chunk
+            self.pending = chunk
+        got, self.pending = self.pending[:size], self.pending[size:]
+        self.got.append(got)
+        return got
+
+    def read(self, size):
+        got = b''
+        while len(got) < size:
+            chunk = self._take(size - len(got))
+            if not chunk:
+                break
+            got += chunk
+        return got
+
+    def read1(self, size):
+        return self._take(size)
+
+
+class _FakeClock:
+    """假的 time.monotonic：现在几点由测试拨（patch 到 link.ui.time.monotonic 上）。"""
+
+    def __init__(self, now=1000.0):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+def _slow_sender(clock, pace=0.05):
+    """对端每 pace 秒发 1 字节、不停手：单次读永远等得到数据，不会超时。
+    排空若跟着它一直读，读满 2000 份之后由这里打断——测试是失败，不是挂死。"""
+    for _ in range(2000):
+        yield b'x'
+        clock.now += pace
+    raise AssertionError('排空没有在时限内停住')
+
+
+class TestDrainLeft(unittest.TestCase):
+    """_drain_left 的硬边界：假套接字加假时钟，不真读也不真睡。真实连接上的表现见 _ServerTest 的两条排空用例。
+    close_connection 的断言是防御性不变量：服务按 HTTP/1.0 一问一答即关，那句置真现在没有作用；留着它，将来升级
+    HTTP/1.1 时带残余请求体的连接也不会被复用。"""
+
+    def _handler(self, raw_headers, script=(), timeout=None):
+        """绕过 __init__ 造一个 _Handler，只带 _read_body 与 _drain_left 用到的几样：头（原样的字节，按服务同样的方式
+        解析）、connection、rfile；还没读过请求体（_body_read 为 0），close_connection 先置假。生产里到不了长连接
+        （服务按 HTTP/1.0 一问一答即关），先置假再断言排空把它变真，测的是防御性不变量。
+        返回 (handler, 假 connection, 假 rfile)。"""
+        handler = object.__new__(ui._Handler)
+        handler.headers = http.client.parse_headers(io.BytesIO(raw_headers))
+        handler._body_read = 0
+        handler.connection = conn = _FakeSocket(timeout)
+        handler.rfile = rfile = _FakeReader(script)
+        handler.close_connection = False
+        return handler, conn, rfile
+
+    def test_drain_touches_no_socket_when_nothing_is_left(self):
+        # 没声明请求体、长度是 0、_read_body 已经读完：不设超时、不读任何字节，旗标也不动
+        for name, raw in (('没有 Content-Length', b'\r\n'), ('长度是 0', b'Content-Length: 0\r\n\r\n')):
+            with self.subTest(name=name):
+                handler, conn, rfile = self._handler(raw)
+                handler._drain_left()
+                self.assertEqual((conn.timeouts, rfile.sizes), ([], []))
+                self.assertFalse(handler.close_connection)
+        handler, conn, rfile = self._handler(b'Content-Length: 7\r\n\r\n', script=[b'{"a":1}'])
+        self.assertEqual(handler._read_body(), (b'{"a":1}', 7, None))
+        handler._drain_left()
+        self.assertEqual((conn.timeouts, rfile.sizes), ([], [7]))       # 只有 _read_body 那一次读
+        self.assertFalse(handler.close_connection)
+
+    def test_drain_reads_the_rest_and_restores_the_timeout(self):
+        for original in (None, 7.5):
+            with self.subTest(original=original):
+                handler, conn, rfile = self._handler(b'Content-Length: 50\r\n\r\n', [b'x' * 50], timeout=original)
+                handler._drain_left()
+                self.assertEqual(rfile.sizes, [50])                      # 只读剩下的那 50 字节
+                self.assertEqual(len(conn.timeouts), 2)                  # 读之前设，读完恢复
+                self.assertGreater(conn.timeouts[0], 0)
+                self.assertLessEqual(conn.timeouts[0], ui.DRAIN_SECONDS)
+                self.assertEqual(conn.timeout, original)
+                self.assertFalse(handler.close_connection)               # 读完了：旗标不动
+        # 'too_large'：_read_body 读了 DRAIN_MAX，排空只再读声明里超出的那一段
+        handler, conn, rfile = self._handler(b'Content-Length: 100000\r\n\r\n', [b'x' * 40000, b'x' * 60000])
+        self.assertEqual(handler._read_body(), (None, 100000, 'too_large'))
+        handler._drain_left()
+        # 排空只要剩下的 34464；加上 _read_body 读的，声明的 100000 字节都读完了
+        self.assertEqual((rfile.sizes[-1], sum(map(len, rfile.got))), (34464, 100000))
+        self.assertEqual(conn.timeout, None)
+        self.assertFalse(handler.close_connection)
+
+    def test_drain_restores_the_timeout_after_a_read_error(self):
+        for error in (TimeoutError('读超时'), ConnectionResetError('对端断了')):
+            with self.subTest(error=type(error).__name__):
+                handler, conn, _rfile = self._handler(b'Content-Length: 50\r\n\r\n', [error], timeout=7.5)
+                handler._drain_left()                                     # 错被吞掉，不外抛
+                self.assertEqual(len(conn.timeouts), 2)
+                self.assertEqual(conn.timeout, 7.5)                      # 恢复成原值
+                self.assertTrue(handler.close_connection)                # 一个字节都没读到：旗标要置真
+
+    def test_drain_stops_at_the_time_limit_against_an_endless_sender(self):
+        clock = _FakeClock()
+        handler, conn, rfile = self._handler(b'Content-Length: 1000000000\r\n\r\n', _slow_sender(clock))
+        with mock.patch('link.ui.time.monotonic', clock):
+            handler._drain_left()
+        # 在时限内停住（多出的 0.05 是最后那次读等到数据用的时间），而且是读了几轮才停的
+        self.assertLessEqual(clock.now - 1000.0, ui.DRAIN_SECONDS + 0.05)
+        self.assertGreater(len(rfile.sizes), 1)
+        self.assertEqual(conn.timeout, None)
+        self.assertTrue(handler.close_connection)
+
+    def test_drain_closes_the_connection_when_bytes_are_left(self):
+        # 排空结束时还有没读的请求体就得把 close_connection 置真：服务按 HTTP/1.0 一问一答即关，这现在没有作用——
+        # 防御性不变量，将来升级 HTTP/1.1 时带残余请求体的连接不被复用
+        cases = (('长度不明，对端发了一点就关', b'Transfer-Encoding: chunked\r\n\r\n', [b'5\r\nhello\r\n']),
+                 ('Content-Length 重复，按长度不明算', b'Content-Length: 5\r\nContent-Length: 5\r\n\r\n', [b'abcde']),
+                 ('声明的没发完，对端就关了', b'Content-Length: 50\r\n\r\n', [b'x' * 20]))
+        for name, raw, script in cases:
+            with self.subTest(name=name):
+                handler, conn, rfile = self._handler(raw, script)
+                handler._drain_left()
+                self.assertEqual(b''.join(rfile.got), b''.join(script))   # 对端发的都读走了，读到对端关才停
+                self.assertEqual(conn.timeout, None)
+                self.assertTrue(handler.close_connection)
+        # 声明的比 DRAIN_MAX 多、对端也发得起：读满 DRAIN_MAX 就停，不跟着对端一直读；没读完，旗标照样置真
+        handler, conn, rfile = self._handler(b'Content-Length: 100000\r\n\r\n', [b'x' * 8192] * 20)
+        handler._drain_left()
+        self.assertEqual((len(rfile.got), sum(map(len, rfile.got))), (8, ui.DRAIN_MAX))
+        self.assertEqual(conn.timeout, None)
+        self.assertTrue(handler.close_connection)
+
 
 class TestPage(unittest.TestCase):
 
@@ -471,9 +965,21 @@ class TestPage(unittest.TestCase):
         for needle in ('@import', 'url(http', 'cdn.'):
             self.assertNotIn(needle, self.html.lower())
 
-    def test_page_never_renders_data_as_html(self):
+    def test_page_keeps_data_as_text(self):
         for needle in ('innerHTML', 'outerHTML', 'insertAdjacentHTML', 'document.write', 'eval('):
             self.assertNotIn(needle, self.html)
+
+    def test_page_posts_through_the_one_request_function(self):
+        self.assertEqual(self.html.count('fetch('), 1)
+        for needle in ('/api/department/name', "method: 'POST'"):
+            self.assertIn(needle, self.html)
+        self.assertIn('isComposing', self.html)   # 改名框：输入法组合中的回车不当提交
+
+    def test_page_remembers_collapsed_departments_in_the_browser(self):
+        self.assertIn("'link_collapsed'", self.html)
+        self.assertIn('aria-expanded', self.html)
+        for needle in ('dept-toggle', 'dept-rename', 'dept-edit', 'dept-logo'):
+            self.assertIn(needle, self.html)
 
     def test_page_polls_only_the_state_api_with_token(self):
         self.assertEqual(self.html.count('fetch('), 1)
@@ -481,6 +987,21 @@ class TestPage(unittest.TestCase):
         self.assertIn('POLL_MS = 2000', self.html)        # 2 秒一轮；验收"5 秒内出现"靠它
         for needle in ('sessionStorage', 'Authorization', 'document.hidden', 'token='):
             self.assertIn(needle, self.html)
+
+    def test_router_status_is_a_button_that_asks_before_stopping(self):
+        self.assertRegex(self.html, r'<button[^>]*id="router"')
+        self.assertIn("confirm('停止 router？')", self.html)
+        for needle in ('/api/router/start', '/api/router/stop', '正在启动 router', '正在停止 router', '点击启动'):
+            self.assertIn(needle, self.html)
+
+
+class TestLogoAsset(unittest.TestCase):
+
+    def test_zcode_logo_is_a_small_64px_png(self):
+        data = (ui.LOGO_DIR / 'zcode.png').read_bytes()
+        self.assertEqual(data[:8], b'\x89PNG\r\n\x1a\n')
+        self.assertEqual(struct.unpack('>II', data[16:24]), (64, 64))
+        self.assertLess(len(data), 16384)
 
 
 if __name__ == '__main__':

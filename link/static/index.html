@@ -53,6 +53,15 @@ body {
 .tab[aria-pressed="true"] { background: var(--green); color: #fff; }
 .status { display: flex; align-items: center; gap: 16px; font-size: 13px; color: #ccc; white-space: nowrap; }
 .dot { display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%; background: #888; }
+.router {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;      /* 可点：不在线点一下启动，在线点一下（先确认）停止 */
+}
+.router:disabled { color: var(--muted); cursor: default; }   /* 没取到快照、或启停请求在途 */
 .router.on .dot { background: var(--green); }
 .router.off .dot { background: var(--bad); }
 .failure { padding: 1px 8px; border-radius: 3px; background: var(--bad); color: #fff; font-weight: 600; }
@@ -71,10 +80,65 @@ body {
 .empty { flex: 1; display: flex; align-items: center; justify-content: center; padding: 24px; color: var(--muted); text-align: center; }
 .empty code { padding: 1px 6px; border-radius: 3px; background: #f0f0f0; color: var(--text); font-family: Consolas, Menlo, monospace; }
 
-/* ---- 左栏的行：harness 标题栏、agent、群 ---- */
-.harness-head { padding: 12px 14px 4px; }
-.harness-title { font-weight: 600; overflow-wrap: anywhere; }
-.harness-health { font-size: 12px; color: var(--muted); }
+/* ---- 左栏的行：部门标题栏、agent、群 ---- */
+.harness-head { display: flex; flex-wrap: wrap; align-items: center; column-gap: 4px; padding: 12px 14px 4px; }
+.dept-toggle {
+  flex: 1 1 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.dept-toggle:hover { background: var(--hover); }
+.caret { flex: none; color: var(--muted); }
+.dept-logo { flex: none; width: 20px; height: 20px; }
+img.dept-logo { display: block; }
+span.dept-logo.fallback {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+  background: #dcdcdc;
+  color: #555;
+  font-size: 12px;
+  font-weight: 600;
+}
+.dept-name { min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
+.dept-rename {
+  flex: none;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 3px;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  cursor: pointer;
+  visibility: hidden;   /* 鼠标不在标题栏上时不显示；占位留着，名字不被挤得跳 */
+}
+.harness-head:hover .dept-rename, .dept-rename:focus-visible { visibility: visible; }
+.dept-rename:hover { color: var(--text); }
+.dept-edit {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 1px 4px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  background: #fff;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+}
+.dept-error { flex: none; width: 100%; color: var(--bad); font-size: 12px; }
+.dept-failed { width: 100%; color: var(--bad); font-size: 12px; }
+.harness-health { width: 100%; font-size: 12px; color: var(--muted); }
 .harness-health.stale { color: var(--bad); }
 .row {
   display: block;
@@ -159,7 +223,7 @@ body {
   </nav>
   <div class="status">
     <span id="failure" class="failure" aria-live="polite" hidden></span>
-    <span id="router" class="router"><span class="dot"></span><span id="router-text" aria-live="polite"></span></span>
+    <button type="button" id="router" class="router"><span class="dot"></span><span id="router-text" aria-live="polite"></span></button>
     <span id="refresh"></span>
   </div>
 </header>
@@ -205,8 +269,9 @@ body {
 
 // ================= 常量与状态 =================
 
-const POLL_MS = 2000;             // 轮询间隔：每 2 秒要一次快照
-const TOKEN_KEY = 'link_token';   // 令牌在 sessionStorage 里的键名
+const POLL_MS = 2000;               // 轮询间隔：每 2 秒要一次快照
+const TOKEN_KEY = 'link_token';     // 令牌在 sessionStorage 里的键名
+const COLLAPSED_KEY = 'link_collapsed';   // 折叠着的部门在 localStorage 里的键名（值是键的数组）
 const CHANNEL = new Map([['send', '只能发'], ['recv', '只能收'], ['both', '双向'], ['none', '未接线']]);
 
 let token = '';         // 令牌：每次请求放进 Authorization 头
@@ -214,8 +279,14 @@ let state = null;       // 最近一次取到的快照；还没取到过是 null
 let failure = '';       // ''：上一轮正常；否则是顶栏要显示的那句（连接断开 / 读取失败）
 let lastOkAt = 0;       // 最近一次取到快照的时刻（浏览器时钟，毫秒）
 let inFlight = false;   // 上一轮的请求还没回来：不叠着发
+let routerBusy = '';    // '' | 'starting' | 'stopping'：一条启停请求在途；期间按钮 disabled，文案不被轮询冲掉
+let routerNote = '';    // 启动或停止失败时的半句（'启动失败' / '停止失败' / '另一个窗口正在启动'）；下一次点击清掉
 let view = 'contacts';                            // 当前页签：通讯录 / 群聊
 const picked = { contacts: null, groups: null };  // 两个页签各自选中的项：agent 名 / 群号
+let collapsed = new Set();   // 折叠着的部门的键（deptKey 的文本）
+let editingKey = null;      // 正在改名的部门的键；没在改时是 null
+let submitting = false;     // 改名的请求在途：输入框随后的失焦不再当取消
+let saveFailedKey = null;   // 最近一次改名没保存成功的部门；再保存成功前留着那句提示
 
 const $ = (id) => document.getElementById(id);
 const listEl = $('list'), noteEl = $('list-note'), contactsEl = $('contacts'), groupsEl = $('groups');
@@ -349,17 +420,47 @@ function readToken() {
   }
 }
 
+// ================= 请求 =================
+
+// 整个页面唯一的 fetch 调用：headers 里自动带 Authorization: Bearer <令牌>。
+// 轮询与各条 POST（改名、router 启停）都走它
+async function request(path, options = {}) {
+  const headers = Object.assign({}, options.headers);
+  headers.Authorization = 'Bearer ' + token;
+  return fetch(path, Object.assign({}, options, { headers }));
+}
+
+// POST 一个 JSON 对象。网络错误不抛：返回 {ok: false, status: 0, data: null}；
+// 回应的正文按 JSON 解析（不是 JSON 时 data 为 null）
+async function post(path, body) {
+  let res;
+  try {
+    res = await request(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  } catch (e) {
+    return { ok: false, status: 0, data: null };   // 网络错误：服务停了、连接被拒
+  }
+  let data = null;
+  try {
+    data = await res.json();
+  } catch (e) { /* 回应不是 JSON：按没有正文算 */ }
+  return { ok: res.ok, status: res.status, data };
+}
+
 // ================= 轮询 =================
 
-// 整个页面唯一的外发请求：GET /api/state，带 Authorization: Bearer <令牌>。
-// 没有令牌（页面只提示、不轮询）、标签页不在前台、上一轮还没回来：都不发。
+// 每轮要一次快照（GET /api/state）。没有令牌（页面只提示、不轮询）、标签页不在前台、
+// 上一轮还没回来：都不发。
 async function poll() {
   if (!token || document.hidden || inFlight) return;
   inFlight = true;
   let got = null;
   let problem = '';
   try {
-    const res = await fetch('/api/state', { headers: { Authorization: 'Bearer ' + token } });
+    const res = await request('/api/state');
     if (res.ok) got = await res.json();
     else problem = res.status === 500 ? '读取失败' : '连接断开';   // 403 与别的状态码都算连接断开
   } catch (e) {
@@ -367,7 +468,7 @@ async function poll() {
   } finally {
     inFlight = false;
   }
-  if (got) { state = got; failure = ''; lastOkAt = Date.now(); }   // 成功一次，顶栏的提示就自动消失
+  if (got) { state = got; failure = ''; lastOkAt = Date.now(); forgetGoneDepartments(); }   // 成功一次，顶栏的提示就自动消失
   else failure = problem;
   render();   // 画页面放在 try 的外面：画错了是页面的 bug，要原样报在控制台里，不能混成“连接断开”
 }
@@ -377,10 +478,44 @@ async function poll() {
 function renderStatus() {
   failureEl.hidden = failure === '';
   setText(failureEl, failure);
-  const on = state ? state.router_alive : null;
-  routerEl.className = 'router ' + (on === null ? '' : on ? 'on' : 'off');
-  setText(routerTextEl, on === null ? 'router 未知' : on ? 'router 在线' : 'router 不在线');
+  renderRouter();
   renderRefresh();
+}
+
+// 顶栏的 router：圆点的颜色、状态文字、可点与否。文字按 spec 5.4 的八行来：没取到快照（router 未知）与
+// 启停请求在途（正在启动 / 正在停止 router…）不可点；在线、不在线都可点，上一次的失败提示接在文字后面。
+// 提示与快照状态相反时清掉（比如提示“另一个窗口正在启动”之后 router 上线了）；下一次点击也清掉（见 routerClick）
+function renderRouter() {
+  const on = state ? state.router_alive : null;
+  if (routerNote && on !== null && on !== (routerNote === '停止失败')) routerNote = '';   // '停止失败'说的是在线，其余说的是不在线
+  let text;
+  if (on === null) text = 'router 未知';
+  else if (routerBusy === 'starting') text = '正在启动 router…';
+  else if (routerBusy === 'stopping') text = '正在停止 router…';
+  else if (!routerNote) text = on ? 'router 在线' : 'router 不在线 · 点击启动';
+  else text = on ? 'router 在线 · ' + routerNote : 'router 不在线 · ' + routerNote;
+  routerEl.className = 'router ' + (on === null ? '' : on ? 'on' : 'off');
+  setText(routerTextEl, text);
+  routerEl.disabled = on === null || routerBusy !== '';
+}
+
+// 点顶栏的 router：不在线就拉起来；在线先 confirm，确认了才停。请求在途时按钮 disabled，连点不出第二条；
+// 结束后按结果留一句失败提示（409 是别的窗口正在启动，网络错误不设——连接断开由 #failure 说），再取一次快照
+async function routerClick() {
+  routerNote = '';   // 下一次点击：上一次的提示先清掉
+  if (routerBusy || !state) return;
+  const on = state.router_alive;
+  if (on && !confirm('停止 router？')) return;
+  routerBusy = on ? 'stopping' : 'starting';
+  renderRouter();
+  const res = await post(on ? '/api/router/stop' : '/api/router/start');
+  routerBusy = '';
+  if (!res.ok) {
+    if (res.status === 409) routerNote = '另一个窗口正在启动';
+    else if (res.status !== 0) routerNote = on ? '停止失败' : '启动失败';
+  }
+  renderRouter();   // 先把“正在…”撤下来：标签页在后台时 poll 不发，按钮也不能一直灰着
+  poll();           // 取一次快照：router 的新状态随这份快照上屏
 }
 
 // “刷新：N 秒前”：离最近一次取到快照多久了。它每秒走一次，不用等下一轮请求
@@ -434,6 +569,150 @@ function showList(container, rows, emptyText) {
   syncList(container, rows);
 }
 
+// ================= 部门：折叠与改名 =================
+
+// 一个部门的键：[harness, machine] 序列化成文本——同一个 harness 在两台机器上是两个部门
+function deptKey(d) {
+  return JSON.stringify([d.harness, d.machine]);
+}
+
+// 当前快照里的这个部门（监听器闭包里的 d 可能已过时，以最新的快照为准）
+function deptOf(key) {
+  return state ? state.departments.find((d) => deptKey(d) === key) : null;
+}
+
+// 折叠状态存 localStorage（值是键的数组）。不可用（抛异常）时退到只在内存里记，页面照常
+function loadCollapsed() {
+  try {
+    const arr = JSON.parse(localStorage.getItem(COLLAPSED_KEY) || '[]');
+    if (Array.isArray(arr)) collapsed = new Set(arr.filter((k) => typeof k === 'string'));
+  } catch (e) { /* 读不了：就用内存里的空集合 */ }
+}
+
+function saveCollapsed() {
+  try {
+    localStorage.setItem(COLLAPSED_KEY, JSON.stringify(Array.from(collapsed)));
+  } catch (e) { /* 写不进：折叠状态只留在内存里 */ }
+}
+
+// 每次取到快照后：部门从快照里消失了，浏览器里的折叠记录顺手清掉
+function forgetGoneDepartments() {
+  const alive = new Set(state.departments.map(deptKey));
+  let pruned = false;
+  for (const key of Array.from(collapsed)) {
+    if (!alive.has(key)) { collapsed.delete(key); pruned = true; }
+  }
+  if (pruned) saveCollapsed();
+  if (saveFailedKey != null && !alive.has(saveFailedKey)) saveFailedKey = null;
+}
+
+// ---- 改名 ----
+
+// 按键找部门的标题栏：data-dept 的值里有引号，属性选择器拼不了，挨个比对
+function headOf(key) {
+  for (const head of contactsEl.querySelectorAll('.harness-head')) {
+    if (head.dataset.dept === key) return head;
+  }
+  return null;
+}
+
+// 名单里这一行上一轮的 sig（行还没建过是 null）：正在改名的标题栏沿用它，轮询不把输入框重画掉
+function lastSigOf(container, key) {
+  const entries = lists.get(container);
+  const entry = entries && entries.get(key);
+  return entry ? entry.sig : null;
+}
+
+// 把一行从名单里删掉（连同 syncList 的记账）：下一次 render 会按新状态重建它
+function dropRow(container, key) {
+  const entries = lists.get(container);
+  const entry = entries && entries.get(key);
+  if (entry) { entry.node.remove(); entries.delete(key); }
+}
+
+// 页面上开着的改名输入框（至多一个）
+function editInput() {
+  return contactsEl.querySelector('input.dept-edit');
+}
+
+// 开始改名：名字换成输入框（值是当前的显示名），全选、聚焦
+function startEdit(key) {
+  const d = deptOf(key);
+  const head = d && headOf(key);
+  const name = head && head.querySelector('.dept-name');
+  if (!name) return;
+  editingKey = key;
+  const input = el('input', 'dept-edit');
+  input.type = 'text';
+  input.value = d.name;
+  input.addEventListener('keydown', onEditKey);
+  input.addEventListener('blur', onEditBlur);
+  name.replaceWith(input);
+  input.focus();
+  input.select();
+}
+
+function onEditKey(event) {
+  if (event.isComposing) return;   // 组合中的回车是确认输入法候选，不是提交——没上屏的中间值不能存
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    submitEdit();
+  } else if (event.key === 'Escape') {
+    event.preventDefault();
+    endEdit();
+  }
+}
+
+// 输入框失焦（点到别处）：取消。提交中随后的失焦不当取消
+function onEditBlur() {
+  if (!submitting) endEdit();
+}
+
+// 回车：提交改名。先立“提交中”的标记
+function submitEdit() {
+  const input = editInput();
+  const key = editingKey;
+  const d = deptOf(key);
+  if (!input || key == null || !d || submitting) return;
+  submitting = true;
+  clearEditError(input);
+  post('/api/department/name', { harness: d.harness, machine: d.machine, name: input.value }).then((res) => {
+    submitting = false;
+    if (editingKey !== key) return;   // 期间已经取消：这次的结果不再动页面，下一轮轮询见分晓
+    if (res.ok) {
+      if (saveFailedKey === key) saveFailedKey = null;   // 只清本部门的失败提示；别的部门挂着的提示不跟着清
+      endEdit();
+      poll();   // 取一次快照：新名字随下一份快照上屏
+    } else if (res.status === 400) {
+      showEditError(input);   // 名字不合法：输入框不关，改了再回车
+    } else {
+      saveFailedKey = key;    // 404、500、网络错误：结束编辑，标题栏下留一句
+      endEdit();
+      poll();
+    }
+  });
+}
+
+// 名字不合法：输入框后面加一段固定文案（上一次的先拿掉）
+function showEditError(input) {
+  clearEditError(input);
+  input.after(el('span', 'dept-error', '名字不合法：最长 40 个字，不能有换行'));
+}
+
+function clearEditError(input) {
+  const err = input.parentElement && input.parentElement.querySelector('.dept-error');
+  if (err) err.remove();
+}
+
+// 结束编辑（保存、取消、失败都一样）：把这一行从名单里删掉再 render，让它按新状态重建
+function endEdit() {
+  const key = editingKey;
+  editingKey = null;
+  if (key == null) return;
+  dropRow(contactsEl, 'd:' + key);
+  render();
+}
+
 // ================= 通讯录 =================
 
 // 最近活动：有时间的显示相对时间（每轮重算），没有的显示“未知”
@@ -456,32 +735,85 @@ function buildAgentRow(agent) {
   return row;
 }
 
-// harness 的标题栏：名字、（agent 数）、值守健康；失联另加一个标记
-function buildHarnessHead(harness) {
-  const dk = harness.doorkeeper;
-  const head = el('div', 'harness-head');
-  head.append(el('div', 'harness-title', harness.name + '（' + harness.agents.length + '）'));
+// 部门的图标：有 logo 用图（20 像素见方，alt 空——harness 名在 title 里），没有用通用图标：
+// 灰底圆角方块，里面是 harness 名的第一个字符（ASCII 字母转大写）
+function buildDeptLogo(d) {
+  if (d.logo) {
+    const img = el('img', 'dept-logo');
+    img.src = d.logo;
+    img.alt = '';
+    img.title = 'harness：' + d.harness;
+    return img;
+  }
+  const first = Array.from(d.harness)[0] || '';
+  const box = el('span', 'dept-logo fallback', /[a-z]/.test(first) ? first.toUpperCase() : first);
+  box.title = 'harness：' + d.harness;
+  return box;
+}
+
+// 值守那一行（折叠时整个不渲染）：登记与最近巡检；失联时文字变红，标记在标题栏里
+function buildDoorkeeperLine(dk) {
   const health = el('div', 'harness-health');
   if (!dk.registered) health.textContent = '值守：未登记';
   else if (!isTime(dk.last_patrol)) health.textContent = '值守：还没巡检过';
   else health.append('值守：最近巡检 ', agoLabel(dk.last_patrol));
-  if (dk.stale) { health.classList.add('stale'); health.append(chip('stuck', '失联')); }
-  head.append(health);
+  if (dk.stale) health.classList.add('stale');
+  return health;
+}
+
+// 部门的标题栏：折叠箭头、图标、部门名（只有这三样，没有 harness 名、没有人数）；失联的标记也放在
+// 标题里——折叠时它仍要看得见。✎ 是独立的按钮，不嵌在标题按钮里（按钮里不套按钮）
+function buildDepartmentHead(d, isFolded) {
+  const dk = d.doorkeeper;
+  const key = deptKey(d);
+  const head = el('div', 'harness-head');
+  head.dataset.dept = key;
+  const toggle = el('button', 'dept-toggle');
+  toggle.type = 'button';
+  toggle.setAttribute('aria-expanded', String(!isFolded));
+  toggle.append(el('span', 'caret', isFolded ? '▸' : '▾'), buildDeptLogo(d), el('span', 'dept-name', d.name));
+  if (dk.stale) toggle.append(chip('stuck', '失联'));
+  toggle.addEventListener('click', (event) => {
+    if (event.target.closest('.dept-edit')) return;   // 点的是改名输入框：算编辑，不算折叠
+    if (editingKey === key) return;                   // 正在改名：不当折叠用，免得这一行被冻结着重画不了
+    if (collapsed.has(key)) collapsed.delete(key); else collapsed.add(key);
+    saveCollapsed();
+    render();
+  });
+  head.append(toggle);
+  const rename = el('button', 'dept-rename', '✎');
+  rename.type = 'button';
+  rename.title = '改名';
+  rename.addEventListener('click', () => startEdit(key));
+  head.append(rename);
+  if (saveFailedKey === key) head.append(el('div', 'dept-failed', '没保存成功'));
+  if (!isFolded) head.append(buildDoorkeeperLine(dk));
   return head;
 }
 
-// 左栏：每个 harness 一个块（标题栏，下面是它的 agent，各一行）。
+// 左栏：每个部门一个块（标题栏，展开时下面是它的 agent，各一行）。
 // 标题栏的“最近巡检”和行的“最近活动”跟着每一份快照走：重画判据里只放“有没有这个时间”，时间戳本身由 retime 每轮换新
 function renderContacts() {
   groupsEl.hidden = true;
   const rows = [];
-  for (const h of state.harnesses) {
-    const dk = h.doorkeeper;
-    rows.push(['h:' + h.name, JSON.stringify([h.agents.length, dk.registered, isTime(dk.last_patrol), dk.stale]),
-               () => buildHarnessHead(h), (head) => retime(head, dk.last_patrol)]);
-    for (const a of h.agents) {
-      rows.push(['a:' + a.name, JSON.stringify([a.desc, a.channel, a.pending, a.stuck, isTime(a.last_seen)]),
-                 () => buildAgentRow(a), (row) => retime(row, a.last_seen)]);
+  for (const d of state.departments) {
+    const dk = d.doorkeeper;
+    const key = deptKey(d);
+    const folded = collapsed.has(key);
+    // 标题栏的重画判据：改名前后、图标、折叠与否、人数、值守三态。正在改名的这一行沿用上一轮的
+    // sig（输入框和焦点都留着），refresh 也不调
+    const sig = JSON.stringify([d.name, d.renamed, d.logo, folded, d.agents.length,
+                                dk.registered, isTime(dk.last_patrol), dk.stale]);
+    if (editingKey === key) {
+      rows.push(['d:' + key, lastSigOf(contactsEl, 'd:' + key) || sig, () => buildDepartmentHead(d, folded)]);
+    } else {
+      rows.push(['d:' + key, sig, () => buildDepartmentHead(d, folded), (head) => retime(head, dk.last_patrol)]);
+    }
+    if (!folded) {
+      for (const a of d.agents) {
+        rows.push(['a:' + a.name, JSON.stringify([a.desc, a.channel, a.pending, a.stuck, isTime(a.last_seen)]),
+                   () => buildAgentRow(a), (row) => retime(row, a.last_seen)]);
+      }
     }
   }
   showList(contactsEl, rows, '还没有 agent 注册');
@@ -491,7 +823,7 @@ function renderContacts() {
 
 // 右栏的 agent 详情；选中的 agent 不在了（记录被删）就回到提示
 function renderAgentDetail() {
-  const agent = state.harnesses.flatMap((h) => h.agents).find((a) => a.name === picked.contacts);
+  const agent = state.departments.flatMap((d) => d.agents).find((a) => a.name === picked.contacts);
   if (!agent) { showEmpty('点左边的一个 agent，看它的详情'); return; }
   showPane('agent');
   setText($('agent-name'), agent.name);
@@ -618,6 +950,7 @@ function switchView(name) {
 
 $('tab-contacts').addEventListener('click', () => switchView('contacts'));
 $('tab-groups').addEventListener('click', () => switchView('groups'));
+routerEl.addEventListener('click', routerClick);
 
 // 点名单里的一行：记下选中的是谁，右栏换成它的内容
 for (const [container, which] of [[contactsEl, 'contacts'], [groupsEl, 'groups']]) {
@@ -633,6 +966,7 @@ for (const [container, which] of [[contactsEl, 'contacts'], [groupsEl, 'groups']
 document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
 
 readToken();
+loadCollapsed();
 render();
 if (token) {   // 没有令牌就不轮询：render 已经把提示画上了
   poll();
