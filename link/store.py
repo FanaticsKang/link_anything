@@ -22,6 +22,7 @@ from link.ported import (
 MAX_BODY = 8000
 RESERVED_NAME = 'link'
 QUEUE_KINDS = ('msgs', 'regs', 'topo')
+STOP_FILE = 'router.stop'
 
 
 def _edge_file(a, b):
@@ -260,6 +261,17 @@ class Store:
         if not hb:
             return False
         return (now() - hb.get('ts', 0)) <= stale
+
+    def stop_requested(self):
+        """是否有人请求停止 router：数据根下有停止标记（STOP_FILE）就为真。"""
+        return (self.root / STOP_FILE).exists()
+
+    def clear_stop(self):
+        """删掉停止标记；没有标记时静默，别的 OSError 原样抛出。"""
+        try:
+            (self.root / STOP_FILE).unlink()
+        except FileNotFoundError:
+            pass
 
     # ---- 唤醒（请求队列 / 重试状态 / 值守登记） ----
 
