@@ -53,6 +53,15 @@ body {
 .tab[aria-pressed="true"] { background: var(--green); color: #fff; }
 .status { display: flex; align-items: center; gap: 16px; font-size: 13px; color: #ccc; white-space: nowrap; }
 .dot { display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%; background: #888; }
+.router {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;      /* 可点：不在线点一下启动，在线点一下（先确认）停止 */
+}
+.router:disabled { color: var(--muted); cursor: default; }   /* 没取到快照、或启停请求在途 */
 .router.on .dot { background: var(--green); }
 .router.off .dot { background: var(--bad); }
 .failure { padding: 1px 8px; border-radius: 3px; background: var(--bad); color: #fff; font-weight: 600; }
@@ -214,7 +223,7 @@ span.dept-logo.fallback {
   </nav>
   <div class="status">
     <span id="failure" class="failure" aria-live="polite" hidden></span>
-    <span id="router" class="router"><span class="dot"></span><span id="router-text" aria-live="polite"></span></span>
+    <button type="button" id="router" class="router"><span class="dot"></span><span id="router-text" aria-live="polite"></span></button>
     <span id="refresh"></span>
   </div>
 </header>
@@ -270,6 +279,8 @@ let state = null;       // 最近一次取到的快照；还没取到过是 null
 let failure = '';       // ''：上一轮正常；否则是顶栏要显示的那句（连接断开 / 读取失败）
 let lastOkAt = 0;       // 最近一次取到快照的时刻（浏览器时钟，毫秒）
 let inFlight = false;   // 上一轮的请求还没回来：不叠着发
+let routerBusy = '';    // '' | 'starting' | 'stopping'：一条启停请求在途；期间按钮 disabled，文案不被轮询冲掉
+let routerNote = '';    // 启动或停止失败时的半句（'启动失败' / '停止失败' / '另一个窗口正在启动'）；下一次点击清掉
 let view = 'contacts';                            // 当前页签：通讯录 / 群聊
 const picked = { contacts: null, groups: null };  // 两个页签各自选中的项：agent 名 / 群号
 let collapsed = new Set();   // 折叠着的部门的键（deptKey 的文本）
@@ -467,10 +478,44 @@ async function poll() {
 function renderStatus() {
   failureEl.hidden = failure === '';
   setText(failureEl, failure);
-  const on = state ? state.router_alive : null;
-  routerEl.className = 'router ' + (on === null ? '' : on ? 'on' : 'off');
-  setText(routerTextEl, on === null ? 'router 未知' : on ? 'router 在线' : 'router 不在线');
+  renderRouter();
   renderRefresh();
+}
+
+// 顶栏的 router：圆点的颜色、状态文字、可点与否。文字按 spec 5.4 的八行来：没取到快照（router 未知）与
+// 启停请求在途（正在启动 / 正在停止 router…）不可点；在线、不在线都可点，上一次的失败提示接在文字后面。
+// 提示与快照状态相反时清掉（比如提示“另一个窗口正在启动”之后 router 上线了）；下一次点击也清掉（见 routerClick）
+function renderRouter() {
+  const on = state ? state.router_alive : null;
+  if (routerNote && on !== null && on !== (routerNote === '停止失败')) routerNote = '';   // '停止失败'说的是在线，其余说的是不在线
+  let text;
+  if (on === null) text = 'router 未知';
+  else if (routerBusy === 'starting') text = '正在启动 router…';
+  else if (routerBusy === 'stopping') text = '正在停止 router…';
+  else if (!routerNote) text = on ? 'router 在线' : 'router 不在线 · 点击启动';
+  else text = on ? 'router 在线 · ' + routerNote : 'router 不在线 · ' + routerNote;
+  routerEl.className = 'router ' + (on === null ? '' : on ? 'on' : 'off');
+  setText(routerTextEl, text);
+  routerEl.disabled = on === null || routerBusy !== '';
+}
+
+// 点顶栏的 router：不在线就拉起来；在线先 confirm，确认了才停。请求在途时按钮 disabled，连点不出第二条；
+// 结束后按结果留一句失败提示（409 是别的窗口正在启动，网络错误不设——连接断开由 #failure 说），再取一次快照
+async function routerClick() {
+  routerNote = '';   // 下一次点击：上一次的提示先清掉
+  if (routerBusy || !state) return;
+  const on = state.router_alive;
+  if (on && !confirm('停止 router？')) return;
+  routerBusy = on ? 'stopping' : 'starting';
+  renderRouter();
+  const res = await post(on ? '/api/router/stop' : '/api/router/start');
+  routerBusy = '';
+  if (!res.ok) {
+    if (res.status === 409) routerNote = '另一个窗口正在启动';
+    else if (res.status !== 0) routerNote = on ? '停止失败' : '启动失败';
+  }
+  renderRouter();   // 先把“正在…”撤下来：标签页在后台时 poll 不发，按钮也不能一直灰着
+  poll();           // 取一次快照：router 的新状态随这份快照上屏
 }
 
 // “刷新：N 秒前”：离最近一次取到快照多久了。它每秒走一次，不用等下一轮请求
@@ -905,6 +950,7 @@ function switchView(name) {
 
 $('tab-contacts').addEventListener('click', () => switchView('contacts'));
 $('tab-groups').addEventListener('click', () => switchView('groups'));
+routerEl.addEventListener('click', routerClick);
 
 // 点名单里的一行：记下选中的是谁，右栏换成它的内容
 for (const [container, which] of [[contactsEl, 'contacts'], [groupsEl, 'groups']]) {
