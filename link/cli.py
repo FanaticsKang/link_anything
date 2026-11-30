@@ -710,7 +710,8 @@ def main(argv):
                         help='（会话侧）新部门的值守会话凭建部门请求里的令牌自登记')
     dj.add_argument('--harness', required=True, help='部门名')
     dj.add_argument('--token', required=True, help='建部门请求里的令牌')
-    rd = sub.add_parser('request-done', help='（会话侧）销账一条已交值守的请求（不存在也算成功）')
+    rd = sub.add_parser('request-done',
+                        help='销账一条已交值守的请求（值守销账或操作者兜底都行，不要求会话内；不存在也算成功）')
     rd.add_argument('id', help='请求编号')
     p = sub.add_parser('caps', help='查我能问的能力项；--mine 看自己声明的；--add/--remove 改自己声明的')
     p.add_argument('--mine', action='store_true', help='只看自己声明的能力项')

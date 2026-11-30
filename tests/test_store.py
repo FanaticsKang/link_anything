@@ -440,6 +440,15 @@ class TestRequests(unittest.TestCase):
         (self.store.requests_dir / 'claimed' / 'worse.json').write_text('也不是 JSON', encoding='utf-8')
         self.assertEqual(self.store.claimed_requests(), [rec])
 
+    def test_claim_requests_skips_undecodable_file_in_place(self):
+        # 解不成 UTF-8 的坏文件（排好文件之后）：认领循环逐文件原地跳过它，好请求照搬不丢——
+        # 不能让一个手改坏的文件把整轮认领连锅端（好请求已搬进 claimed 却永不注入）
+        rec = self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': 'A'})
+        (self.store.requests_dir / 'pending' / 'zz-bad.json').write_bytes(b'\xff\xfe\xfa garbage')
+        self.assertEqual(self.store.claim_requests('zcode'), [rec])
+        self.assertEqual(self.store.claimed_requests(), [rec])
+        self.assertTrue((self.store.requests_dir / 'pending' / 'zz-bad.json').exists())
+
 
 class TestDoorkeepers(unittest.TestCase):
     """doorkeepers/<harness>.json：每个部门一份值守登记；旧的单份 doorkeeper.json 构造时迁移。"""

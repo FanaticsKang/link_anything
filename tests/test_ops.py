@@ -441,6 +441,18 @@ class TestCreateGroup(_NamesFileTest):
         self.assertEqual(self._edge_files(), [])                # 一条边都没落
         self.assertEqual(self.store.pending('topo'), [])        # topo 事件也没有
 
+    def test_member_name_failing_valid_key_is_not_found(self):
+        # 名字过不了 valid_key（'../x' 之类）按未注册抛 NotFound：不拿去拼 agents/、edges/ 的路径。
+        # 界外有同名文件时（数据根下的 x.json）store.agent('../x') 会读到它、注册检查形同虚设，
+        # add_edge 还会把边写到 edges/ 之外——这道检查就是拦这条路的
+        write_json(self.store.root / 'x.json', {'name': 'x'})
+        with self.assertRaises(ops.NotFound):
+            ops.create_group(self.store, ['A', '../x'])
+        self.assertEqual(self._edge_files(), [])                # 一条边都没落
+        self.assertEqual(list(self.store.edges_dir.iterdir()), [])   # 连子目录也没造出来
+        self.assertFalse((self.store.root / 'x__A.json').exists())   # edges/ 之外的界外落盘没有
+        self.assertEqual(self.store.pending('topo'), [])
+
 
 class TestDeleteAgent(_NamesFileTest):
     """delete_agent：spec §5.3 的删除面（含对照文件只删 A 的）、注销通知与归档请求。"""
@@ -546,6 +558,23 @@ class TestDeleteAgent(_NamesFileTest):
         # 注销通知与归档请求照样写
         self.assertEqual(len(list((self.store.spool_root / 'sid-A').glob('*.json'))), 1)
         self.assertEqual(self.store.pending_requests()[0]['kind'], 'archive')
+
+    def test_record_without_session_id_finishes_without_spool(self):
+        # 手工改坏的记录缺 session_id：注销通知本来就无处投（跳过 spool 那一步，不抛），归档
+        # 请求照写、删除照常完成——身份已删，不能因为一个缺字段让整面删除卡在半路
+        self.store.register('A', 'sid-A')
+        rec = self.store.agent('A')
+        del rec['session_id']
+        write_json(self.store.agents_dir / 'A.json', rec)
+        result = ops.delete_agent(self.store, 'A')
+        self.assertEqual(result['name'], 'A')
+        self.assertIsNone(result['session_id'])
+        self.assertFalse((self.store.agents_dir / 'A.json').exists())   # 删除照常完成
+        self.assertEqual(list(self.store.spool_root.iterdir()), [])     # 没写注销通知
+        pending = self.store.pending_requests()                         # 归档请求在
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]['kind'], 'archive')
+        self.assertEqual(pending[0]['name'], 'A')
 
 
 class TestRealRouter(unittest.TestCase):

@@ -927,22 +927,30 @@ function buildOpRow(req) {
   const cancel = el('button', 'op-btn', '取消');
   cancel.type = 'button';
   cancel.title = '删掉这条请求';
-  cancel.addEventListener('click', () => requestAction('/api/request/cancel', req.id));
+  cancel.addEventListener('click', () => requestAction('/api/request/cancel', req.id, row));
   row.append(cancel);
   const resend = el('button', 'op-btn', '重发');
   resend.type = 'button';
   resend.title = '挑回 pending，等值守重做';
   resend.disabled = req.state !== 'claimed';
-  resend.addEventListener('click', () => requestAction('/api/request/resend', req.id));
+  resend.addEventListener('click', () => requestAction('/api/request/resend', req.id, row));
   row.append(resend);
   return row;
 }
 
-// 横带上的一条动作（取消／重发）：成败都刷一轮快照——请求的去向以快照为准；失败的那句进底部提示行
-async function requestAction(path, id) {
-  const res = await post(path, { id: id });
-  if (!res.ok) setNotice(res.data && res.data.error ? res.data.error : '没成功，稍后再试');
-  poll();
+// 横带上的一条动作（取消／重发）：成败都刷一轮快照——请求的去向以快照为准；失败的那句进底部提示行。
+// 该行已有动作在途时忽略再点（双击取消不出第二条 404 提示）：在途标记落在行元素上，快照
+// 重画把这行换掉之后标记自然没了
+async function requestAction(path, id, row) {
+  if (row && row.dataset.busy) return;
+  if (row) row.dataset.busy = '1';
+  try {
+    const res = await post(path, { id: id });
+    if (!res.ok) setNotice(res.data && res.data.error ? res.data.error : '没成功，稍后再试');
+    poll();
+  } finally {
+    if (row) delete row.dataset.busy;
+  }
 }
 
 // 部门的图标：有 logo 用图（20 像素见方，alt 空——harness 名在 title 里），没有用通用图标：
@@ -1247,7 +1255,9 @@ function buildForm(title, sub, fields, submitLabel, onSubmit) {
   form.append(error, actions);
   form.addEventListener('keydown', (event) => {
     if (event.isComposing) return;   // 组合中的回车是确认输入法候选，不是提交——没上屏的中间值不能发
-    if (event.key === 'Enter' && event.target.tagName !== 'TEXTAREA') {
+    // 焦点在取消/提交按钮上时走按钮的原生行为（click 触发各自的监听），这里不再抢一次提交
+    if (event.key === 'Enter' && event.target.tagName !== 'TEXTAREA'
+        && event.target.tagName !== 'BUTTON') {
       event.preventDefault();
       onSubmit();
     }

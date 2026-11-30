@@ -125,7 +125,7 @@ requests/pending/<id>.json                    agents/、edges/、caps/、wakesta
 
 ### 5.3 删除 agent
 
-1. 界面 POST `/api/agent/delete`（agent 详情页的"删除"按钮，二次确认）：持相应的目录锁逐项删——`agents/<名>.json`、它的全部边（两方向）、`caps/<名>.json`、`wakestate/<名>.json`、`wake/<名>.json`（若挂着）、regs 队列里同名请求、msgs 队列里它发的未投递消息（router 可能已认领走的那条就随它投递，见下一条兜底）、整个 `inbox/<名>/`、`archive/<名>/` 与 `outbox/<名>/`（它作为提问方的本地记录，没有别的清理机制）。Windows 上被占着的文件按 `set_caps` 的重试办法删；实在删不掉的跳过并进快照 `errors`，界面显示残留，下次删除或下轮刷新再清。它名下的 `asks/<编号>.json` 提问登记不进删除面：按编号归属、router 是唯一写者、24 小时 TTL（`ask.prune` 在有人提问时触发）——有清理机制的东西交给清理机制，在途回答投给已删名字由下一条兜底；
+1. 界面 POST `/api/agent/delete`（agent 详情页的"删除"按钮，二次确认）：持相应的目录锁逐项删——`agents/<名>.json`、它的全部边（两方向）、`caps/<名>.json`、`wakestate/<名>.json`、`wake/<名>.json`（若挂着）、regs 队列里同名请求、msgs 队列里它发的未投递消息（router 可能已认领走的那条就随它投递，见下一条兜底）、整个 `inbox/<名>/`、`archive/<名>/` 与 `outbox/<名>/`（它作为提问方的本地记录，没有别的清理机制）。Windows 上被占着的文件按 `set_caps` 的重试办法删；实在删不掉的跳过并进 POST 响应的 `leftovers` 字段、界面提示重删（快照每 2 秒扫全目录对注册表太贵，实施期改读法），下次删除或下轮刷新再清。它名下的 `asks/<编号>.json` 提问登记不进删除面：按编号归属、router 是唯一写者、24 小时 TTL（`ask.prune` 在有人提问时触发）——有清理机制的东西交给清理机制，在途回答投给已删名字由下一条兜底；
 2. **router 补一条**：`Store.deliver` 投递前看 `agents/<名>.json` 在不在——不在就跳过写入、返回标记，router 记一行日志。这一条规则同时兜住：删完身份后其队列残留消息的退回、提问回答投给已删提问方、topo 通知（后者本就有 agent 存在检查）。spool 不受影响（按会话 ID，不按名字）。它兜的是**消息类**投递；**注册类**兜不住——已被 router 认领进 `processing/regs/` 的同名请求（删除扫不到它，且认领时内容已读进内存，删 processing 文件也拦不住裁决）、以及删除后、归档前它自己的会话重跑一次 `register`，都会让 agent 复活。裁定（预审 2026-11-30）：**接受这个窗口**——复活在界面上可见，再点一次删除即净；不为它加墓碑机制（预期罕见，与 5.5 的取舍一致）；
 3. 归档请求：删除的同时写 `requests/pending/<id>.json`（kind=archive，含从记录里取出的会话 ID），值守下一轮巡检认领并注入固定模板：对 `<会话ID>` 调用 SetSessionArchived，然后用 Bash 运行 `<PY> <CLI> request-done <编号>` 销账；
 4. spool 里给该会话留一条注销通知（"你已注销：agent X 已被操作者删除，你不再是 link 的 agent"）——哪天这个会话被恢复或继续用，钩子一收 spool 它就知道发生了什么；
@@ -167,7 +167,7 @@ requests/pending/<id>.json                    agents/、edges/、caps/、wakesta
 | `/api/request/cancel` | `{id}` | 删 pending 或 claimed 的请求文件 |
 | `/api/request/resend` | `{id}` | claimed 改名回 pending |
 
-`POST_ROUTES` 白名单加六条。表单字段上限：名字 80、说明 500、能力 20 条（`MAX_BODY` 4096 兜底超限回 413）。
+`POST_ROUTES` 白名单加六条。表单字段上限：名字 80、说明 500、能力 20 条（`MAX_BODY` 8192 兜底超限回 413，原 4096；合法满额表单超限，实施期改，见计划执行期裁定）。
 
 **快照扩展**（`snapshot()`，全部只读）：
 
@@ -203,7 +203,7 @@ requests/pending/<id>.json                    agents/、edges/、caps/、wakesta
 | harness | `{id, kind:'harness', harness, token, ts}` |
 | archive | `{id, kind:'archive', name, session_id, harness, ts}` |
 
-**`doorkeepers/<harness>.json`**：`{harness, session_id, ts, wait_started, last_patrol}`（现 doorkeeper.json 的字段＋harness）。迁移见 5.2。
+**`doorkeepers/<harness>.json`**：`{session_id, ts, wait_started, last_patrol}`（现 doorkeeper.json 的字段；harness 由文件名推导、不落盘，迁移零字段改动）。迁移见 5.2。
 
 **agent 记录**：增 `harness` 字段（`register` 与 `process_reg` 落；省略时推导照旧按 zcode，老记录不动）。
 

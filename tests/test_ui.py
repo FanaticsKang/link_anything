@@ -1301,6 +1301,20 @@ class TestPage(unittest.TestCase):
                        '取消', '重发', 'state.requests', 'ghost'):
             self.assertIn(needle, self.html, msg=needle)
 
+    def test_page_op_row_actions_guard_inflight_per_row(self):
+        # 横带上每行的取消/重发带在途守卫：该行已有动作在途时忽略再点（双击不出第二条 404 提示）；
+        # 标记落在行元素上，快照重画换掉这行后自然清零
+        for needle in ("async function requestAction(path, id, row)",
+                       'row.dataset.busy', 'delete row.dataset.busy',
+                       "requestAction('/api/request/cancel', req.id, row)",
+                       "requestAction('/api/request/resend', req.id, row)"):
+            self.assertIn(needle, self.html, msg=needle)
+
+    def test_page_modal_enter_leaves_buttons_alone(self):
+        # 弹层表单的回车提交不抢按钮的活：焦点在取消/提交按钮上按 Enter 走按钮原生行为（click）
+        self.assertIn("event.target.tagName !== 'TEXTAREA'", self.html)
+        self.assertIn("event.target.tagName !== 'BUTTON'", self.html)
+
     def test_page_copy_uses_full_width_commas(self):
         # 中文语境用全角逗号：抽查"进行中的操作"一带——含中文的字符串字面量里不许混进半角逗号
         bad = [literal for literal in re.findall(r"'([^'\n]*)'", self.html)
