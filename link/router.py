@@ -1,8 +1,8 @@
 """router：唯一裁决与投递执行点。
 
-扫中心队列 → decision()（v1 = 查出边 fan-out）→ 投递或退回；
-处理注册请求与接线变更事件；崩溃后从 processing/ 恢复。
-只写 inbox/ 的进程（除本模块外无任何代码投递）。
+扫中心队列 → decision()（v1 = 查出边 fan-out）→ 投递或退回；提问与回答交给 ask.py 的路由处理器；
+处理注册请求、能力变更（caps 队列）与接线变更事件；崩溃后从 processing/ 恢复。
+投递只发生在本模块与 ask.py 的路由处理器里，且都只由 router 调用。
 """
 import os
 import time
@@ -34,6 +34,12 @@ def decision(msg, store):
 
 
 def process_msg(msg, store):
+    # 提问与回答按登记路由（设计 6.3、6.4），不走盲发的裁决
+    kind = msg.get('kind')
+    if kind == 'ask':
+        return ask.process_ask(msg, store)
+    if kind == 'answer':
+        return ask.process_answer(msg, store)
     targets, _ = decision(msg, store)
     if not targets:
         store.bounce(msg['from'], BOUNCE_REASON, msg['id'])

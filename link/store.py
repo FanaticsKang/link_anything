@@ -394,3 +394,43 @@ class Store:
                'ts': now()}
         write_json(self.queue_dir / 'caps' / (req['id'] + '.json'), req)
         return req
+
+    # ---- 提问与回答（asks/<编号>.json 是提问登记，router 是唯一的写者） ----
+
+    def enqueue_ask(self, sender: str, ask: str, cap: str, body: str, mid: str) -> dict:
+        """一条提问进 msgs 队列：一次提问选了几项就有几条，共用提问编号 ask，各有各的消息编号 mid。"""
+        msg = {'id': mid, 'kind': 'ask', 'ask': ask, 'cap': cap, 'from': sender,
+               'body': body, 'ts': now()}
+        write_json(self.queue_dir / 'msgs' / (mid + '.json'), msg)
+        return msg
+
+    def enqueue_answer(self, sender: str, reply_to: str, body: str, mid: str) -> dict:
+        """一条回答进 msgs 队列：reply_to 是它回答的那条提问的编号。"""
+        msg = {'id': mid, 'kind': 'answer', 'reply_to': reply_to, 'from': sender,
+               'body': body, 'ts': now()}
+        write_json(self.queue_dir / 'msgs' / (mid + '.json'), msg)
+        return msg
+
+    def register_ask(self, rec: dict) -> None:
+        """持 asks_dir 的目录锁写 asks/<rec['id']>.json。已有登记且已回答时不覆盖：
+        同一条提问被重复处理（崩溃重放）时，不能把已经答完的登记重置。"""
+        with locked(self.asks_dir):
+            path = self.asks_dir / (rec['id'] + '.json')
+            old = read_json(path)
+            if old and old.get('answered'):
+                return
+            write_json(path, rec)
+
+    def ask_record(self, sub_id: str) -> dict | None:
+        """编号为 sub_id 的提问登记；没有返回 None。"""
+        return read_json(self.asks_dir / (sub_id + '.json'))
+
+    def mark_answered(self, sub_id: str, answer_id: str) -> None:
+        """持 asks_dir 的目录锁把登记标成已回答，记下回答的编号与时间；登记不在时静默。"""
+        with locked(self.asks_dir):
+            path = self.asks_dir / (sub_id + '.json')
+            rec = read_json(path)
+            if not rec:
+                return
+            rec.update(answered=True, answer_id=answer_id, answered_ts=now())
+            write_json(path, rec)
