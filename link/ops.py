@@ -26,10 +26,11 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from link.ported import locked, read_text_retry, write_json
-from link.store import STOP_FILE
+# agent 记录里没有 harness 字段（或它不是非空字符串）时算 DEFAULT_HARNESS。它原定义在本模块，
+# 值守记录按部门存之后 store 也要用（迁移与旧三件委托），定义搬到 store.py、这里经 import 转发
+# 导出——ops.DEFAULT_HARNESS 的老引用（ui.py）不动
+from link.store import DEFAULT_HARNESS, STOP_FILE
 
-# agent 记录里没有 harness 字段（或它不是非空字符串）时算这个 harness
-DEFAULT_HARNESS = 'zcode'
 # 注册时写死的 machine：它表示"就在这台机器上"，推导部门时要换成这台机器的名字
 LOCAL_MACHINE = 'local'
 # 各部门的显示名（改过名的才有）存在数据根下的这个文件里

@@ -183,7 +183,9 @@ class _SnapshotTest(unittest.TestCase):
         write_json(self.store.agents_dir / 'D.json', {'name': '../evil', 'session_id': 'sid-D'})
         write_json(self.store.agents_dir / 'E.json', {'name': 'E'})
         write_json(self.store.agents_dir / 'F.json', {'name': 'A', 'session_id': 'sid-A'})
-        write_json(Path(self._tmp.name) / 'doorkeeper.json',
+        # 值守记录按部门存（ui3 Task 3）后 zcode 部门的登记在 doorkeepers/zcode.json，
+        # 旧的根下 doorkeeper.json 构造时已迁移；坏记录（last_patrol 不是数字）种到现行位置
+        write_json(self.store.doorkeepers_dir / 'zcode.json',
                    {'session_id': 'sess_dk', 'last_patrol': 'abc'})
         (self.store.wake_state_dir / 'A.json').write_text('重试状态坏了', encoding='utf-8')
         snap = ui.snapshot(self.store, ts=1000.0)
