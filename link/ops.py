@@ -124,8 +124,8 @@ def _read_strict(store) -> dict:
         return _parse_names(read_text_retry(store.root / NAMES_FILE))
     except FileNotFoundError:
         return {}
-    except ValueError:
-        raise Corrupt('%s 读不出或形状不对' % NAMES_FILE) from None
+    except ValueError as e:
+        raise Corrupt('%s 读不出或形状不对：%s' % (NAMES_FILE, e)) from None
 
 
 def save_department_name(store, harness, machine, name, known: Iterable[tuple[str, str]]) -> dict:
