@@ -682,7 +682,7 @@ Expected: ERROR / FAIL，原因是 `enqueue_ask`、`process_ask` 等不存在。
 - `find_provider`：在 `store.all_caps()` 里找声明了这个能力项、不是提问方自己、注册记录还在、且与提问方双向接着的 agent；按名字排序取第一个（名字全网唯一，正常只有一个）。
 - `process_ask(msg, store)`：
   - 有提供方：`store.register_ask(...)`（`to` 是它、`answered` 为假），`store.deliver(提供方, msg)`，返回 1。
-  - 没有：登记一条 `to` 为 `None`、`answered` 为真的记录；向提问方投中心代答并返回 1。代答的消息 id 是 `'noans-%s' % msg['id']`（确定性 id，重放不重复），`kind: 'answer'`、`from: 'link'`、`ok: False`，带 `ask`、`reply_to`、`cap`、`question`。正文是“「<能力项>」现在问不到：<原因>。用 link caps 看当前清单。”，原因三选一：没有人声明这项能力；提供这项能力的 agent 没有和你双向接着线（单向的管只能发、等不到答案）；这是你自己声明的能力项。
+  - 没有：先向提问方投中心代答，再登记一条 `to` 为 `None`、`answered` 为真的记录，返回 1（先投递、后登记：两步之间崩溃，重放时不会因为“登记已在且已回答”就什么都不做，把代答丢了）。代答的消息 id 是 `'noans-%s' % msg['id']`（确定性 id，重放不重复），`kind: 'answer'`、`from: 'link'`、`ok: False`，带 `ask`、`reply_to`、`cap`、`question`。正文是“「<能力项>」现在问不到：<原因>。用 link caps 看当前清单。”，原因三选一：没有人声明这项能力；提供这项能力的 agent 没有和你双向接着线（单向的管只能发、等不到答案）；这是你自己声明的能力项。
 - `process_answer(msg, store)`：按 `msg['reply_to']` 查登记。以下四种情况 `store.bounce(msg['from'], 原因, msg['id'])` 并返回 0：登记不在（“这条回答对不上任何提问（编号不对，或提问登记已过期清理）”）；回答的人不是登记里的提供方（“这个提问不是问你的”）；已经回答过（“这个提问已经回答过了”）；提问方不在回答者的出边里（“你的回信无处投递：到提问方的通道已经拆了”）。否则把回答投给提问方——消息是 `msg` 加上 `ask`、`cap`、`question`（取自登记）、`ok: True`——再 `mark_answered`，返回 1。先投递、后标记：等待的一方看到“已回答”时，答案一定已经在收件箱或归档里。
   - 崩溃重放要是空操作：`process_answer` 开头——登记里记的 `answer_id` 就是这条回答的编号时，什么都不做、返回 0（不给回答的人发“已经回答过”）；`process_ask` 开头——这条提问的登记已在且已回答时，什么都不做、返回 0（已结案的提问不再投出去）。
   - 编号不进路径：`Store.ask_record` 对不合法的编号（`valid_key` 不过）直接返回 `None`，不拼路径；于是 `answer` 里带路径的编号按“登记不在”退回，而不是去读别的文件。
