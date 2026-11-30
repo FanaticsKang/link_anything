@@ -644,6 +644,172 @@ class _ServerTest(unittest.TestCase):
         path.write_text('{}', encoding='utf-8')                # 操作者把文件修好
         self.assertEqual(self._rename(body)[0], 200)
 
+    def test_post_route_without_handler_is_404(self):
+        # POST_ROUTES 里出现了没有处理函数的路径：要回 404，不能不回应就让连接关掉
+        with mock.patch('link.ui.POST_ROUTES', ui.POST_ROUTES + ('/api/nope',)):
+            self.assertEqual(self._post('/api/nope', b'', {'Authorization': 'Bearer tok123'})[0], 404)
+
+
+class _FakeSocket:
+    """_drain_left 用的假 connection：gettimeout 给回当前的超时，settimeout 记下每次收到的值。"""
+
+    def __init__(self, timeout=None):
+        self.timeout = timeout
+        self.timeouts = []                 # settimeout 收到的值，按调用顺序
+
+    def gettimeout(self):
+        return self.timeout
+
+    def settimeout(self, value):
+        self.timeouts.append(value)
+        self.timeout = value
+
+
+class _FakeReader:
+    """_drain_left 用的假 rfile：数据按脚本（可迭代）一份一份地到——字节就是读到的，异常就地抛；脚本走完就是对端关了。
+    read1 每次只收一份（真 read1 每次至多向套接字读一次，对端慢慢发时循环才守得住总时长），read 凑够字节数才停
+    （真 read 是这样：对端不停手就一直读）。sizes 记下每次读取被要的字节数，got 记下每次读到的。"""
+
+    def __init__(self, script):
+        self.script = iter(script)
+        self.pending = b''                 # 到了、还没被读走的字节
+        self.sizes = []                    # 每次读取被要的字节数
+        self.got = []                      # 每次读到的字节（读到对端关了的那次 b'' 不算）
+
+    def _take(self, size):
+        self.sizes.append(size)
+        while not self.pending:
+            try:
+                chunk = next(self.script)
+            except StopIteration:
+                return b''                 # 对端关了
+            if isinstance(chunk, Exception):
+                raise chunk
+            self.pending = chunk
+        got, self.pending = self.pending[:size], self.pending[size:]
+        self.got.append(got)
+        return got
+
+    def read(self, size):
+        got = b''
+        while len(got) < size:
+            chunk = self._take(size - len(got))
+            if not chunk:
+                break
+            got += chunk
+        return got
+
+    def read1(self, size):
+        return self._take(size)
+
+
+class _FakeClock:
+    """假的 time.monotonic：现在几点由测试拨（patch 到 link.ui.time.monotonic 上）。"""
+
+    def __init__(self, now=1000.0):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+def _slow_sender(clock, pace=0.05):
+    """对端每 pace 秒发 1 字节、不停手：单次读永远等得到数据，不会超时。
+    排空若跟着它一直读，读满 2000 份之后由这里打断——测试是失败，不是挂死。"""
+    for _ in range(2000):
+        yield b'x'
+        clock.now += pace
+    raise AssertionError('排空没有在时限内停住')
+
+
+class TestDrainLeft(unittest.TestCase):
+    """_drain_left 的硬边界：假套接字加假时钟，不真读也不真睡。真实连接上的表现见 _ServerTest 的两条排空用例。"""
+
+    def _handler(self, raw_headers, script=(), timeout=None):
+        """绕过 __init__ 造一个 _Handler，只带 _read_body 与 _drain_left 用到的几样：头（原样的字节，按服务同样的方式
+        解析）、connection、rfile；还没读过请求体（_body_read 为 0），连接按 HTTP/1.1 长连接算（close_connection 为假）。
+        返回 (handler, 假 connection, 假 rfile)。"""
+        handler = object.__new__(ui._Handler)
+        handler.headers = http.client.parse_headers(io.BytesIO(raw_headers))
+        handler._body_read = 0
+        handler.connection = conn = _FakeSocket(timeout)
+        handler.rfile = rfile = _FakeReader(script)
+        handler.close_connection = False
+        return handler, conn, rfile
+
+    def test_drain_touches_no_socket_when_nothing_is_left(self):
+        # 没声明请求体、长度是 0、_read_body 已经读完：不设超时、不读任何字节，连接照旧
+        for name, raw in (('没有 Content-Length', b'\r\n'), ('长度是 0', b'Content-Length: 0\r\n\r\n')):
+            with self.subTest(name=name):
+                handler, conn, rfile = self._handler(raw)
+                handler._drain_left()
+                self.assertEqual((conn.timeouts, rfile.sizes), ([], []))
+                self.assertFalse(handler.close_connection)
+        handler, conn, rfile = self._handler(b'Content-Length: 7\r\n\r\n', script=[b'{"a":1}'])
+        self.assertEqual(handler._read_body(), (b'{"a":1}', 7, None))
+        handler._drain_left()
+        self.assertEqual((conn.timeouts, rfile.sizes), ([], [7]))       # 只有 _read_body 那一次读
+        self.assertFalse(handler.close_connection)
+
+    def test_drain_reads_the_rest_and_restores_the_timeout(self):
+        for original in (None, 7.5):
+            with self.subTest(original=original):
+                handler, conn, rfile = self._handler(b'Content-Length: 50\r\n\r\n', [b'x' * 50], timeout=original)
+                handler._drain_left()
+                self.assertEqual(rfile.sizes, [50])                      # 只读剩下的那 50 字节
+                self.assertEqual(len(conn.timeouts), 2)                  # 读之前设，读完恢复
+                self.assertGreater(conn.timeouts[0], 0)
+                self.assertLessEqual(conn.timeouts[0], ui.DRAIN_SECONDS)
+                self.assertEqual(conn.timeout, original)
+                self.assertFalse(handler.close_connection)               # 读完了：连接留着
+        # 'too_large'：_read_body 读了 DRAIN_MAX，排空只再读声明里超出的那一段
+        handler, conn, rfile = self._handler(b'Content-Length: 100000\r\n\r\n', [b'x' * 40000, b'x' * 60000])
+        self.assertEqual(handler._read_body(), (None, 100000, 'too_large'))
+        handler._drain_left()
+        # 排空只要剩下的 34464；加上 _read_body 读的，声明的 100000 字节都读完了
+        self.assertEqual((rfile.sizes[-1], sum(map(len, rfile.got))), (34464, 100000))
+        self.assertEqual(conn.timeout, None)
+        self.assertFalse(handler.close_connection)
+
+    def test_drain_restores_the_timeout_after_a_read_error(self):
+        for error in (TimeoutError('读超时'), ConnectionResetError('对端断了')):
+            with self.subTest(error=type(error).__name__):
+                handler, conn, _rfile = self._handler(b'Content-Length: 50\r\n\r\n', [error], timeout=7.5)
+                handler._drain_left()                                     # 错被吞掉，不外抛
+                self.assertEqual(len(conn.timeouts), 2)
+                self.assertEqual(conn.timeout, 7.5)                      # 恢复成原值
+                self.assertTrue(handler.close_connection)                # 一个字节都没读到：连接得关
+
+    def test_drain_stops_at_the_time_limit_against_an_endless_sender(self):
+        clock = _FakeClock()
+        handler, conn, rfile = self._handler(b'Content-Length: 1000000000\r\n\r\n', _slow_sender(clock))
+        with mock.patch('link.ui.time.monotonic', clock):
+            handler._drain_left()
+        # 在时限内停住（多出的 0.05 是最后那次读等到数据用的时间），而且是读了几轮才停的
+        self.assertLessEqual(clock.now - 1000.0, ui.DRAIN_SECONDS + 0.05)
+        self.assertGreater(len(rfile.sizes), 1)
+        self.assertEqual(conn.timeout, None)
+        self.assertTrue(handler.close_connection)
+
+    def test_drain_closes_the_connection_when_bytes_are_left(self):
+        # 排空结束时还有没读的请求体就得关连接：留着的话，对端接着发来的字节会被当成下一个请求解析
+        cases = (('长度不明，对端发了一点就关', b'Transfer-Encoding: chunked\r\n\r\n', [b'5\r\nhello\r\n']),
+                 ('Content-Length 重复，按长度不明算', b'Content-Length: 5\r\nContent-Length: 5\r\n\r\n', [b'abcde']),
+                 ('声明的没发完，对端就关了', b'Content-Length: 50\r\n\r\n', [b'x' * 20]))
+        for name, raw, script in cases:
+            with self.subTest(name=name):
+                handler, conn, rfile = self._handler(raw, script)
+                handler._drain_left()
+                self.assertEqual(b''.join(rfile.got), b''.join(script))   # 对端发的都读走了，读到对端关才停
+                self.assertEqual(conn.timeout, None)
+                self.assertTrue(handler.close_connection)
+        # 声明的比 DRAIN_MAX 多、对端也发得起：读满 DRAIN_MAX 就停，不跟着对端一直读；没读完，连接照样关
+        handler, conn, rfile = self._handler(b'Content-Length: 100000\r\n\r\n', [b'x' * 8192] * 20)
+        handler._drain_left()
+        self.assertEqual((len(rfile.got), sum(map(len, rfile.got))), (8, ui.DRAIN_MAX))
+        self.assertEqual(conn.timeout, None)
+        self.assertTrue(handler.close_connection)
+
 
 class TestPage(unittest.TestCase):
 
