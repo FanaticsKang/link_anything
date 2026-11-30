@@ -556,8 +556,8 @@ class TestRouting(_AskTest):
         self.assertEqual(self._files('B') + self._files('A'), [])    # 已结案的提问不再投出去
 
     def test_long_bodies_are_cut_to_max_body(self):
-        self.assertEqual(len(self.store.enqueue_answer('B', 's1', '长' * 9000, 'a1')['body']), self.store.MAX_BODY)
-        self.assertEqual(len(self.store.enqueue_ask('A', 'q1', '查合同', '题' * 9000, 's2')['body']), self.store.MAX_BODY)
+        self.assertEqual(len(self.store.enqueue_answer('B', 's1', '长' * 9000, 'a1')['body']), store.MAX_BODY)
+        self.assertEqual(len(self.store.enqueue_ask('A', 'q1', '查合同', '题' * 9000, 's2')['body']), store.MAX_BODY)
 
     def test_ask_replayed_is_delivered_once_and_keeps_answered(self):
         self.store.enqueue_ask('A', 'q1', '查合同', '问题', 's1')
@@ -694,7 +694,7 @@ Expected: ERROR / FAIL，原因是 `enqueue_ask`、`process_ask` 等不存在。
 - [ ] **Step 4: 接上 router 与 CLI**
 
 - `router.process_msg` 开头加分支：`kind` 是 `ask` 交给 `ask.process_ask`，是 `answer` 交给 `ask.process_answer`；其余照旧走 `decision()`。模块 docstring 里“只写 inbox/ 的进程（除本模块外无任何代码投递）”改成“投递只发生在本模块与 `ask.py` 的路由处理器里，且都只由 router 调用”。
-- `cli.py`：子命令 `answer`（位置参数 `id`；`--body` 默认 `-`，`-` 表示从标准输入读）与薄壳 `_cmd_answer(args) -> int`：会话环境缺失或没注册返回 1；编号（去掉首尾空白后）不合法（`valid_key` 不过）就报错返回 1、什么都不入队；正文去掉首尾空白后为空就报错返回 1；否则 `store.enqueue_answer(名字, args.id, 正文, new_id())`，打印“回答已入队（编号 <id>）。”，调用 `_warn_router(store)`，返回 0。`new_id` 从 `link.ported` 导入。
+- `cli.py`：子命令 `answer`（位置参数 `id`；`--body` 默认 `-`，`-` 表示从标准输入读）与薄壳 `_cmd_answer(args) -> int`：会话环境缺失或没注册返回 1；编号先去掉首尾空白再校验，入队用去掉空白后的那个；不合法（`valid_key` 不过）就报错返回 1、什么都不入队；正文去掉首尾空白后为空就报错返回 1；否则 `store.enqueue_answer(名字, args.id, 正文, new_id())`，打印“回答已入队（编号 <id>）。”，调用 `_warn_router(store)`，返回 0。`new_id` 从 `link.ported` 导入。
 
 - [ ] **Step 5: 跑测试到全绿，再跑全量回归**
 
