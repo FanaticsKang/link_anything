@@ -454,9 +454,13 @@ def _cmd_agents(_args):
     for rec in rows:
         name = rec['name']
         pending = len(list(store.inbox_dir(name).glob('*.json')))
-        print('%-8s %-6s %-24s 通道:%s  待收 %d  最近活动 %s' % (
+        line = '%-8s %-6s %-24s 通道:%s  待收 %d  最近活动 %s' % (
             name, rec.get('machine', ''), (rec.get('desc') or '')[:24],
-            CHANNEL_CN[store.channel(name)], pending, _stamp(rec.get('last_seen'))))
+            CHANNEL_CN[store.channel(name)], pending, _stamp(rec.get('last_seen')))
+        caps = store.caps(name)
+        if caps:      # 有能力项才加这一段，名字用顿号连起来
+            line += '  能力项：%s' % '、'.join(c['name'] for c in caps)
+        print(line)
     return 0
 
 
