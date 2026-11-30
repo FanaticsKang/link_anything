@@ -423,7 +423,7 @@ def _cmd_doorkeeper(args):
 
 
 def _cmd_ui(args):
-    """打开可视化界面（只看）：前台服务到 Ctrl+C，退出码是 ui.run 的返回值。
+    """打开可视化界面（可以改部门名、启停 router）：前台服务到 Ctrl+C，退出码是 ui.run 的返回值。
     会话内走不到这里（前面已被操作者防线拒绝），link.ui 也就不会加载。"""
     from link import ui
     return ui.run(data_root=_data_root(), port=args.port)
@@ -485,7 +485,7 @@ def main(argv):
     k.add_argument('--config', default=None)
     dk = sub.add_parser('doorkeeper', help='（操作者）建立值守会话的步骤；--session 登记值守会话')
     dk.add_argument('--session', default=None)
-    u = sub.add_parser('ui', help='（操作者）打开可视化界面（只看）')
+    u = sub.add_parser('ui', help='（操作者）打开可视化界面')
     u.add_argument('--port', type=int, default=0, help='省略时自动挑一个空闲端口')
     args = parser.parse_args(argv)
 
