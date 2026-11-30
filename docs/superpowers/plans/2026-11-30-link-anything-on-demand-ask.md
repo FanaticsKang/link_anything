@@ -180,7 +180,7 @@ class TestCaps(_AskTest):
         got = self.store.poll_inbox('C')
         self.assertEqual(got[0]['id'], 'caps-' + req['id'])
         self.assertIn('被拒', got[0]['body'])
-        self.assertIn('已被占用：查合同', got[0]['body'])
+        self.assertIn('已被占用：“查合同”', got[0]['body'])
         self.assertNotIn('B', got[0]['body'])                   # 不告诉它占用者是谁
 
     def test_process_caps_treats_orphan_as_occupied(self):
@@ -189,7 +189,7 @@ class TestCaps(_AskTest):
         req = self._req('A', 'sid-A', add=[('占位', '想用')])
         ask.process_caps(req, self.store)
         self.assertEqual(self.store.caps('A'), [])
-        self.assertIn('已被占用：占位', self.store.poll_inbox('A')[0]['body'])
+        self.assertIn('已被占用：“占位”', self.store.poll_inbox('A')[0]['body'])
 
     def test_process_caps_rejects_invalid_and_over_limit(self):
         bad = self._req('B', 'sid-B', add=[('-坏名', '说明'), ('好名', '')])
@@ -258,9 +258,10 @@ Expected: 全部 ERROR 或 FAIL，原因是 `AttributeError`（`Store` 没有 `s
 - `parse_caps_change` 的错误消息要分别含这些字样：不是“名字=说明”的写法含 `名字=说明`；名字不合法含 `不合法`；说明为空含 `说明`；说明超过 200 字含 `200`。
 - `process_caps(req, store)`：
   - `req['name']` 没注册，或注册的会话 ID 不等于 `req['session_id']`：把 `store.rejection_msg('能力变更被拒绝：…')` 投进该会话的 spool，原来的能力项不动。
-  - 校验（任何一条不过，整条拒绝，原来的能力项不动）：新增项的名字合法、说明非空且不超过 200 字；名字没被别的 agent（含孤儿文件）声明；改动之后不超过 20 项，超了的原因里写明上限 `20`。移除一个自己没有的名字不算错（崩溃重放时才是这样）。
+  - 校验（任何一条不过，整条拒绝，原来的能力项不动）：新增项的名字合法、说明非空且不超过 200 字、不含换行；名字没被别的 agent（含孤儿文件）声明；改动之后不超过 20 项，超了的原因里写明上限 `20`。移除一个自己没有的名字不算错（崩溃重放时才是这样）。
+  - router 读能力项文件用严格的读法：有文件却读不出，或内容不成形（不是对象、`caps` 不是列表、某一项不是带名字的对象）时，整条拒绝、不写任何文件，回执说明现在读不出能力项文件、核对不了重名、原来的能力项没有动。`Store.caps()` 与 `Store.all_caps()` 是给钩子和命令用的，保持宽容：读不出当没有、跳过。
   - 通过：`store.set_caps(name, 新的能力项)`，向它的收件箱投回执 `store.notice_msg(正文, id='caps-%s' % req['id'])`，正文是“能力已更新，你现在提供：…”或“能力已更新，你现在没有声明任何能力项”。
-  - 被拒：回执同样用 `notice_msg`、同样的 id，正文是“能力变更被拒：”加各条原因（用 `；` 连接），形如“能力名已被占用：查合同”。原因里不出现占用者的名字。
+  - 被拒：回执同样用 `notice_msg`、同样的 id，正文是“能力变更被拒：”加各条原因（用 `；` 连接），形如“能力名已被占用：“查合同””。原因里写能力项的名字一律加引号（设计 6.1），不出现占用者的名字。
   - 回执的 id 是确定的：同一条请求重放不会产生第二条。
 
 - [ ] **Step 6: 接上 router 与 CLI**
