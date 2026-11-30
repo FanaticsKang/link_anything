@@ -398,16 +398,17 @@ class Store:
     # ---- 提问与回答（asks/<编号>.json 是提问登记，router 是唯一的写者） ----
 
     def enqueue_ask(self, sender: str, ask: str, cap: str, body: str, mid: str) -> dict:
-        """一条提问进 msgs 队列：一次提问选了几项就有几条，共用提问编号 ask，各有各的消息编号 mid。"""
+        """一条提问进 msgs 队列：一次提问选了几项就有几条，共用提问编号 ask，各有各的消息编号 mid。
+        正文超过 MAX_BODY 的部分截掉，与 send 相同。"""
         msg = {'id': mid, 'kind': 'ask', 'ask': ask, 'cap': cap, 'from': sender,
-               'body': body, 'ts': now()}
+               'body': str(body)[:MAX_BODY], 'ts': now()}
         write_json(self.queue_dir / 'msgs' / (mid + '.json'), msg)
         return msg
 
     def enqueue_answer(self, sender: str, reply_to: str, body: str, mid: str) -> dict:
-        """一条回答进 msgs 队列：reply_to 是它回答的那条提问的编号。"""
+        """一条回答进 msgs 队列：reply_to 是它回答的那条提问的编号。正文同样截到 MAX_BODY。"""
         msg = {'id': mid, 'kind': 'answer', 'reply_to': reply_to, 'from': sender,
-               'body': body, 'ts': now()}
+               'body': str(body)[:MAX_BODY], 'ts': now()}
         write_json(self.queue_dir / 'msgs' / (mid + '.json'), msg)
         return msg
 
@@ -422,7 +423,10 @@ class Store:
             write_json(path, rec)
 
     def ask_record(self, sub_id: str) -> dict | None:
-        """编号为 sub_id 的提问登记；没有返回 None。"""
+        """编号为 sub_id 的提问登记；没有返回 None。
+        编号来自回答方给的 answer 参数：不合法的（valid_key 不过）也当成没有登记，不拿去拼路径。"""
+        if not valid_key(sub_id):
+            return None  # 带路径的编号会读到登记目录之外的文件
         return read_json(self.asks_dir / (sub_id + '.json'))
 
     def mark_answered(self, sub_id: str, answer_id: str) -> None:

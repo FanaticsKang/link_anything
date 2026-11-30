@@ -400,7 +400,39 @@ class TestRouting(_AskTest):
         self.assertIn('没有人声明', got['noans-s2']['body'])
         self.assertIn('你自己', got['noans-s3']['body'])
         self.assertEqual(self._files('B') + self._files('C') + self._files('D'), [])   # 没有惊动任何人
-        self.assertTrue(self.store.ask_record('s1')['answered'])
+        rec = self.store.ask_record('s1')
+        self.assertEqual((rec['answered'], rec['to']), (True, None))     # 代答的登记没有提供方
+
+    def test_invalid_ids_never_reach_a_path(self):
+        for bad in ('../agents/A', 'C:/x', 'a' * 300):
+            self.assertIsNone(self.store.ask_record(bad), bad)
+        self.assertEqual(ask.process_answer(
+            {'id': 'a1', 'kind': 'answer', 'reply_to': '../edges/A__B', 'from': 'B', 'body': 'x', 'ts': 1},
+            self.store), 0)                                          # 不读别的文件、不抛异常
+        self.assertIn('对不上任何提问', self.store.poll_inbox('B')[0]['body'])
+        self.assertEqual(self._run(['answer', '../x', '--body', '答'], sid='sid-B')[0], 1)
+        self.assertEqual(self.store.pending('msgs'), [])
+
+    def test_replay_is_a_no_op(self):
+        self.store.enqueue_ask('A', 'q1', '查合同', '问题', 's1')
+        run_once(self.store)
+        self.store.enqueue_answer('B', 's1', '答了', 'a1')
+        run_once(self.store)
+        self.store.poll_inbox('B')
+        again = {'id': 'a1', 'kind': 'answer', 'reply_to': 's1', 'from': 'B', 'body': '答了', 'ts': 1}
+        self.assertEqual(ask.process_answer(again, self.store), 0)   # 崩溃重放同一条回答
+        self.assertEqual(self.store.poll_inbox('B'), [])             # 不给回答的人发“已经回答过”
+        self.assertEqual(self._files('A'), ['a1.json'])
+        self.store.enqueue_ask('A', 'q1', '没人声明', '问题', 's9')  # 此刻没人声明 → 代答结案
+        run_once(self.store)
+        self.store.poll_inbox('A')
+        self.store.set_caps('B', [{'name': '没人声明', 'desc': '现在有了'}])
+        ask.process_ask(make_ask(sub='s9', cap='没人声明'), self.store)  # 重放：之后才有提供方
+        self.assertEqual(self._files('B') + self._files('A'), [])    # 已结案的提问不再投出去
+
+    def test_long_bodies_are_cut_to_max_body(self):
+        self.assertEqual(len(self.store.enqueue_answer('B', 's1', '长' * 9000, 'a1')['body']), store.MAX_BODY)
+        self.assertEqual(len(self.store.enqueue_ask('A', 'q1', '查合同', '题' * 9000, 's2')['body']), store.MAX_BODY)
 
     def test_ask_replayed_is_delivered_once_and_keeps_answered(self):
         self.store.enqueue_ask('A', 'q1', '查合同', '问题', 's1')
@@ -480,6 +512,8 @@ class TestRender(_AskTest):
         self.assertEqual(mixed.count('回信：盲发'), 1)              # 普通消息的回信提示还在，且只有一条
         refused = dict(answer, **{'from': 'link', 'ok': False,
                                   'body': '「查合同」现在问不到：没有人声明这项能力。'})
+        self.assertEqual(ask.render_message(refused, 'py', 'cli'),
+                         '[link 回答] 「查合同」现在问不到：没有人声明这项能力。')   # 中心代答只有这一行头
         self.assertIn('问不到', render([refused]))
 
 
@@ -509,4 +543,5 @@ class TestAnswer(_AskTest):
     def test_answer_cli_requires_registration(self):
         self.assertEqual(self._run(['answer', 's1', '--body', 'x'], sid=None)[0], 1)
         self.assertEqual(self._run(['answer', 's1', '--body', 'x'], sid='sid-ghost')[0], 1)
+        self.assertEqual(self._run(['answer', 's1', '--body', '  \n '], sid='sid-B')[0], 1)   # 正文为空
         self.assertEqual(self.store.pending('msgs'), [])
