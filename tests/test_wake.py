@@ -230,8 +230,8 @@ class TestWait(_WakeTest):
         self.assertEqual(box[0], 0.0)
 
     def test_turn_budget_limits_total_waiting(self):
-        self.store.set_doorkeeper('sess_dk')
-        self.store.update_doorkeeper(wait_started=100.0)
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        self.store.update_harness_doorkeeper('zcode', wait_started=100.0)
         box, clock, sleep = self._clock()
         box[0] = 100.0 + 400.0                    # 本轮预算已用 400 秒，只剩 140 秒
         self.assertEqual(wake.wait(self.store, sleep=sleep, clock=clock), [])
@@ -241,24 +241,24 @@ class TestWait(_WakeTest):
         self.assertEqual(box[0], 641.0)
 
     def test_wait_stamps_patrol(self):
-        self.store.set_doorkeeper('sess_dk')
-        self.assertIsNone(self.store.doorkeeper()['last_patrol'])
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        self.assertIsNone(self.store.doorkeeper_of('zcode')['last_patrol'])
         box, clock, sleep = self._clock()
         self.assertEqual(wake.wait(self.store, timeout=0, sleep=sleep, clock=clock), [])
-        self.assertEqual(self.store.doorkeeper()['last_patrol'], box[0])
+        self.assertEqual(self.store.doorkeeper_of('zcode')['last_patrol'], box[0])
 
     def test_wait_stops_when_doorkeeper_is_replaced(self):
         # M6：挂等期间换了值守会话——旧值守这一次不再认领，也不给新登记盖巡检章
-        self.store.set_doorkeeper('sess_dk')
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
         box, clock, sleep = self._clock()
 
         def swap_then_request(s):
             sleep(s)
-            self.store.set_doorkeeper('sess_new')        # 操作者换了人
+            self.store.set_harness_doorkeeper('zcode', 'sess_new')        # 操作者换了人
             self.store.request_wake('A', 'sid-A')        # 同时来了一条请求
         self.assertEqual(wake.wait(self.store, sleep=swap_then_request, clock=clock, sid='sess_dk'), [])
         self.assertEqual([r['name'] for r in self.store.pending_wake()], ['A'])   # 请求原地不动
-        self.assertIsNone(self.store.doorkeeper()['last_patrol'])   # 没给新登记盖巡检章
+        self.assertIsNone(self.store.doorkeeper_of('zcode')['last_patrol'])   # 没给新登记盖巡检章
 
     def test_wait_claims_only_own_harness(self):
         # ui3：挂等只认领本部门的请求；巡检章也只盖在本部门的登记上，别的部门不受牵连
@@ -301,7 +301,7 @@ class TestGate(_WakeTest):
 
     def setUp(self):
         super().setUp()
-        self.store.set_doorkeeper('sess_dk')
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
 
     def gate(self, prompt, sid='sess_dk'):
         return wake.gate(self.store, sid, prompt, self.PY, self.CLI)
@@ -322,8 +322,8 @@ class TestGate(_WakeTest):
     def test_no_request_blocks_and_stamps_patrol(self):
         verdict = self.gate(wake.PATROL_PROMPT)
         self.assertIsInstance(verdict, wake.Blocked)
-        self.assertIsNone(self.store.doorkeeper()['wait_started'])    # 没放行：不起算预算
-        self.assertIsNotNone(self.store.doorkeeper()['last_patrol'])  # 但记下了"值守还在"
+        self.assertIsNone(self.store.doorkeeper_of('zcode')['wait_started'])    # 没放行：不起算预算
+        self.assertIsNotNone(self.store.doorkeeper_of('zcode')['last_patrol'])  # 但记下了"值守还在"
 
     def test_request_is_claimed_and_rendered_without_content(self):
         self.request_for_a()
@@ -334,7 +334,7 @@ class TestGate(_WakeTest):
         self.assertIn('%s "%s" wake-wait --timeout 540' % (self.PY, self.CLI), text)
         self.assertNotIn('秘密内容', text)
         self.assertEqual(self.store.pending_wake(), [])
-        self.assertIsNotNone(self.store.doorkeeper()['wait_started'])  # 放行即起算本轮预算
+        self.assertIsNotNone(self.store.doorkeeper_of('zcode')['wait_started'])  # 放行即起算本轮预算
         # R9：值守会话必须读投递的返回值，被拒时加载后重发——整段锚定，防止措辞被改弱
         self.assertIn('请先对上面每个会话各调用一次 SendToSession', text)
         self.assertIn(
@@ -363,7 +363,7 @@ class TestGate(_WakeTest):
             self.assertNotIn(form_value, text)
         self.assertEqual([r['id'] for r in self.store.pending_requests()], [])    # 已认领
         self.assertEqual([r['id'] for r in self.store.claimed_requests()], [rec['id']])
-        self.assertIsNone(self.store.doorkeeper()['wait_started'])    # 只有待办没有名单：不起预算
+        self.assertIsNone(self.store.doorkeeper_of('zcode')['wait_started'])    # 只有待办没有名单：不起预算
 
     def test_gate_claims_each_request_once(self):
         # ②闸门只认领 pending：同一请求至多注入一次，第二轮拦下（请求已在 claimed 里）
@@ -385,7 +385,7 @@ class TestGate(_WakeTest):
         self.assertEqual([r['name'] for r in self.store.pending_wake()], ['A'])    # 名单没被抢
         self.assertEqual([r['id'] for r in self.store.pending_requests()], [rec['id']])  # 请求没被抢
         self.assertIsNotNone(self.store.doorkeeper_of('wb')['last_patrol'])   # wb 的巡检章照盖
-        self.assertIsNone(self.store.doorkeeper()['last_patrol'])             # zcode 不受牵连
+        self.assertIsNone(self.store.doorkeeper_of('zcode')['last_patrol'])             # zcode 不受牵连
         self.register_wb('W', 'sid-W')
         self.store.request_wake('W', 'sid-W')                    # wb 自己的名单来了
         text = wake.gate(self.store, 'sess_wb', wake.PATROL_PROMPT, self.PY, self.CLI)
@@ -401,7 +401,7 @@ class TestGate(_WakeTest):
         text = self.gate(wake.PATROL_PROMPT)
         self.assertLess(text.index('【link 值守】有 1 项操作待执行'),
                         text.index('【link 值守】有 1 个 agent 待唤醒'))
-        self.assertIsNotNone(self.store.doorkeeper()['wait_started'])
+        self.assertIsNotNone(self.store.doorkeeper_of('zcode')['wait_started'])
 
     def test_gate_skips_unreadable_request(self):
         # ⑤承接 Task 2 评审指针：pending 里解不成 UTF-8 的文件让整轮认领抛
@@ -431,10 +431,10 @@ class TestGate(_WakeTest):
         self.assertFalse(wake.is_doorkeeper(self.store, 'sess_other'))
 
     def test_patrol_stale(self):
-        self.store.update_doorkeeper(ts=1000.0)                      # 登记后从没巡检过
+        self.store.update_harness_doorkeeper('zcode', ts=1000.0)                      # 登记后从没巡检过
         self.assertFalse(wake.patrol_stale(self.store, 'zcode', ts=1000.0 + wake.PATROL_STALE_SECONDS))
         self.assertTrue(wake.patrol_stale(self.store, 'zcode', ts=1000.0 + wake.PATROL_STALE_SECONDS + 1))
-        self.store.update_doorkeeper(last_patrol=2000.0)              # 巡检过：从那次算起
+        self.store.update_harness_doorkeeper('zcode', last_patrol=2000.0)              # 巡检过：从那次算起
         self.assertFalse(wake.patrol_stale(self.store, 'zcode', ts=2000.0 + wake.PATROL_STALE_SECONDS))
         self.assertTrue(wake.patrol_stale(self.store, 'zcode', ts=2000.0 + wake.PATROL_STALE_SECONDS + 1))
 

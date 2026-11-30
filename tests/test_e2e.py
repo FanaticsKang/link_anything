@@ -168,7 +168,7 @@ class TestWakeAcceptanceFlow(_CliTestBase):
         self.assertIn(wake.TRIGGER, text)
         for body in bodies:
             self.assertNotIn(body, text)
-        self.assertIsNotNone(store.doorkeeper()['wait_started'])
+        self.assertIsNotNone(store.doorkeeper_of('zcode')['wait_started'])
         # 没有新请求：下一次巡检被拦
         self.assertIsInstance(self._hook('UserPromptSubmit', patrol), wake.Blocked)
 
