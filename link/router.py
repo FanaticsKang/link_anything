@@ -2,6 +2,7 @@
 
 扫中心队列 → decision()（v1 = 查出边 fan-out）→ 投递或退回；
 处理注册请求与接线变更事件；崩溃后从 processing/ 恢复。
+serve() 每轮开头认停止标记（数据根下的 router.stop），看到就删掉并退出。
 只写 inbox/ 的进程（除本模块外无任何代码投递）。
 """
 import os
@@ -181,15 +182,20 @@ def maybe_sweep(store, state, ts=None):
 
 
 def serve():
-    """常驻路由循环。开局恢复 processing/ 残留；Ctrl+C 干净退出；
+    """常驻路由循环。开局清掉残留的停止标记、恢复 processing/ 残留；
+    每轮开头看到停止标记就删掉并退出，Ctrl+C 同样干净退出；
     循环内异常记日志继续，不退出。每轮路由之后做一次唤醒巡检（maybe_sweep 自带间隔节流）。"""
     root = Path(os.environ.get('LINK_DATA') or DATA_ROOT)
     store = Store(root)
+    store.clear_stop()  # 上一次没被消费的停止标记：不清掉，循环第一轮就会退出
     store.reclaim_processing()
     last_hb = 0.0
     sweep_state = {}
     try:
         while True:
+            if store.stop_requested():  # 在内层 try 之外：退出不是错误，不进日志
+                store.clear_stop()
+                break
             try:
                 if now() - last_hb >= HEARTBEAT_INTERVAL:
                     store.write_heartbeat()

@@ -13,7 +13,8 @@ from link.router import (
     process_topo,
     run_once,
 )
-from link.store import Store
+from link.ported import write_json
+from link.store import STOP_FILE, Store
 
 
 def make_msg(sender, body='x', mid='m1'):
@@ -202,12 +203,38 @@ class TestRouter(unittest.TestCase):
         def stop(_s):
             if len(calls) >= 4:
                 raise KeyboardInterrupt
-        with mock.patch.object(router, 'Store', return_value=mock.Mock()), \
+        store = mock.Mock()
+        store.stop_requested.return_value = False
+        with mock.patch.object(router, 'Store', return_value=store), \
                 mock.patch.object(router, 'run_once', side_effect=lambda st: calls.append('route')), \
                 mock.patch.object(router, 'maybe_sweep', side_effect=lambda st, state: calls.append('sweep')), \
                 mock.patch.object(router.time, 'sleep', side_effect=stop):
             router.serve()
         self.assertEqual(calls, ['route', 'sweep'] * 2)   # 每轮各一次，巡检排在路由之后
+
+    def test_serve_clears_stale_stop_flag_on_start(self):
+        # 上一次没被消费的停止标记：新进程开局就清掉，不会一启动就退出
+        self.store.write_heartbeat()
+        write_json(self.store.root / STOP_FILE, {})
+        with mock.patch.object(router, 'Store', return_value=self.store), \
+                mock.patch.object(router, 'run_once'), \
+                mock.patch.object(router, 'maybe_sweep'), \
+                mock.patch.object(router.time, 'sleep', side_effect=KeyboardInterrupt):
+            router.serve()
+            self.assertEqual(router.run_once.call_count, 1)     # 路由了一轮：标记没让它退出
+        self.assertFalse(self.store.stop_requested())
+
+    def test_serve_exits_when_stop_requested(self):
+        store = mock.Mock()
+        store.stop_requested.side_effect = [False, False, True]
+        rounds = []
+        with mock.patch.object(router, 'Store', return_value=store), \
+                mock.patch.object(router, 'run_once', side_effect=lambda s: rounds.append(1)), \
+                mock.patch.object(router, 'maybe_sweep'), \
+                mock.patch.object(router.time, 'sleep', side_effect=[None, None, KeyboardInterrupt]):  # 只睡得着两次：停止检查坏掉时要失败，不能挂死
+            router.serve()
+        self.assertEqual(len(rounds), 2)                   # 第三轮开头看到标记，不再路由
+        self.assertEqual(store.clear_stop.call_count, 2)   # 开局一次，退出前一次
 
 
 if __name__ == '__main__':

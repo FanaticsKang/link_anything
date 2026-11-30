@@ -5,8 +5,8 @@ import time
 import unittest
 from pathlib import Path
 
-from link.ported import locked
-from link.store import MAX_BODY, Store
+from link.ported import locked, write_json
+from link.store import MAX_BODY, STOP_FILE, Store
 
 
 class TestStore(unittest.TestCase):
@@ -179,6 +179,14 @@ class TestStore(unittest.TestCase):
         self.assertFalse(self.store.router_alive())
         self.store.write_heartbeat()
         self.assertTrue(self.store.router_alive())
+
+    def test_stop_flag_roundtrip(self):
+        self.assertFalse(self.store.stop_requested())
+        write_json(self.store.root / STOP_FILE, {})
+        self.assertTrue(self.store.stop_requested())
+        self.store.clear_stop()
+        self.assertFalse(self.store.stop_requested())
+        self.store.clear_stop()                       # 没有标记时再清一次不出错
 
     # ---- 中文全链路 ----
 
