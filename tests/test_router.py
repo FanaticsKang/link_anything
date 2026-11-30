@@ -228,13 +228,28 @@ class TestRouter(unittest.TestCase):
         store = mock.Mock()
         store.stop_requested.side_effect = [False, False, True]
         rounds = []
+        # sleep 只睡得着两次：停止检查坏掉时要失败，不能挂死
         with mock.patch.object(router, 'Store', return_value=store), \
                 mock.patch.object(router, 'run_once', side_effect=lambda s: rounds.append(1)), \
                 mock.patch.object(router, 'maybe_sweep'), \
-                mock.patch.object(router.time, 'sleep', side_effect=[None, None, KeyboardInterrupt]):  # 只睡得着两次：停止检查坏掉时要失败，不能挂死
+                mock.patch.object(router.time, 'sleep', side_effect=[None, None, KeyboardInterrupt]):
             router.serve()
         self.assertEqual(len(rounds), 2)                   # 第三轮开头看到标记，不再路由
         self.assertEqual(store.clear_stop.call_count, 2)   # 开局一次，退出前一次
+
+    def test_serve_stop_flag_oserror_propagates_unlogged(self):
+        # 查、删停止标记的 OSError 在内层 try 之外：不被单轮异常处理吞掉、不进日志，原样让 serve() 退出。
+        # 正确的实现碰不到 sleep；吞掉这个异常的退化会让循环转个不停——第三次睡就打断，测试失败而不是挂死
+        store = mock.Mock()
+        store.stop_requested.side_effect = PermissionError('看不了目录')
+        with mock.patch.object(router, 'Store', return_value=store), \
+                mock.patch.object(router, 'run_once'), \
+                mock.patch.object(router, 'maybe_sweep'), \
+                mock.patch.object(router, '_log_router_error') as log, \
+                mock.patch.object(router.time, 'sleep', side_effect=[None, None, KeyboardInterrupt]):
+            with self.assertRaises(PermissionError):
+                router.serve()
+        log.assert_not_called()
 
 
 if __name__ == '__main__':
