@@ -1,11 +1,14 @@
 """可视化界面：snapshot 把 data/ 组装成一份 JSON 快照（数据层），UiServer 起只听 127.0.0.1 的 http 服务
-（页面本身、不需要令牌的 /logo/<harness>.png、带令牌的 /api/state 与带令牌的 POST /api/department/name），
-run 是 link ui 的入口。
+（页面本身、不需要令牌的 /logo/<harness>.png、带令牌的 /api/state，与带令牌的三条 POST：/api/department/name、
+/api/router/start、/api/router/stop），run 是 link ui 的入口。
 
 快照只读：读文件不改名、不删除、不持目录锁，不调用任何收取类函数（poll_inbox、poll_spool、claim*）；待收的消息
-留在收件箱里，等 agent 自己收取。本模块唯一的写入是改名（POST /api/department/name）：经 ops.save_department_name
-持数据根的目录锁，读—改—写 departments.json（取锁会在数据根下留一个 .lock 文件，同其它目录锁）；此外不写、不改名、
-不删除任何文件。Store(data_root) 与其它 link 命令一样，在新的或空的数据根下会建出标准骨架目录。正在被写、被挪走的
+留在收件箱里，等 agent 自己收取。写入只有三处：改名（POST /api/department/name）经 ops.save_department_name
+持数据根的目录锁，读—改—写 departments.json（取锁会在数据根下留一个 .lock 文件，同其它目录锁）；停止 router
+（POST /api/router/stop）经 ops.stop_router 往数据根下写停止标记 router.stop（router 看到就删掉并退出）；启动 router
+（POST /api/router/start）经 ops.start_router 把 cli.py serve 当作后台进程拉起来，拉起时以追加方式打开
+<数据根>/log/router-stderr.log（之后由那个进程自己写）。其余不写、不改名、不删除任何文件。
+Store(data_root) 与其它 link 命令一样，在新的或空的数据根下会建出标准骨架目录。正在被写、被挪走的
 文件读不到就当它不存在，下一轮刷新再看。
 快照的字段（页面按它取值，名字固定）：
   now、router_alive、errors：当前时间、router 在不在线、读不出或不可用的记录（每项一个文件）；
@@ -18,8 +21,10 @@ run 是 link ui 的入口。
 http 服务：只监听 127.0.0.1；令牌用 secrets 生成，只存在服务进程的内存里，地址形如
 http://127.0.0.1:<端口>/#token=<令牌>。GET 只有三条路：/ 返回页面本身（不含任何数据）；/api/state 验过令牌后
 返回 snapshot 的 JSON，读数据出错回 500（原因在终端留一行，连续相同的只打一次）；/logo/<harness>.png 返回部门的
-图标，不需要令牌（图里没有任何数据）。POST 只有 /api/department/name：
-Host、路径、令牌依次验过之后才读请求体、改名；回 200，或出错时固定的一句（JSON），保存出错的原因同样在终端留一行。
+图标，不需要令牌（图里没有任何数据）。POST 有三条：/api/department/name——Host、路径、令牌依次验过之后才读
+请求体、改名；/api/router/start 与 /api/router/stop——同样验过之后启停 router，都不接收请求体（带了就 400）。
+三条都回 200，或出错时固定的一句（JSON）；改名保存失败、router 拉不起、停止标记写不了的原因在终端留一行。
+启动接口另有一把锁（UiServer.start_lock）：同一时刻只许一个请求在拉起 router，其余回 409。
 验过令牌之后、发出任何回应之前，先把声明的请求体读完（最多 DRAIN_MAX）。拒绝的请求与被拒的其它方法（PUT、DELETE、
 PATCH、HEAD）则在回应发出之后、关连接之前，把声明了却还没读的请求体限时读掉（只丢不解析，至多 DRAIN_SECONDS、
 DRAIN_MAX；没声明请求体或已读完的不碰套接字）——带着没读完的请求体关连接，客户端有一定概率收不到回应，拒绝也一样。
@@ -35,6 +40,7 @@ import math
 import re
 import secrets
 import sys
+import threading
 import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -306,7 +312,7 @@ DRAIN_MAX = 65536
 # 是总时长而不是单次读的超时：对端慢慢发，循环也要在时限内自己停
 DRAIN_SECONDS = 0.5
 # POST 只认这些路径，其余 404
-POST_ROUTES = ('/api/department/name',)
+POST_ROUTES = ('/api/department/name', '/api/router/start', '/api/router/stop')
 # GET /logo/<harness>.png 只认这个形状，其余 404：harness 是图标文件的文件名，只许 1 到 64 个字母、数字、下划线、
 # 连字符——名字里有别的字符的 harness 永远没有 logo（logo_url 用的是同一条）。不做百分号解码，%2F、%20 都不认。
 # 用 \A...\Z 而不是 ^...$：$ 还会放过尾随换行（同 _LENGTH_RE）
@@ -314,8 +320,9 @@ LOGO_PATH_RE = re.compile(r'\A/logo/([A-Za-z0-9_-]{1,64})\.png\Z')
 
 
 class _Handler(BaseHTTPRequestHandler):
-    """只处理四个请求：GET /（页面本身，不含任何数据）、GET /api/state（验过令牌后的快照 JSON）、
-    GET /logo/<harness>.png（部门的图标，不需要令牌）、POST /api/department/name（验过令牌后给部门改名）。
+    """只处理六个请求：GET /（页面本身，不含任何数据）、GET /api/state（验过令牌后的快照 JSON）、
+    GET /logo/<harness>.png（部门的图标，不需要令牌）、POST /api/department/name（验过令牌后给部门改名）、
+    POST /api/router/start 与 /api/router/stop（验过令牌后启动、停止 router）。
     其余一律拒绝；拿不准的请求（头缺失、畸形、对不上）也一律拒绝。
 
     带着没读完的请求体关连接，Windows 会发 RST，客户端有一定概率收不到刚发出的回应。所以 POST 与被拒的其它方法
@@ -360,6 +367,10 @@ class _Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             if path == '/api/department/name':
                 self._rename()
+            elif path == '/api/router/start':
+                self._router_start()
+            elif path == '/api/router/stop':
+                self._router_stop()
             else:
                 self._reply(404, _NOT_FOUND)        # POST_ROUTES 里有、却没有处理函数的路径
         finally:
@@ -550,6 +561,59 @@ class _Handler(BaseHTTPRequestHandler):
         self.server.last_state_error = None   # 改名成功：同一个错下次再出现要重新打
         self._json(200, {'ok': True, 'name': saved['name'], 'renamed': saved['renamed']})
 
+    def _body_refused(self) -> bool:
+        """router 的两个接口都不接收请求体：带了就回 400 并返回 True。没带 Content-Length、或长度是 0 才放行。
+        声明了的请求体先由 _read_body 读完再回（为什么读见类 docstring）。"""
+        body, _length, problem = self._read_body()
+        if problem is not None or body:
+            self._json(400, {'error': '不接收请求体'})
+            return True
+        return False
+
+    def _router_start(self) -> None:
+        """POST /api/router/start：把 router 拉起来并等它写出心跳（ops.start_router）。回应是固定的一句（JSON）：
+        带了请求体 400；已有一个启动在进行（start_lock 被占着）409，不再拉起；'started'、'already_running' 200；
+        拉起出错 500 'spawn_failed'；没等到心跳 500 'no_heartbeat'。后两种的原因经 report_state_error 在终端留一行。
+        start_lock 在 try/finally 里释放：ops.start_router 抛错也不会留着不放。"""
+        if self._body_refused():
+            return
+        if not self.server.start_lock.acquire(blocking=False):
+            self._json(409, {'error': 'starting'})
+            return
+        try:
+            outcome = ops.start_router(self.server.store)
+        except OSError as e:  # 拉不起进程的错（含路径、系统给出的原因）不进正文，只打到终端
+            self.server.report_state_error(e)
+            self._json(500, {'error': 'spawn_failed'})
+            return
+        finally:
+            self.server.start_lock.release()
+        if outcome == 'no_heartbeat':
+            self.server.report_state_error(
+                RuntimeError('router 拉起后 %s 秒内没有写出心跳，原因看 log/router-stderr.log' % ops.START_WAIT))
+            self._json(500, {'error': 'no_heartbeat'})
+            return
+        self.server.last_state_error = None   # 启动成功：同一个错下次再出现要重新打
+        self._json(200, {'outcome': outcome})
+
+    def _router_stop(self) -> None:
+        """POST /api/router/stop：请 router 退出并等它的心跳变旧（ops.stop_router）。回应是固定的一句（JSON）：
+        带了请求体 400；'stopped'、'not_running' 200；没停下来 500 'still_running'；写不了停止标记 500 'stop_failed'，
+        原因经 report_state_error 在终端留一行。"""
+        if self._body_refused():
+            return
+        try:
+            outcome = ops.stop_router(self.server.store)
+        except OSError as e:  # 写不了停止标记的错（含路径、系统给出的原因）不进正文，只打到终端
+            self.server.report_state_error(e)
+            self._json(500, {'error': 'stop_failed'})
+            return
+        if outcome == 'still_running':
+            self._json(500, {'error': 'still_running'})
+            return
+        self.server.last_state_error = None   # 停止成功：同一个错下次再出现要重新打
+        self._json(200, {'outcome': outcome})
+
     def _reply(self, status, body, content_type='text/plain; charset=utf-8', csp=False):
         """发一个响应：状态行、Content-Type、Content-Length、Cache-Control: no-store，页面另带 CSP 头。
         HEAD 的响应不带正文（HTTP 的规定），Content-Length 记 0。"""
@@ -580,7 +644,8 @@ def _error_line(exc) -> str:
 
 class UiServer(ThreadingHTTPServer):
     """界面的 http 服务：只监听 127.0.0.1；令牌只存在本进程的内存里（self.token），不写任何文件。
-    令牌不能为空：空令牌时 'Bearer '（尾随空格）就能通过校验，所以构造时直接拒绝。"""
+    令牌不能为空：空令牌时 'Bearer '（尾随空格）就能通过校验，所以构造时直接拒绝。
+    start_lock：同一时刻只许一个请求在拉起 router——POST /api/router/start 非阻塞地取它，取不到回 409。"""
 
     # Windows 上 SO_REUSEADDR 会让两个进程绑同一个端口、请求被抢：关掉它，端口被占就报错
     allow_reuse_address = False
@@ -592,6 +657,7 @@ class UiServer(ThreadingHTTPServer):
         self.store = Store(data_root)
         # 上一次处理请求出错时打到终端的那一行（None：那之后成功过一次）；report_state_error 拿它去重
         self.last_state_error = None
+        self.start_lock = threading.Lock()
         # 绑定失败抛 OSError，原样交给调用方（run 据此报"端口被占用"）
         super().__init__((HOST, port), _Handler)
 
@@ -601,9 +667,10 @@ class UiServer(ThreadingHTTPServer):
         return 'http://127.0.0.1:%d/#token=%s' % (self.server_address[1], self.token)
 
     def report_state_error(self, exc):
-        """处理请求出错（/api/state 读快照、POST /api/department/name 保存改名）：往 stderr 留一行原因，响应正文里
-        不带，页面只看到固定的一句。连续相同的只打一次——页面每 2 秒轮询一次，同一个故障（比如数据目录指错了）不该
-        每轮刷一行；请求成功一次后 _Handler 把 last_state_error 清空，这个错再出现时重新打。"""
+        """处理请求出错（/api/state 读快照、POST /api/department/name 保存改名、POST /api/router/start 与
+        /api/router/stop 启停 router）：往 stderr 留一行原因，响应正文里不带，页面只看到固定的一句。
+        连续相同的只打一次——页面每 2 秒轮询一次，同一个故障（比如数据目录指错了）不该每轮刷一行；
+        请求成功一次后 _Handler 把 last_state_error 清空，这个错再出现时重新打。"""
         line = _error_line(exc)
         if line != self.last_state_error:
             print(line, file=sys.stderr)
