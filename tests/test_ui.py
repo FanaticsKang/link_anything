@@ -355,9 +355,9 @@ class _ServerTest(unittest.TestCase):
             self.assertEqual(self._get('/api/state', bad)[0], 403, msg=repr(bad))
         self.assertEqual(self._get('/', {'Host': 'evil.example'})[0], 403)   # Host 不对时连页面也不给
 
-    def test_only_two_get_paths_exist(self):
+    def test_only_listed_get_paths_exist(self):
         auth = {'Authorization': 'Bearer tok123'}
-        self.assertEqual(self._get('/api/state', auth, method='POST')[0], 405)
+        self.assertEqual(self._post('/api/state', b'', auth)[0], 404)
         self.assertEqual(self._get('/', auth, method='PUT')[0], 405)
         for path in ('/index.html', '/static/index.html', '/data/agents/A.json',
                      '/api/', '/api/state/x', '//'):
@@ -482,6 +482,137 @@ class _ServerTest(unittest.TestCase):
                 url = out.getvalue()[len('link 界面：'):-len('（Ctrl+C 停止）\n')]
                 self.assertEqual(err.getvalue().count('\n'), 1, repr(err.getvalue()))
                 self.assertEqual(err.getvalue(), '没能自动打开浏览器%s，请手动访问：%s\n' % (why, url))
+
+    def _post(self, path, data=b'', headers=None):
+        req = urllib.request.Request(self.base + path, data=data, headers=headers or {}, method='POST')
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status, dict(r.headers), r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, dict(e.headers), e.read()
+
+    def _post_json(self, path, headers):
+        status, _h, body = self._post(path, b'', headers)
+        return status, json.loads(body.decode('utf-8'))
+
+    def _json_headers(self):
+        return {'Authorization': 'Bearer tok123', 'Content-Type': 'application/json'}
+
+    def test_rename_department_through_http(self):
+        body = {'harness': 'zcode', 'machine': ops.this_machine(), 'name': '研发部'}
+        status, headers, raw = self._post('/api/department/name', json.dumps(body).encode('utf-8'),
+                                          self._json_headers())
+        self.assertEqual((status, json.loads(raw.decode('utf-8'))),
+                         (200, {'ok': True, 'name': '研发部', 'renamed': True}))
+        self.assertTrue(headers['Content-Type'].startswith('application/json'))
+        self.assertNotIn('Access-Control-Allow-Origin', headers)
+        dept = ui.snapshot(self.server.store)['departments'][0]
+        self.assertEqual((dept['name'], dept['renamed']), ('研发部', True))
+        # 改名不挪动部门的位置：部门按 (harness, machine) 排序，不按显示名
+        self.store.register('Zed', 'sid-Zed', 'BOX2', '')
+        body['name'] = 'AAA'                      # 按显示名排，它会跑到 BOX2 的前面
+        self.assertEqual(self._rename(body)[0], 200)
+        self.assertEqual([d['machine'] for d in ui.snapshot(self.server.store)['departments']],
+                         ['BOX2', ops.this_machine()])
+
+    def test_rename_requires_token_and_host(self):
+        raw = json.dumps({'harness': 'zcode', 'machine': 'x', 'name': 'y'}).encode('utf-8')
+        self.assertEqual(self._post('/api/department/name', raw)[0], 403)
+        self.assertEqual(self._post('/api/department/name', raw,
+                                    {'Authorization': 'Bearer wrong'})[0], 403)
+        self.assertEqual(self._post('/api/department/name', raw,
+                                    {**self._json_headers(), 'Host': 'evil.example'})[0], 403)
+        self.assertFalse((self.server.store.root / 'departments.json').exists())
+
+    def test_rename_rejects_bad_requests(self):
+        ok = {'harness': 'zcode', 'machine': ops.this_machine()}
+        self.assertEqual(self._rename({**ok, 'machine': 'NOWHERE', 'name': 'x'})[0], 404)
+        self.assertEqual(self._rename({**ok, 'name': 'x' * 41})[0], 400)
+        self.assertEqual(self._rename({**ok, 'name': 'a\nb'})[0], 400)
+        self.assertEqual(self._rename({**ok, 'name': 5})[0], 400)
+        self.assertEqual(self._post('/api/department/name',
+                                    json.dumps({**ok, 'name': 'a\ud800b'}).encode('utf-8'),
+                                    self._json_headers())[0], 400)             # 孤立的代理项
+        self.assertEqual(self._rename(['不是', '对象'])[0], 400)
+        raw = json.dumps({**ok, 'name': 'x'}).encode('utf-8')
+        self.assertEqual(self._post('/api/department/name', raw,
+                                    {'Authorization': 'Bearer tok123',
+                                     'Content-Type': 'text/plain'})[0], 415)
+        self.assertEqual(self._post('/api/department/name', b'{', self._json_headers())[0], 400)
+        self.assertEqual(self._post('/api/department/name', '"字符串"'.encode('utf-8'),
+                                    self._json_headers())[0], 400)
+        self.assertEqual(self._post('/api/department/name', b'\xff\xfe', self._json_headers())[0], 400)
+        self.assertFalse((self.server.store.root / 'departments.json').exists())   # 全被拒：什么都没写
+
+    def _rename(self, body):
+        return self._post('/api/department/name', json.dumps(body).encode('utf-8'), self._json_headers())
+
+    def test_rename_without_content_length_is_rejected(self):
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+        try:
+            conn.putrequest('POST', '/api/department/name')
+            conn.putheader('Authorization', 'Bearer tok123')
+            conn.putheader('Content-Type', 'application/json')
+            conn.putheader('Transfer-Encoding', 'chunked')
+            conn.endheaders(message_body=b'10\r\n{"harness": "z"}\r\n0\r\n\r\n')   # 头和体一次发出
+            res = conn.getresponse()
+            res.read()
+            self.assertEqual(res.status, 400)
+        finally:
+            conn.close()
+        self.assertFalse((self.server.store.root / 'departments.json').exists())
+
+    def test_oversized_body_is_drained_so_the_reply_arrives(self):
+        # 不读完请求体就关连接，客户端有一定概率收不到回应：连发 30 次都必须拿到 413
+        raw = b'{"name": "' + b'x' * 5000 + b'"}'
+        for _ in range(30):
+            self.assertEqual(self._post('/api/department/name', raw, self._json_headers())[0], 413)
+
+    def test_post_routes_and_methods(self):
+        auth = {'Authorization': 'Bearer tok123'}
+        self.assertEqual(self._post('/api/state', b'', auth)[0], 404)             # POST 只认列出的路径
+        self.assertEqual(self._post('/', b'', auth)[0], 404)
+        self.assertEqual(self._post('/api/nope', b'', auth)[0], 404)
+        self.assertEqual(self._get('/api/department/name', auth, method='PUT')[0], 405)
+        self.assertEqual(self._get('/api/department/name', auth)[0], 404)          # GET 不认 POST 路径
+        status, headers, _b = self._get('/api/department/name', auth, method='OPTIONS')
+        self.assertEqual(status, 501)                                             # 不实现 OPTIONS
+        self.assertNotIn('Access-Control-Allow-Origin', headers)
+
+    def _put(self, path, data):
+        req = urllib.request.Request(self.base + path, data=data, method='PUT')
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status, dict(r.headers), r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, dict(e.headers), e.read()
+
+    def test_put_with_body_is_drained_so_the_405_arrives(self):
+        # PUT 带着请求体回 405 时同样要先读完请求体再关连接：连发 30 次都必须拿到 405
+        for _ in range(30):
+            self.assertEqual(self._put('/api/department/name', b'x' * 5000)[0], 405)
+
+    def test_rename_reports_save_failure(self):
+        # departments.json 坏了：写接口自己出错时一律拒绝——500，页面只看到固定的一句，原因在终端留一行，
+        # 坏文件原样留着、不留半截文件；文件修好后改名照常
+        body = {'harness': 'zcode', 'machine': ops.this_machine(), 'name': '研发部'}
+        path = self.server.store.root / 'departments.json'
+        broken = '{"zcode": {"ZHUANZ": "研发"'                          # 截断的 JSON
+        path.write_text(broken, encoding='utf-8')
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            status, headers, raw = self._rename(body)
+        self.assertEqual(status, 500)
+        self.assertEqual(json.loads(raw.decode('utf-8')), {'error': '保存失败，稍后重试'})
+        self.assertEqual(headers['Content-Type'], 'application/json; charset=utf-8')
+        self.assertEqual(headers['Cache-Control'], 'no-store')
+        self.assertNotIn('Access-Control-Allow-Origin', headers)
+        self.assertEqual(err.getvalue().count('\n'), 1)        # 终端留一行，带着原因
+        self.assertIn('Corrupt', err.getvalue())
+        self.assertEqual(path.read_text(encoding='utf-8'), broken)                # 原样
+        self.assertEqual(list(self.server.store.root.glob('*.tmp')), [])          # 不留半截文件
+        path.write_text('{}', encoding='utf-8')                # 操作者把文件修好
+        self.assertEqual(self._rename(body)[0], 200)
 
 
 class TestPage(unittest.TestCase):
