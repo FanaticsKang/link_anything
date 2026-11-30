@@ -168,9 +168,9 @@ def render_catalog(items: list[dict], py: str, cli: str) -> str:
     lines += ['  %s   %s' % (c['name'], c['desc']) for c in items]
     lines.append('什么时候问：干活时碰到自己不清楚的数据或知识，上面正好有对应的能力、确有必要，才去问；'
                  '没有对应能力就不要问，自己想办法或告诉操作者。一次问一项还是几项，由你判断。')
-    lines.append('问一项："%s" "%s" ask "%s" "<问题>"。' % (py, cli, items[0]['name']))
+    lines.append('问一项："%s" "%s" ask "%s" --body "<问题>"。' % (py, cli, items[0]['name']))
     if len(items) > 1:
-        lines.append('问几项："%s" "%s" ask "%s","%s" "<问题>"（同一个问题同时发给每一项的提供方）。'
+        lines.append('问几项："%s" "%s" ask "%s","%s" --body "<问题>"（同一个问题同时发给每一项的提供方）。'
                      % (py, cli, items[0]['name'], items[1]['name']))
     lines.append('调用时把 Bash 的 timeout 设为 360000 毫秒：对方空闲时要先被叫醒，通常要等一两分钟。'
                  '提问前用一句话告诉操作者你要问什么。')
