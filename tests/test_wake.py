@@ -28,6 +28,10 @@ class _WakeTest(unittest.TestCase):
         self.store.register('A', 'sid-A', 'local', '')
         self.store.register('B', 'sid-B', 'local', '')
 
+    def register_wb(self, name, sid):
+        """注册一个 wb 部门的 agent：认领按部门过滤的测试用它当对照项。"""
+        self.store.register(name, sid, 'local', '', harness='wb')
+
 
 class TestSweep(_WakeTest):
 
@@ -91,6 +95,39 @@ class TestSweep(_WakeTest):
                           {'name': 'B', 'session_id': 'sid-B'}])
         self.assertEqual(self.store.wake_state('A'), {'claims': 1, 'claimed_at': 1000.0})
         self.assertEqual(wake.claim(self.store, ts=1000.0), [])
+
+    # ---- ui3：认领按部门 ----
+
+    def test_claim_wake_filters_by_harness(self):
+        # A（zcode）与 W（wb）都有信且空闲：wb 的值守只搬 W 的请求，A 的原地不动
+        self.register_wb('W', 'sid-W')
+        for n in ('A', 'W'):
+            mail(self.store, n)
+            make_idle(self.store, n, 1000.0)
+        self.assertEqual(wake.sweep(self.store, ts=1000.0), 2)          # 两个部门都有请求
+        self.assertEqual(wake.claim(self.store, ts=1001.0, harness='wb'),
+                         [{'name': 'W', 'session_id': 'sid-W'}])        # 名单只含 W
+        self.assertEqual([r['name'] for r in self.store.pending_wake()], ['A'])
+        # store 级同一条规则：剩下的是别部门的请求与孤儿（agent 已删），wb 再认领还是空
+        self.store.request_wake('Gone', 'sid-Gone')
+        self.assertEqual([(r['name'], r['session_id']) for r in self.store.claim_wake('wb')], [])
+        self.assertEqual(sorted(r['name'] for r in self.store.pending_wake()), ['A', 'Gone'])
+        # zcode 的值守认领走自己部门的；孤儿留给不传 harness 的整箱认领（gate 迁移前的过渡兜底）
+        self.assertEqual(wake.claim(self.store, ts=1002.0, harness='zcode'),
+                         [{'name': 'A', 'session_id': 'sid-A'}])
+        self.assertEqual([r['name'] for r in self.store.pending_wake()], ['Gone'])
+        self.assertEqual(wake.claim(self.store, ts=1003.0),
+                         [{'name': 'Gone', 'session_id': 'sid-Gone'}])
+        self.assertEqual(self.store.pending_wake(), [])
+
+    def test_claim_wake_leaves_unreadable_agent_record(self):
+        # agent 记录读不出认不出部门：请求原地不动，一个坏文件也不拖垮这一轮认领
+        self.store.request_wake('A', 'sid-A')
+        self.store.request_wake('B', 'sid-B')
+        (self.store.agents_dir / 'B.json').write_text('根本不是 JSON', encoding='utf-8')
+        self.assertEqual([(r['name'], r['session_id']) for r in self.store.claim_wake('zcode')],
+                         [('A', 'sid-A')])
+        self.assertEqual([r['name'] for r in self.store.pending_wake()], ['B'])
 
     # ---- I1：一个坏记录不能拖垮整轮巡检 ----
 
@@ -222,6 +259,18 @@ class TestWait(_WakeTest):
         self.assertEqual([r['name'] for r in self.store.pending_wake()], ['A'])   # 请求原地不动
         self.assertIsNone(self.store.doorkeeper()['last_patrol'])   # 没给新登记盖巡检章
 
+    def test_wait_claims_only_own_harness(self):
+        # ui3：挂等只认领本部门的请求；巡检章也只盖在本部门的登记上，别的部门不受牵连
+        self.register_wb('W', 'sid-W')
+        self.store.set_harness_doorkeeper('wb', 'sess_wb')
+        self.store.request_wake('A', 'sid-A')
+        self.store.request_wake('W', 'sid-W')
+        box, clock, sleep = self._clock()
+        self.assertEqual(wake.wait(self.store, sleep=sleep, clock=clock, sid='sess_wb'),
+                         [{'name': 'W', 'session_id': 'sid-W'}])
+        self.assertEqual([r['name'] for r in self.store.pending_wake()], ['A'])   # A 的留给 zcode 值守
+        self.assertEqual(self.store.doorkeeper_of('wb')['last_patrol'], box[0])   # 章盖在 wb 名下
+
 
 class TestGate(_WakeTest):
 
@@ -279,13 +328,31 @@ class TestGate(_WakeTest):
         self.assertIn('不是登记的值守会话', verdict.reason)
         self.assertEqual(len(self.store.pending_wake()), 1)           # 请求原地不动
 
+    def test_is_doorkeeper_reverse_lookup(self):
+        # ui3：值守身份按部门反查——登记在任何一个部门名下都算值守，哪个都不是就不算
+        self.assertFalse(wake.is_doorkeeper(self.store, 'sess_wb'))
+        self.store.set_harness_doorkeeper('wb', 'sess_wb')
+        self.assertTrue(wake.is_doorkeeper(self.store, 'sess_wb'))
+        self.assertFalse(wake.is_doorkeeper(self.store, 'sess_other'))
+
     def test_patrol_stale(self):
         self.store.update_doorkeeper(ts=1000.0)                      # 登记后从没巡检过
-        self.assertFalse(wake.patrol_stale(self.store, ts=1000.0 + wake.PATROL_STALE_SECONDS))
-        self.assertTrue(wake.patrol_stale(self.store, ts=1000.0 + wake.PATROL_STALE_SECONDS + 1))
+        self.assertFalse(wake.patrol_stale(self.store, 'zcode', ts=1000.0 + wake.PATROL_STALE_SECONDS))
+        self.assertTrue(wake.patrol_stale(self.store, 'zcode', ts=1000.0 + wake.PATROL_STALE_SECONDS + 1))
         self.store.update_doorkeeper(last_patrol=2000.0)              # 巡检过：从那次算起
-        self.assertFalse(wake.patrol_stale(self.store, ts=2000.0 + wake.PATROL_STALE_SECONDS))
-        self.assertTrue(wake.patrol_stale(self.store, ts=2000.0 + wake.PATROL_STALE_SECONDS + 1))
+        self.assertFalse(wake.patrol_stale(self.store, 'zcode', ts=2000.0 + wake.PATROL_STALE_SECONDS))
+        self.assertTrue(wake.patrol_stale(self.store, 'zcode', ts=2000.0 + wake.PATROL_STALE_SECONDS + 1))
+
+    def test_patrol_stale_per_harness(self):
+        # ui3：失联按部门算——wb 的记录再新也救不了 zcode 的失联；没登记的部门不算失联
+        ts = 2000.0 + wake.PATROL_STALE_SECONDS + 1
+        self.store.set_harness_doorkeeper('zcode', 'sess_z')
+        self.store.set_harness_doorkeeper('wb', 'sess_w')
+        self.store.update_harness_doorkeeper('zcode', ts=1000.0)              # 登记后从没巡检过
+        self.store.update_harness_doorkeeper('wb', last_patrol=ts - 60.0)    # 一分钟前刚巡检过
+        self.assertTrue(wake.patrol_stale(self.store, 'zcode', ts=ts))       # 从登记时间算起，已失联
+        self.assertFalse(wake.patrol_stale(self.store, 'wb', ts=ts))
+        self.assertFalse(wake.patrol_stale(self.store, 'chatgpt', ts=ts))
 
     def test_is_trigger_tolerates_trailing_rewording(self):
         # M3：值守模型在固定触发语后面润色一两句仍然算数；标记不在开头的不算

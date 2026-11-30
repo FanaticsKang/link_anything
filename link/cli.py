@@ -514,16 +514,20 @@ def _cmd_status(_args):
         len(store.pending('topo'))))
     # 唤醒状态：以下几行格式固定，测试与手动验收按它核对
     print('唤醒队列=%d' % len(store.pending_wake()))
-    rec = store.doorkeeper()
-    if not rec:
+    recs = store.list_doorkeepers()
+    if not recs:
         print('值守：未登记')
     else:
-        last_patrol = rec.get('last_patrol')
-        line = '值守：已登记（会话 %s）；最近巡检 %s' % (
-            rec.get('session_id'), _stamp(last_patrol) if last_patrol is not None else '无')
-        if wake.patrol_stale(store):
-            line += '；失联（超过 10 分钟没有巡检）'
-        print(line)
+        # 值守登记按部门存：每个部门一行，失联与否也按各部门自己的巡检记录算
+        for rec in recs:
+            harness = rec['harness']
+            last_patrol = rec.get('last_patrol')
+            line = '值守 %s：已登记（会话 %s）；最近巡检 %s' % (
+                harness, rec.get('session_id'),
+                _stamp(last_patrol) if last_patrol is not None else '无')
+            if wake.patrol_stale(store, harness):
+                line += '；失联（超过 10 分钟没有巡检）'
+            print(line)
     claimed_at = wake.last_claim(store)
     print('最近认领：%s' % (_stamp(claimed_at) if claimed_at is not None else '无'))
     stuck = wake.stuck(store)

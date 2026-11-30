@@ -182,20 +182,19 @@ def _messages(store, members) -> tuple[list[dict], bool]:
 def _doorkeeper(store, key, ts, errors) -> dict:
     """部门标题栏的三个字段：registered、last_patrol、stale；key 是部门的键 (harness, machine)。
 
-    值守记录现在只有一份，算 ops.DEFAULT_HARNESS 在这台机器上的那个部门的，别的部门一律未登记。
-    last_patrol 不是时间戳（_time_or_none）按空值。读登记、判失联出错（文件读不出、不是 JSON、记录不是字典、
-    last_patrol 不是数字）时只报 'doorkeeper.json'，按未登记处理。"""
+    值守登记按部门（harness）存：读本部门 key[0] 的记录（doorkeeper_of），记录不带机器，同
+    harness 的部门都算这一份。last_patrol 不是时间戳（_time_or_none）按空值。读登记、判失联
+    出错（文件读不出、不是 JSON、记录不是字典、last_patrol 不是数字）时只报
+    'doorkeepers/<harness>.json'，按未登记处理。"""
     info = {'registered': False, 'last_patrol': None, 'stale': False}
-    if key != (ops.DEFAULT_HARNESS, ops.this_machine()):
-        return info
     try:
-        rec = store.doorkeeper()
+        rec = store.doorkeeper_of(key[0])
         if isinstance(rec, dict) and rec:
             # 先判失联再改 info：判失联要再读一次登记，可能抛错；它抛错时 info 还是"未登记"，不会被改了一半
-            stale = wake.patrol_stale(store, ts)
+            stale = wake.patrol_stale(store, key[0], ts)
             info.update(registered=True, last_patrol=_time_or_none(rec.get('last_patrol')), stale=stale)
     except (OSError, ValueError, TypeError, AttributeError):
-        errors.append('doorkeeper.json')
+        errors.append('doorkeepers/%s.json' % key[0])
     return info
 
 

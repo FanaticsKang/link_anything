@@ -419,11 +419,14 @@ class TestCliHookGate(_CliTestBase):
         (self.tmp / 'doorkeeper.json').write_text('不是 JSON', encoding='utf-8')
 
     def test_gate_error_blocks_patrol(self):
-        # 闸门出错（这里是登记文件损坏）时巡检要拦下：放行的话巡检进模型，每分钟重复一次
-        self._break_doorkeeper_file()
-        r = self._run_hook_subprocess('sess_dk', wake.PATROL_PROMPT)
-        self.assertEqual((r.returncode, r.stdout), (2, b''))
-        self.assertIn('闸门出错', r.stderr.decode('utf-8'))
+        # 闸门出错时巡检要拦下：放行的话巡检进模型，每分钟重复一次。
+        # （ui3 之前用损坏的登记文件触发这一支；is_doorkeeper 改走宽容的 list_doorkeepers 后，
+        # 坏登记读作"没登记"，照旧拦下但走的是另一条分支——所以这里直接让闸门抛错）
+        with mock.patch.object(wake, 'gate', side_effect=RuntimeError('闸门坏了')):
+            text = self._hook('UserPromptSubmit',
+                              {'session_id': 'sess_dk', 'prompt': wake.PATROL_PROMPT})
+        self.assertIsInstance(text, wake.Blocked)
+        self.assertIn('闸门出错', text.reason)
         self.assertTrue((self.tmp / 'log' / 'hook-errors.log').exists())   # 日志照记
 
     def test_gate_error_leaves_ordinary_prompt_unchanged(self):
@@ -475,6 +478,9 @@ class TestCliWake(_CliTestBase):
         self.assertEqual(len(self.store.pending_wake()), 1)      # 没有被认领
 
     def test_wake_wait_claims_and_prints_json(self):
+        # 认领按部门过滤后要认得出请求属于哪个部门：A、B 都得先注册（zcode 部门）
+        self.store.register('A', 'sid-A', 'local', '')
+        self.store.register('B', 'sid-B', 'local', '')
         self.store.set_doorkeeper('sess_dk')
         self.store.request_wake('B', 'sid-B')
         self.store.request_wake('A', 'sid-A')
@@ -495,6 +501,7 @@ class TestCliWake(_CliTestBase):
     def test_wake_wait_passes_timeout_to_wait(self):
         # 评审发现 1：上面两个用例只看 (0, '[]')，透传被删时它们睡满 540 秒照样通过。
         # 这里直接看 wait 收到了什么。队列里先放一条请求让挂等立刻返回——回归时也是立刻变红，不是先睡满 540 秒
+        self.store.register('A', 'sid-A', 'local', '')   # 认领按部门过滤：请求得有注册记录才认得出部门
         self.store.set_doorkeeper('sess_dk')
         for argv, want in ((['wake-wait', '--timeout', '0.2'], 0.2), (['wake-wait'], wake.WAIT_MAX)):
             self.store.request_wake('A', 'sid-A')
@@ -529,17 +536,23 @@ class TestCliWake(_CliTestBase):
         self.store.register('A', 'sid-A', 'local', '')
         self.store.set_doorkeeper('sess_dk')
         self.store.update_doorkeeper(last_patrol=now())
+        self.store.set_harness_doorkeeper('wb', 'sess_wb')           # 第二个部门：一人一行
+        self.store.update_harness_doorkeeper('wb', last_patrol=now())
         self.store.request_wake('A', 'sid-A')
         self.store.set_wake_state('A', {'claims': wake.MAX_ATTEMPTS, 'claimed_at': now()})
         rc, out, _ = self._run(['status'], sid=None)
         self.assertIn('唤醒队列=1', out)
-        self.assertIn('值守：已登记（会话 sess_dk）；最近巡检 ', out)
+        self.assertIn('值守 zcode：已登记（会话 sess_dk）；最近巡检 ', out)
+        self.assertIn('值守 wb：已登记（会话 sess_wb）；最近巡检 ', out)
         self.assertNotIn('失联', out)
         self.assertNotIn('最近认领：无', out)
         self.assertIn('叫不醒：A（每 30 分钟重试一次）', out)
         self.store.update_doorkeeper(last_patrol=now() - wake.PATROL_STALE_SECONDS - 1)
         rc, out, _ = self._run(['status'], sid=None)
-        self.assertIn('失联', out)
+        zcode_line = [l for l in out.splitlines() if l.startswith('值守 zcode：')][0]
+        wb_line = [l for l in out.splitlines() if l.startswith('值守 wb：')][0]
+        self.assertTrue(zcode_line.endswith('；失联（超过 10 分钟没有巡检）'))   # 失联按部门算
+        self.assertFalse(wb_line.endswith('；失联（超过 10 分钟没有巡检）'))     # wb 还新鲜
 
 
 class TestCliUi(_CliTestBase):

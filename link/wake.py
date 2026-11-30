@@ -10,6 +10,7 @@ import math
 import time
 
 from link.ported import now, read_text_retry
+from link.store import DEFAULT_HARNESS
 
 # 巡检间隔（秒）：router 多久扫一遍全部 agent
 SWEEP_INTERVAL = 5.0
@@ -84,14 +85,15 @@ def sweep(store, ts=None, on_bad=None):
     return count
 
 
-def claim(store, ts=None):
-    """读走全部唤醒请求，逐个记一笔认领（重试计数加一、记冷却时间戳）。
+def claim(store, ts=None, harness=None):
+    """读走唤醒请求（给了 harness 只读那个部门的，见 Store.claim_wake），逐个记一笔认领
+    （重试计数加一、记冷却时间戳）。
 
     返回名单：只留 name 与 session_id，按名字排序，不含任何消息内容。
     """
     ts = now() if ts is None else ts
     roster = []
-    for req in store.claim_wake():
+    for req in store.claim_wake(harness):
         name = req['name']
         state = store.wake_state(name)
         state['claims'] = state.get('claims', 0) + 1
@@ -104,31 +106,49 @@ def claim(store, ts=None):
 def wait(store, timeout=WAIT_MAX, sleep=time.sleep, clock=now, sid=None):
     """挂等：每 WAIT_POLL 秒看一眼队列，一有请求立刻认领并返回名单；超时或本轮预算用完返回 []。
     负数超时按 0 处理；NaN 当作默认值 WAIT_MAX（±inf 不另作处理：+inf 被夹到上限，-inf 按负数立刻返回）。
-    传了 sid（值守会话的 ID）时，每次认领之前都再验一次身份：挂等期间换了值守会话，
-    旧的这一次直接返回 []——不认领，也不再盖巡检章。"""
-    store.update_doorkeeper(last_patrol=clock())  # 值守还活着；未登记时是空操作
+    认领与记账（巡检章、本轮预算）都按部门：本会话是哪个部门的值守（经 doorkeeper_by_session
+    反查）就只认领哪个部门的请求，章也只盖在那个部门的登记上。传了 sid（值守会话的 ID）时，
+    每轮都重解一次身份：挂等期间换了值守会话（sid 不再登记在任何部门名下），旧的这一次直接
+    返回 []——不认领，也不再盖巡检章。没传 sid 是老用法：按 DEFAULT_HARNESS 那个部门算
+    （值守记录按部门存之前也只有这一份账）。"""
+
+    def dept():
+        # 本会话是哪个部门的值守；没传 sid 的老用法按默认部门算
+        return DEFAULT_HARNESS if sid is None else store.doorkeeper_by_session(sid)
+
+    def stamp(harness):
+        # 盖巡检章：解不出部门（sid 没登记在任何部门名下）时是空操作
+        if harness is not None:
+            store.update_harness_doorkeeper(harness, last_patrol=clock())
+
+    harness = dept()
+    stamp(harness)  # 值守还活着；未登记时是空操作
     # NaN 当作默认值：NaN 的任何比较都是假，流到下面的超时判断会让它永不成立，挂等停不下来。
     # 只拦 NaN、不拦 ±inf：交给下面的夹取就是对的（+inf → WAIT_MAX，-inf → 0），「负数按 0 处理」对 -inf 也成立
     t = float(timeout)
     if math.isnan(t):
         t = WAIT_MAX
     effective = min(max(t, 0.0), WAIT_MAX)
-    rec = store.doorkeeper()
-    if rec and rec.get('wait_started') is not None:
-        # 本轮预算由闸门放行时起算（wait_started），这里扣掉已经用掉的
-        effective = min(effective, WAIT_MAX - (clock() - rec['wait_started']))
+    if harness is not None:
+        rec = store.doorkeeper_of(harness)
+        if rec and rec.get('wait_started') is not None:
+            # 本轮预算由闸门放行时起算（wait_started），这里扣掉已经用掉的
+            effective = min(effective, WAIT_MAX - (clock() - rec['wait_started']))
     if effective <= 0:
         return []
     deadline = clock() + effective
     while True:
-        if sid is not None and not is_doorkeeper(store, sid):
+        # 每轮重解一次部门：换了值守会话（sid 不再登记在名下）就到此为止；本会话被改登到
+        # 别的部门名下则认领跟着走过去。dept() 与 is_doorkeeper 是同一个反查，这里一次取回
+        harness = dept()
+        if sid is not None and harness is None:
             return []  # 挂等期间换了人：这一批留给新的值守会话
         if store.pending_wake():
-            roster = claim(store, ts=clock())
-            store.update_doorkeeper(last_patrol=clock())
+            roster = claim(store, ts=clock(), harness=harness)
+            stamp(harness)
             return roster
         if clock() >= deadline:
-            store.update_doorkeeper(last_patrol=clock())
+            stamp(harness)
             return []
         sleep(WAIT_POLL)
 
@@ -186,9 +206,9 @@ def is_trigger(prompt):
 
 
 def is_doorkeeper(store, sid):
-    """sid 是不是登记的值守会话。"""
-    rec = store.doorkeeper()
-    return bool(rec) and rec.get('session_id') == sid
+    """sid 是不是登记的值守会话：反查它是哪个部门的值守（store.doorkeeper_by_session），
+    登记在任何一个部门名下都算。"""
+    return store.doorkeeper_by_session(sid) is not None
 
 
 def gate(store, sid, prompt, py, cli, ts=None):
@@ -212,12 +232,12 @@ def gate(store, sid, prompt, py, cli, ts=None):
     return render_wake(roster, py, cli)
 
 
-def patrol_stale(store, ts=None):
-    """值守是否失联：超过 PATROL_STALE_SECONDS 没有巡检过。
+def patrol_stale(store, harness, ts=None):
+    """某部门（harness）的值守是否失联：超过 PATROL_STALE_SECONDS 没有巡检过。
 
-    从没巡检过就从登记时间算起；没有登记返回 False。
+    从没巡检过就从登记时间算起；那个部门没有登记返回 False。
     """
-    rec = store.doorkeeper()
+    rec = store.doorkeeper_of(harness)
     if not rec:
         return False
     ts = now() if ts is None else ts
