@@ -116,6 +116,15 @@ class _SnapshotTest(unittest.TestCase):
         self.assertEqual(by_id['notice-1-C']['to'], ['C'])
         self.assertEqual(g['truncated'], False)
 
+    def test_ask_and_answer_messages_show_as_plain_lines(self):
+        self.store.deliver('C', msg('s1', 'A', '现在几点？', 100.0, kind='ask', ask='q1', cap='翻译'))
+        self.store.poll_inbox('C')                            # 问题留在提供方的归档里
+        self.store.deliver('A', msg('a1', 'C', '10 点', 110.0, kind='answer', ask='q1', reply_to='s1',
+                                     cap='翻译', question='现在几点？'))
+        g = ui.snapshot(self.store, ts=1000.0)['groups'][0]
+        self.assertEqual([(m['id'], m['kind'], m['from'], m['body']) for m in g['messages']],
+                         [('s1', 'ask', 'A', '现在几点？'), ('a1', 'answer', 'C', '10 点')])
+
     def test_fanout_copies_are_one_message(self):
         self.store.register('B', 'sid-B', 'local', '')
         self.store.add_edge('A', 'B', one_way=True)

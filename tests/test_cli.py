@@ -196,6 +196,18 @@ class TestCliOperator(_CliTestBase):
         self.assertEqual(self._edges(), [])
         self.assertEqual(self.store.pending('topo'), [])
 
+    # ---- agents ----
+
+    def test_agents_lists_caps(self):
+        self.store.register('A', 'sid-A', 'local', '')
+        self.store.register('B', 'sid-B', 'local', '')
+        self.store.set_caps('B', [{'name': '查合同', 'desc': '能查合同台账'}])
+        rc, out, _ = self._run(['agents'], sid=None)
+        self.assertEqual(rc, 0)
+        lines = {line.split()[0]: line for line in out.splitlines()}
+        self.assertTrue(lines['B'].endswith('能力项：查合同'), lines['B'])
+        self.assertNotIn('能力项', lines['A'])
+
     # ---- 接线 ----
 
     def test_connect_one_way_and_topo_event(self):

@@ -1,5 +1,8 @@
 """ask.py 测试：能力项、清单、提问与回答的路由、等待与再取；对照《按需提问设计.md》第 9 节单元测试 1–10。"""
 import json
+import os
+import subprocess
+import sys
 import threading
 import time
 import unittest
@@ -878,3 +881,45 @@ class TestAskCli(_AskTest):
         self.assertIn('没有新的回答', out)
         self.assertIn('都齐了', out)
         self.assertEqual(self._run(['collect', 'q1'], sid='sid-ghost')[0], 1)
+
+
+class TestRealShape(_AskTest):
+    """按 hooks 与终端里的真实调用形状——绝对路径直调 cli.py——走一遍。"""
+
+    CLI = Path(__file__).resolve().parent.parent / 'link' / 'cli.py'
+
+    def _env(self, sid):
+        env = {k: v for k, v in os.environ.items() if k != 'ZCODE_SESSION_ID'}
+        env.update(LINK_DATA=str(self.tmp), ZCODE_SESSION_ID=sid)
+        return env
+
+    def test_ask_script_invocation_round_trip(self):
+        self.store.write_heartbeat()
+        stop = threading.Event()
+
+        def router_and_provider():
+            while not stop.is_set():
+                run_once(self.store)
+                for m in self.store.poll_inbox('B'):
+                    self.store.enqueue_answer('B', m['id'], '一百二十万，期限到 2027 年', 'a-' + m['id'])
+                time.sleep(0.05)
+
+        thread = threading.Thread(target=router_and_provider)
+        thread.start()
+        try:
+            r = subprocess.run([sys.executable, str(self.CLI), 'ask', '查合同', '--body', 'XX 合同多少钱？',
+                                '--timeout', '30'], capture_output=True, env=self._env('sid-A'),
+                               encoding='utf-8', timeout=60)
+        finally:
+            stop.set()
+            thread.join()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('一百二十万', r.stdout)
+
+    def test_answer_reads_multiline_body_from_stdin(self):
+        r = subprocess.run([sys.executable, str(self.CLI), 'answer', 's1', '--body', '-'],
+                           input='第一行\n\n第三行 "引号" $变量\n', capture_output=True, env=self._env('sid-B'),
+                           encoding='utf-8', timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        msg = json.loads(self.store.pending('msgs')[0].read_text(encoding='utf-8'))
+        self.assertEqual((msg['kind'], msg['reply_to'], msg['body']), ('answer', 's1', '第一行\n\n第三行 "引号" $变量'))
