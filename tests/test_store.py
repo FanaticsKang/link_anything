@@ -1,4 +1,5 @@
-"""store.py 数据层测试：注册表、有向边、三路队列、唤醒请求队列、收件箱、spool、心跳。"""
+"""store.py 数据层测试：注册表、有向边、三路队列、唤醒请求队列、收件箱、spool、心跳、
+请求目录（requests/ 的 pending/claimed 生命周期）。"""
 import tempfile
 import threading
 import time
@@ -6,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from link.ported import locked, write_json
+from link.ported import locked, valid_key, write_json
 from link.store import MAX_BODY, STOP_FILE, Store
 
 
@@ -294,6 +295,105 @@ class TestStore(unittest.TestCase):
             self.store.request_wake(n, 'sid-' + n)
         (self.store.wake_dir / 'bad.json').write_text('根本不是 JSON', encoding='utf-8')
         self.assertEqual([r['name'] for r in self.store.pending_wake()], ['A', 'B', 'C'])
+
+
+class TestRequests(unittest.TestCase):
+    """requests/ 请求目录：界面写 pending、巡检闸门认领进 claimed 的整条生命周期。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.store = Store(Path(self._tmp.name))
+
+    # ---- 写入与两态读取 ----
+
+    def test_write_request_lands_in_pending(self):
+        rec = self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': 'A'})
+        self.assertEqual(rec['kind'], 'agent')            # 调用方给的字段原样保留
+        self.assertTrue(valid_key(rec['id']))             # 编号要能再走一遍按编号的四个方法
+        self.assertLessEqual(rec['ts'], time.time())      # 时间是 store 补的
+        files = sorted(p.name for p in (self.store.requests_dir / 'pending').glob('*.json'))
+        self.assertEqual(files, [rec['id'] + '.json'])
+        self.assertEqual(self.store.pending_requests(), [rec])
+        self.assertEqual(self.store.claimed_requests(), [])
+
+    def test_request_reads_claimed_only(self):
+        rec = self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': 'A'})
+        rid = rec['id']
+        self.assertIsNone(self.store.request(rid))       # 还在 pending：没交到值守手里
+        self.store.claim_requests('zcode')
+        self.assertEqual(self.store.request(rid), rec)
+        self.assertIsNone(self.store.request('99999999-deadbeef'))  # 没有这条请求
+
+    # ---- 认领：只搬本部门的，别的部门的原地不动 ----
+
+    def test_claim_requests_filters_by_harness(self):
+        self.store.write_request({'kind': 'harness', 'harness': 'wb', 'token': 't1'})
+        self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': 'A'})
+        self.store.write_request({'kind': 'agent', 'harness': 'wb', 'name': 'B'})
+        got = self.store.claim_requests('zcode')
+        # kind=='harness' 或 harness=='zcode' 的搬走（建部门请求谁巡到谁认领），wb 的 agent 请求原地不动
+        self.assertEqual(sorted(r['kind'] for r in got), ['agent', 'harness'])
+        self.assertEqual([r['name'] for r in self.store.pending_requests()], ['B'])
+        self.assertEqual(sorted(r['kind'] for r in self.store.claimed_requests()), ['agent', 'harness'])
+        self.assertEqual(self.store.claim_requests('zcode'), [])     # 再跑一遍没有新的可搬
+        self.assertEqual([r['name'] for r in self.store.claim_requests('wb')], ['B'])  # 留给了 wb 的值守
+
+    def test_claim_requests_concurrent_no_double_claim(self):
+        for i in range(10):
+            self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': 'n%d' % i})
+        results = []
+
+        def worker():
+            results.extend(self.store.claim_requests('zcode'))
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        ids = [r['id'] for r in results]
+        self.assertEqual(len(ids), 10)
+        self.assertEqual(len(set(ids)), 10)
+        self.assertEqual(len(list((self.store.requests_dir / 'claimed').glob('*.json'))), 10)
+
+    # ---- 消费、取消、重发 ----
+
+    def test_consume_request_deletes_and_is_silent(self):
+        rec = self.store.write_request({'kind': 'agent', 'harness': 'zcode'})
+        self.store.claim_requests('zcode')
+        self.store.consume_request(rec['id'])
+        self.assertIsNone(self.store.request(rec['id']))
+        self.store.consume_request(rec['id'])            # 再删一次静默
+
+    def test_cancel_request_both_states_and_missing(self):
+        pending = self.store.write_request({'kind': 'agent', 'harness': 'zcode'})
+        claimed = self.store.write_request({'kind': 'agent', 'harness': 'zcode'})
+        self.store.claim_requests('zcode')
+        self.assertTrue(self.store.cancel_request(claimed['id']))   # claimed 里删
+        self.assertTrue(self.store.cancel_request(pending['id']))   # pending 里删
+        self.assertFalse(self.store.cancel_request(pending['id']))  # 两处都没有：False
+
+    def test_resend_request_back_to_pending(self):
+        rec = self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': 'A'})
+        rid = rec['id']
+        self.assertFalse(self.store.resend_request(rid))  # 还在 pending：不在 claimed
+        self.store.claim_requests('zcode')
+        self.assertTrue(self.store.resend_request(rid))   # 挑回 pending，内容不动
+        self.assertEqual(self.store.pending_requests(), [rec])
+        self.assertEqual(self.store.claimed_requests(), [])
+        self.assertFalse(self.store.resend_request(rid))  # 已回 pending：不在 claimed
+
+    # ---- 宽容读：坏文件不拖垮清单、不被认领 ----
+
+    def test_requests_readers_skip_unreadable(self):
+        # 手改坏、写一半的文件：读清单时跳过，认领时原地不动（闸门和快照另有各自的坏文件处理）
+        rec = self.store.write_request({'kind': 'agent', 'harness': 'zcode'})
+        (self.store.requests_dir / 'pending' / 'bad.json').write_text('不是 JSON', encoding='utf-8')
+        self.assertEqual(self.store.pending_requests(), [rec])
+        self.assertEqual(self.store.claim_requests('zcode'), [rec])
+        (self.store.requests_dir / 'claimed' / 'worse.json').write_text('也不是 JSON', encoding='utf-8')
+        self.assertEqual(self.store.claimed_requests(), [rec])
 
 
 if __name__ == '__main__':
