@@ -942,9 +942,20 @@ class TestPage(unittest.TestCase):
         for needle in ('@import', 'url(http', 'cdn.'):
             self.assertNotIn(needle, self.html.lower())
 
-    def test_page_never_renders_data_as_html(self):
+    def test_page_keeps_data_as_text(self):
         for needle in ('innerHTML', 'outerHTML', 'insertAdjacentHTML', 'document.write', 'eval('):
             self.assertNotIn(needle, self.html)
+
+    def test_page_posts_through_the_one_request_function(self):
+        self.assertEqual(self.html.count('fetch('), 1)
+        for needle in ('/api/department/name', "method: 'POST'"):
+            self.assertIn(needle, self.html)
+
+    def test_page_remembers_collapsed_departments_in_the_browser(self):
+        self.assertIn("'link_collapsed'", self.html)
+        self.assertIn('aria-expanded', self.html)
+        for needle in ('dept-toggle', 'dept-rename', 'dept-edit', 'dept-logo'):
+            self.assertIn(needle, self.html)
 
     def test_page_polls_only_the_state_api_with_token(self):
         self.assertEqual(self.html.count('fetch('), 1)
