@@ -649,6 +649,93 @@ class _ServerTest(unittest.TestCase):
         with mock.patch('link.ui.POST_ROUTES', ui.POST_ROUTES + ('/api/nope',)):
             self.assertEqual(self._post('/api/nope', b'', {'Authorization': 'Bearer tok123'})[0], 404)
 
+    def test_router_start_and_stop_routes(self):
+        auth = {'Authorization': 'Bearer tok123'}
+        with mock.patch('link.ops.start_router', return_value='started') as start:
+            self.assertEqual(self._post_json('/api/router/start', auth), (200, {'outcome': 'started'}))
+        start.assert_called_once_with(self.server.store)
+        with mock.patch('link.ops.stop_router', return_value='stopped') as stop:
+            self.assertEqual(self._post_json('/api/router/stop', auth), (200, {'outcome': 'stopped'}))
+        stop.assert_called_once_with(self.server.store)
+
+    def test_router_start_outcomes_and_errors(self):
+        auth = {'Authorization': 'Bearer tok123'}
+        for outcome, expected in (('already_running', (200, {'outcome': 'already_running'})),
+                                  ('no_heartbeat', (500, {'error': 'no_heartbeat'}))):
+            with self.subTest(outcome=outcome), mock.patch('link.ops.start_router', return_value=outcome), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(self._post_json('/api/router/start', auth), expected)
+        with mock.patch('link.ops.start_router', side_effect=OSError('起不来')), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self._post_json('/api/router/start', auth), (500, {'error': 'spawn_failed'}))
+        self.assertIn('起不来', err.getvalue())
+
+    def test_router_stop_outcomes_and_errors(self):
+        auth = {'Authorization': 'Bearer tok123'}
+        for outcome, expected in (('stopped', (200, {'outcome': 'stopped'})),
+                                  ('not_running', (200, {'outcome': 'not_running'})),
+                                  ('still_running', (500, {'error': 'still_running'}))):
+            with self.subTest(outcome=outcome), mock.patch('link.ops.stop_router', return_value=outcome):
+                self.assertEqual(self._post_json('/api/router/stop', auth), expected)
+        with mock.patch('link.ops.stop_router', side_effect=OSError('写不了标记')), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self._post_json('/api/router/stop', auth), (500, {'error': 'stop_failed'}))
+        self.assertIn('写不了标记', err.getvalue())
+
+    def _raw_post(self, path, headers=(('Authorization', 'Bearer tok123'),), body=None):
+        """绕开 urllib 发一个 POST：可以不带 Content-Length。返回 (状态码, 正文)。"""
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+        try:
+            conn.putrequest('POST', path, skip_host=True, skip_accept_encoding=True)
+            conn.putheader('Host', '127.0.0.1:%d' % self.port)
+            for name, value in headers:
+                conn.putheader(name, value)
+            conn.endheaders(message_body=body)
+            res = conn.getresponse()
+            return res.status, res.read()
+        finally:
+            conn.close()
+
+    def test_router_start_refuses_second_start_and_bodies(self):
+        auth = {'Authorization': 'Bearer tok123'}
+        self.assertTrue(self.server.start_lock.acquire(blocking=False))
+        try:
+            with mock.patch('link.ops.start_router') as start:
+                self.assertEqual(self._post_json('/api/router/start', auth), (409, {'error': 'starting'}))
+            start.assert_not_called()
+        finally:
+            self.server.start_lock.release()
+        chunked = (('Authorization', 'Bearer tok123'), ('Transfer-Encoding', 'chunked'))
+        for path in ('/api/router/start', '/api/router/stop'):
+            with self.subTest(path=path):
+                self.assertEqual(self._post(path, b'{}', self._json_headers())[0], 400)   # 带了请求体
+                self.assertEqual(self._raw_post(path, chunked, b'0\r\n\r\n')[0], 400)     # 没有长度
+        with mock.patch('link.ops.start_router', return_value='started') as start:
+            status, body = self._raw_post('/api/router/start')
+            self.assertEqual((status, json.loads(body)), (200, {'outcome': 'started'}))
+        start.assert_called_once_with(self.server.store)          # 不带 Content-Length 照常放行
+        self.assertEqual(self._raw_post('/api/router/start', headers=())[0], 403)   # 没有令牌
+        self.assertEqual(self._post('/api/router/stop')[0], 403)
+
+    def test_router_start_without_heartbeat_leaves_a_line(self):
+        # 没等到心跳：页面只看到固定的一句，终端留一行、指到 log/router-stderr.log
+        err = io.StringIO()
+        with mock.patch('link.ops.start_router', return_value='no_heartbeat'), \
+                contextlib.redirect_stderr(err):
+            status, body = self._post_json('/api/router/start', {'Authorization': 'Bearer tok123'})
+        self.assertEqual((status, body), (500, {'error': 'no_heartbeat'}))
+        self.assertEqual(err.getvalue().count('\n'), 1)
+        self.assertIn('router-stderr.log', err.getvalue())
+
+    def test_router_start_lock_is_released_after_a_failure(self):
+        # ops.start_router 抛错之后锁也要放开：留着不放的话，这一次启动失败之后怎么点都是 409
+        auth = {'Authorization': 'Bearer tok123'}
+        with mock.patch('link.ops.start_router', side_effect=OSError('起不来')), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self._post_json('/api/router/start', auth), (500, {'error': 'spawn_failed'}))
+        self.assertTrue(self.server.start_lock.acquire(blocking=False))
+        self.server.start_lock.release()
+
 
 class _FakeSocket:
     """_drain_left 用的假 connection：gettimeout 给回当前的超时，settimeout 记下每次收到的值。"""
