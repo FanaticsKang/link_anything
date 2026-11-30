@@ -339,7 +339,9 @@ def create_group(store, members) -> dict:
     topo 事件，返回 {'members': 去重排序后的名单, 'pairs': 互接的对数}。
 
     members 要是字符串数组；去重之后不足两人抛 Invalid（一个人不成群）；有成员没注册抛
-    NotFound（把没注册的那个名字写进消息）。全部成员先查完注册再落第一对边——半截的群
+    NotFound（把没注册的那个名字写进消息）——名字先过 valid_key，不过也按未注册抛（与
+    store 按编号的方法同款）：'../x' 这类名字不先拦，store.agent 会读到 agents/ 之外、
+    add_edge 会写到 edges/ 之外。全部成员先查完注册再落第一对边——半截的群
     不落盘。单向接线仍是终端 connect 的细活，表单不碰。"""
     if not isinstance(members, list) or not all(isinstance(m, str) for m in members):
         raise Invalid('成员名单要是字符串数组')
@@ -347,7 +349,7 @@ def create_group(store, members) -> dict:
     if len(unique) < 2:
         raise Invalid('建群至少要两名成员（去重之后）')
     for member in unique:
-        if store.agent(member) is None:
+        if not valid_key(member) or store.agent(member) is None:
             raise NotFound('没有这个 agent：%s' % member)
     for i in range(len(unique)):
         for j in range(i + 1, len(unique)):
@@ -421,8 +423,9 @@ def delete_agent(store, name) -> dict:
     消息（逐个读内容比对，都不锁）→ inbox/<名>/、archive/<名>/、outbox/<名>/ 三个目录
     整删。删前从记录取 session_id 与 harness（没写按 DEFAULT_HARNESS，与 department_of
     同一条规则）。asks/ 不动：按编号归属、router 是唯一写者、24 小时 TTL 自己清。
-    删完先给它的会话留一条注销通知（spool——哪天会话被恢复，钩子一收就知道发生了什么），
-    再写一条 kind=archive 的请求（带会话 ID 与部门）交给值守去归档 ZCode 会话。
+    删完先给它的会话留一条注销通知（spool——哪天会话被恢复，钩子一收就知道发生了什么；
+    记录缺合法会话 ID 时跳过这步，通知无处投），再写一条 kind=archive 的请求（带会话 ID
+    与部门）交给值守去归档 ZCode 会话。
     Windows 上被占着的文件按 set_caps 的重试删，仍删不掉的收进 leftovers：其余照删、
     照通知，残留等下次删除或下轮刷新再清。"""
     if not isinstance(name, str) or not valid_key(name):
@@ -450,8 +453,12 @@ def delete_agent(store, name) -> dict:
     _sweep_queue(store, 'msgs', 'from', name, leftovers)
     for folder in (store.inbox_dir(name), store.archive_dir(name), store.outbox_root / name):
         _rmtree_retry(folder, leftovers)
-    store.spool(session_id, store.notice_msg(
-        '你已注销：agent %s 已被操作者删除，你不再是 link 的 agent' % name))
+    # 注销通知只投得给有合法会话 ID 的记录：手工改坏的记录缺 session_id（或它不是合法键）时
+    # 跳过 spool 这一步——通知本来无处投，硬写会把整面删除掀翻（身份已删、通知与归档请求
+    # 都没写）；归档请求照写、其余流程照走
+    if isinstance(session_id, str) and valid_key(session_id):
+        store.spool(session_id, store.notice_msg(
+            '你已注销：agent %s 已被操作者删除，你不再是 link 的 agent' % name))
     store.write_request({'kind': 'archive', 'name': name, 'session_id': session_id,
                          'harness': harness})
     return {'name': name, 'session_id': session_id, 'leftovers': leftovers}

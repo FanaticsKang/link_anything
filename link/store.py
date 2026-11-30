@@ -723,7 +723,8 @@ class Store:
         claimed/ 并返回：kind=='harness'（建部门请求——还没有部门值守在，哪个部门的值守先巡到哪个
         认领，认领后由 doorkeeper-join 对部门与令牌），或 harness 字段等于本部门的。
         别部门的原地不动，留给它们的值守。认领与 claim 同路数：先读内容再 replace_retry 改名，
-        抢不到（被取消、被别的认领者拿走）算没认领。"""
+        抢不到（被取消、被别的认领者拿走）算没认领。读不出的文件（不是 JSON、解不成 UTF-8、
+        被删被占——手改坏）同样原地跳过，不拖垮整轮认领。"""
         folder = self.requests_dir / 'pending'
         if not folder.is_dir():
             return []
@@ -732,8 +733,8 @@ class Store:
             for f in sorted(folder.glob('*.json')):
                 try:
                     text = read_text_retry(f)
-                except (FileNotFoundError, PermissionError):
-                    continue
+                except (FileNotFoundError, PermissionError, ValueError):
+                    continue  # 读不出（被删、被占、解不成 UTF-8——手改坏）：认不出是哪个部门的，原地不动
                 try:
                     rec = json.loads(text)
                 except ValueError:
