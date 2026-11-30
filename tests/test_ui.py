@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from link import ops, ui, wake
-from link.ported import now, write_json
+from link.ported import now, read_json, valid_key, write_json
 from link.store import Store
 
 
@@ -91,6 +91,17 @@ class _SnapshotTest(unittest.TestCase):
         self.assertEqual(snap['requests'],
                          [{'id': 'a', 'kind': 'agent', 'harness': '', 'state': 'pending', 'ts': None},
                           {'id': 'b', 'kind': 'agent', 'harness': '', 'state': 'pending', 'ts': 5.0}])
+
+    def test_requests_name_field_is_coerced_to_a_string(self):
+        # 手改的请求文件里 name 不是字符串（JSON 的 NaN 读成 float）：照 _text 转成字符串再下发，
+        # 整份快照仍是合法 JSON——不然 /api/state 的 allow_nan=False 会把整页打成 500
+        (self.store.requests_dir / 'pending' / 'nan.json').write_text(
+            '{"id": "nan", "kind": "agent", "name": NaN}', encoding='utf-8')
+        snap = ui.snapshot(self.store, ts=1000.0)
+        self.assertEqual(snap['requests'],
+                         [{'id': 'nan', 'kind': 'agent', 'harness': '', 'name': 'nan',
+                           'state': 'pending', 'ts': None}])
+        json.dumps(snap, allow_nan=False)               # 合法 JSON，不会 500
 
     def test_corrupt_request_files_are_reported_not_fatal(self):
         # 坏请求文件（读不出、读出来不是对象）只报 'requests/<文件名>' 进 errors 后跳过：
@@ -498,6 +509,8 @@ class _ServerTest(unittest.TestCase):
         for path in ('/index.html', '/static/index.html', '/data/agents/A.json',
                      '/api/', '/api/state/x', '//'):
             self.assertEqual(self._get(path, auth)[0], 404, msg=path)
+        for path in ui.POST_ROUTES:                      # 九条 POST 路径都不是 GET 路径：GET 一律 404
+            self.assertEqual(self._get(path, auth)[0], 404, msg=path)
 
     def test_no_access_log_noise(self):
         err = io.StringIO()
@@ -700,12 +713,18 @@ class _ServerTest(unittest.TestCase):
 
     def test_oversized_body_is_drained_so_the_reply_arrives(self):
         # 不读完请求体就关连接，客户端有一定概率收不到回应：连发 30 次都必须拿到 413
-        raw = b'{"name": "' + b'x' * 5000 + b'"}'
+        # （体要超过 MAX_BODY=8192：第三期把上限从 4096 提到 8192，放得下一张顶格的表单）
+        raw = b'{"name": "' + b'x' * 9000 + b'"}'
         for _ in range(30):
             self.assertEqual(self._post('/api/department/name', raw, self._json_headers())[0], 413)
 
     def test_post_routes_and_methods(self):
         auth = {'Authorization': 'Bearer tok123'}
+        # POST 只认列出的九条，一条不多、一条不少（写接口加进来以后白名单照旧收紧）
+        self.assertEqual(ui.POST_ROUTES,
+                         ('/api/department/name', '/api/router/start', '/api/router/stop',
+                          '/api/agent/create', '/api/harness/create', '/api/group/create',
+                          '/api/agent/delete', '/api/request/cancel', '/api/request/resend'))
         self.assertEqual(self._post('/api/state', b'', auth)[0], 404)             # POST 只认列出的路径
         self.assertEqual(self._post('/', b'', auth)[0], 404)
         self.assertEqual(self._post('/api/nope', b'', auth)[0], 404)
@@ -883,6 +902,179 @@ class _ServerTest(unittest.TestCase):
                 contextlib.redirect_stderr(err):
             status, _h, raw = self._rename({'harness': 'zcode', 'machine': ops.this_machine(), 'name': '研发部'})
         self.assertEqual((status, json.loads(raw.decode('utf-8'))), (500, {'error': '保存失败，稍后重试'}))
+        self.assertEqual(err.getvalue().count('\n'), 1)
+        self.assertIn('RecursionError', err.getvalue())
+
+    def test_rename_covers_doorkeeper_only_departments(self):
+        # 门部门∪值守（Task 10）：只有值守登记、还没有 agent 的部门也改得名——known 除了 agent 记录
+        # 推导的部门，还要并上每个值守部门的 (harness, 本机)；不认识的 harness 仍然 404
+        self.store.set_harness_doorkeeper('wb', 'sess-wb')
+        body = {'harness': 'wb', 'machine': ops.this_machine(), 'name': '值守部'}
+        self.assertEqual(self._rename(body)[0], 200)
+        dept = [d for d in ui.snapshot(self.server.store)['departments'] if d['harness'] == 'wb'][0]
+        self.assertEqual((dept['name'], dept['renamed']), ('值守部', True))
+        self.assertEqual(self._rename({'harness': 'nope', 'machine': ops.this_machine(),
+                                       'name': 'x'})[0], 404)
+
+    # ---- 六条写接口（第三期：建 agent/建部门/建群、删 agent、取消与重发请求） ----
+
+    def _write(self, path, body):
+        """POST 一个 JSON 对象到写接口，返回 (状态码, 解析后的 JSON)。"""
+        status, _h, raw = self._post(path, json.dumps(body).encode('utf-8'), self._json_headers())
+        return status, json.loads(raw.decode('utf-8'))
+
+    def test_agent_create_writes_a_pending_request(self):
+        self.store.set_harness_doorkeeper('wb', 'sess-wb')
+        form = {'harness': 'wb', 'name': 'zhang3', 'desc': '表单里的说明', 'caps_mode': 'manual',
+                'caps': [{'name': '查合同', 'desc': '能查合同台账'}]}
+        status, headers, raw = self._post('/api/agent/create', json.dumps(form).encode('utf-8'),
+                                          self._json_headers())
+        rec = json.loads(raw.decode('utf-8'))
+        self.assertEqual((status, sorted(rec), rec['ok'], valid_key(rec['id'])),
+                         (200, ['id', 'ok'], True, True))
+        self.assertTrue(headers['Content-Type'].startswith('application/json'))
+        self.assertEqual(headers['Cache-Control'], 'no-store')
+        pending = self.server.store.pending_requests()
+        self.assertEqual([r['id'] for r in pending], [rec['id']])          # 写进 pending 的就是这一条
+        self.assertEqual(pending[0], {'kind': 'agent', **form, 'id': rec['id'], 'ts': pending[0]['ts']})
+
+    def test_agent_create_reports_invalid_forms(self):
+        self.store.set_harness_doorkeeper('wb', 'sess-wb')
+        ok = {'harness': 'wb', 'name': 'zhang3', 'desc': '说明', 'caps_mode': 'auto', 'caps': None}
+        for body in ({**ok, 'name': 'A'},                        # 名字被注册占住
+                     {**ok, 'harness': 'nope'},                  # 部门没值守
+                     {**ok, 'caps_mode': 'both'},                # 能力档不对
+                     {**ok, 'caps_mode': 'manual', 'caps': 5}):  # manual 时 caps 不是列表
+            with self.subTest(body=body):
+                self.assertEqual(self._write('/api/agent/create', body), (400, {'error': '参数不合法'}))
+        self.assertEqual(self.server.store.pending_requests(), [])         # 一条都没写
+
+    def test_agent_create_accepts_a_full_size_form(self):
+        # MAX_BODY 是 8192：一张顶格的表单（20 项能力、说明 500 字，JSON 约 6KB）要收得下，
+        # 不能因为超过旧的 4096 上限把整张表单 413 顶回去
+        self.store.set_harness_doorkeeper('wb', 'sess-wb')
+        caps = [{'name': 'cap-%02d' % i, 'desc': 'd' * 200} for i in range(20)]
+        form = {'harness': 'wb', 'name': 'zhang3', 'desc': 'x' * 500,
+                'caps_mode': 'manual', 'caps': caps}
+        self.assertGreater(len(json.dumps(form).encode('utf-8')), 4096)
+        self.assertLess(len(json.dumps(form).encode('utf-8')), 8192)
+        status, rec = self._write('/api/agent/create', form)
+        self.assertEqual((status, rec['ok']), (200, True))
+        self.assertEqual(len(self.server.store.pending_requests()[0]['caps']), 20)
+
+    def test_harness_create_route(self):
+        status, rec = self._write('/api/harness/create', {'harness': 'wb'})
+        self.assertEqual((status, sorted(rec), rec['ok'], valid_key(rec['id'])),
+                         (200, ['id', 'ok'], True, True))
+        pending = self.server.store.pending_requests()
+        self.assertEqual([r['id'] for r in pending], [rec['id']])
+        self.assertEqual((pending[0]['kind'], pending[0]['harness']), ('harness', 'wb'))
+        self.assertGreaterEqual(len(pending[0]['token']), 24)     # 登记令牌随请求下发
+        # 部门已存在（agent A 没写 harness，推导成 zcode）：400 参数不合法
+        self.assertEqual(self._write('/api/harness/create', {'harness': 'zcode'}),
+                         (400, {'error': '参数不合法'}))
+        self.assertEqual(len(self.server.store.pending_requests()), 1)
+
+    def test_group_create_route(self):
+        self.store.register('B', 'sid-B', 'local', '')
+        # 成员没注册：404 没有这个 agent，一条边、一条 topo 事件都不落
+        self.assertEqual(self._write('/api/group/create', {'members': ['A', 'ghost']}),
+                         (404, {'error': '没有这个 agent'}))
+        self.assertEqual(list(self.server.store.edges_dir.glob('*.json')), [])
+        # 去重后不足两人：400 参数不合法
+        self.assertEqual(self._write('/api/group/create', {'members': ['A', 'A']}),
+                         (400, {'error': '参数不合法'}))
+        # 成功：成员去重排序、两两双向落边＋一条 topo 事件
+        self.assertEqual(self._write('/api/group/create', {'members': ['B', 'A', 'B']}),
+                         (200, {'ok': True, 'members': ['A', 'B'], 'pairs': 1}))
+        self.assertEqual(sorted(p.name for p in self.server.store.edges_dir.glob('*.json')),
+                         ['A__B.json', 'B__A.json'])
+        self.assertEqual([read_json(p)['names'] for p in self.server.store.pending('topo')], [['A', 'B']])
+
+    def test_agent_delete_route(self):
+        status, rec = self._write('/api/agent/delete', {'name': 'A'})
+        self.assertEqual((status, rec), (200, {'ok': True, 'name': 'A', 'session_id': 'sid-A',
+                                               'leftovers': []}))
+        self.assertFalse((self.server.store.agents_dir / 'A.json').exists())   # 盘上的身份文件没了
+        # 归档请求留下来（交给值守去归档 ZCode 会话）
+        self.assertEqual([(r['kind'], r['name'], r['session_id'])
+                          for r in self.server.store.pending_requests()],
+                         [('archive', 'A', 'sid-A')])
+        # 没这个 agent：404
+        self.assertEqual(self._write('/api/agent/delete', {'name': 'ghost'}),
+                         (404, {'error': '没有这个 agent'}))
+
+    def test_request_cancel_route(self):
+        rec = self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': '张三'})
+        # 没这个请求：404
+        self.assertEqual(self._write('/api/request/cancel', {'id': 'nope'}),
+                         (404, {'error': '没有这个请求'}))
+        # pending 里的一条：取消成功，文件没了
+        self.assertEqual(self._write('/api/request/cancel', {'id': rec['id']}), (200, {'ok': True}))
+        self.assertEqual(self.server.store.pending_requests(), [])
+        # claimed 里的一条同样取消得掉（值守已认领、还没执行）
+        other = self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': '李四'})
+        self.store.claim_requests('zcode')
+        self.assertEqual(self._write('/api/request/cancel', {'id': other['id']}), (200, {'ok': True}))
+        self.assertEqual(self.server.store.claimed_requests(), [])
+        # 编号不是字符串：按没有这条请求回 404，不拿去拼路径
+        self.assertEqual(self._write('/api/request/cancel', {'id': 5}),
+                         (404, {'error': '没有这个请求'}))
+
+    def test_request_resend_route(self):
+        rec = self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': '张三'})
+        # 还在 pending（没被认领过）：不在 claimed，404，文件不动
+        self.assertEqual(self._write('/api/request/resend', {'id': rec['id']}),
+                         (404, {'error': '没有这个请求'}))
+        self.assertEqual(len(self.server.store.pending_requests()), 1)
+        # 认领进 claimed 之后：挑回 pending
+        self.store.claim_requests('zcode')
+        self.assertEqual(self._write('/api/request/resend', {'id': rec['id']}), (200, {'ok': True}))
+        self.assertEqual([r['id'] for r in self.server.store.pending_requests()], [rec['id']])
+        self.assertEqual(self.server.store.claimed_requests(), [])
+        # 没这个请求与编号不是字符串：都是 404
+        for rid in ('nope', 5):
+            with self.subTest(rid=rid):
+                self.assertEqual(self._write('/api/request/resend', {'id': rid}),
+                                 (404, {'error': '没有这个请求'}))
+
+    def test_write_routes_require_all_fields(self):
+        # 请求体是 JSON 对象、但缺了接口要的字段：400（与体不是对象同一句），不进 ops
+        ok = {'harness': 'wb', 'name': 'zhang3', 'desc': '说明', 'caps_mode': 'auto', 'caps': None}
+        for key in ('harness', 'name', 'desc', 'caps_mode', 'caps'):
+            with self.subTest(key=key):
+                body = {k: v for k, v in ok.items() if k != key}
+                self.assertEqual(self._write('/api/agent/create', body),
+                                 (400, {'error': '请求体不是 JSON 对象'}))
+        for path in ('/api/harness/create', '/api/group/create', '/api/agent/delete',
+                     '/api/request/cancel', '/api/request/resend'):
+            with self.subTest(path=path):
+                self.assertEqual(self._write(path, {}), (400, {'error': '请求体不是 JSON 对象'}))
+        self.assertEqual(self.server.store.pending_requests(), [])
+
+    def test_write_routes_share_the_defense_lines(self):
+        # 六条写接口与改名同一条防线：错令牌 403、错 Host 403、超大体 413、非 JSON 415、体不是对象 400
+        raw = json.dumps({'harness': 'wb'}).encode('utf-8')
+        for path in ('/api/agent/create', '/api/harness/create', '/api/group/create',
+                     '/api/agent/delete', '/api/request/cancel', '/api/request/resend'):
+            with self.subTest(path=path):
+                self.assertEqual(self._post(path, raw)[0], 403)                          # 没带令牌
+                self.assertEqual(self._post(path, raw, {'Authorization': 'Bearer wrong'})[0], 403)
+                self.assertEqual(self._post(path, raw, {**self._json_headers(),
+                                                        'Host': 'evil.example'})[0], 403)
+                self.assertEqual(self._post(path, b'x' * 9000, self._json_headers())[0], 413)
+                self.assertEqual(self._post(path, raw, {'Authorization': 'Bearer tok123',
+                                                        'Content-Type': 'text/plain'})[0], 415)
+                self.assertEqual(self._post(path, b'[1, 2]', self._json_headers())[0], 400)  # 体不是对象
+        self.assertEqual(self.server.store.pending_requests(), [])       # 全被拒：什么都没写
+
+    def test_write_routes_report_ops_failures_as_a_500(self):
+        # 处理函数里 ops/store 抛的任何异常：500 固定的一句，原因经 report_state_error 在终端留一行
+        err = io.StringIO()
+        with mock.patch('link.ops.request_harness', side_effect=RecursionError('嵌套太深')), \
+                contextlib.redirect_stderr(err):
+            status, rec = self._write('/api/harness/create', {'harness': 'wb'})
+        self.assertEqual((status, rec), (500, {'error': '处理失败，稍后重试'}))
         self.assertEqual(err.getvalue().count('\n'), 1)
         self.assertIn('RecursionError', err.getvalue())
 
