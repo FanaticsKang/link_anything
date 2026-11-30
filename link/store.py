@@ -1,6 +1,7 @@
 """数据层：注册表、有向边、四路队列、唤醒请求队列、收件箱、归档、spool、路由器心跳、
 能力项（caps/）、提问登记（asks/）、提问方的本地记录（outbox/）与请求目录（requests/：
-可视化界面写 pending，巡检闸门认领进 claimed，值守执行后消费）。
+可视化界面写 pending，巡检闸门认领进 claimed，值守执行后消费）、值守登记（doorkeepers/
+<harness>.json：每个部门一份，构造时把旧的单份 doorkeeper.json 迁给 zcode 部门）。
 
 全部落文件；写操作持目录锁；控制消息（welcome/bounce/notice）用确定性 id，
 配合 deliver 的同名跳过，router 崩溃重放天然幂等（见 SDD ledger 预检裁定）。
@@ -30,6 +31,10 @@ MAX_BODY = 8000
 RESERVED_NAME = 'link'
 QUEUE_KINDS = ('msgs', 'regs', 'topo', 'caps')
 STOP_FILE = 'router.stop'
+# agent 记录里没有 harness 字段（或它不是非空字符串）时算这个 harness。原定义在 ops.py：
+# 值守记录按部门存之后 store 也要用（旧 doorkeeper.json 迁给这个部门、旧三件委托它），
+# 于是搬到本模块，ops 经 import 转发导出（ui.py 对 ops.DEFAULT_HARNESS 的引用不动）
+DEFAULT_HARNESS = 'zcode'
 
 
 def _edge_file(a, b):
@@ -55,16 +60,26 @@ class Store:
         self.asks_dir = self.root / 'asks'
         self.outbox_root = self.root / 'outbox'
         self.requests_dir = self.root / 'requests'
+        self.doorkeepers_dir = self.root / 'doorkeepers'
         for d in [self.agents_dir, self.edges_dir, self.inbox_root,
                   self.archive_root, self.spool_root, self.log_dir,
                   self.quarantine_dir, self.wake_dir, self.wake_state_dir,
                   self.caps_dir, self.asks_dir, self.outbox_root,
                   self.requests_dir, self.requests_dir / 'pending',
-                  self.requests_dir / 'claimed']:
+                  self.requests_dir / 'claimed', self.doorkeepers_dir]:
             d.mkdir(parents=True, exist_ok=True)
         for kind in QUEUE_KINDS:
             (self.queue_dir / kind).mkdir(parents=True, exist_ok=True)
             (self.processing_dir / kind).mkdir(parents=True, exist_ok=True)
+        # 旧的单份 doorkeeper.json 迁成 doorkeepers/zcode.json（DEFAULT_HARNESS 那个部门）：
+        # 只在旧文件在而新文件不在时改一次名；两边都在就都不动——新记录是后来登记的，不能被旧
+        # 格式覆盖。持 wakestate 目录锁、与登记的写同一把：迁移不得落进一次读改写的中间。
+        # 由此构造是幂等的：旧文件搬走之后再构造，什么也不做
+        with locked(self.wake_state_dir):
+            old = self.root / 'doorkeeper.json'
+            new = self.doorkeepers_dir / (DEFAULT_HARNESS + '.json')
+            if old.exists() and not new.exists():
+                replace_retry(old, new)
 
     # ---- 注册表 ----
 
@@ -287,7 +302,7 @@ class Store:
         except FileNotFoundError:
             pass
 
-    # ---- 唤醒（请求队列 / 重试状态 / 值守登记） ----
+    # ---- 唤醒（请求队列 / 重试状态） ----
 
     def request_wake(self, name, session_id):
         # 一个 agent 一个文件，同名覆盖；只含 agent 名、会话 ID、时间，不含任何消息内容
@@ -327,25 +342,68 @@ class Store:
             # 巡检每 5 秒一轮，下一轮自然会再清一次；抛出去反而会让整轮巡检半途出错
             pass
 
-    def doorkeeper(self):
-        """值守会话登记；没有登记返回 None。"""
-        return read_json(self.root / 'doorkeeper.json')
+    # ---- 值守登记（doorkeepers/<harness>.json：每个部门一份） ----
 
-    def set_doorkeeper(self, session_id):
-        # 新建记录：挂等预算与巡检时间都从 None 起算。
-        # 与 update_doorkeeper 同锁：否则登记可能落进它读改写的中间，被写回的旧记录覆盖
+    def doorkeeper_of(self, harness: str) -> dict | None:
+        """某部门（harness）的值守会话登记；没有登记返回 None。"""
+        return read_json(self.doorkeepers_dir / (harness + '.json'))
+
+    def set_harness_doorkeeper(self, harness: str, session_id: str) -> None:
+        # 新建记录：挂等预算与巡检时间都从 None 起算。harness 只体现在文件名上、不进记录
+        # （落盘字段与迁移前完全一样，旧 doorkeeper.json 迁过来一个字段都不用改）。
+        # 与 update_harness_doorkeeper 同锁：否则登记可能落进它读改写的中间，被写回的旧记录覆盖
         with locked(self.wake_state_dir):
-            write_json(self.root / 'doorkeeper.json',
+            write_json(self.doorkeepers_dir / (harness + '.json'),
                        {'session_id': session_id, 'ts': now(), 'wait_started': None, 'last_patrol': None})
 
-    def update_doorkeeper(self, **fields):
+    def update_harness_doorkeeper(self, harness: str, **fields) -> None:
         """持目录锁读改写，只改给定字段；没有记录时静默。"""
         with locked(self.wake_state_dir):
-            rec = self.doorkeeper()
+            rec = self.doorkeeper_of(harness)
             if rec is None:
                 return
             rec.update(fields)
-            write_json(self.root / 'doorkeeper.json', rec)
+            write_json(self.doorkeepers_dir / (harness + '.json'), rec)
+
+    def list_doorkeepers(self) -> list[dict]:
+        """全部部门的值守登记，按文件名（即 harness 名）排序。每条是记录本身外加一个 harness
+        键：部门名从文件名来、不落盘。宽容读：读不出的文件（不是 JSON、解不成 UTF-8、被占着）
+        跳过，读出来不是对象（手改过、写一半）的也跳过——状态页与闸门还要往下走，一个坏文件
+        不该拖垮整份清单。"""
+        if not self.doorkeepers_dir.is_dir():
+            return []
+        recs = []
+        for f in sorted(self.doorkeepers_dir.glob('*.json')):
+            try:
+                rec = read_json(f)
+            except (ValueError, OSError):
+                continue  # 读不出
+            if isinstance(rec, dict):
+                recs.append({'harness': f.name[:-5], **rec})
+        return recs
+
+    def doorkeeper_by_session(self, sid: str) -> str | None:
+        """反查一个会话是哪个部门的值守：遍历 list_doorkeepers（按文件名排序），取第一个
+        session_id 对得上的——同一会话登记了两个部门时按 harness 名取最小，结果确定。
+        不是任何部门的值守返回 None。"""
+        for rec in self.list_doorkeepers():
+            if rec.get('session_id') == sid:
+                return rec['harness']
+        return None
+
+    # 旧三件（值守记录按部门存之前的接口）：全部委托 zcode 部门。wake.py、cli.py、ui.py
+    # 还在用，调用点行为不变；Task 10 迁完最后一个调用者后删除
+    def doorkeeper(self):
+        """zcode 部门的值守会话登记（旧接口）；没有登记返回 None。"""
+        return self.doorkeeper_of(DEFAULT_HARNESS)
+
+    def set_doorkeeper(self, session_id):
+        """登记 zcode 部门的值守会话（旧接口）。"""
+        self.set_harness_doorkeeper(DEFAULT_HARNESS, session_id)
+
+    def update_doorkeeper(self, **fields):
+        """改 zcode 部门的值守记录（旧接口）：持锁读改写，只改给定字段；没有记录时静默。"""
+        self.update_harness_doorkeeper(DEFAULT_HARNESS, **fields)
 
     # ---- 能力项（caps/<名字>.json：一个 agent 一个文件，router 是唯一的写者） ----
 
