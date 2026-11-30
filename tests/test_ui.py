@@ -736,6 +736,36 @@ class _ServerTest(unittest.TestCase):
         self.assertTrue(self.server.start_lock.acquire(blocking=False))
         self.server.start_lock.release()
 
+    def test_router_posts_report_a_broken_heartbeat_as_a_500(self):
+        # 心跳文件坏了：router_alive() 抛的不是 OSError。页面仍要拿到固定的一句，终端留一行原因；
+        # 拉起进程与写标记都排在它后面，所以什么都没做
+        (self.server.store.root / 'router.heartbeat').write_text('{"pid": 1, "ts": ', encoding='utf-8')   # 截断的 JSON
+        auth = {'Authorization': 'Bearer tok123'}
+        for path, body in (('/api/router/start', {'error': 'spawn_failed'}),
+                           ('/api/router/stop', {'error': 'stop_failed'})):
+            with self.subTest(path=path):
+                # 同一个坏文件、同一个异常：report_state_error 的去重（连续相同只打一次）会把第二行吞掉，
+                # 先清掉它——这里验的是每个端点各自把错误送进终端，去重本身另有测试
+                self.server.last_state_error = None
+                err = io.StringIO()
+                with mock.patch('link.ops.spawn_router') as spawn, contextlib.redirect_stderr(err):
+                    self.assertEqual(self._post_json(path, auth), (500, body))
+                spawn.assert_not_called()
+                self.assertEqual(err.getvalue().count('\n'), 1)
+                self.assertIn('JSONDecodeError', err.getvalue())
+        self.assertFalse(self.server.store.stop_requested())
+
+    def test_rename_reports_any_save_error_as_a_500(self):
+        # save_department_name 抛的任何异常都一样处理（嵌套太深的 departments.json 会让 json.loads 抛 RecursionError）：
+        # 页面只看到固定的一句，终端留一行原因
+        err = io.StringIO()
+        with mock.patch('link.ops.save_department_name', side_effect=RecursionError('嵌套太深')), \
+                contextlib.redirect_stderr(err):
+            status, _h, raw = self._rename({'harness': 'zcode', 'machine': ops.this_machine(), 'name': '研发部'})
+        self.assertEqual((status, json.loads(raw.decode('utf-8'))), (500, {'error': '保存失败，稍后重试'}))
+        self.assertEqual(err.getvalue().count('\n'), 1)
+        self.assertIn('RecursionError', err.getvalue())
+
 
 class _FakeSocket:
     """_drain_left 用的假 connection：gettimeout 给回当前的超时，settimeout 记下每次收到的值。"""

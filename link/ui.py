@@ -554,7 +554,7 @@ class _Handler(BaseHTTPRequestHandler):
         except ops.Invalid:
             self._json(400, {'error': '名字不合法'})
             return
-        except (ops.Corrupt, OSError) as e:  # 保存出错的错（含路径）不进正文，只打到终端
+        except Exception as e:  # noqa: BLE001  接任何异常，同 _router_start（比如嵌套太深的文件让 json.loads 抛 RecursionError）
             self.server.report_state_error(e)
             self._json(500, {'error': '保存失败，稍后重试'})
             return
@@ -580,9 +580,12 @@ class _Handler(BaseHTTPRequestHandler):
         if not self.server.start_lock.acquire(blocking=False):
             self._json(409, {'error': 'starting'})
             return
+        # 兜底接任何异常，不只 OSError：心跳文件坏了（不是 JSON、不是对象、ts 不是数字）时 router_alive() 抛的是
+        # ValueError、AttributeError、TypeError 之类，枚举总有漏的。三条 POST 与 /api/state 一致——ops 抛的任何异常
+        # 都回 500 固定正文，原因只打到终端（_rename、_router_stop 同此）
         try:
             outcome = ops.start_router(self.server.store)
-        except OSError as e:  # 拉不起进程的错（含路径、系统给出的原因）不进正文，只打到终端
+        except Exception as e:  # noqa: BLE001
             self.server.report_state_error(e)
             self._json(500, {'error': 'spawn_failed'})
             return
@@ -604,7 +607,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         try:
             outcome = ops.stop_router(self.server.store)
-        except OSError as e:  # 写不了停止标记的错（含路径、系统给出的原因）不进正文，只打到终端
+        except Exception as e:  # noqa: BLE001  接任何异常，同 _router_start（心跳文件坏了时 router_alive() 抛的不是 OSError）
             self.server.report_state_error(e)
             self._json(500, {'error': 'stop_failed'})
             return
