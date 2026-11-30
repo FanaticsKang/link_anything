@@ -271,6 +271,28 @@ class TestWait(_WakeTest):
         self.assertEqual([r['name'] for r in self.store.pending_wake()], ['A'])   # A 的留给 zcode 值守
         self.assertEqual(self.store.doorkeeper_of('wb')['last_patrol'], box[0])   # 章盖在 wb 名下
 
+    def test_wait_ignores_other_harness_pending_requests(self):
+        # 评审修复（Important）：pending_wake() 看的是整个队列——挂着的只有别部门的请求时，
+        # 认领回空不算「有请求」，要继续等本部门的；空名单只属于超时/预算用完/换人三种情形，
+        # 否则反复调用 wait 的循环（wake-wait 的用法）会不睡地空转
+        self.register_wb('W', 'sid-W')
+        self.store.set_harness_doorkeeper('wb', 'sess_wb')
+        self.store.request_wake('A', 'sid-A')            # 只有 zcode 的请求挂着
+        box, clock, sleep = self._clock()
+
+        def sleep_then_own_request(s):
+            sleep(s)
+            if box[0] >= 2 * wake.WAIT_POLL:
+                self.store.request_wake('W', 'sid-W')    # 第 3 次轮询时本部门的请求才来
+        self.assertEqual(wake.wait(self.store, timeout=5.0, sleep=sleep_then_own_request,
+                                   clock=clock, sid='sess_wb'),
+                         [{'name': 'W', 'session_id': 'sid-W'}])   # 继续等到了本部门的
+        self.assertAlmostEqual(box[0], 2 * wake.WAIT_POLL)
+        self.assertEqual([r['name'] for r in self.store.pending_wake()], ['A'])   # A 原地不动
+        box, clock, sleep = self._clock()                # 本部门的请求一直不来：到点超时
+        self.assertEqual(wake.wait(self.store, timeout=1.0, sleep=sleep, clock=clock, sid='sess_wb'), [])
+        self.assertTrue(1.0 <= box[0] <= 1.0 + wake.WAIT_POLL)     # 等满窗口，没有空手短路
+
 
 class TestGate(_WakeTest):
 
