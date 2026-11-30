@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from link import ask
+from link import ask, store
 from link.ported import write_json
 from link.router import run_once
 from tests.test_cli import _CliTestBase
@@ -82,6 +82,18 @@ class TestCaps(_AskTest):
     def _req(self, name, sid, add=(), remove=()):
         return self.store.enqueue_caps(name, sid, list(add), list(remove))
 
+    def _unreadable(self, filename):
+        """让 link.store.read_json 对这一个能力项文件抛 PermissionError（重试完仍被别的进程占着），其余文件照常。"""
+        real = store.read_json
+        target = self.store.caps_dir / filename
+
+        def read_json(path, default=None):
+            if Path(path) == target:
+                raise PermissionError(13, '被别的进程占着')
+            return real(path, default)
+
+        return mock.patch.object(store, 'read_json', side_effect=read_json)
+
     def test_process_caps_add_update_remove_with_receipt(self):
         req = self._req('B', 'sid-B', add=[('审预算', '能审预算')], remove=['查合同'])
         ask.process_caps(req, self.store)
@@ -101,7 +113,7 @@ class TestCaps(_AskTest):
         got = self.store.poll_inbox('C')
         self.assertEqual(got[0]['id'], 'caps-' + req['id'])
         self.assertIn('被拒', got[0]['body'])
-        self.assertIn('已被占用：查合同', got[0]['body'])
+        self.assertIn('已被占用：“查合同”', got[0]['body'])
         self.assertNotIn('B', got[0]['body'])                   # 不告诉它占用者是谁
 
     def test_process_caps_treats_orphan_as_occupied(self):
@@ -110,7 +122,7 @@ class TestCaps(_AskTest):
         req = self._req('A', 'sid-A', add=[('占位', '想用')])
         ask.process_caps(req, self.store)
         self.assertEqual(self.store.caps('A'), [])
-        self.assertIn('已被占用：占位', self.store.poll_inbox('A')[0]['body'])
+        self.assertIn('已被占用：“占位”', self.store.poll_inbox('A')[0]['body'])
 
     def test_process_caps_rejects_invalid_and_over_limit(self):
         bad = self._req('B', 'sid-B', add=[('-坏名', '说明'), ('好名', '')])
@@ -129,6 +141,93 @@ class TestCaps(_AskTest):
         for sid in ('sid-别的', 'sid-x'):
             self.assertEqual(self.store.poll_spool(sid)[0]['kind'], 'rejection')
         self.assertEqual(self.store.poll_inbox('B'), [])
+
+    # ---- router 严格读能力项文件：有文件却读不出、或不成形，整条拒绝、不写任何文件 ----
+
+    def test_process_caps_rejects_when_own_file_unreadable(self):
+        # 自己的文件读不出时若当成“没有能力项”，原来声明的能力项就被这次改写抹掉了
+        req = self._req('B', 'sid-B', add=[('审预算', '能审预算')])
+        with self._unreadable('B.json'):
+            ask.process_caps(req, self.store)
+        self.assertEqual([c['name'] for c in self.store.caps('B')], ['查合同'])
+        self.assertIn('被拒', self.store.poll_inbox('B')[0]['body'])
+
+    def test_process_caps_rejects_when_another_file_unreadable(self):
+        # B 的文件读不出时若跳过它，C 就能把“查合同”再声明一遍，重名从此留在盘上
+        before = (self.store.caps_dir / 'B.json').read_bytes()
+        req = self._req('C', 'sid-C', add=[('查合同', '想占用')])
+        with self._unreadable('B.json'):
+            ask.process_caps(req, self.store)
+        self.assertEqual([c['name'] for c in self.store.caps('C')], ['翻译'])
+        got = self.store.poll_inbox('C')
+        self.assertEqual(got[0]['id'], 'caps-' + req['id'])
+        self.assertIn('被拒', got[0]['body'])
+        self.assertNotIn('B', got[0]['body'])                   # 原因里不点任何文件、agent 或路径
+        self.assertEqual((self.store.caps_dir / 'B.json').read_bytes(), before)
+
+    def test_process_caps_rejects_on_malformed_file(self):
+        # 某一项不是带名字的对象：既不当它不存在，也不抛出去；纯移除的请求同样被拒
+        write_json(self.store.caps_dir / 'Z.json', {'name': 'Z', 'caps': ['不是字典'], 'ts': 1})
+        for req in (self._req('A', 'sid-A', add=[('新能力', '说明')]),
+                    self._req('B', 'sid-B', remove=['查合同'])):
+            ask.process_caps(req, self.store)
+            self.assertIn('被拒', self.store.poll_inbox(req['name'])[0]['body'])
+        self.assertEqual(self.store.caps('A'), [])
+        self.assertEqual([c['name'] for c in self.store.caps('B')], ['查合同'])
+        self.assertNotIn('Z', self.store.all_caps())            # 宽容读法：读不出的文件跳过
+        for malformed in ([], {'name': 'Z', 'caps': '不是列表', 'ts': 1}):   # 不是对象、caps 不是列表
+            write_json(self.store.caps_dir / 'Z.json', malformed)
+            ask.process_caps(self._req('B', 'sid-B', remove=['查合同']), self.store)
+            self.assertEqual([c['name'] for c in self.store.caps('B')], ['查合同'])
+
+    def test_lenient_readers_treat_unreadable_as_none(self):
+        with self._unreadable('B.json'):
+            self.assertEqual(self.store.caps('B'), [])
+            self.assertEqual(sorted(self.store.all_caps()), ['C'])
+        self.assertEqual(sorted(self.store.all_caps()), ['B', 'C'])
+
+    # ---- 回执与重放 ----
+
+    def test_process_caps_remove_absent_name_is_accepted(self):
+        req = self._req('B', 'sid-B', remove=['没有这项'])
+        ask.process_caps(req, self.store)
+        self.assertEqual([c['name'] for c in self.store.caps('B')], ['查合同'])
+        self.assertIn('能力已更新', self.store.poll_inbox('B')[0]['body'])
+
+    def test_process_caps_replay_gives_no_second_receipt(self):
+        req = self._req('B', 'sid-B', add=[('审预算', '能审预算')])
+        ask.process_caps(req, self.store)
+        self.assertEqual(len(self.store.poll_inbox('B')), 1)
+        ask.process_caps(req, self.store)                      # 崩溃重放：这条请求已经处理过
+        self.assertEqual(self.store.poll_inbox('B'), [])
+        self.assertEqual([c['name'] for c in self.store.caps('B')], ['查合同', '审预算'])
+
+    # ---- 文案与格式：名字加引号；说明是一句话；两头去空白 ----
+
+    def test_reasons_quote_names(self):
+        for adds, removes, quoted in ((['没有等号；像两条原因'], [], '：“没有等号；像两条原因”'),
+                                      ([], ['-坏'], '不合法：“-坏”'),
+                                      (['名=' + '长' * 201], [], '200 字：“名”')):
+            with self.assertRaises(ValueError) as cm:
+                ask.parse_caps_change(adds, removes)
+            self.assertIn(quoted, str(cm.exception))
+        ask.process_caps(self._req('B', 'sid-B', add=[('-坏名', '说明'), ('好名', '')]), self.store)
+        self.assertIn('能力名不合法：“-坏名”；说明不能为空：“好名”', self.store.poll_inbox('B')[0]['body'])
+
+    def test_desc_is_one_line_and_ends_are_stripped(self):
+        for bad in ('名=两\n行', '名=两\r行'):
+            with self.assertRaises(ValueError) as cm:
+                ask.parse_caps_change([bad], [])
+            self.assertIn('说明不能换行：“名”', str(cm.exception))
+        ask.process_caps(self._req('B', 'sid-B', add=[('审预算', '能审预算'), ('坏', '两\n行')]), self.store)
+        self.assertEqual([c['name'] for c in self.store.caps('B')], ['查合同'])    # router 同样拒绝，整条不动
+        self.assertIn('说明不能换行：“坏”', self.store.poll_inbox('B')[0]['body'])
+        # 两头的空白（含换行）去掉后入盘，命令行与 router 两条路一样
+        self.assertEqual(ask.parse_caps_change([' 名 = 说 明 ', '乙=说明二\n'], [' 丙 ']),
+                         ([('名', '说 明'), ('乙', '说明二')], ['丙']))
+        ask.process_caps(self._req('B', 'sid-B', add=[(' 审预算 ', '\t能审预算\n')], remove=[' 查合同 ']),
+                         self.store)
+        self.assertEqual(self.store.caps('B'), [{'name': '审预算', 'desc': '能审预算'}])
 
 
 class TestCapsCli(_AskTest):
