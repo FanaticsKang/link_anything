@@ -840,11 +840,14 @@ def _slow_sender(clock, pace=0.05):
 
 
 class TestDrainLeft(unittest.TestCase):
-    """_drain_left 的硬边界：假套接字加假时钟，不真读也不真睡。真实连接上的表现见 _ServerTest 的两条排空用例。"""
+    """_drain_left 的硬边界：假套接字加假时钟，不真读也不真睡。真实连接上的表现见 _ServerTest 的两条排空用例。
+    close_connection 的断言是防御性不变量：服务按 HTTP/1.0 一问一答即关，那句置真现在没有作用；留着它，将来升级
+    HTTP/1.1 时带残余请求体的连接也不会被复用。"""
 
     def _handler(self, raw_headers, script=(), timeout=None):
         """绕过 __init__ 造一个 _Handler，只带 _read_body 与 _drain_left 用到的几样：头（原样的字节，按服务同样的方式
-        解析）、connection、rfile；还没读过请求体（_body_read 为 0），连接按 HTTP/1.1 长连接算（close_connection 为假）。
+        解析）、connection、rfile；还没读过请求体（_body_read 为 0），close_connection 先置假。生产里到不了长连接
+        （服务按 HTTP/1.0 一问一答即关），先置假再断言排空把它变真，测的是防御性不变量。
         返回 (handler, 假 connection, 假 rfile)。"""
         handler = object.__new__(ui._Handler)
         handler.headers = http.client.parse_headers(io.BytesIO(raw_headers))
@@ -855,7 +858,7 @@ class TestDrainLeft(unittest.TestCase):
         return handler, conn, rfile
 
     def test_drain_touches_no_socket_when_nothing_is_left(self):
-        # 没声明请求体、长度是 0、_read_body 已经读完：不设超时、不读任何字节，连接照旧
+        # 没声明请求体、长度是 0、_read_body 已经读完：不设超时、不读任何字节，旗标也不动
         for name, raw in (('没有 Content-Length', b'\r\n'), ('长度是 0', b'Content-Length: 0\r\n\r\n')):
             with self.subTest(name=name):
                 handler, conn, rfile = self._handler(raw)
@@ -878,7 +881,7 @@ class TestDrainLeft(unittest.TestCase):
                 self.assertGreater(conn.timeouts[0], 0)
                 self.assertLessEqual(conn.timeouts[0], ui.DRAIN_SECONDS)
                 self.assertEqual(conn.timeout, original)
-                self.assertFalse(handler.close_connection)               # 读完了：连接留着
+                self.assertFalse(handler.close_connection)               # 读完了：旗标不动
         # 'too_large'：_read_body 读了 DRAIN_MAX，排空只再读声明里超出的那一段
         handler, conn, rfile = self._handler(b'Content-Length: 100000\r\n\r\n', [b'x' * 40000, b'x' * 60000])
         self.assertEqual(handler._read_body(), (None, 100000, 'too_large'))
@@ -895,7 +898,7 @@ class TestDrainLeft(unittest.TestCase):
                 handler._drain_left()                                     # 错被吞掉，不外抛
                 self.assertEqual(len(conn.timeouts), 2)
                 self.assertEqual(conn.timeout, 7.5)                      # 恢复成原值
-                self.assertTrue(handler.close_connection)                # 一个字节都没读到：连接得关
+                self.assertTrue(handler.close_connection)                # 一个字节都没读到：旗标要置真
 
     def test_drain_stops_at_the_time_limit_against_an_endless_sender(self):
         clock = _FakeClock()
@@ -909,7 +912,8 @@ class TestDrainLeft(unittest.TestCase):
         self.assertTrue(handler.close_connection)
 
     def test_drain_closes_the_connection_when_bytes_are_left(self):
-        # 排空结束时还有没读的请求体就得关连接：留着的话，对端接着发来的字节会被当成下一个请求解析
+        # 排空结束时还有没读的请求体就得把 close_connection 置真：服务按 HTTP/1.0 一问一答即关，这现在没有作用——
+        # 防御性不变量，将来升级 HTTP/1.1 时带残余请求体的连接不被复用
         cases = (('长度不明，对端发了一点就关', b'Transfer-Encoding: chunked\r\n\r\n', [b'5\r\nhello\r\n']),
                  ('Content-Length 重复，按长度不明算', b'Content-Length: 5\r\nContent-Length: 5\r\n\r\n', [b'abcde']),
                  ('声明的没发完，对端就关了', b'Content-Length: 50\r\n\r\n', [b'x' * 20]))
@@ -920,7 +924,7 @@ class TestDrainLeft(unittest.TestCase):
                 self.assertEqual(b''.join(rfile.got), b''.join(script))   # 对端发的都读走了，读到对端关才停
                 self.assertEqual(conn.timeout, None)
                 self.assertTrue(handler.close_connection)
-        # 声明的比 DRAIN_MAX 多、对端也发得起：读满 DRAIN_MAX 就停，不跟着对端一直读；没读完，连接照样关
+        # 声明的比 DRAIN_MAX 多、对端也发得起：读满 DRAIN_MAX 就停，不跟着对端一直读；没读完，旗标照样置真
         handler, conn, rfile = self._handler(b'Content-Length: 100000\r\n\r\n', [b'x' * 8192] * 20)
         handler._drain_left()
         self.assertEqual((len(rfile.got), sum(map(len, rfile.got))), (8, ui.DRAIN_MAX))

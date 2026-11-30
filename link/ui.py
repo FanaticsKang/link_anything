@@ -27,8 +27,11 @@ http://127.0.0.1:<端口>/#token=<令牌>。GET 只有三条路：/ 返回页面
 启动接口另有一把锁（UiServer.start_lock）：同一时刻只许一个请求在拉起 router，其余回 409。
 验过令牌之后、发出任何回应之前，先把声明的请求体读完（最多 DRAIN_MAX）。拒绝的请求与被拒的其它方法（PUT、DELETE、
 PATCH、HEAD）则在回应发出之后、关连接之前，把声明了却还没读的请求体限时读掉（只丢不解析，至多 DRAIN_SECONDS、
-DRAIN_MAX；没声明请求体或已读完的不碰套接字）——带着没读完的请求体关连接，客户端有一定概率收不到回应，拒绝也一样。
-排空结束时还有没读的请求体（长度不明，或到时限、出错、读满 DRAIN_MAX 时声明的还没读完）就关掉这条连接。
+DRAIN_MAX；没声明请求体或已读完的不碰套接字）——这是回应（包括拒绝）能到达客户端的机制：Windows 上带着没读的
+数据关连接会发 RST，刚发出的回应就丢了。本服务按 HTTP/1.0 应答（没设 protocol_version，用的是 BaseHTTPRequestHandler
+的默认，也就没有 keep-alive），每条连接只服务一个请求；排空结束时还有没读的请求体（长度不明，或到时限、出错、读满
+DRAIN_MAX 时声明的还没读完）就把 close_connection 置真——这句现在没有作用，是防御性不变量：将来若升级 HTTP/1.1
+真有长连接，带残余请求体的连接也不许被复用。
 防线（拿不准一律拒绝）：Host 头不是 127.0.0.1:<端口> 或 localhost:<端口> 的 403；Authorization 头与
 'Bearer <令牌>' 不是整串相等的 403；POST 只认 POST_ROUTES 里的路径，检查顺序与 GET 一致（Host、路径、令牌）；
 PUT、DELETE、PATCH、HEAD 回 405，其余方法（含 OPTIONS）由标准库回 501，同样是拒绝；其余路径 404；不返回 CORS 头；
@@ -327,10 +330,11 @@ class _Handler(BaseHTTPRequestHandler):
 
     带着没读完的请求体关连接，Windows 会发 RST，客户端有一定概率收不到刚发出的回应。所以 POST 与被拒的其它方法
     （PUT、DELETE、PATCH、HEAD）都在回应发出之后、关连接之前，把声明了却还没读的请求体限时读掉（_drain_left，只丢
-    不解析）。拒绝的决定仍然是不读请求体就做出并发出的，读只为让拒绝能到达客户端；没声明请求体的、_read_body 已经
-    读完的，不碰套接字。关不关连接是另一回事：验过令牌的 POST 回完就关；其余路径（验令牌之前的 403 / 404、_reject
-    的 405 / 403）的连接本来留着，排空结束时还有没读的请求体才关——留着的话，对端接着发来的字节会被当成下一个
-    请求解析。"""
+    不解析）——这是回应（包括拒绝）能到达客户端的机制。拒绝的决定仍然是不读请求体就做出并发出的，读只为送达；
+    没声明请求体的、_read_body 已经读完的，不碰套接字。本服务按 HTTP/1.0 应答（没设 protocol_version，用的是
+    BaseHTTPRequestHandler 的默认），每条连接只服务一个请求：连接总是回完就关。do_POST 与 _drain_left 里那几句
+    close_connection = True 在此之下是重复保险——它们真正的作用是防御性不变量：将来若升级 HTTP/1.1 真有长连接，
+    带残余请求体（排空结束时还有没读的）的连接也不许被复用。"""
 
     def do_GET(self):
         if not self._host_ok():   # 先验 Host：不对的请求连页面也不给
@@ -350,8 +354,8 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         """顺序与 GET 一致：Host 不对 403；路径不在 POST_ROUTES 里 404；令牌不对 403。
         三样都过了才由处理函数读请求体：没验过令牌的请求，不做任何取决于请求体的事。
-        验过令牌的请求这条连接回完就关；每条路径回完之后都由 _drain_left 把声明了却没读的请求体限时读掉，
-        读不完的才关连接（见类 docstring）。"""
+        每条路径回完之后都由 _drain_left 把声明了却没读的请求体限时读掉再关连接（每条连接只服务一个请求，见类
+        docstring）。"""
         self._body_read = 0
         try:
             if not self._host_ok():
@@ -364,7 +368,7 @@ class _Handler(BaseHTTPRequestHandler):
             if not self._auth_ok():
                 self._reply(403, _DENIED)
                 return
-            self.close_connection = True
+            self.close_connection = True   # 本就会关（HTTP/1.0 一问一答）：重复保险，见类 docstring
             if path == '/api/department/name':
                 self._rename()
             elif path == '/api/router/start':
@@ -377,7 +381,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._drain_left()
 
     def _reject(self):
-        """PUT、DELETE、PATCH、HEAD 走这里：Host 不对 403，否则 405；回完同样经 _drain_left 排空，还有没读的请求体才关连接。"""
+        """PUT、DELETE、PATCH、HEAD 走这里：Host 不对 403，否则 405；回完同样经 _drain_left 排空再关连接
+        （每条连接只服务一个请求，见类 docstring）。"""
         self._body_read = 0
         try:
             if not self._host_ok():
@@ -483,7 +488,8 @@ class _Handler(BaseHTTPRequestHandler):
         边界：没声明请求体、或 _read_body 已经读完的，不碰套接字就返回；总时长不超过 DRAIN_SECONDS，字节数不超过
         DRAIN_MAX；读的时候出了 OSError 就算完（超时、对端断了、套接字已经关了）；套接字的超时在结束前恢复原样。
         结束时还有没读的请求体——长度不明；或到时限、出错、读满 DRAIN_MAX 时声明的字节没读完——就把 close_connection
-        置真：连接留着的话，对端接着发来的请求体会被当成下一个请求解析。"""
+        置真。本服务按 HTTP/1.0 一问一答即关，这句现在没有作用；它是防御性不变量：将来若升级 HTTP/1.1 真有长连接，
+        带残余请求体的连接也不许被复用（见类 docstring）。"""
         n, ok = self._declared()
         if ok:
             if n is None:
@@ -516,7 +522,7 @@ class _Handler(BaseHTTPRequestHandler):
         except OSError:
             pass                                    # 超时、对端断了、套接字已经关了：读多少算多少
         if endless or left > 0:
-            self.close_connection = True            # 还有没读的请求体：这条连接不能再用了
+            self.close_connection = True            # 还有没读的请求体：防御性不变量（见 docstring），现在没有作用
 
     def _json(self, status: int, obj: dict) -> None:
         """发一个 JSON 响应（POST 接口的回应都是 JSON）：application/json; charset=utf-8，照旧带 Cache-Control: no-store。"""
