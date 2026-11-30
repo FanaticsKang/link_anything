@@ -1,8 +1,13 @@
-"""数据层：注册表、有向边、四路队列、唤醒请求队列、收件箱、spool、路由器心跳。
+"""数据层：注册表、有向边、四路队列、唤醒请求队列、收件箱、归档、spool、路由器心跳、
+能力项（caps/）、提问登记（asks/）与提问方的本地记录（outbox/）。
 
 全部落文件；写操作持目录锁；控制消息（welcome/bounce/notice）用确定性 id，
 配合 deliver 的同名跳过，router 崩溃重放天然幂等（见 SDD ledger 预检裁定）。
 processing/ 按队列分子目录（msgs/regs/topo/caps），reclaim 按源队列归还。
+caps/ 与 asks/ 只有 router 写；outbox/<名字>/<提问编号>.json 是提问方自己记的（问过什么、哪几项的回答
+已经交还），只有提问的那个会话读写。中心代答（from='link'、ok=False 的 answer）与提供方的回答一样
+经 deliver 进提问方的收件箱。agent 侧对收件箱只认领、不投递：poll_inbox 整箱收走，
+claim_answers 只认领属于某次提问的回答，别的消息原地不动。
 """
 import json
 import os
@@ -438,3 +443,106 @@ class Store:
                 return
             rec.update(answered=True, answer_id=answer_id, answered_ts=now())
             write_json(path, rec)
+
+    # ---- 等待回答（agent 侧：只认领、不投递）与提问方的本地记录 ----
+
+    def claim_answers(self, name: str, ask_id: str) -> list[dict]:
+        """持收件箱目录锁，只认领 kind == 'answer' 且 ask == ask_id 的消息：先读内容，再改名认领进归档，
+        与 poll_inbox 的收取一致；其他消息原地不动。读不出内容的文件同样原地不动。"""
+        folder, archive = self.inbox_dir(name), self.archive_dir(name)
+        if not folder.is_dir():
+            return []
+        archive.mkdir(parents=True, exist_ok=True)
+        got = []
+        with locked(folder):
+            for f in sorted(folder.glob('*.json')):
+                try:
+                    text = read_text_retry(f)
+                except (FileNotFoundError, PermissionError):
+                    continue
+                try:
+                    msg = json.loads(text)
+                except ValueError:
+                    continue  # 读不出内容：认不出是哪次提问的回答，原地不动
+                if not isinstance(msg, dict):
+                    continue
+                if msg.get('kind') != 'answer' or msg.get('ask') != ask_id:
+                    continue  # 不是这次提问的回答：原地不动
+                try:
+                    replace_retry(f, archive / f.name)
+                except (FileNotFoundError, PermissionError):
+                    continue  # 另一个收取者已经取走
+                got.append(msg)
+        return got
+
+    def inbox_answers(self, name: str, ask_id: str) -> list[dict]:
+        """收件箱里属于提问 ask_id 的回答（只读，不认领）；读不出的文件跳过。"""
+        folder = self.inbox_dir(name)
+        if not folder.is_dir():
+            return []
+        answers = []
+        for f in sorted(folder.glob('*.json')):
+            try:
+                msg = read_json(f)
+            except (ValueError, OSError):
+                continue  # 读不出
+            if isinstance(msg, dict) and msg.get('kind') == 'answer' and msg.get('ask') == ask_id:
+                answers.append(msg)
+        return answers
+
+    def archived_answers(self, name: str, ask_id: str) -> list[dict]:
+        """归档里属于提问 ask_id 的回答（只读）：已被本会话的钩子或上一次等待、再取认领走的那些；
+        读不出的文件跳过。"""
+        folder = self.archive_dir(name)
+        if not folder.is_dir():
+            return []
+        answers = []
+        for f in sorted(folder.glob('*.json')):
+            try:
+                msg = read_json(f)
+            except (ValueError, OSError):
+                continue  # 读不出
+            if isinstance(msg, dict) and msg.get('kind') == 'answer' and msg.get('ask') == ask_id:
+                answers.append(msg)
+        return answers
+
+    def save_outbox(self, name: str, rec: dict) -> None:
+        """写提问方的本地记录 outbox/<name>/<rec['ask']>.json（整份覆盖写）。"""
+        write_json(self.outbox_root / name / (rec['ask'] + '.json'), rec)
+
+    def outbox(self, name: str, ask_id: str | None = None) -> dict | list[dict] | None:
+        """提问方 name 的本地记录：给了编号返回那一条（没有返回 None），不给返回全部（按编号排序）。
+        编号来自命令行参数：不合法的（valid_key 不过）也当成没有，不拿去拼路径。读不出的文件跳过。"""
+        folder = self.outbox_root / name
+        if ask_id is not None:
+            if not valid_key(ask_id):
+                return None
+            rec = read_json(folder / (ask_id + '.json'))
+            return rec if isinstance(rec, dict) else None
+        recs = []
+        for f in sorted(folder.glob('*.json')):
+            try:
+                rec = read_json(f)
+            except (ValueError, OSError):
+                continue  # 读不出
+            if isinstance(rec, dict):
+                recs.append(rec)
+        return recs
+
+    def delete_ask(self, sub_id: str) -> None:
+        """删掉一条提问登记；没有文件时静默，编号不合法时同样静默（不拿去拼路径）。"""
+        if not valid_key(sub_id):
+            return
+        try:
+            (self.asks_dir / (sub_id + '.json')).unlink()
+        except (FileNotFoundError, PermissionError):
+            pass  # 没有文件时静默；被别的进程占着删不掉也不抛，留给下一次清理
+
+    def delete_outbox(self, name: str, ask_id: str) -> None:
+        """删掉一条本地记录；没有文件时静默，编号不合法时同样静默。"""
+        if not valid_key(ask_id):
+            return
+        try:
+            (self.outbox_root / name / (ask_id + '.json')).unlink()
+        except (FileNotFoundError, PermissionError):
+            pass

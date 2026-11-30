@@ -1,18 +1,30 @@
 """ask：按需提问的逻辑与文案——能力项（名字与说明的规则、caps 队列的处理器）、清单（能问什么）、
-提问与回答的路由（找提供方、登记、投递或退回、中心代答）与它们的注入文字。
+提问与回答的路由（找提供方、登记、投递或退回、中心代答）与它们的注入文字，
+以及提问方这一侧的等待与再取（发起提问、等到齐或超时、再取迟到的回答、列出未到齐的、清理过期记录）。
 
 router 是唯一写 caps/ 与 asks/ 的进程，名字全网唯一的检查只在 process_caps 里做；它读能力项文件用严格读法，
 有文件却读不出或不成形就整条拒绝，不在半份名单上裁决。回执经 store.deliver 进该 agent 的收件箱，
 id 由请求编号决定，崩溃重放不产生第二条；路由处理器（process_ask / process_answer）投出的提问、回答、
 代答与退回同样经 store.deliver，同样按编号幂等。
+等待与再取在 agent 侧（ask / collect 命令）：只认领自己收件箱里属于这次提问的回答，不投递；
+哪几项已经交还过，只认提问方自己的本地记录（outbox/）里的 given。
 本模块不 import router 与 cli（是它们 import 本模块）。
 """
-from link.ported import now
-from link.store import Store
+import math
+import time
+
+from link.ported import new_id, now, read_json
+from link.store import MAX_BODY, Store
 
 MAX_CAPS = 20           # 每个 agent 最多声明多少项
 CAP_NAME_MAX = 40       # 能力项的名字最多多少个字
 CAP_DESC_MAX = 200      # 说明最多多少个字
+ASK_MAX_CAPS = 5        # 一次提问最多问几项
+ASK_TIMEOUT = 300.0     # ask 默认最多等多少秒
+ASK_TIMEOUT_MAX = 540.0 # --timeout 的上限
+ASK_POLL = 0.3          # 等待时多久看一眼登记
+ASK_HEARTBEAT = 10.0    # 等待期间多久给自己报一次心跳
+ASK_TTL = 86400.0       # 提问登记与本地记录保留多少秒，过了就清理
 
 
 def _quoted(text) -> str:
@@ -210,7 +222,8 @@ def process_ask(msg: dict, store: Store) -> int:
     已结案的提问（登记已在且已回答）再进来是空操作：崩溃重放不重投，哪怕这之后才出现提供方。
     没结案的重复处理照常走：登记照写、投递按编号跳过，两步各自幂等，中途崩溃后重跑就能补齐。"""
     old = store.ask_record(msg['id'])
-    if old is not None and old.get('answered'):
+    # 登记文件读出来不是对象（手改过）时当成没结案，照常处理，不让 router 在这里抛出去
+    if isinstance(old, dict) and old.get('answered'):
         return 0
     asker, cap = msg['from'], msg['cap']
     provider = find_provider(store, asker, cap)
@@ -297,3 +310,245 @@ def render_message(m: dict, py: str, cli: str) -> str | None:
             '回答：%s' % m.get('body', ''),
         ])
     return None
+
+
+# ---- 等待与再取（设计 6.3 等待、6.5；agent 侧只认领、不投递） ----
+
+def parse_ask_args(caps_spec: str, body: str) -> tuple[list[str], str]:
+    """ask 命令的入参：能力项按半角逗号拆开，去空白、去空、按出现顺序去重；正文去首尾空白、截到 MAX_BODY。
+    不合法抛 ValueError（中文消息）：一项都没给、超过 ASK_MAX_CAPS 项、名字不合规、正文为空。"""
+    caps = []
+    for raw in caps_spec.split(','):
+        cap = _norm(raw)
+        if not cap:
+            continue
+        problem = _name_problem(cap)
+        if problem:
+            raise ValueError(problem)
+        if cap not in caps:
+            caps.append(cap)
+    if not caps:
+        raise ValueError('至少要问一项能力（多项用半角逗号隔开）')
+    if len(caps) > ASK_MAX_CAPS:
+        raise ValueError('一次最多问 %d 项能力（现在是 %d 项）' % (ASK_MAX_CAPS, len(caps)))
+    body = _norm(body)
+    if not body:
+        raise ValueError('问题不能为空')
+    return caps, body[:MAX_BODY]
+
+
+def clamp_timeout(value) -> float:
+    """--timeout 夹到 [0, ASK_TIMEOUT_MAX]：负数按 0、超过上限按上限、NaN 按默认值。
+    NaN 的任何比较都是假，不拦会让“到了截止时间”永不成立、等待停不下来（与 wake.wait 同一处理）。"""
+    t = float(value)
+    if math.isnan(t):
+        t = ASK_TIMEOUT
+    return min(max(t, 0.0), ASK_TIMEOUT_MAX)
+
+
+def start_ask(store: Store, name: str, caps: list[str], body: str) -> dict:
+    """发起一次提问，返回本地记录。提问编号与每项一条的提问编号都取 new_id()。
+    本地记录先落盘、再入队：入队之后回答随时可能到，等待的一方必须已经找得到这份记录。"""
+    ask_id = new_id()
+    rec = {'ask': ask_id, 'from': name,
+           'items': [{'id': new_id(), 'cap': cap, 'given': None} for cap in caps],
+           'body': body, 'ts': now()}
+    store.save_outbox(name, rec)
+    for item in rec['items']:
+        store.enqueue_ask(name, ask_id, item['cap'], body, item['id'])
+    return rec
+
+
+def _gather(store: Store, name: str, rec: dict) -> tuple[list[dict], list[dict]]:
+    """wait_answers 与 collect 共用：把这次提问还没交还过的回答交给提问方，返回（这次交还的项，仍未交还的项）。
+    回答有两个来处：刚从收件箱认领的；早先已被本会话的钩子认领走、躺在归档里的（via_archive）。
+    “已给过”只认本地记录里的 given——这是不重复交还的唯一依据：交还一条，就把回答的编号写回 given。"""
+    found = {}
+    for m in store.claim_answers(name, rec['ask']):
+        found[m.get('reply_to')] = (m, False)
+    for m in store.archived_answers(name, rec['ask']):
+        found.setdefault(m.get('reply_to'), (m, True))  # 刚认领的这时也在归档里：以认领到的为准
+    fresh, rest = [], []
+    for item in rec['items']:
+        if item.get('given'):
+            continue  # 已经交还过
+        hit = found.get(item['id'])
+        if hit is None:
+            rest.append({'id': item['id'], 'cap': item['cap'], 'answer': None,
+                         'via_archive': False, 'waited': None})
+            continue
+        answer, via_archive = hit
+        item['given'] = answer.get('id')
+        # 等了多久：登记里的 answered_ts 减去本地记录的 ts；登记不在或没记时间就不写
+        reg = store.ask_record(item['id'])
+        waited = (reg['answered_ts'] - rec['ts']
+                  if isinstance(reg, dict) and reg.get('answered_ts') is not None else None)
+        fresh.append({'id': item['id'], 'cap': item['cap'], 'answer': answer,
+                      'via_archive': via_archive, 'waited': waited})
+    if fresh:
+        store.save_outbox(name, rec)
+    return fresh, rest
+
+
+def wait_answers(store: Store, name: str, ask_id: str, timeout: float = ASK_TIMEOUT,
+                 sleep=time.sleep, clock=now) -> dict:
+    """等一次提问的回答到齐或超时（设计 6.3 等待）。
+    开头先报一次心跳（别让巡检把自己当成空闲）；循环——登记全部已回答就停，到截止时间就停，
+    距上次心跳满 ASK_HEARTBEAT 就报一次，然后睡 ASK_POLL。之后 _gather 取回答：在收件箱里的认领走，
+    已被本会话的钩子认领走的从归档里认出来（via_archive）。items 列出每一项，没到的 answer 是 None；
+    还在 queue/msgs 或 processing/msgs 里的条目记进 pending_in_queue（中心还没处理）。
+    本地记录不存在、或不属于这个会话时抛 KeyError。"""
+    rec = store.outbox(name, ask_id)
+    if rec is None or rec.get('from') != name:
+        raise KeyError(ask_id)
+    started = clock()
+    deadline, last_beat = started + clamp_timeout(timeout), started
+    store.heartbeat(name)
+    while True:
+        # 路由处理器先投递、后标记：登记说“已回答”时，答案一定已经在收件箱或归档里
+        regs = (store.ask_record(it['id']) for it in rec['items'] if not it.get('given'))
+        if all(isinstance(r, dict) and r.get('answered') for r in regs):
+            break
+        t = clock()
+        if t >= deadline:
+            break
+        if t - last_beat >= ASK_HEARTBEAT:
+            store.heartbeat(name)
+            last_beat = t
+        sleep(ASK_POLL)
+    fresh, rest = _gather(store, name, rec)
+    got = {i['id']: i for i in fresh + rest}
+    if len(got) < len(rec['items']):
+        # 有项在进来之前就已经交还过（given 不为空，_gather 不再管它）：答案在归档里，照样列出
+        old = {m.get('id'): m for m in store.archived_answers(name, ask_id)}
+        for it in rec['items']:
+            if it['id'] not in got:
+                got[it['id']] = {'id': it['id'], 'cap': it['cap'], 'via_archive': True, 'waited': None,
+                                 'answer': old.get(it.get('given'))}
+    items = [got[it['id']] for it in rec['items']]  # 按本地记录的顺序列出每一项
+    queued = [i['id'] for i in rest if any((d / 'msgs' / (i['id'] + '.json')).exists()
+                                            for d in (store.queue_dir, store.processing_dir))]
+    return {'ask': ask_id, 'body': rec['body'], 'waited': clock() - started, 'complete': not rest,
+            'pending_in_queue': queued, 'items': items}
+
+
+def collect(store: Store, name: str, ask_id: str, timeout: float = 0.0,
+            sleep=time.sleep, clock=now) -> dict:
+    """再取（设计 6.5）：把这次提问还没交还过的回答交给提问方，items 只列这一次新交还的；
+    complete 表示已无未交还的项。timeout 夹过之后同样地等、同样报心跳：默认 0 是看一眼就走，
+    给了就像 wait_answers 一样等到齐或超时。只有提问的那个会话能取：
+    本地记录不存在、或不属于这个会话时抛 KeyError。"""
+    rec = store.outbox(name, ask_id)
+    if rec is None or rec.get('from') != name:
+        raise KeyError(ask_id)
+    started = clock()
+    deadline, last_beat = started + clamp_timeout(timeout), started
+    store.heartbeat(name)
+    while True:
+        regs = (store.ask_record(it['id']) for it in rec['items'] if not it.get('given'))
+        if all(isinstance(r, dict) and r.get('answered') for r in regs):
+            break
+        t = clock()
+        if t >= deadline:
+            break
+        if t - last_beat >= ASK_HEARTBEAT:
+            store.heartbeat(name)
+            last_beat = t
+        sleep(ASK_POLL)
+    fresh, rest = _gather(store, name, rec)
+    queued = [i['id'] for i in rest if any((d / 'msgs' / (i['id'] + '.json')).exists()
+                                            for d in (store.queue_dir, store.processing_dir))]
+    return {'ask': ask_id, 'body': rec['body'], 'waited': clock() - started, 'complete': not rest,
+            'pending_in_queue': queued, 'items': fresh}
+
+
+def list_outstanding(store: Store, name: str) -> list[dict]:
+    """本会话还没到齐的提问，每项 {'ask', 'waiting', 'unanswered'}：登记还没回答的能力项进 unanswered，
+    登记已回答且回答还在收件箱里（还没交还）的进 waiting；两项都空的提问不列。纯读盘，不认领。"""
+    listing = []
+    for rec in store.outbox(name):
+        inbox = store.inbox_answers(name, rec['ask'])
+        waiting, unanswered = [], []
+        for item in rec['items']:
+            reg = store.ask_record(item['id'])
+            if isinstance(reg, dict) and reg.get('answered'):
+                if any(m.get('reply_to') == item['id'] for m in inbox):
+                    waiting.append(item['cap'])
+            else:
+                unanswered.append(item['cap'])
+        if waiting or unanswered:
+            listing.append({'ask': rec['ask'], 'waiting': waiting, 'unanswered': unanswered})
+    return listing
+
+
+def prune(store: Store, ts: float | None = None) -> int:
+    """删掉过期的提问登记与本地记录：ts 早于 (此刻 - ASK_TTL) 的，返回删掉的条数；读不出的文件跳过。"""
+    cutoff = (now() if ts is None else ts) - ASK_TTL
+    folders = [(store.asks_dir, None)]
+    folders += [(d, d.name) for d in sorted(store.outbox_root.iterdir()) if d.is_dir()]
+    count = 0
+    for folder, name in folders:
+        for f in sorted(folder.glob('*.json')):
+            try:
+                rec = read_json(f)
+            except (ValueError, OSError):
+                continue  # 读不出
+            if not (isinstance(rec, dict) and isinstance(rec.get('ts'), (int, float))
+                    and rec['ts'] < cutoff):
+                continue
+            if name is None:
+                store.delete_ask(f.name[:-5])
+            else:
+                store.delete_outbox(name, f.name[:-5])
+            count += 1
+    return count
+
+
+def render_result(result: dict, py: str, cli: str) -> str:
+    """ask / collect 的结果给模型读的文字（设计 6.3）：每条答案标明是哪一项、等了多久、来自谁；
+    中心代答标明“问不到”；被本会话的钩子先认领走的注明已经随上下文注入过。
+    没到齐时列出还没回的、可能的原因与再取的命令；提问还没被中心处理时说明这一点。"""
+    items = result.get('items') or []
+    missing = [i.get('cap', '?') for i in items if i.get('answer') is None]
+    complete = bool(result.get('complete'))
+    lines = []
+    if complete:
+        lines.append('[link 提问结果] 提问编号 %s，%d 项都有答案：' % (result.get('ask'), len(items)))
+    else:
+        got = len(items) - len(missing)
+        lines.append('[link 提问结果] 提问编号 %s，等了 %.0f 秒，%d 项里 %d 项有答案，还没到齐：'
+                     % (result.get('ask'), result.get('waited') or 0.0, len(items), got))
+    for item in items:
+        answer = item.get('answer')
+        if answer is None:
+            continue
+        cap = item.get('cap', '?')
+        if answer.get('from') == 'link':
+            head = '--- %s（问不到）---' % cap  # 中心代答：正文已经说明了原因
+        else:
+            waited = item.get('waited')
+            head = '--- %s（来自 %s%s）---' % (cap, answer.get('from', '?'),
+                                              '' if waited is None else '，等了 %.0f 秒' % waited)
+        lines += ['', head, answer.get('body', '')]
+        if item.get('via_archive'):
+            lines.append('（这一条之前已经随上下文注入过）')
+    if not complete:
+        pending = '还没回：%s。' % '、'.join(missing) if missing else '这次提问还有没回的项。'
+        lines += ['', pending + '对方空闲时要先被叫醒，会慢一些；也可能它用普通消息回了，可以看看 link inbox。']
+        if result.get('pending_in_queue'):
+            lines.append('中心还没处理这条提问（router 不在线？）。')
+        lines.append('再取回答："%s" "%s" collect %s --timeout 240' % (py, cli, result.get('ask')))
+    return '\n'.join(lines)
+
+
+def render_listing(listing: list[dict], py: str, cli: str) -> str:
+    """collect 不带编号时打印：本会话还没到齐的提问，每条一行；末尾给 collect 的用法。"""
+    if not listing:
+        return '没有还没到齐的提问。'
+    lines = ['还没到齐的提问：']
+    for item in listing:
+        lines.append('提问编号 %s：还没回：%s；有回答待取：%s' % (
+            item['ask'], '、'.join(item['unanswered']) or '无', '、'.join(item['waiting']) or '无'))
+    lines.append('取回答："%s" "%s" collect <提问编号>（加 --timeout <秒> 就等着它回，最长 %.0f 秒）。'
+                 % (py, cli, ASK_TIMEOUT_MAX))
+    return '\n'.join(lines)
