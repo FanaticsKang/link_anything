@@ -34,8 +34,8 @@ RESERVED_NAME = 'link'
 QUEUE_KINDS = ('msgs', 'regs', 'topo', 'caps')
 STOP_FILE = 'router.stop'
 # agent 记录里没有 harness 字段（或它不是非空字符串）时算这个 harness。原定义在 ops.py：
-# 值守记录按部门存之后 store 也要用（旧 doorkeeper.json 迁给这个部门、旧三件委托它），
-# 于是搬到本模块，ops 经 import 转发导出（ui.py 对 ops.DEFAULT_HARNESS 的引用不动）
+# 值守记录按部门存之后 store 也要用（旧 doorkeeper.json 迁给这个部门），于是搬到本模块，
+# ops 经 import 转发导出（老引用 ops.DEFAULT_HARNESS 不动）
 DEFAULT_HARNESS = 'zcode'
 
 
@@ -459,20 +459,6 @@ class Store:
             if rec.get('session_id') == sid:
                 return rec['harness']
         return None
-
-    # 旧三件（值守记录按部门存之前的接口）：全部委托 zcode 部门。wake.py、cli.py、ui.py
-    # 还在用，调用点行为不变；Task 10 迁完最后一个调用者后删除
-    def doorkeeper(self):
-        """zcode 部门的值守会话登记（旧接口）；没有登记返回 None。"""
-        return self.doorkeeper_of(DEFAULT_HARNESS)
-
-    def set_doorkeeper(self, session_id):
-        """登记 zcode 部门的值守会话（旧接口）。"""
-        self.set_harness_doorkeeper(DEFAULT_HARNESS, session_id)
-
-    def update_doorkeeper(self, **fields):
-        """改 zcode 部门的值守记录（旧接口）：持锁读改写，只改给定字段；没有记录时静默。"""
-        self.update_harness_doorkeeper(DEFAULT_HARNESS, **fields)
 
     # ---- 能力项（caps/<名字>.json：一个 agent 一个文件，router 是唯一的写者） ----
 

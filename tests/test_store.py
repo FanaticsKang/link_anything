@@ -299,22 +299,22 @@ class TestStore(unittest.TestCase):
         self.store.clear_wake_state('A')               # 无文件时静默
 
     def test_doorkeeper_registration(self):
-        self.assertIsNone(self.store.doorkeeper())
-        self.store.update_doorkeeper(last_patrol=5.0)  # 没有记录时静默
-        self.store.set_doorkeeper('sess_dk1')
-        rec = self.store.doorkeeper()
+        self.assertIsNone(self.store.doorkeeper_of('zcode'))
+        self.store.update_harness_doorkeeper('zcode', last_patrol=5.0)  # 没有记录时静默
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk1')
+        rec = self.store.doorkeeper_of('zcode')
         self.assertEqual((rec['session_id'], rec['wait_started'], rec['last_patrol']),
                          ('sess_dk1', None, None))
-        self.store.update_doorkeeper(wait_started=7.0, last_patrol=8.0)
-        rec = self.store.doorkeeper()
+        self.store.update_harness_doorkeeper('zcode', wait_started=7.0, last_patrol=8.0)
+        rec = self.store.doorkeeper_of('zcode')
         self.assertEqual((rec['session_id'], rec['wait_started'], rec['last_patrol']),
                          ('sess_dk1', 7.0, 8.0))        # 只改给定字段
-        self.store.set_doorkeeper('sess_dk2')          # 重建值守会话：后来者替换
-        self.assertEqual(self.store.doorkeeper()['session_id'], 'sess_dk2')
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk2')   # 重建值守会话：后来者替换
+        self.assertEqual(self.store.doorkeeper_of('zcode')['session_id'], 'sess_dk2')
 
     def test_set_doorkeeper_mutual_exclusion(self):
-        # set_doorkeeper 与 update_doorkeeper 用同一把锁：登记不得落进一次读改写的中间，
-        # 否则读改写会把刚写下的新登记覆盖回旧记录
+        # set_harness_doorkeeper 与 update_harness_doorkeeper 用同一把锁：登记不得落进
+        # 一次读改写的中间，否则读改写会把刚写下的新登记覆盖回旧记录
         entered = threading.Event()
         a_exit = []
 
@@ -327,12 +327,12 @@ class TestStore(unittest.TestCase):
         t = threading.Thread(target=holder)
         t.start()
         self.assertTrue(entered.wait(5))  # 另一方已持锁，正停在读改写的中间
-        self.store.set_doorkeeper('sess_dk1')
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk1')
         b_done = time.time()
         t.join(5)
         self.assertEqual(len(a_exit), 1)
         self.assertGreaterEqual(b_done, a_exit[0])  # 锁释放之后登记才完成
-        self.assertEqual(self.store.doorkeeper()['session_id'], 'sess_dk1')
+        self.assertEqual(self.store.doorkeeper_of('zcode')['session_id'], 'sess_dk1')
 
     def test_pending_wake_sorted_and_skips_unreadable(self):
         # 按文件名排序返回；内容不是 JSON 的文件跳过，不拖累其余请求
@@ -442,8 +442,7 @@ class TestRequests(unittest.TestCase):
 
 
 class TestDoorkeepers(unittest.TestCase):
-    """doorkeepers/<harness>.json：每个部门一份值守登记；旧的单份 doorkeeper.json 构造时迁移；
-    旧三件（doorkeeper/set_doorkeeper/update_doorkeeper）委托 zcode 部门。"""
+    """doorkeepers/<harness>.json：每个部门一份值守登记；旧的单份 doorkeeper.json 构造时迁移。"""
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -511,7 +510,7 @@ class TestDoorkeepers(unittest.TestCase):
         self.assertEqual(self.store.doorkeeper_of('a')['session_id'], 'sess-a')
         self.assertEqual(self.store.doorkeeper_of('b')['session_id'], 'sess-b')
         for h in ('a', 'b'):
-            # 新建记录的字段与旧 set_doorkeeper 相同：挂等预算与巡检时间从 None 起算
+            # 新建记录的字段：挂等预算与巡检时间从 None 起算
             rec = self.store.doorkeeper_of(h)
             self.assertIsNone(rec['wait_started'])
             self.assertIsNone(rec['last_patrol'])
@@ -555,20 +554,8 @@ class TestDoorkeepers(unittest.TestCase):
         self.assertEqual([r['harness'] for r in recs], ['wb'])
         self.assertEqual(self.store.doorkeeper_by_session('sess-wb'), 'wb')
 
-    # ---- 旧三件：委托 zcode 部门 ----
-
-    def test_legacy_three_delegate_to_zcode(self):
-        self.store.set_doorkeeper('s1')
-        self.assertEqual(self.store.doorkeeper_of('zcode')['session_id'], 's1')
-        self.assertEqual(self.store.doorkeeper()['session_id'], 's1')    # doorkeeper() 读 zcode 那份
-        self.store.set_harness_doorkeeper('wb', 'sess-wb')
-        self.store.update_doorkeeper(last_patrol=3.0)                    # 只改 zcode，别的部门不动
-        self.assertEqual(self.store.doorkeeper_of('zcode')['last_patrol'], 3.0)
-        self.assertIsNone(self.store.doorkeeper_of('wb')['last_patrol'])
-        self.assertEqual(self.store.doorkeeper_by_session('sess-wb'), 'wb')
-
     def test_default_harness_lives_in_store_and_ops_reexports(self):
-        # 常量搬到 store（迁移与旧三件委托要用）；ops 经 import 转发，ops.DEFAULT_HARNESS 的老引用不动
+        # 常量搬到 store（旧 doorkeeper.json 的迁移要用）；ops 经 import 转发，ops.DEFAULT_HARNESS 的老引用不动
         self.assertEqual(DEFAULT_HARNESS, 'zcode')
         self.assertEqual(ops.DEFAULT_HARNESS, 'zcode')
         self.assertIs(ops.DEFAULT_HARNESS, DEFAULT_HARNESS)

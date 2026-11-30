@@ -15,9 +15,14 @@ Store(data_root) 与其它 link 命令一样，在新的或空的数据根下会
   departments：每个部门（某台机器上的一个 harness）一块，按 (harness, machine) 排序，含 harness、machine、
     name（显示名：改过名是改过的名字，否则是 machine）、renamed（是否改过名）、logo（图标的地址
     '/logo/<harness>.png'，没有图标是 null）、doorkeeper（registered / last_patrol / stale）、agents；
-    每个 agent 含 name、harness、desc、session_id、enrolled_at、last_seen、channel、pending、stuck、groups；
+    每个 agent 含 name、harness、desc、session_id、enrolled_at、last_seen、channel、pending、stuck、groups。
+    部门从 agent 记录推导，∪ 上只有值守登记、还没有 agent 的 harness（machine 取本机、agents 空数组）——
+    值守登记了哪个部门，页面就看得见哪个部门；
   groups：接着线的 agent 连成的一组，含 id（成员名用逗号连接）、members、wires（from / to）、truncated、messages；
     每条消息含 id、ts、from、kind、body、to（持有它的成员）、unread（它还在收件箱里的成员）。
+  requests：进行中的操作（界面写下的请求），pending 与 claimed 合并、按 id 排序，每项含 id、kind、
+    harness（记录里没有按 ''，不推导成 zcode）、name（记录里带 name 才有，哪种 kind 都可能带）、
+    state（'pending' 或 'claimed'）、ts。
 http 服务：只监听 127.0.0.1；令牌用 secrets 生成，只存在服务进程的内存里，地址形如
 http://127.0.0.1:<端口>/#token=<令牌>。GET 只有三条路：/ 返回页面本身（不含任何数据）；/api/state 验过令牌后
 返回 snapshot 的 JSON，读数据出错回 500（原因在终端留一行，连续相同的只打一次）；/logo/<harness>.png 返回部门的
@@ -198,6 +203,74 @@ def _doorkeeper(store, key, ts, errors) -> dict:
     return info
 
 
+def _requests(store, errors) -> list[dict]:
+    """进行中的操作（界面写下的请求）：pending 与 claimed 两处合并，每项
+    {id, kind, harness, name?, state: 'pending'|'claimed', ts}，按 id 排序。
+
+    读法照 _agent_records 的样式（逐个文件、按文件名排序）：读不出的（不是 JSON、解不成
+    UTF-8、被占着）与读出来不是对象（手改过、写一半）的报 'requests/<文件名>' 进 errors 后
+    跳过；正好被认领走、被取消的（FileNotFoundError）当它不存在，下一轮刷新再看。
+    id 从记录里来，记录里没有可用的（缺失、不是非空字符串）按文件名——requests/ 里它就叫
+    这个名字，页面拿 id 才指得回这条请求。kind 与 harness 是页面要直接显示的文字字段，照
+    _text 钉成字符串（缺失为 ''；harness 缺失不推导成 zcode——请求还没有 agent 记录）。
+    name 记录里带了才有（哪种 kind 都可能带，删 agent 写的 archive 请求也带）。ts 是 store
+    写请求时补的浮点，照 _time_or_none 防一道（手改坏的按 None，不下发 NaN/Infinity）。"""
+    items = []
+    for state, folder in (('pending', store.requests_dir / 'pending'),
+                          ('claimed', store.requests_dir / 'claimed')):
+        if not folder.is_dir():
+            continue
+        for f in sorted(folder.glob('*.json')):
+            try:
+                rec = json.loads(read_text_retry(f))
+            except FileNotFoundError:
+                continue  # 正好在被认领、被取消：当它不存在
+            except (OSError, ValueError):
+                errors.append('requests/' + f.name)
+                continue
+            if not isinstance(rec, dict):
+                errors.append('requests/' + f.name)
+                continue
+            rid = rec.get('id')
+            if not (isinstance(rid, str) and rid):
+                rid = f.name[:-5]
+            item = {'id': rid, 'kind': _text(rec.get('kind'), ''),
+                    'harness': _text(rec.get('harness'), '')}
+            name = rec.get('name')
+            if name is not None:
+                item['name'] = name
+            item['state'] = state
+            item['ts'] = _time_or_none(rec.get('ts'))
+            items.append(item)
+    items.sort(key=lambda r: r['id'])
+    return items
+
+
+def _doorkeeper_harnesses(store, errors) -> list[str]:
+    """有值守登记的部门名（harness），按文件名排序——部门推导的另一半：只有值守、
+    还没有 agent 的 harness 也算一个部门。
+
+    读法照 _requests：读不出的（不是 JSON、解不成 UTF-8、被占着）与读出来不是对象的报
+    'doorkeepers/<文件名>' 进 errors 后跳过（这样的 harness 认不出来，出不了部门块）；
+    正好在被改写、被替换的（FileNotFoundError）当它不存在。"""
+    if not store.doorkeepers_dir.is_dir():
+        return []
+    harnesses = []
+    for f in sorted(store.doorkeepers_dir.glob('*.json')):
+        try:
+            rec = json.loads(read_text_retry(f))
+        except FileNotFoundError:
+            continue  # 正好在被改写：当它不存在
+        except (OSError, ValueError):
+            errors.append('doorkeepers/' + f.name)
+            continue
+        if isinstance(rec, dict):
+            harnesses.append(f.name[:-5])
+        else:
+            errors.append('doorkeepers/' + f.name)
+    return harnesses
+
+
 def logo_url(harness: object) -> str | None:
     """一个 harness 的图标地址 '/logo/<harness>.png'；没有图标是 None。
 
@@ -245,6 +318,8 @@ def snapshot(store, ts=None) -> dict:
         stuck = set()
         errors.append('wakestate')
 
+    requests = _requests(store, errors)   # 进行中的操作：pending 与 claimed 里的请求
+
     dept_names = ops.load_departments(store, errors)   # {harness: {machine: 名字}}：读不出时已报进 errors、当作没有
     by_department = {}
     for name, rec in records:
@@ -261,6 +336,14 @@ def snapshot(store, ts=None) -> dict:
             'stuck': name in stuck,
             'groups': [group_of[name]] if name in group_of else [],
         })
+
+    # 门部门∪值守：只有值守登记、还没有 agent 的 harness 也出一块（machine 取本机、agents 空）——
+    # 值守在哪个部门，页面就看得见哪个部门。已有 agent 的 harness（哪怕都在别的机器上）不另出
+    # 本机的空块：它的块已经有了，值守栏本来就读本部门的登记、与机器无关
+    present = {harness for harness, _machine in by_department}
+    for harness in _doorkeeper_harnesses(store, errors):
+        if harness not in present:
+            by_department[(harness, ops.this_machine())] = []
 
     # 部门按 (harness, machine) 排序，不按显示名：改名不挪动部门的位置
     departments = []
@@ -289,7 +372,7 @@ def snapshot(store, ts=None) -> dict:
             'messages': messages,
         })
     return {'now': ts, 'router_alive': router_alive, 'errors': errors,
-            'departments': departments, 'groups': groups}
+            'departments': departments, 'groups': groups, 'requests': requests}
 
 
 # ---- http 服务与防线 ----
