@@ -1270,12 +1270,42 @@ class TestPage(unittest.TestCase):
         for needle in ('dept-toggle', 'dept-rename', 'dept-edit', 'dept-logo'):
             self.assertIn(needle, self.html)
 
-    def test_page_polls_only_the_state_api_with_token(self):
+    def test_page_fetches_only_known_api_paths(self):
+        # fetch 仍然只有一处（全走 request()，自动带 Authorization 头）；页面里出现的每条 /api/ 路径
+        # 都对得上白名单——多写一个字母也算打错路。第三期把 GET 轮询扩成轮询＋六条写接口
         self.assertEqual(self.html.count('fetch('), 1)
-        self.assertIn('/api/state', self.html)
-        self.assertIn('POLL_MS = 2000', self.html)        # 2 秒一轮；验收"5 秒内出现"靠它
+        allowed = {'/api/state', '/api/department/name', '/api/router/start', '/api/router/stop',
+                   '/api/agent/create', '/api/harness/create', '/api/group/create',
+                   '/api/agent/delete', '/api/request/cancel', '/api/request/resend'}
+        hits = set(re.findall(r'/api/[A-Za-z0-9/_-]+', self.html))
+        self.assertTrue(hits)                     # 数得出目标：页面确实指着这些路发请求
+        self.assertEqual(hits - allowed, set())   # 每一个都在白名单内
+        for path in ('/api/agent/create', '/api/harness/create', '/api/group/create',
+                     '/api/agent/delete', '/api/request/cancel', '/api/request/resend'):
+            self.assertIn(path, self.html, msg=path)    # 六条写接口页面上都有
+        self.assertIn('POLL_MS = 2000', self.html)      # 2 秒一轮；验收"5 秒内出现"靠它
         for needle in ('sessionStorage', 'Authorization', 'document.hidden', 'token='):
             self.assertIn(needle, self.html)
+
+    def test_page_has_the_write_forms_and_double_confirm(self):
+        # 三张表单的入口文案：部门块上的"添加成员"、通讯录底部的"新建部门"、群聊页的"新建群聊"
+        for needle in ('添加成员', '新建部门', '新建群聊', '手填', '自动', '仓库代言人',
+                       '名字=说明', '这会把这些成员并成一个', '删除'):
+            self.assertIn(needle, self.html, msg=needle)
+        self.assertGreaterEqual(self.html.count('isComposing'), 2)   # 改名框与弹层表单都带 IME 守卫
+        self.assertRegex(self.html, r"confirm\('删除")               # 删除是危险动作：原生 confirm 二次确认
+
+    def test_page_requests_strip_and_ghost_rows(self):
+        # 操作横带与幽灵行都从快照 requests 派生：kind 文案、两态芯片、取消与重发
+        for needle in ('进行中的操作', '创建 agent', '建部门', '归档会话', '待值守', '已交值守',
+                       '取消', '重发', 'state.requests', 'ghost'):
+            self.assertIn(needle, self.html, msg=needle)
+
+    def test_page_copy_uses_full_width_commas(self):
+        # 中文语境用全角逗号：抽查"进行中的操作"一带——含中文的字符串字面量里不许混进半角逗号
+        bad = [literal for literal in re.findall(r"'([^'\n]*)'", self.html)
+               if re.search(r'[\u4e00-\u9fff]', literal) and ',' in literal]
+        self.assertEqual(bad, [])
 
     def test_router_status_is_a_button_that_asks_before_stopping(self):
         self.assertRegex(self.html, r'<button[^>]*id="router"')
