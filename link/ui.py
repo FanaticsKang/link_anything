@@ -6,8 +6,10 @@
 标准骨架目录；除此之外不写、不改名、不删除任何文件。正在被写、被挪走的文件读不到就当它不存在，下一轮刷新再看。
 快照的字段（页面按它取值，名字固定）：
   now、router_alive、errors：当前时间、router 在不在线、读不出或不可用的记录（每项一个文件）；
-  harnesses：每个 harness 一块，含 name、doorkeeper（registered / last_patrol / stale）和 agents；
-    每个 agent 含 name、harness、desc、session_id、enrolled_at、last_seen、channel、pending、stuck、groups；
+  departments：每个部门（某台机器上的一个 harness）一块，按 (harness, machine) 排序，含 harness、machine、
+    name（显示名：改过名是改过的名字，否则是 machine）、renamed（是否改过名）、doorkeeper（registered /
+    last_patrol / stale）、agents；每个 agent 含 name、harness、desc、session_id、enrolled_at、last_seen、
+    channel、pending、stuck、groups；
   groups：接着线的 agent 连成的一组，含 id（成员名用逗号连接）、members、wires（from / to）、truncated、messages；
     每条消息含 id、ts、from、kind、body、to（持有它的成员）、unread（它还在收件箱里的成员）。
 http 服务：只监听 127.0.0.1；令牌用 secrets 生成，只存在服务进程的内存里，地址形如
@@ -25,7 +27,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from link import wake
+from link import ops, wake
 from link.ported import now, read_text_retry, valid_key
 from link.store import Store
 
@@ -34,8 +36,6 @@ HOST = '127.0.0.1'
 # 每个群只返回最近这么多条消息。它只限制响应的条数：_messages 每一轮仍要读取并解析归档里的每一个文件，耗时随
 # 归档线性增长（约 0.14 毫秒一个文件）；读取的优化留待后续迭代（见《可视化界面设计.md》第 9 节）
 MAX_MESSAGES = 200
-# 记录里没有 harness 字段（或它不是非空字符串）的 agent 算这个 harness；现有的那一份值守记录也算它的
-DEFAULT_HARNESS = 'zcode'
 INDEX = Path(__file__).resolve().parent / 'static' / 'index.html'
 
 
@@ -154,14 +154,14 @@ def _messages(store, members) -> tuple[list[dict], bool]:
     return msgs[-MAX_MESSAGES:], len(msgs) > MAX_MESSAGES
 
 
-def _doorkeeper(store, harness, ts, errors) -> dict:
-    """harness 标题栏的三个字段：registered、last_patrol、stale。
+def _doorkeeper(store, key, ts, errors) -> dict:
+    """部门标题栏的三个字段：registered、last_patrol、stale；key 是部门的键 (harness, machine)。
 
-    值守记录现在只有一份，算 DEFAULT_HARNESS 这个 harness 的，别的 harness 一律未登记。
+    值守记录现在只有一份，算 ops.DEFAULT_HARNESS 在这台机器上的那个部门的，别的部门一律未登记。
     last_patrol 不是时间戳（_time_or_none）按空值。读登记、判失联出错（文件读不出、不是 JSON、记录不是字典、
     last_patrol 不是数字）时只报 'doorkeeper.json'，按未登记处理。"""
     info = {'registered': False, 'last_patrol': None, 'stale': False}
-    if harness != DEFAULT_HARNESS:
+    if key != (ops.DEFAULT_HARNESS, ops.this_machine()):
         return info
     try:
         rec = store.doorkeeper()
@@ -203,12 +203,11 @@ def snapshot(store, ts=None) -> dict:
         stuck = set()
         errors.append('wakestate')
 
-    by_harness = {}
+    dept_names = ops.load_departments(store, errors)   # {harness: {machine: 名字}}：读不出时已报进 errors、当作没有
+    by_department = {}
     for name, rec in records:
-        harness = rec.get('harness')
-        if not isinstance(harness, str) or not harness:
-            harness = DEFAULT_HARNESS
-        by_harness.setdefault(harness, []).append({
+        harness, machine = ops.department_of(rec)
+        by_department.setdefault((harness, machine), []).append({
             'name': name,
             'harness': harness,
             'desc': _text(rec.get('desc'), ''),
@@ -221,8 +220,19 @@ def snapshot(store, ts=None) -> dict:
             'groups': [group_of[name]] if name in group_of else [],
         })
 
-    harnesses = [{'name': h, 'doorkeeper': _doorkeeper(store, h, ts, errors),
-                  'agents': by_harness[h]} for h in sorted(by_harness)]
+    # 部门按 (harness, machine) 排序，不按显示名：改名不挪动部门的位置
+    departments = []
+    for key in sorted(by_department):
+        harness, machine = key
+        display, renamed = ops.display_name(dept_names, harness, machine)
+        departments.append({
+            'harness': harness,
+            'machine': machine,
+            'name': display,
+            'renamed': renamed,
+            'doorkeeper': _doorkeeper(store, key, ts, errors),
+            'agents': by_department[key],
+        })
     groups = []
     for members in blocks:
         messages, truncated = _messages(store, members)
@@ -236,7 +246,7 @@ def snapshot(store, ts=None) -> dict:
             'messages': messages,
         })
     return {'now': ts, 'router_alive': router_alive, 'errors': errors,
-            'harnesses': harnesses, 'groups': groups}
+            'departments': departments, 'groups': groups}
 
 
 # ---- http 服务与防线 ----

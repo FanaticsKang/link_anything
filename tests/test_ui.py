@@ -12,7 +12,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
-from link import ui, wake
+from link import ops, ui, wake
 from link.ported import now, write_json
 from link.store import Store
 
@@ -32,6 +32,9 @@ class _SnapshotTest(unittest.TestCase):
         self.store.register('A', 'sid-A', 'local', '验收提问方')
         self.store.register('C', 'sid-C', 'local', '验收回答方')
         self.store.add_edge('A', 'C')                  # 双向：A ⇄ C
+        patcher = mock.patch('link.ops.this_machine', return_value='ZHUANZ')   # 快照里的机器名不随机器变
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def _tree(self):
         root = Path(self._tmp.name)
@@ -47,11 +50,11 @@ class _SnapshotTest(unittest.TestCase):
         self.assertEqual(snap['router_alive'], False)
         self.store.write_heartbeat()
         self.assertTrue(ui.snapshot(self.store, ts=t0)['router_alive'])
-        self.assertEqual([h['name'] for h in snap['harnesses']], ['zcode'])
-        dk = snap['harnesses'][0]['doorkeeper']
+        self.assertEqual([h['harness'] for h in snap['departments']], ['zcode'])
+        dk = snap['departments'][0]['doorkeeper']
         self.assertEqual((dk['registered'], dk['last_patrol'], dk['stale']),
                          (True, t0 - 3, False))
-        agents = snap['harnesses'][0]['agents']
+        agents = snap['departments'][0]['agents']
         self.assertEqual([a['name'] for a in agents], ['A', 'C'])
         a = agents[0]
         self.assertEqual((a['harness'], a['desc'], a['session_id']), ('zcode', '验收提问方', 'sid-A'))
@@ -62,21 +65,21 @@ class _SnapshotTest(unittest.TestCase):
     def test_agent_flags_pending_and_stuck(self):
         self.store.deliver('A', msg('m1', 'C', '在吗', 1))
         self.store.set_wake_state('A', {'claims': wake.MAX_ATTEMPTS, 'claimed_at': 1.0})
-        a, c = ui.snapshot(self.store, ts=1000.0)['harnesses'][0]['agents']
+        a, c = ui.snapshot(self.store, ts=1000.0)['departments'][0]['agents']
         self.assertEqual((a['pending'], a['stuck']), (1, True))
         self.assertEqual((c['pending'], c['stuck']), (0, False))
 
     def test_doorkeeper_absent_stale_and_never_patrolled(self):
         snap = ui.snapshot(self.store, ts=1000.0)
-        self.assertEqual(snap['harnesses'][0]['doorkeeper'],
+        self.assertEqual(snap['departments'][0]['doorkeeper'],
                          {'registered': False, 'last_patrol': None, 'stale': False})
         self.store.set_doorkeeper('sess_dk')
         self.store.update_doorkeeper(ts=1000.0)          # 登记后从没巡检过
-        dk = ui.snapshot(self.store, ts=1000.0 + wake.PATROL_STALE_SECONDS + 1)['harnesses'][0]['doorkeeper']
+        dk = ui.snapshot(self.store, ts=1000.0 + wake.PATROL_STALE_SECONDS + 1)['departments'][0]['doorkeeper']
         self.assertEqual((dk['registered'], dk['last_patrol'], dk['stale']), (True, None, True))
         self.store.update_doorkeeper(last_patrol=2000.0)  # 巡检过：从那次算起
         fresh = ui.snapshot(self.store, ts=2000.0 + wake.PATROL_STALE_SECONDS)
-        self.assertEqual(fresh['harnesses'][0]['doorkeeper']['stale'], False)
+        self.assertEqual(fresh['departments'][0]['doorkeeper']['stale'], False)
 
     def test_group_is_the_connected_set_with_wires(self):
         self.store.register('B', 'sid-B', 'local', '')
@@ -93,7 +96,7 @@ class _SnapshotTest(unittest.TestCase):
         write_json(self.store.edges_dir / 'L__L.json', {'from': 'L', 'to': 'L'})          # 自己接自己
         snap = ui.snapshot(self.store, ts=1000.0)
         self.assertEqual([g['id'] for g in snap['groups']], ['A,C'])
-        lone = snap['harnesses'][0]['agents'][2]
+        lone = snap['departments'][0]['agents'][2]
         # 通道方向和 link me 看到的一致：同 store.channel。这个夹具里手写的悬空边、自环会让它不是 none，
         # 所以不断言具体值，只断言"同 store.channel"
         self.assertEqual((lone['name'], lone['channel'], lone['groups']),
@@ -138,6 +141,7 @@ class _SnapshotTest(unittest.TestCase):
         self.store.set_doorkeeper('sess_dk')
         self.store.deliver('C', msg('m1', 'A', '待收', 100.0))
         self.store.request_wake('C', 'sid-C')
+        write_json(Path(self._tmp.name) / 'departments.json', {'zcode': {'ZHUANZ': '研发部'}})
         before = self._tree()
         ui.snapshot(self.store, ts=1000.0)
         self.assertEqual(self._tree(), before)
@@ -173,15 +177,15 @@ class _SnapshotTest(unittest.TestCase):
                    {'session_id': 'sess_dk', 'last_patrol': 'abc'})
         (self.store.wake_state_dir / 'A.json').write_text('重试状态坏了', encoding='utf-8')
         snap = ui.snapshot(self.store, ts=1000.0)
-        self.assertEqual([a['name'] for a in snap['harnesses'][0]['agents']], ['A', 'E'])
+        self.assertEqual([a['name'] for a in snap['departments'][0]['agents']], ['A', 'E'])
         self.assertEqual(snap['groups'], [])               # C 的记录坏了：A、C 不再成群
-        e = snap['harnesses'][0]['agents'][1]
+        e = snap['departments'][0]['agents'][1]
         self.assertEqual((e['session_id'], e['last_seen'], e['desc'], e['channel']), (None, None, '', 'none'))
-        self.assertEqual(snap['harnesses'][0]['doorkeeper'],
+        self.assertEqual(snap['departments'][0]['doorkeeper'],
                          {'registered': False, 'last_patrol': None, 'stale': False})
         self.assertEqual(sorted(snap['errors']),
                          ['agents/C.json', 'agents/D.json', 'agents/F.json', 'doorkeeper.json', 'wakestate'])
-        self.assertEqual(snap['harnesses'][0]['agents'][0]['stuck'], False)
+        self.assertEqual(snap['departments'][0]['agents'][0]['stuck'], False)
 
     def test_corrupt_heartbeat_reports_router_down(self):
         (Path(self._tmp.name) / 'router.heartbeat').write_text('坏', encoding='utf-8')
@@ -200,7 +204,7 @@ class _SnapshotTest(unittest.TestCase):
         snap = ui.snapshot(self.store, ts=1000.0)
         self.assertEqual(sorted(snap['errors']),
                          ['agents/G.json', 'router.heartbeat', 'wakestate'])
-        self.assertEqual([a['name'] for a in snap['harnesses'][0]['agents']], ['A', 'C'])
+        self.assertEqual([a['name'] for a in snap['departments'][0]['agents']], ['A', 'C'])
 
     def test_harness_field_wins_and_groups_cross_harnesses(self):
         rec = self.store.agent('C')
@@ -208,9 +212,10 @@ class _SnapshotTest(unittest.TestCase):
         write_json(self.store.agents_dir / 'C.json', rec)
         self.store.set_doorkeeper('sess_dk')
         snap = ui.snapshot(self.store, ts=1000.0)
-        self.assertEqual([(h['name'], [a['name'] for a in h['agents']]) for h in snap['harnesses']],
-                         [('chatgpt', ['C']), ('zcode', ['A'])])
-        self.assertEqual([h['doorkeeper']['registered'] for h in snap['harnesses']], [False, True])
+        self.assertEqual([(d['harness'], d['machine'], [a['name'] for a in d['agents']])
+                          for d in snap['departments']],
+                         [('chatgpt', 'ZHUANZ', ['C']), ('zcode', 'ZHUANZ', ['A'])])
+        self.assertEqual([d['doorkeeper']['registered'] for d in snap['departments']], [False, True])
         self.assertEqual(snap['groups'][0]['members'], ['A', 'C'])
 
     def test_snapshot_normalizes_agent_and_doorkeeper_fields(self):
@@ -222,9 +227,9 @@ class _SnapshotTest(unittest.TestCase):
         self.store.set_doorkeeper('sess_dk')
         self.store.update_doorkeeper(last_patrol=float('inf'))
         snap = ui.snapshot(self.store, ts=1000.0)
-        a = snap['harnesses'][0]['agents'][0]
+        a = snap['departments'][0]['agents'][0]
         self.assertEqual((a['last_seen'], a['enrolled_at'], a['desc']), (None, None, "{'a': 1}"))
-        dk = snap['harnesses'][0]['doorkeeper']
+        dk = snap['departments'][0]['doorkeeper']
         self.assertEqual((dk['registered'], dk['last_patrol']), (True, None))
         json.dumps(snap, allow_nan=False)                 # 整份快照是合法 JSON
 
@@ -240,10 +245,37 @@ class _SnapshotTest(unittest.TestCase):
         self.store.set_doorkeeper('sess_dk')
         with mock.patch.object(self.store, 'doorkeeper', side_effect=PermissionError):
             snap = ui.snapshot(self.store, ts=1000.0)
-        self.assertEqual(snap['harnesses'][0]['doorkeeper'],
+        self.assertEqual(snap['departments'][0]['doorkeeper'],
                          {'registered': False, 'last_patrol': None, 'stale': False})
         self.assertEqual(sorted(snap['errors']), ['doorkeeper.json'])
-        self.assertEqual([a['name'] for a in snap['harnesses'][0]['agents']], ['A', 'C'])
+        self.assertEqual([a['name'] for a in snap['departments'][0]['agents']], ['A', 'C'])
+
+    def test_departments_are_harness_on_a_machine(self):
+        self.store.register('B', 'sid-B', '171docker', '')            # zcode 在另一台机器上
+        rec = self.store.agent('C')
+        rec['harness'] = 'chatgpt'
+        write_json(self.store.agents_dir / 'C.json', rec)
+        snap = ui.snapshot(self.store, ts=1000.0)
+        self.assertEqual([(d['harness'], d['machine'], d['name'], d['renamed'], [a['name'] for a in d['agents']])
+                          for d in snap['departments']],
+                         [('chatgpt', 'ZHUANZ', 'ZHUANZ', False, ['C']),
+                          ('zcode', '171docker', '171docker', False, ['B']),
+                          ('zcode', 'ZHUANZ', 'ZHUANZ', False, ['A'])])
+        self.store.set_doorkeeper('sess_dk')                          # 值守记录只算 zcode@这台机器 的
+        snap = ui.snapshot(self.store, ts=1000.0)
+        self.assertEqual([d['doorkeeper']['registered'] for d in snap['departments']], [False, False, True])
+
+    def test_department_names_come_from_departments_json(self):
+        write_json(Path(self._tmp.name) / 'departments.json', {'zcode': {'ZHUANZ': '研发部'}})
+        d = ui.snapshot(self.store, ts=1000.0)['departments'][0]
+        self.assertEqual((d['harness'], d['machine'], d['name'], d['renamed']),
+                         ('zcode', 'ZHUANZ', '研发部', True))
+
+    def test_corrupt_departments_file_shows_default_names(self):
+        (Path(self._tmp.name) / 'departments.json').write_text('坏了', encoding='utf-8')
+        snap = ui.snapshot(self.store, ts=1000.0)
+        self.assertEqual([(d['name'], d['renamed']) for d in snap['departments']], [('ZHUANZ', False)])
+        self.assertEqual(snap['errors'], ['departments.json'])
 
 
 class _ServerTest(unittest.TestCase):
