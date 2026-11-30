@@ -23,6 +23,7 @@ Host、路径、令牌依次验过之后才读请求体、改名；回 200，或
 验过令牌之后、发出任何回应之前，先把声明的请求体读完（最多 DRAIN_MAX）。拒绝的请求与被拒的其它方法（PUT、DELETE、
 PATCH、HEAD）则在回应发出之后、关连接之前，把声明了却还没读的请求体限时读掉（只丢不解析，至多 DRAIN_SECONDS、
 DRAIN_MAX；没声明请求体或已读完的不碰套接字）——带着没读完的请求体关连接，客户端有一定概率收不到回应，拒绝也一样。
+排空结束时还有没读的请求体（长度不明，或到时限、出错、读满 DRAIN_MAX 时声明的还没读完）就关掉这条连接。
 防线（拿不准一律拒绝）：Host 头不是 127.0.0.1:<端口> 或 localhost:<端口> 的 403；Authorization 头与
 'Bearer <令牌>' 不是整串相等的 403；POST 只认 POST_ROUTES 里的路径，检查顺序与 GET 一致（Host、路径、令牌）；
 PUT、DELETE、PATCH、HEAD 回 405，其余方法（含 OPTIONS）由标准库回 501，同样是拒绝；其余路径 404；不返回 CORS 头；
@@ -318,9 +319,11 @@ class _Handler(BaseHTTPRequestHandler):
     其余一律拒绝；拿不准的请求（头缺失、畸形、对不上）也一律拒绝。
 
     带着没读完的请求体关连接，Windows 会发 RST，客户端有一定概率收不到刚发出的回应。所以 POST 与被拒的其它方法
-    （PUT、DELETE、PATCH、HEAD）回应之后、关连接之前，要把声明了却还没读的请求体限时读掉（_drain_left，只丢不解析）。
-    拒绝的决定仍然是不读请求体就做出并发出的，读只为让拒绝能到达客户端；没声明请求体的、_read_body 已经读完的，
-    不碰套接字。"""
+    （PUT、DELETE、PATCH、HEAD）都在回应发出之后、关连接之前，把声明了却还没读的请求体限时读掉（_drain_left，只丢
+    不解析）。拒绝的决定仍然是不读请求体就做出并发出的，读只为让拒绝能到达客户端；没声明请求体的、_read_body 已经
+    读完的，不碰套接字。关不关连接是另一回事：验过令牌的 POST 回完就关；其余路径（验令牌之前的 403 / 404、_reject
+    的 405 / 403）的连接本来留着，排空结束时还有没读的请求体才关——留着的话，对端接着发来的字节会被当成下一个
+    请求解析。"""
 
     def do_GET(self):
         if not self._host_ok():   # 先验 Host：不对的请求连页面也不给
@@ -340,7 +343,8 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         """顺序与 GET 一致：Host 不对 403；路径不在 POST_ROUTES 里 404；令牌不对 403。
         三样都过了才由处理函数读请求体：没验过令牌的请求，不做任何取决于请求体的事。
-        这条连接回完就关；关之前由 _drain_left 把声明了却没读的请求体限时读掉（见类 docstring）。"""
+        验过令牌的请求这条连接回完就关；每条路径回完之后都由 _drain_left 把声明了却没读的请求体限时读掉，
+        读不完的才关连接（见类 docstring）。"""
         self._body_read = 0
         try:
             if not self._host_ok():
@@ -356,11 +360,13 @@ class _Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             if path == '/api/department/name':
                 self._rename()
+            else:
+                self._reply(404, _NOT_FOUND)        # POST_ROUTES 里有、却没有处理函数的路径
         finally:
             self._drain_left()
 
     def _reject(self):
-        """PUT、DELETE、PATCH、HEAD 走这里：Host 不对 403，否则 405；回完同样经 _drain_left 再关。"""
+        """PUT、DELETE、PATCH、HEAD 走这里：Host 不对 403，否则 405；回完同样经 _drain_left 排空，还有没读的请求体才关连接。"""
         self._body_read = 0
         try:
             if not self._host_ok():
@@ -461,20 +467,24 @@ class _Handler(BaseHTTPRequestHandler):
         return body, n, None
 
     def _drain_left(self):
-        """回应已经发出、连接马上要关：把声明了却还没读完的请求体限时读掉，只丢不解析（为什么读见类 docstring）。
+        """回应已经发出：把声明了却还没读完的请求体限时读掉，只丢不解析（为什么读见类 docstring）。
 
-        边界：没声明请求体、或 _read_body 已经读完的，不碰套接字就返回——不带请求体的请求照旧立刻关；
-        总时长不超过 DRAIN_SECONDS，字节数不超过 DRAIN_MAX；读的时候出了 OSError 就算完（超时、对端断了、
-        套接字已经关了）；套接字的超时在结束前恢复原样。"""
+        边界：没声明请求体、或 _read_body 已经读完的，不碰套接字就返回；总时长不超过 DRAIN_SECONDS，字节数不超过
+        DRAIN_MAX；读的时候出了 OSError 就算完（超时、对端断了、套接字已经关了）；套接字的超时在结束前恢复原样。
+        结束时还有没读的请求体——长度不明；或到时限、出错、读满 DRAIN_MAX 时声明的字节没读完——就把 close_connection
+        置真：连接留着的话，对端接着发来的请求体会被当成下一个请求解析。"""
         n, ok = self._declared()
         if ok:
             if n is None:
                 return                              # 没声明请求体
-            left = min(n - self._body_read, DRAIN_MAX)
+            left = n - self._body_read
             if left <= 0:
                 return                              # 长度是 0，或 _read_body 已经读完
+            endless = left > DRAIN_MAX              # 声明的比一次排空读得下的多：读满也到不了头
+            left = min(left, DRAIN_MAX)
         else:
             left = DRAIN_MAX                        # 长度不明：读到对端关、超时或读满为止
+            endless = True
         conn = self.connection
         timeout = conn.gettimeout()
         deadline = time.monotonic() + DRAIN_SECONDS
@@ -494,6 +504,8 @@ class _Handler(BaseHTTPRequestHandler):
                 conn.settimeout(timeout)
         except OSError:
             pass                                    # 超时、对端断了、套接字已经关了：读多少算多少
+        if endless or left > 0:
+            self.close_connection = True            # 还有没读的请求体：这条连接不能再用了
 
     def _json(self, status: int, obj: dict) -> None:
         """发一个 JSON 响应（POST 接口的回应都是 JSON）：application/json; charset=utf-8，照旧带 Cache-Control: no-store。"""
