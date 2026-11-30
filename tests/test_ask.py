@@ -632,8 +632,8 @@ class TestWait(_AskTest):
         with mock.patch.object(self.store, 'heartbeat', wraps=self.store.heartbeat) as beat:
             result = ask.wait_answers(self.store, 'A', 'q1', timeout=60, sleep=answer_on_third_sleep, clock=clock.now)
         self.assertTrue(result['complete'])
-        self.assertEqual(len(clock.sleeps), 3)
-        self.assertGreaterEqual(beat.call_count, 3)
+        self.assertEqual(clock.sleeps, [ask.ASK_POLL] * 3)      # 每轮睡一个轮询间隔
+        self.assertEqual(beat.call_count, 3)                    # 开头一次，之后每满 10 秒一次，不少也不多
 
     def test_wait_times_out_and_reports_missing(self):
         self._asked()
@@ -691,8 +691,40 @@ class TestWait(_AskTest):
             self.assertTrue(result['complete'])
             self.assertEqual([(i['cap'], i['answer']['ask'], i['answer']['body']) for i in result['items']],
                              [(cap, ask_id, body)])
+            self.assertEqual([i['via_archive'] for i in result['items']], [False])   # 各自从收件箱认领，不是从归档里捡到别人的
         self.assertEqual(self._files('A'), [])
         self.assertEqual(len(list(self.store.archive_dir('A').glob('*.json'))), 2)
+
+    def test_claim_answers_takes_only_its_own_ask(self):
+        self._asked(caps=('查合同',), subs=['s0'])
+        self._asked(caps=('翻译',), body='第二个问题', ask_id='q2', subs=['s9'])
+        run_once(self.store)
+        self.store.enqueue_answer('B', 's0', '答一', 'a0')
+        self.store.enqueue_answer('C', 's9', '答二', 'a9')
+        run_once(self.store)
+        self.assertEqual([m['id'] for m in self.store.claim_answers('A', 'q1')], ['a0'])
+        self.assertEqual(self._files('A'), ['a9.json'])          # 另一次提问的回答原地不动
+        self.store.deliver('A', {'id': 'm7', 'from': 'C', 'body': '别的来信', 'ts': 1})
+        self.assertEqual([m['id'] for m in self.store.claim_answers('A', 'q2')], ['a9'])
+        self.assertEqual(self._files('A'), ['m7.json'])          # 普通来信也原地不动
+
+    def test_lock_timeout_does_not_crash_the_waiter(self):
+        self._asked(caps=('查合同',), subs=['s0'])
+        run_once(self.store)
+        self.store.enqueue_answer('B', 's0', '来了', 'a0')
+        run_once(self.store)
+        with mock.patch.object(self.store, 'claim_answers', side_effect=OSError('锁被占着')):
+            result = ask.wait_answers(self.store, 'A', 'q1', timeout=0, sleep=lambda s: None, clock=now)
+        self.assertEqual((result['complete'], result['items'][0]['answer']), (False, None))   # 没有带着回溯退出
+        self.assertEqual(self._files('A'), ['a0.json'])          # 答案还在收件箱里，之后 collect 取得到
+        self.assertEqual(ask.collect(self.store, 'A', 'q1')['items'][0]['answer']['body'], '来了')
+
+    def test_wait_reports_asks_the_centre_has_not_processed(self):
+        self._asked()                                    # 发出了提问，但 router 一直没处理
+        clock = _Clock()
+        result = ask.wait_answers(self.store, 'A', 'q1', timeout=0, sleep=clock.sleep, clock=clock.now)
+        self.assertEqual((result['complete'], result['pending_in_queue']), (False, ['s0', 's1']))
+        self.assertIn('中心还没处理', ask.render_result(result, 'py', 'cli'))
 
     def test_render_result_texts(self):
         done = {'ask': 'q1', 'body': '问题', 'waited': 83.0, 'complete': True, 'pending_in_queue': [],
@@ -735,6 +767,16 @@ class TestCollect(_AskTest):
         self.assertEqual((again['items'], again['complete']), ([], True))          # 已给过的不重复
         with self.assertRaises(KeyError):
             ask.collect(self.store, 'C', 'q1')                                      # 不是本会话问的
+
+    def test_invalid_ids_never_reach_a_path_in_the_outbox(self):
+        with mock.patch.object(ask, 'new_id', side_effect=['q1', 's0']):
+            ask.start_ask(self.store, 'A', ['查合同'], '问题')
+        self.assertIsNone(self.store.outbox('A', '../A/q1'))     # 文件其实在（outbox/A/../A/q1），编号不合法也不给
+        self.assertIsNone(self.store.outbox('A', 'C:/x'))
+        self.store.delete_ask('../agents/A')                     # 不合法的编号不会被当成路径去删
+        self.store.delete_outbox('A', '../A/q1')
+        self.assertTrue((self.store.agents_dir / 'A.json').exists())
+        self.assertIsNotNone(self.store.outbox('A', 'q1'))
 
     def test_list_outstanding_and_prune(self):
         self._asked()                                    # q1：查合同 s0、翻译 s1
@@ -813,4 +855,26 @@ class TestAskCli(_AskTest):
         self.assertIn('不是本会话', err)
         self.assertEqual(self._run(['collect', 'q-nope'], sid='sid-A')[0], 1)
         self.assertEqual(self._run(['collect', '../agents/A'], sid='sid-A')[0], 1)   # 编号不合法：不拼路径
+
+    def test_collect_prints_still_missing_and_hint(self):
+        self._asked()                                    # q1：查合同 s0、翻译 s1
+        run_once(self.store)
+        self.store.enqueue_answer('B', 's0', '答一', 'a0')
+        run_once(self.store)                             # C 一直不答
+        rc, out, _ = self._run(['collect', 'q1'], sid='sid-A')
+        self.assertEqual(rc, 0)
+        self.assertIn('答一', out)
+        self.assertIn('还没回：翻译', out)                 # 取到一部分：剩下哪一项、怎么再取都写清楚
+        self.assertIn('collect q1 --timeout 240', out)
+        rc, out, _ = self._run(['collect', 'q1'], sid='sid-A')   # 没有新的、也没到齐
+        self.assertEqual(rc, 0)
+        self.assertIn('还没回：翻译', out)
+        self.assertIn('collect q1 --timeout 240', out)
+        self.store.enqueue_answer('C', 's1', '答二', 'a1')
+        run_once(self.store)
+        self._run(['collect', 'q1'], sid='sid-A')
+        rc, out, _ = self._run(['collect', 'q1'], sid='sid-A')   # 没有新的、已经齐了
+        self.assertEqual(rc, 0)
+        self.assertIn('没有新的回答', out)
+        self.assertIn('都齐了', out)
         self.assertEqual(self._run(['collect', 'q1'], sid='sid-ghost')[0], 1)

@@ -327,8 +327,8 @@ def _cmd_ask(args) -> int:
         return 1
     try:
         ask.prune(store)
-    except Exception:  # noqa: BLE001  清理过期记录出错不影响这次提问
-        pass
+    except Exception:  # noqa: BLE001  清理过期记录出错不影响这次提问，只记日志
+        _log_error('prune')
     ask_id = ask.start_ask(store, rec['name'], caps, body)['ask']
     result = ask.wait_answers(store, rec['name'], ask_id, timeout=args.timeout)
     print(ask.render_result(result, PY, SELF))
@@ -336,7 +336,8 @@ def _cmd_ask(args) -> int:
 
 
 def _cmd_collect(args) -> int:
-    """collect：不带编号列出本会话还没到齐的提问；带编号取回这次提问还没交还的回答。"""
+    """collect：不带编号列出本会话还没到齐的提问；带编号取回这次提问还没交还的回答。
+    没有新的回答、而且已经齐了时只说一句；还没到齐时照常打印结果（这次取到的、还没回的与再取的命令）。"""
     sid = require_session()
     if not sid:
         return 1
@@ -354,10 +355,10 @@ def _cmd_collect(args) -> int:
     except KeyError:
         print('没有这个提问编号（不是本会话问的，或编号不对）。', file=sys.stderr)
         return 1
-    if result['items']:
-        print(ask.render_result(result, PY, SELF))
+    if not result['items'] and result['complete']:
+        print('没有新的回答。这次提问的答案都齐了。')
     else:
-        print('没有新的回答。')
+        print(ask.render_result(result, PY, SELF))
     return 0
 
 
