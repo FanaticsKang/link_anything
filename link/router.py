@@ -9,7 +9,7 @@ import time
 import traceback
 from pathlib import Path
 
-from link import wake
+from link import ask, wake
 from link.ported import now, replace_retry
 from link.store import Store
 
@@ -140,9 +140,10 @@ def _handle_one(store, subdir, path, handler):
 
 
 def run_once(store):
-    """处理一轮：regs → topo → msgs。处理完的 processing 文件删除；单条失败隔离。"""
+    """处理一轮：regs → topo → caps → msgs。处理完的 processing 文件删除；单条失败隔离。"""
     count = 0
-    for subdir, handler in (('regs', process_reg), ('topo', process_topo)):
+    for subdir, handler in (('regs', process_reg), ('topo', process_topo),
+                            ('caps', ask.process_caps)):
         for path in store.pending(subdir):
             count += _handle_one(store, subdir, path, handler)
     for path in store.pending('msgs'):

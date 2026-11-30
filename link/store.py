@@ -1,11 +1,12 @@
-"""数据层：注册表、有向边、三路队列、唤醒请求队列、收件箱、spool、路由器心跳。
+"""数据层：注册表、有向边、四路队列、唤醒请求队列、收件箱、spool、路由器心跳。
 
 全部落文件；写操作持目录锁；控制消息（welcome/bounce/notice）用确定性 id，
 配合 deliver 的同名跳过，router 崩溃重放天然幂等（见 SDD ledger 预检裁定）。
-processing/ 按队列分子目录（msgs/regs/topo），reclaim 按源队列归还。
+processing/ 按队列分子目录（msgs/regs/topo/caps），reclaim 按源队列归还。
 """
 import json
 import os
+import time
 from pathlib import Path
 
 from link.ported import (
@@ -21,7 +22,7 @@ from link.ported import (
 
 MAX_BODY = 8000
 RESERVED_NAME = 'link'
-QUEUE_KINDS = ('msgs', 'regs', 'topo')
+QUEUE_KINDS = ('msgs', 'regs', 'topo', 'caps')
 
 
 def _edge_file(a, b):
@@ -43,9 +44,13 @@ class Store:
         self.log_dir = self.root / 'log'
         self.wake_dir = self.root / 'queue' / 'wake'
         self.wake_state_dir = self.root / 'wakestate'
+        self.caps_dir = self.root / 'caps'
+        self.asks_dir = self.root / 'asks'
+        self.outbox_root = self.root / 'outbox'
         for d in [self.agents_dir, self.edges_dir, self.inbox_root,
                   self.archive_root, self.spool_root, self.log_dir,
-                  self.quarantine_dir, self.wake_dir, self.wake_state_dir]:
+                  self.quarantine_dir, self.wake_dir, self.wake_state_dir,
+                  self.caps_dir, self.asks_dir, self.outbox_root]:
             d.mkdir(parents=True, exist_ok=True)
         for kind in QUEUE_KINDS:
             (self.queue_dir / kind).mkdir(parents=True, exist_ok=True)
@@ -320,3 +325,57 @@ class Store:
                 return
             rec.update(fields)
             write_json(self.root / 'doorkeeper.json', rec)
+
+    # ---- 能力项（caps/<名字>.json：一个 agent 一个文件，router 是唯一的写者） ----
+
+    def set_caps(self, name: str, caps: list[dict]) -> None:
+        """持 caps_dir 的目录锁写 caps/<name>.json；caps 为空时删文件（没有文件就是没有能力项）。"""
+        with locked(self.caps_dir):
+            path = self.caps_dir / (name + '.json')
+            if not caps:
+                # 读的一方不持锁：Windows 上文件正被读着时删不掉，照 replace_retry 的做法重试
+                for i in range(50):
+                    try:
+                        path.unlink()
+                        break
+                    except FileNotFoundError:
+                        break  # 没有文件时静默
+                    except PermissionError:
+                        if i == 49:
+                            raise
+                        time.sleep(0.002)
+                return
+            write_json(path, {'name': name,
+                              'caps': [{'name': c['name'], 'desc': c['desc']} for c in caps],
+                              'ts': now()})
+
+    def caps(self, name: str) -> list[dict]:
+        """某 agent 的能力项；没有文件或读不出返回 []。"""
+        try:
+            rec = read_json(self.caps_dir / (name + '.json'))
+        except (ValueError, OSError):
+            return []  # 读不出：不是 JSON，或被别的进程占着打不开
+        # 内容不像能力项记录（不是对象、没有 caps 列表）也算读不出
+        if not isinstance(rec, dict) or not isinstance(rec.get('caps'), list):
+            return []
+        return rec['caps']
+
+    def all_caps(self) -> dict[str, list[dict]]:
+        """全部 agent 的能力项：agent 名 → 能力项，按文件名排序；读不出的文件跳过。"""
+        out = {}
+        for f in sorted(self.caps_dir.glob('*.json')):
+            try:
+                rec = read_json(f)
+            except (ValueError, OSError):
+                continue  # 读不出
+            if isinstance(rec, dict) and isinstance(rec.get('caps'), list):
+                out[f.name[:-5]] = rec['caps']
+        return out
+
+    def enqueue_caps(self, name: str, session_id: str, add: list[tuple[str, str]],
+                     remove: list[str]) -> dict:
+        req = {'id': new_id(), 'kind': 'caps', 'name': name, 'session_id': session_id,
+               'add': [{'name': n, 'desc': d} for n, d in add], 'remove': list(remove),
+               'ts': now()}
+        write_json(self.queue_dir / 'caps' / (req['id'] + '.json'), req)
+        return req

@@ -17,7 +17,7 @@ _PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
 if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
-from link import wake
+from link import ask, wake
 from link.ported import now, read_text_retry, replace_retry, valid_key, write_json
 from link.router import CHANNEL_CN
 from link.store import Store
@@ -217,6 +217,39 @@ def _cmd_wake_wait(args):
               '（由操作者在终端执行 doorkeeper --session <会话ID> 登记）。', file=sys.stderr)
         return 1
     print(json.dumps(wake.wait(store, timeout=args.timeout, sid=sid), ensure_ascii=False))
+    return 0
+
+
+def _cmd_caps(args) -> int:
+    """caps：不带改动时只读盘——--mine 看自己声明的，否则看清单；
+    带 --add/--remove 时入队，由 router 裁决后把回执投进收件箱。"""
+    sid = require_session()
+    if not sid:
+        return 1
+    store = _store()
+    rec = store.agent_by_session(sid)
+    if rec is None:
+        print('错误：本会话尚未注册。', file=sys.stderr)
+        return 1
+    name = rec['name']
+    if not args.add and not args.remove:
+        if args.mine:
+            caps = store.caps(name)
+            for c in caps:
+                print('%s  %s' % (c['name'], c['desc']))
+            if not caps:
+                print('（没有声明任何能力项）')
+        else:
+            print('清单为空')
+        return 0
+    try:
+        add, remove = ask.parse_caps_change(args.add, args.remove)
+    except ValueError as e:
+        print('错误：%s' % e, file=sys.stderr)  # 什么都不入队
+        return 1
+    store.enqueue_caps(name, sid, add, remove)
+    print('能力变更请求已入队。')
+    _warn_router(store)
     return 0
 
 
@@ -469,6 +502,10 @@ def main(argv):
     w = sub.add_parser('wake-wait', help='（仅登记的值守会话）挂等唤醒请求，认领后打印名单')
     w.add_argument('--timeout', type=float, default=wake.WAIT_MAX,
                    help='挂等秒数（默认与上限 %d 秒；负数按 0 处理；NaN 按默认值）' % wake.WAIT_MAX)
+    p = sub.add_parser('caps', help='查我能问的能力项；--mine 看自己声明的；--add/--remove 改自己声明的')
+    p.add_argument('--mine', action='store_true', help='只看自己声明的能力项')
+    p.add_argument('--add', action='append', default=[], help='新增或更新一项能力，写成 名字=说明，可重复')
+    p.add_argument('--remove', action='append', default=[], help='移除一项能力，可重复')
     sub.add_parser('agents', help='（操作者）列出全部 agent')
     c = sub.add_parser('connect', help='（操作者）接线')
     c.add_argument('a')
@@ -522,6 +559,8 @@ def main(argv):
         return _cmd_whoami(args)
     if args.cmd == 'wake-wait':
         return _cmd_wake_wait(args)
+    if args.cmd == 'caps':
+        return _cmd_caps(args)
     if args.cmd == 'doorkeeper':
         return _cmd_doorkeeper(args)
     if args.cmd == 'ui':
