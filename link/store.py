@@ -419,20 +419,28 @@ class Store:
 
     def register_ask(self, rec: dict) -> None:
         """持 asks_dir 的目录锁写 asks/<rec['id']>.json。已有登记且已回答时不覆盖：
-        同一条提问被重复处理（崩溃重放）时，不能把已经答完的登记重置。"""
+        同一条提问被重复处理（崩溃重放）时，不能把已经答完的登记重置。
+        旧登记读不出、或不是对象（手改过）时按不存在处理：照写。"""
         with locked(self.asks_dir):
             path = self.asks_dir / (rec['id'] + '.json')
-            old = read_json(path)
-            if old and old.get('answered'):
+            try:
+                old = read_json(path)
+            except (ValueError, OSError):
+                old = None  # 读不出：当作没有旧登记
+            if isinstance(old, dict) and old.get('answered'):
                 return
             write_json(path, rec)
 
     def ask_record(self, sub_id: str) -> dict | None:
-        """编号为 sub_id 的提问登记；没有返回 None。
+        """编号为 sub_id 的提问登记；没有、或文件读不出（不是 JSON、解不成 UTF-8、被占着）返回 None。
+        读不出当作登记不在：回答的人收到退回，等待的一方等到超时。
         编号来自回答方给的 answer 参数：不合法的（valid_key 不过）也当成没有登记，不拿去拼路径。"""
         if not valid_key(sub_id):
             return None  # 带路径的编号会读到登记目录之外的文件
-        return read_json(self.asks_dir / (sub_id + '.json'))
+        try:
+            return read_json(self.asks_dir / (sub_id + '.json'))
+        except (ValueError, OSError):
+            return None  # 读不出
 
     def mark_answered(self, sub_id: str, answer_id: str) -> None:
         """持 asks_dir 的目录锁把登记标成已回答，记下回答的编号与时间；登记不在时静默。"""
@@ -448,7 +456,8 @@ class Store:
 
     def claim_answers(self, name: str, ask_id: str) -> list[dict]:
         """持收件箱目录锁，只认领 kind == 'answer' 且 ask == ask_id 的消息：先读内容，再改名认领进归档，
-        与 poll_inbox 的收取一致；其他消息原地不动。读不出内容的文件同样原地不动。"""
+        与 poll_inbox 的收取一致；其他消息原地不动，内容不是 JSON 的文件也原地不动。
+        解不成 UTF-8 的文件与 poll_inbox 一样抛出去；收件箱的锁被占满两秒时 locked 抛 OSError，由调用方降级。"""
         folder, archive = self.inbox_dir(name), self.archive_dir(name)
         if not folder.is_dir():
             return []
@@ -475,9 +484,9 @@ class Store:
                 got.append(msg)
         return got
 
-    def inbox_answers(self, name: str, ask_id: str) -> list[dict]:
-        """收件箱里属于提问 ask_id 的回答（只读，不认领）；读不出的文件跳过。"""
-        folder = self.inbox_dir(name)
+    def _answers_in(self, folder, ask_id: str) -> list[dict]:
+        """folder（收件箱或归档）里属于提问 ask_id 的回答，按文件名排序；读不出的文件、不是对象的跳过。
+        inbox_answers 与 archived_answers 共用这一个读法，只有目录不同。"""
         if not folder.is_dir():
             return []
         answers = []
@@ -490,34 +499,30 @@ class Store:
                 answers.append(msg)
         return answers
 
+    def inbox_answers(self, name: str, ask_id: str) -> list[dict]:
+        """收件箱里属于提问 ask_id 的回答（只读，不认领）。"""
+        return self._answers_in(self.inbox_dir(name), ask_id)
+
     def archived_answers(self, name: str, ask_id: str) -> list[dict]:
-        """归档里属于提问 ask_id 的回答（只读）：已被本会话的钩子或上一次等待、再取认领走的那些；
-        读不出的文件跳过。"""
-        folder = self.archive_dir(name)
-        if not folder.is_dir():
-            return []
-        answers = []
-        for f in sorted(folder.glob('*.json')):
-            try:
-                msg = read_json(f)
-            except (ValueError, OSError):
-                continue  # 读不出
-            if isinstance(msg, dict) and msg.get('kind') == 'answer' and msg.get('ask') == ask_id:
-                answers.append(msg)
-        return answers
+        """归档里属于提问 ask_id 的回答（只读）：已被本会话的钩子或上一次等待、再取认领走的那些。"""
+        return self._answers_in(self.archive_dir(name), ask_id)
 
     def save_outbox(self, name: str, rec: dict) -> None:
         """写提问方的本地记录 outbox/<name>/<rec['ask']>.json（整份覆盖写）。"""
         write_json(self.outbox_root / name / (rec['ask'] + '.json'), rec)
 
     def outbox(self, name: str, ask_id: str | None = None) -> dict | list[dict] | None:
-        """提问方 name 的本地记录：给了编号返回那一条（没有返回 None），不给返回全部（按编号排序）。
-        编号来自命令行参数：不合法的（valid_key 不过）也当成没有，不拿去拼路径。读不出的文件跳过。"""
+        """提问方 name 的本地记录：给了编号返回那一条（没有、读不出、不成形都返回 None），
+        不给返回全部（按编号排序，读不出的跳过）。
+        编号来自命令行参数：不合法的（valid_key 不过）也当成没有，不拿去拼路径。"""
         folder = self.outbox_root / name
         if ask_id is not None:
             if not valid_key(ask_id):
                 return None
-            rec = read_json(folder / (ask_id + '.json'))
+            try:
+                rec = read_json(folder / (ask_id + '.json'))
+            except (ValueError, OSError):
+                return None  # 读不出：当成没有
             return rec if isinstance(rec, dict) else None
         recs = []
         for f in sorted(folder.glob('*.json')):
