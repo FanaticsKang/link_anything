@@ -313,10 +313,11 @@ def _agent_prompt(rid, py, cli, caps_mode):
 
 
 def render_jobs(jobs, py, cli):
-    """注入值守会话的待办段（brief 逐字模板）：已认领的创建请求按编号排序逐条一段，
-    末尾一句交代与唤醒名单的衔接。注入只含受控值——编号、部门名、令牌、会话 ID——
-    表单值（名字/说明/能力）一个字不进（设计 §5.7 防注入）：模板里的 {name} 因此原样
-    保留、不替换，值守不需要名字，register --request 自会从请求文件读。
+    """注入值守会话的待办段（brief 逐字模板＋终审裁定）：已认领的创建请求按编号排序
+    逐条一段，末尾一句交代与唤醒名单的衔接。注入只含受控值——编号、部门名、令牌、
+    会话 ID——表单值（名字/说明/能力）一个字不进（设计 §5.7 防注入）：agent 行的
+    标签不带名字（裁定：计划模板里的 {name} 无从合法填充，删去），任务由请求编号标识
+    已足够，register --request 自会从请求文件读。
     认不出的 kind（手改过的记录）整块跳过且不进条数；字段缺了按「?」兜底，不抛。"""
     blocks = []
     for rec in sorted(jobs, key=lambda r: _plain(r, 'id')):
@@ -324,7 +325,7 @@ def render_jobs(jobs, py, cli):
         kind = rec.get('kind')
         if kind == 'agent':
             blocks.append('\n'.join([
-                '- 请求编号 %s（创建 agent {name}）：调用 CreateSession，'
+                '- 请求编号 %s（创建 agent）：调用 CreateSession，'
                 'project 参数传你所在的项目（可用 ListProjects 查到），'
                 'prompt 必须原样使用下面这一段（别的参数都不要传）：' % rid,
                 _agent_prompt(rid, py, cli, rec.get('caps_mode')),

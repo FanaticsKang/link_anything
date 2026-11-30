@@ -468,11 +468,11 @@ class TestGate(_WakeTest):
 
 
 class TestTemplates(unittest.TestCase):
-    """ui3：render_jobs 与 opening_prompt_harness 的逐字模板（brief Step 3）。
+    """ui3：render_jobs 与 opening_prompt_harness 的逐字模板（brief Step 3＋终审裁定）。
 
     替换只发生在受控占位符上：PY/CLI/请求编号/部门名/令牌/条数/会话 ID。
-    模板里的 {name} 原样保留、不替换——表单值（名字/说明/能力）不进任何注入文本
-    （设计 §5.7 防注入，brief 测试①）；值守不需要名字，register --request 从请求文件读。
+    agent 行的标签不带名字——表单值（名字/说明/能力）不进任何注入文本（设计 §5.7
+    防注入，brief 测试①）；任务由请求编号标识，register --request 从请求文件读。
     """
 
     PY, CLI = 'C:/py.exe', 'C:/cli.py'
@@ -482,7 +482,7 @@ class TestTemplates(unittest.TestCase):
                  'caps_mode': 'manual'}]
         expected = '\n'.join([
             '【link 值守】有 1 项操作待执行：',
-            '- 请求编号 r1（创建 agent {name}）：调用 CreateSession，project 参数传你所在的项目'
+            '- 请求编号 r1（创建 agent）：调用 CreateSession，project 参数传你所在的项目'
             '（可用 ListProjects 查到），prompt 必须原样使用下面这一段（别的参数都不要传）：',
             '你是 link_anything 的 agent。用 Bash 运行 "C:/py.exe" "C:/cli.py" '
             'register --request r1，注册完成后结束本轮，不要做别的。',
@@ -495,7 +495,7 @@ class TestTemplates(unittest.TestCase):
                  'caps_mode': 'auto'}]
         expected = '\n'.join([
             '【link 值守】有 1 项操作待执行：',
-            '- 请求编号 r2（创建 agent {name}）：调用 CreateSession，project 参数传你所在的项目'
+            '- 请求编号 r2（创建 agent）：调用 CreateSession，project 参数传你所在的项目'
             '（可用 ListProjects 查到），prompt 必须原样使用下面这一段（别的参数都不要传）：',
             '你是 link_anything 的 agent。先用 Bash 运行 "C:/py.exe" "C:/cli.py" '
             'register --request r2。',
@@ -567,7 +567,7 @@ class TestTemplates(unittest.TestCase):
         text = wake.render_jobs(jobs, self.PY, self.CLI)
         self.assertIn('有 3 项操作待执行', text)
         self.assertIn('（归档会话 ?）：对会话 ? 调用', text)
-        self.assertIn('（创建 agent {name}）', text)
+        self.assertIn('（创建 agent）：', text)
         self.assertIn('register --request r9，注册完成后', text)   # 缺 caps_mode：manual 档
         self.assertIn('doorkeeper-join --harness wb --token tok', text)
 
