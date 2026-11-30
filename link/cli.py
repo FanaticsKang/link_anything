@@ -160,11 +160,54 @@ def _auto_name(store):
     return 's%d' % n
 
 
+def _request_caps(rec):
+    """请求里手填的能力项（manual 档）：[(名字, 说明), …]；auto 档忽略 caps，返回空。
+    不成形的条目（不是对象、缺字段）按缺名字/说明处理——接下来的校验会拒绝整条请求。"""
+    if rec.get('caps_mode') != 'manual':
+        return []
+    caps = []
+    for item in rec.get('caps') or []:
+        if isinstance(item, dict):
+            caps.append((item.get('name'), item.get('desc')))
+        else:
+            caps.append((None, None))
+    return caps
+
+
+def _register_from_request(store, sid, rid):
+    """register --request：按已交值守的创建请求注册（表单值只进请求文件，一个字不进 prompt）。
+    会话 ID 取环境变量：新会话被 CreateSession 起来后，自己跑这条命令完成自注册。"""
+    rec = store.request(rid)
+    if rec is None or rec.get('kind') != 'agent':
+        print('错误：没有这个待创建请求', file=sys.stderr)
+        return 1
+    name = rec.get('name') or ''
+    caps = _request_caps(rec)
+    # 先整条校验再入队：有一条手填能力不过，什么都不写、请求不消费，原地等改好重发
+    for n, d in caps:
+        problem = ask._cap_problem(n, d)
+        if problem is not None:
+            print('错误：%s' % problem, file=sys.stderr)
+            return 1
+    store.enqueue_reg(name, sid, 'local', rec.get('desc') or '', rec.get('harness') or '')
+    if caps:
+        store.enqueue_caps(name, sid, caps, [])
+    store.consume_request(rid)
+    print('注册请求已入队（名字 %s）。' % name)
+    _warn_router(store)
+    return 0
+
+
 def _cmd_register(args):
     sid = require_session()
     if not sid:
         return 1
     store = _store()
+    if args.request is not None:
+        if args.name is not None or args.desc is not None:
+            print('错误：--request 与 --name/--desc 不能同时使用。', file=sys.stderr)
+            return 1
+        return _register_from_request(store, sid, args.request)
     name = args.name or _auto_name(store)
     store.enqueue_reg(name, sid, 'local', args.desc or '')
     print('注册请求已入队（名字 %s）。' % name)
@@ -610,7 +653,10 @@ def main(argv):
     h.add_argument('event')
     r = sub.add_parser('register', help='把本会话注册为一个 agent')
     r.add_argument('--name', default=None)
-    r.add_argument('--desc', default='')
+    # desc 默认 None（不是空串）：--desc 哪怕给空值也算"给了"，与 --request 的互斥才判得出来
+    r.add_argument('--desc', default=None)
+    r.add_argument('--request', default=None,
+                   help='按已交值守的创建请求注册（编号见值守注入的待办段，不能与 --name/--desc 同给）')
     s = sub.add_parser('send', help='盲发一条消息')
     s.add_argument('--body', default='-', help='消息内容，- 表示从 stdin 读')
     sub.add_parser('inbox', help='收取并打印发给自己的消息')

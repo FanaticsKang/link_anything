@@ -98,6 +98,98 @@ class TestCliAgent(_CliTestBase):
         req2 = [r for r in reqs if r['session_id'] == 'sid-new2'][0]
         self.assertEqual(req2['name'], 's2')
 
+    # ---- register --request（ui3：按已交值守的创建请求自注册，表单值只进请求文件）----
+
+    def agent_request(self, **over):
+        """造一条界面会写的 agent 创建请求，并交到值守手里（认领进 claimed）。"""
+        rec = {'kind': 'agent', 'harness': 'wb', 'name': '张三', 'desc': '表单里的说明',
+               'caps_mode': 'manual', 'caps': [{'name': '查合同', 'desc': '能查合同台账'}]}
+        rec.update(over)
+        rec = self.store.write_request(rec)
+        self.store.claim_requests('wb')
+        return rec
+
+    def test_register_request_happy_path(self):
+        rec = self.agent_request()
+        rc, out, _ = self._run(['register', '--request', rec['id']], sid='sid-new')
+        self.assertEqual(rc, 0)
+        pending = self.store.pending('regs')
+        self.assertEqual(len(pending), 1)
+        req = json.loads(pending[0].read_text(encoding='utf-8'))
+        self.assertEqual(req['name'], '张三')
+        self.assertEqual(req['harness'], 'wb')
+        self.assertEqual(req['session_id'], 'sid-new')
+        self.assertEqual(req['machine'], 'local')
+        self.assertEqual(req['desc'], '表单里的说明')
+        caps = self.store.pending('caps')
+        self.assertEqual(len(caps), 1)
+        creq = json.loads(caps[0].read_text(encoding='utf-8'))
+        self.assertEqual(creq['name'], '张三')
+        self.assertEqual(creq['session_id'], 'sid-new')
+        self.assertEqual(creq['add'], [{'name': '查合同', 'desc': '能查合同台账'}])
+        self.assertEqual(creq['remove'], [])
+        self.assertIsNone(self.store.request(rec['id']))    # 请求销账：claimed 里文件没了
+        self.assertIn('张三', out)
+        self.assertIn('已入队', out)
+        self.assertIn('不在线', out)                        # router 不在线提示照旧
+
+    def test_register_request_auto_mode_ignores_caps(self):
+        # auto 档：能力由新会话自己声明（caps --add），请求里带着 caps 也不入队
+        rec = self.agent_request(caps_mode='auto')
+        rc, out, _ = self._run(['register', '--request', rec['id']], sid='sid-new')
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(self.store.pending('regs')), 1)
+        self.assertEqual(self.store.pending('caps'), [])
+        self.assertIsNone(self.store.request(rec['id']))
+
+    def test_register_request_rejects_bad_caps(self):
+        # 手填能力有一条不过（说明换行）：整条拒绝——两个队列都空、请求留在 claimed
+        rec = self.agent_request(caps=[{'name': '查合同', 'desc': '第一行\n第二行'}])
+        rc, out, err = self._run(['register', '--request', rec['id']], sid='sid-new')
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.store.pending('regs'), [])
+        self.assertEqual(self.store.pending('caps'), [])
+        self.assertIsNotNone(self.store.request(rec['id']))
+        self.assertIn('说明不能换行', err)
+
+    def test_register_request_unknown_id(self):
+        rc, out, err = self._run(['register', '--request', 'no-such-id'], sid='sid-new')
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.store.pending('regs'), [])
+        self.assertIn('没有这个待创建请求', err)
+
+    def test_register_request_wrong_kind(self):
+        # 已交值守的建部门请求不是 agent 创建请求：同一句报错
+        rec = self.store.write_request({'kind': 'harness', 'harness': 'wb', 'token': 't1'})
+        self.store.claim_requests('wb')
+        rc, out, err = self._run(['register', '--request', rec['id']], sid='sid-new')
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.store.pending('regs'), [])
+        self.assertIn('没有这个待创建请求', err)
+
+    def test_register_request_requires_session_env(self):
+        rec = self.agent_request()
+        rc, out, err = self._run(['register', '--request', rec['id']], sid=None)
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.store.pending('regs'), [])
+        self.assertIsNotNone(self.store.request(rec['id']))    # 没到消费那一步
+        self.assertIn('ZCODE_SESSION_ID', err)
+
+    def test_register_request_conflicts_with_name_or_desc(self):
+        # --request 与 --name/--desc 互斥：同给报错，什么都不入队、请求不消费
+        rec = self.agent_request()
+        rc, _, err = self._run(['register', '--request', rec['id'], '--name', '李四'],
+                               sid='sid-new')
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.store.pending('regs'), [])
+        self.assertEqual(self.store.pending('caps'), [])
+        self.assertIsNotNone(self.store.request(rec['id']))
+        rc, _, err = self._run(['register', '--request', rec['id'], '--desc', '手工说明'],
+                               sid='sid-new')
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.store.pending('regs'), [])
+        self.assertIsNotNone(self.store.request(rec['id']))
+
     # ---- me / inbox ----
 
     def test_me_prints_channel(self):
