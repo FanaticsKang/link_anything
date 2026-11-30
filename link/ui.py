@@ -23,7 +23,8 @@ http://127.0.0.1:<端口>/#token=<令牌>。GET 只有三条路：/ 返回页面
 返回 snapshot 的 JSON，读数据出错回 500（原因在终端留一行，连续相同的只打一次）；/logo/<harness>.png 返回部门的
 图标，不需要令牌（图里没有任何数据）。POST 有三条：/api/department/name——Host、路径、令牌依次验过之后才读
 请求体、改名；/api/router/start 与 /api/router/stop——同样验过之后启停 router，都不接收请求体（带了就 400）。
-三条都回 200，或出错时固定的一句（JSON）；改名保存失败、router 拉不起、停止标记写不了的原因在终端留一行。
+三条都回 200，或出错时固定的一句（JSON）——处理函数里 ops 抛的任何异常都回 500 固定正文（不枚举异常类型），
+原因经 report_state_error 在终端留一行。
 启动接口另有一把锁（UiServer.start_lock）：同一时刻只许一个请求在拉起 router，其余回 409。
 验过令牌之后、发出任何回应之前，先把声明的请求体读完（最多 DRAIN_MAX）。拒绝的请求与被拒的其它方法（PUT、DELETE、
 PATCH、HEAD）则在回应发出之后、关连接之前，把声明了却还没读的请求体限时读掉（只丢不解析，至多 DRAIN_SECONDS、

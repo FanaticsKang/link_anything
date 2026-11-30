@@ -1325,3 +1325,18 @@ git commit -m "docs(ui): 第二期文档对齐与验收记录"
 - [ ] `git log --oneline main..ui-2` → 九个提交（一个文档、七个任务、一个收尾文档）。
 - [ ] 整分支终审时专门过一遍：`grep -n "C:/Users\|AppData" link/*.py link/static/index.html` 没有命中；`grep -c "fetch(" link/static/index.html` 是 1；`grep -n "write_json\|unlink\|open(" link/ops.py link/ui.py` 的每一处都能对上 Global Constraints“只写这三处”。
 - [ ] 按 spec 第 8 节留给操作者的两项请操作者执行；结果补进第二期文档的“验收记录”。
+
+## 执行期裁定（2026-11-30，Subagent-driven 执行）
+
+执行中由主会话裁定或实现者自查发现并接受的偏离，逐条列在这里（详情在各任务报告 `.superpowers/sdd/2026-11-30-link-anything-ui-2/task-N-report.md`）：
+
+- **Task 1**：`test_serve_clears_stale_stop_flag_on_start` 的断言缩进进 `with` 块（补丁撤掉后 `run_once` 已是真函数）、`test_serve_exits_when_stop_requested` 的 sleep 补丁加 `side_effect`（停止检查坏掉时快速失败，不挂死）；Step 2 的红是 `ImportError`（测试在模块顶层导入 `STOP_FILE`，一条用例都没跑起来），裁定为合格的红。评审停放的三条（注释改准、两条 `OSError` 透传测试、长行注释挪行）在 Task 8 补上。
+- **Task 2**：`tests/test_ui.py` 第 50 行那条断言改取 `d['harness']`；`snapshot` 里读部门名的局部变量叫 `dept_names`。
+- **Task 3**：**排空规则**——拒绝的请求（`do_POST` 的三道拒绝与 `_reject` 的 405/403）在回应发出之后、关连接之前，把“声明了却没读完”的请求体限时读掉（只丢不解析）：总时长不超过 `DRAIN_SECONDS = 0.5` 秒、字节不超过 `DRAIN_MAX`；没声明请求体不碰套接字；已读完不再排空；`OSError` 吞掉并恢复套接字超时。服务按 HTTP/1.0 一问一答即关（没设 `protocol_version`），排空才是保证拒绝能到达客户端的机制——Windows 上带着没读的数据关连接会发 RST，实测丢回应率 3% 到 10%（5000 字节 30 次里 1 次、20000 字节 30 次里 3 次），两条简报测试因此概率性失败。另有 5 处实现细节：`_declared()` 里 `Transfer-Encoding` 先看；超 10 位的 `Content-Length` 不交给 `int()`；解析请求体时接住 `RecursionError`；改名成功后清 `last_state_error`；`_path()` 从 `do_GET` 抽出共用。补两条测试（`test_put_with_body_is_drained_so_the_405_arrives`、`test_rename_reports_save_failure`），全量 181 → 183。
+- **Task 4**：简报的测试之外补三条防线测试（没图的 harness 也没有 logo、坏 Host 打 logo 是 403、读图遇 `OSError` 回 404），全量 186 → 187。
+- **Task 5**：前置加固单列一个提交（`ad86659`：排空结束时还有没读的就关连接、`do_POST` 分派补 `else`、排空硬边界测试 5 条）；`contextlib.chdir` 是 3.11 才有的，换成 `_Chdir` 辅助类（`os.chdir`）；测试里 `'stopped' if False else 'not_running'` 改成直接写 `'not_running'`；`test_router_outlives_the_process_that_started_it` 的睡眠 1.3 → 1.6 秒；`router_alive` 的补丁用 `as alive` 接住以断言调用次数；`start_router` 里用 `warnings.catch_warnings()` 定向忽略 `ResourceWarning`（Popen 一放手就回收，unittest 会告警）；**统一异常**——三条 POST 的处理函数里 `ops` 抛的任何异常都回 500 固定正文并经 `report_state_error` 留一行，不枚举类型（心跳文件坏了时 `router_alive()` 抛的不是 `OSError`），另成一个提交（`eee8cda`）并补坏心跳两条测试。
+- **Task 6**：改名输入框加 IME 组合回车守卫（`isComposing` 时回车是确认候选，不提交）、`saveFailedKey` 只清本部门的失败提示——两处都是评审发现，另成一个提交（`2888505`）。
+- **Task 7**：无代码修订。冒烟改用自起的无头 Chrome 经 CDP——会话里的浏览器桥接对子代理不可用（上游拒绝），夹具与做法照旧（仓库外临时目录、`make_server`、去掉 `ZCODE_SESSION_ID`）。
+- **测试数**：计划预期走到 202，实际（含本任务）**217**——各任务的裁定与加固各带测试。
+- **提交数**：计划预期 9 个，实际 **14 个**（`git log --oneline main..ui-2`）——裁定产生的加固 / 修复各成一个提交（`ad86659`、`eee8cda`、`072c039`、`2888505`、Task 8 的透传测试各一）。
+- 收束：计划的步骤、接口、文案、测试意图全部保留；偏离都在上列裁定里，每条都可指到提交。
