@@ -726,8 +726,8 @@ git commit -m "feat(ask): 提问与回答的路由、渲染与 answer 命令"
   - `Store.claim_answers(name: str, ask_id: str) -> list[dict]`——持收件箱目录锁，只认领 `kind == 'answer'` 且 `ask == ask_id` 的消息（先读内容再改名进归档）；其他消息原地不动
   - `Store.inbox_answers(name: str, ask_id: str) -> list[dict]`、`Store.archived_answers(name: str, ask_id: str) -> list[dict]`——只读，分别看收件箱与归档
   - `Store.save_outbox(name: str, rec: dict) -> None`——写 `outbox/<name>/<rec['ask']>.json`
-  - `Store.outbox(name: str, ask_id: str | None = None) -> dict | list[dict] | None`——给编号返回一条（没有返回 `None`），不给返回全部（按编号排序）
-  - `Store.delete_ask(sub_id: str) -> None`、`Store.delete_outbox(name: str, ask_id: str) -> None`——没有文件时静默
+  - `Store.outbox(name: str, ask_id: str | None = None) -> dict | list[dict] | None`——给编号返回一条（没有返回 `None`），不给返回全部（按编号排序）；编号不合法（`valid_key` 不过）时也返回 `None`，不拼路径
+  - `Store.delete_ask(sub_id: str) -> None`、`Store.delete_outbox(name: str, ask_id: str) -> None`——没有文件时静默；编号不合法时同样静默
   - 本地的提问记录：`{'ask', 'from', 'items': [{'id', 'cap', 'given'}], 'body', 'ts'}`；`given` 是已经交还给 agent 的那条回答的编号，没交还过是 `None`
   - `ask.ASK_MAX_CAPS == 5`、`ASK_TIMEOUT == 300.0`、`ASK_TIMEOUT_MAX == 540.0`、`ASK_POLL == 0.3`、`ASK_HEARTBEAT == 10.0`、`ASK_TTL == 86400.0`
   - `ask.parse_ask_args(caps_spec: str, body: str) -> tuple[list[str], str]`——按半角逗号拆能力项，去空白、去空、按出现顺序去重；正文去首尾空白、截到 `store.MAX_BODY`；不合法抛 `ValueError`（中文消息，分别含“至少”“最多”“不合法”“不能为空”）
@@ -1005,6 +1005,7 @@ class TestAskCli(_AskTest):
         self.assertEqual(rc, 1)
         self.assertIn('不是本会话', err)
         self.assertEqual(self._run(['collect', 'q-nope'], sid='sid-A')[0], 1)
+        self.assertEqual(self._run(['collect', '../agents/A'], sid='sid-A')[0], 1)   # 编号不合法：不拼路径
         self.assertEqual(self._run(['collect', 'q1'], sid='sid-ghost')[0], 1)
 ```
 
