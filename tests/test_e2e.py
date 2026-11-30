@@ -4,12 +4,13 @@
 手动验收（真 zcode 会话、hooks 注入）在自动化之外进行。
 也覆盖自动唤醒的验收流（TestWakeAcceptanceFlow，对照《自动唤醒设计.md》第 9 节的验收 4、5 与验收 6 的前半）：
 巡检由 router.maybe_sweep 触发，值守会话的巡检与发往目标的触发语都经 cli.hook 在进程内触发。
+第三期再覆盖一条全链路（TestUi3AcceptanceFlow）：创建（spec §5.1/§5.7）→ 删除（§5.3）→ 复活窗口（§7）。
 """
 import json
 import unittest
 
-from link import wake
-from link.ported import now, write_json
+from link import ops, wake
+from link.ported import now, read_json, write_json
 from link.router import maybe_sweep, run_once
 from tests.test_cli import _CliTestBase
 
@@ -184,6 +185,116 @@ class TestWakeAcceptanceFlow(_CliTestBase):
         # B 已活动：不再被判空闲，不再产生请求；再来的触发语也不会让它空跑
         self.assertEqual(maybe_sweep(store, {'last_sweep': 0.0}), 0)
         self.assertIsInstance(self._hook('UserPromptSubmit', poke), wake.Blocked)
+
+
+class TestUi3AcceptanceFlow(_CliTestBase):
+    """ui3 全链路验收流（spec §10 的集成部分）：创建（§5.1/§5.7——表单值只进请求文件）→
+    删除（§5.3——删除面全清、注销通知、归档请求、deliver 拒投兜底）→ 复活窗口（§7 已接受的
+    裁定：删除后同名注册让它复活，界面可见，再删一次即净）。
+
+    全程走真件不 mock link 自己的代码：ops.request_agent 写请求、wake.gate 以值守会话身份认领
+    放行、cli.main 模拟 CreateSession 起来的新会话自注册、router.run_once 裁决落盘。"""
+
+    # 闸门注入里的命令占位：本流程不真跑注入出来的命令，dummy 字符串即可
+    PY, CLI = 'py', 'cli'
+
+    def test_ui3_acceptance_flow(self):
+        store = self.store
+
+        def session(argv, sid):
+            return self._run(argv, sid=sid)
+
+        # ---- 1. 创建链：界面写请求 → 值守闸门放行 → 新会话自注册 → router 落地 ----
+        # 部门先有值守：request_agent 的校验①（没值守的部门建不了成员）与 gate 的反查都靠它
+        store.set_harness_doorkeeper('wb', 'sid-dk')
+        rec = ops.request_agent(store, 'wb', 'W', '代言人', 'manual',
+                                [{'name': '报时', 'desc': '能报时'}])
+        self.assertEqual([r['id'] for r in store.pending_requests()], [rec['id']])
+        text = wake.gate(store, 'sid-dk', wake.PATROL_PROMPT, self.PY, self.CLI)
+        self.assertIsInstance(text, str)             # 放行注入（不是 Blocked）
+        self.assertIn('register --request %s' % rec['id'], text)
+        for form_value in ('W', '代言人', '报时', '能报时'):
+            self.assertNotIn(form_value, text)       # 表单值一个字不进注入（§5.7 防注入）
+        self.assertEqual(store.pending_requests(), [])          # 已认领，只认领一次
+        self.assertEqual([r['id'] for r in store.claimed_requests()], [rec['id']])
+        self.assertEqual(store.request(rec['id'])['name'], 'W')  # 原始值只在请求文件里
+        # 模拟 CreateSession 起来的新会话：照注入里的命令自注册（regs 与 caps 入队、请求销账）
+        rc, _, _ = session(['register', '--request', rec['id']], 'sid-new')
+        self.assertEqual(rc, 0)
+        reg = read_json(store.pending('regs')[0])
+        self.assertEqual((reg['name'], reg['session_id'], reg['harness']),
+                         ('W', 'sid-new', 'wb'))
+        creq = read_json(store.pending('caps')[0])
+        self.assertEqual(creq['add'], [{'name': '报时', 'desc': '能报时'}])
+        self.assertIsNone(store.request(rec['id']))
+        run_once(store)
+        # agent 落地：部门对、欢迎信与 caps 回执都在收件箱、caps 文件有裁决结果
+        w = store.agent('W')
+        self.assertEqual((w['name'], w['session_id'], w['harness']), ('W', 'sid-new', 'wb'))
+        inbox = {read_json(p)['id']: read_json(p)
+                 for p in sorted(store.inbox_dir('W').glob('*.json'))}
+        self.assertEqual(len(inbox), 2)
+        self.assertIn('你的名字：W', inbox['welcome-W']['body'])      # 欢迎信（确定性 id）
+        self.assertIn('caps-%s' % creq['id'], inbox)                  # caps 回执
+        self.assertIn('报时', inbox['caps-%s' % creq['id']]['body'])
+        self.assertEqual(read_json(store.caps_dir / 'W.json')['caps'],
+                         [{'name': '报时', 'desc': '能报时'}])
+
+        # ---- 2. 删除链：删除面全清＋注销通知＋归档请求；删后残留的投递被拒 ----
+        # 摆全删除面：与 B 的双向边、收件箱与归档里各留内容、outbox 记录、唤醒重试状态、队列里它发的信
+        store.register('B', 'sid-B', 'local', 'B 的说明')
+        store.add_edge('W', 'B')
+        store.deliver('W', {'id': 'm1', 'from': 'B', 'kind': 'msg', 'body': '进归档的信', 'ts': 1.0})
+        store.poll_inbox('W')                       # 欢迎信/回执/m1 收进归档：归档里也有内容
+        store.deliver('W', {'id': 'm2', 'from': 'B', 'kind': 'msg', 'body': '收件箱里的信', 'ts': 2.0})
+        store.save_outbox('W', {'ask': 'ask1', 'from': 'W', 'items': [], 'body': '问', 'ts': 1.0})
+        store.set_wake_state('W', {'claims': 1})
+        store.enqueue_msg('W', 'W 发的信')
+        result = ops.delete_agent(store, 'W')
+        self.assertEqual(result, {'name': 'W', 'session_id': 'sid-new', 'leftovers': []})
+        # 文件全清（B 的对照全在）
+        self.assertFalse((store.agents_dir / 'W.json').exists())
+        self.assertTrue((store.agents_dir / 'B.json').exists())
+        self.assertEqual(list(store.edges_dir.glob('*.json')), [])
+        self.assertFalse((store.caps_dir / 'W.json').exists())
+        self.assertFalse((store.wake_state_dir / 'W.json').exists())
+        self.assertEqual(store.pending('msgs'), [])   # 它发的那封也扫掉
+        for folder in (store.inbox_root / 'W', store.archive_root / 'W', store.outbox_root / 'W'):
+            self.assertFalse(folder.exists())
+        # 注销通知：spool 给 sid-new 一条，正文逐字
+        farewell_files = list((store.spool_root / 'sid-new').glob('*.json'))
+        self.assertEqual(len(farewell_files), 1)
+        self.assertEqual(read_json(farewell_files[0])['body'],
+                         '你已注销：agent W 已被操作者删除，你不再是 link 的 agent')
+        # 归档请求：pending 一条 kind=archive，带 W 的会话 ID 与部门
+        pending = store.pending_requests()
+        self.assertEqual(len(pending), 1)
+        self.assertEqual((pending[0]['kind'], pending[0]['name'],
+                          pending[0]['session_id'], pending[0]['harness']),
+                         ('archive', 'W', 'sid-new', 'wb'))
+        # 删后它自己的会话又发一封（残留/迟到）：无路可投退回给它，也因未注册被拒——收件箱不复活
+        msg = store.enqueue_msg('W', '删除后还发的一封')
+        run_once(store)
+        self.assertEqual(store.pending('msgs'), [])
+        self.assertFalse((store.inbox_root / 'W').exists())
+        drops = (store.log_dir / 'deliver-drops.log').read_text(encoding='utf-8')
+        self.assertIn('W', drops)
+        self.assertIn(msg['id'], drops)              # 退回信（bounce-<编号>）也进拒投日志
+
+        # ---- 3. 复活窗口（§7 已接受的裁定）：删后同名注册让它复活，再删一次即净 ----
+        store.enqueue_reg('W', 'sid-new', 'local', '', 'wb')
+        run_once(store)
+        revived = store.agent('W')
+        self.assertIsNotNone(revived)                # 窗口存在，是文档裁定里接受的行为
+        self.assertEqual(revived['harness'], 'wb')
+        self.assertIn('welcome-W', [read_json(p)['id']       # 复活在界面上可见：欢迎信照投
+                                    for p in store.inbox_dir('W').glob('*.json')])
+        result = ops.delete_agent(store, 'W')
+        self.assertEqual(result, {'name': 'W', 'session_id': 'sid-new', 'leftovers': []})
+        self.assertIsNone(store.agent('W'))          # 再删一次即净
+        self.assertFalse((store.inbox_root / 'W').exists())   # 复活期间的欢迎信一并清掉
+        self.assertEqual(len(list((store.spool_root / 'sid-new').glob('*.json'))), 2)
+        self.assertEqual([r['kind'] for r in store.pending_requests()], ['archive', 'archive'])
 
 
 if __name__ == '__main__':
