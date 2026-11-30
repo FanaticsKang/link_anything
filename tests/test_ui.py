@@ -644,6 +644,20 @@ class _ServerTest(unittest.TestCase):
         path.write_text('{}', encoding='utf-8')                # 操作者把文件修好
         self.assertEqual(self._rename(body)[0], 200)
 
+    def test_rename_reports_known_set_failure(self):
+        # known 集合的计算也在统一兜底之内：_agent_records 抛的不只是 OSError（agent 记录嵌套得太深时
+        # json.loads 抛 RecursionError），同样回 500 固定正文、原因只打到终端——不能让连接就这么断掉
+        body = {'harness': 'zcode', 'machine': ops.this_machine(), 'name': '研发部'}
+        err = io.StringIO()
+        with mock.patch('link.ui._agent_records', side_effect=RecursionError('嵌套太深')), \
+                contextlib.redirect_stderr(err):
+            status, headers, raw = self._rename(body)
+        self.assertEqual(status, 500)
+        self.assertEqual(json.loads(raw.decode('utf-8')), {'error': '保存失败，稍后重试'})
+        self.assertEqual(headers['Content-Type'], 'application/json; charset=utf-8')
+        self.assertEqual(err.getvalue().count('\n'), 1)        # 终端留一行，带着原因
+        self.assertIn('RecursionError', err.getvalue())
+
     def test_post_route_without_handler_is_404(self):
         # POST_ROUTES 里出现了没有处理函数的路径：要回 404，不能不回应就让连接关掉
         with mock.patch('link.ui.POST_ROUTES', ui.POST_ROUTES + ('/api/nope',)):

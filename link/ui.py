@@ -551,8 +551,10 @@ class _Handler(BaseHTTPRequestHandler):
         if not isinstance(req, dict):
             self._json(400, {'error': '请求体不是 JSON 对象'})
             return
-        known = {ops.department_of(rec) for _f, rec in _agent_records(self.server.store, [])}  # 现有部门，现算
+        # known（现有部门）也在 try 里算：_agent_records 抛的不止 OSError（agent 记录嵌套太深时 json.loads
+        # 抛 RecursionError），同样走下面的兜底回 500，不让连接就这么断掉
         try:
+            known = {ops.department_of(rec) for _f, rec in _agent_records(self.server.store, [])}  # 现有部门，现算
             saved = ops.save_department_name(self.server.store, req.get('harness'), req.get('machine'),
                                              req.get('name'), known)
         except ops.NotFound:

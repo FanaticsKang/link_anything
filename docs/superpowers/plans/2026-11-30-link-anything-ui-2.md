@@ -1322,7 +1322,7 @@ git commit -m "docs(ui): 第二期文档对齐与验收记录"
 - [ ] `<PY> -m unittest discover -s tests` → 全绿，记录用例数。
 - [ ] 机器上没有留下测试或冒烟拉起的 router（Task 5 Step 4 的那条命令输出 `0`）。
 - [ ] `git status --short` → 只剩 `?? .zcode/`（客户端生成，不入库）。
-- [ ] `git log --oneline main..ui-2` → 九个提交（一个文档、七个任务、一个收尾文档）。
+- [ ] `git log --oneline main..ui-2` → 十四个提交（一个文档、八个任务、五个执行期裁定产生的加固 / 修复 / 文档提交；见“执行期裁定”一节）。
 - [ ] 整分支终审时专门过一遍：`grep -n "C:/Users\|AppData" link/*.py link/static/index.html` 没有命中；`grep -c "fetch(" link/static/index.html` 是 1；`grep -n "write_json\|unlink\|open(" link/ops.py link/ui.py` 的每一处都能对上 Global Constraints“只写这三处”。
 - [ ] 按 spec 第 8 节留给操作者的两项请操作者执行；结果补进第二期文档的“验收记录”。
 
