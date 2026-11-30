@@ -5,6 +5,8 @@
 
 全部落文件；写操作持目录锁；控制消息（welcome/bounce/notice）用确定性 id，
 配合 deliver 的同名跳过，router 崩溃重放天然幂等（见 SDD ledger 预检裁定）。
+deliver 只投 agents/<名>.json 还在的名字：未注册（删掉的 agent 留下的邮件）不写、
+记 log/deliver-drops.log 一行，孤儿文件不落盘。
 processing/ 按队列分子目录（msgs/regs/topo/caps），reclaim 按源队列归还。
 caps/ 与 asks/ 只有 router 写；outbox/<名字>/<提问编号>.json 是提问方自己记的（问过什么、哪几项的回答
 已经交还），只有提问的那个会话读写。中心代答（from='link'、ok=False 的 answer）与提供方的回答一样
@@ -83,7 +85,7 @@ class Store:
 
     # ---- 注册表 ----
 
-    def register(self, name, session_id, machine='', desc=''):
+    def register(self, name, session_id, machine='', desc='', harness=''):
         if not valid_key(name) or name == RESERVED_NAME:
             raise ValueError('invalid or reserved name: %s' % name)
         if '__' in name:
@@ -99,6 +101,9 @@ class Store:
             rec = {'name': name, 'session_id': session_id, 'machine': machine,
                    'desc': desc, 'enrolled_at': now(), 'last_seen': now(),
                    'last_poll': 0.0}
+            if harness:
+                # 部门（harness）只在非空时写进记录：没有这个字段的照旧推导成 zcode
+                rec['harness'] = harness
             write_json(path, rec)
             return dict(rec)
 
@@ -166,9 +171,11 @@ class Store:
         write_json(self.queue_dir / 'msgs' / (msg['id'] + '.json'), msg)
         return msg
 
-    def enqueue_reg(self, name, session_id, machine='', desc=''):
+    def enqueue_reg(self, name, session_id, machine='', desc='', harness=''):
         req = {'id': new_id(), 'kind': 'reg', 'name': name, 'session_id': session_id,
                'machine': machine, 'desc': desc, 'ts': now()}
+        if harness:
+            req['harness'] = harness  # 空＝不写字段：老请求不带部门
         write_json(self.queue_dir / 'regs' / (req['id'] + '.json'), req)
         return req
 
@@ -225,13 +232,30 @@ class Store:
 
     def deliver(self, name, msg):
         """写 inbox/<name>/<msg_id>.json；inbox 或 archive 已有同名文件则跳过（幂等，
-        覆盖收件方已收取的情况——崩溃重放不得造成重复投递）。"""
+        覆盖收件方已收取的情况——崩溃重放不得造成重复投递）。收件方先看注册：agents/<name>.json
+        不在（含已删的 agent）就不写——孤儿文件不落盘，往 log/deliver-drops.log 记一行并返回
+        False；注册了但文件读不出（坏记录）也算在。投了或幂等跳过都返回 True。"""
+        if not (self.agents_dir / (name + '.json')).exists():
+            self._log_drop(name, msg)
+            return False
         fname = msg['id'] + '.json'
         if (self.inbox_dir(name) / fname).exists():
-            return
+            return True
         if (self.archive_dir(name) / fname).exists():
-            return
+            return True
         write_json(self.inbox_dir(name) / fname, msg)
+        return True
+
+    def _log_drop(self, name, msg):
+        """未注册投递的丢弃记录：往 log/deliver-drops.log 追加一行（本地时间、名字、消息
+        编号、kind）。写不进就算了（OSError 静默）——丢日志本身不能让投递路径出错。"""
+        try:
+            with open(self.log_dir / 'deliver-drops.log', 'a', encoding='utf-8') as f:
+                f.write('%s %s %s %s（未注册，已丢弃）\n' % (
+                    time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(now())),
+                    name, msg['id'], msg.get('kind', '')))
+        except OSError:
+            pass
 
     def spool(self, sid, msg):
         write_json(self.spool_dir(sid) / (msg['id'] + '.json'), msg)
@@ -379,7 +403,8 @@ class Store:
             except (ValueError, OSError):
                 continue  # 读不出
             if isinstance(rec, dict):
-                recs.append({'harness': f.name[:-5], **rec})
+                # harness 放后面：记录里手改塞进的 harness 键盖不过文件名（部门名从文件名来）
+                recs.append({**rec, 'harness': f.name[:-5]})
         return recs
 
     def doorkeeper_by_session(self, sid: str) -> str | None:

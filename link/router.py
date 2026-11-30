@@ -78,7 +78,8 @@ def process_reg(req, store):
     if existing is None:
         try:
             store.register(name, req.get('session_id', ''),
-                           req.get('machine', ''), req.get('desc', ''))
+                           req.get('machine', ''), req.get('desc', ''),
+                           req.get('harness', ''))
         except ValueError as e:
             store.spool(req.get('session_id', ''),
                         store.rejection_msg('注册被拒绝：%s' % e))

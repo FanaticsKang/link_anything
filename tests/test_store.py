@@ -46,6 +46,14 @@ class TestStore(unittest.TestCase):
         self.assertIsNone(self.store.agent_by_session('nope'))
         self.assertEqual(self.store.agent('B')['name'], 'B')
 
+    def test_register_stores_harness(self):
+        # harness 非空时写进记录（部门）；空＝不写字段，推导照旧 zcode
+        rec = self.store.register('A', 'sid1', 'local', '会写代码', harness='wb')
+        self.assertEqual(rec['harness'], 'wb')
+        self.assertEqual(self.store.agent('A')['harness'], 'wb')
+        self.store.register('B', 'sid2', 'local', '')
+        self.assertNotIn('harness', self.store.agent('B'))
+
     # ---- 拓扑 ----
 
     def test_channel_directions(self):
@@ -99,6 +107,15 @@ class TestStore(unittest.TestCase):
         self.assertEqual(len(self.store.pending('regs')), 1)
         self.assertEqual(len(self.store.pending('topo')), 1)
 
+    def test_enqueue_reg_carries_harness(self):
+        # 请求带上 harness（部门）；空就不写字段，老请求不带
+        req = self.store.enqueue_reg('A', 'sid1', 'local', '会写代码', harness='wb')
+        self.assertEqual(req['harness'], 'wb')
+        self.assertEqual(read_json(self.store.queue_dir / 'regs' / (req['id'] + '.json'))['harness'], 'wb')
+        old = self.store.enqueue_reg('B', 'sid2', 'local', '')
+        self.assertNotIn('harness', old)
+        self.assertNotIn('harness', read_json(self.store.queue_dir / 'regs' / (old['id'] + '.json')))
+
     # ---- 投递与收取 ----
 
     def test_deliver_idempotent(self):
@@ -107,6 +124,33 @@ class TestStore(unittest.TestCase):
         self.store.deliver('B', msg)
         self.store.deliver('B', msg)
         self.assertEqual(len(list((self.store.inbox_dir('B')).glob('*.json'))), 1)
+
+    def test_deliver_rejects_unregistered(self):
+        # 未注册（agents/<名>.json 不在）不投：跳过写入、log/deliver-drops.log 记一行、返回 False
+        # ——删掉的 agent 留下的邮件不能落成孤儿文件；注册后照投；重复投同一 id 幂等
+        msg = {'id': 'm1', 'from': 'A', 'body': 'x', 'ts': 1}
+        self.assertFalse(self.store.deliver('X', msg))    # 没注册直接投
+        self.assertFalse(self.store.inbox_dir('X').exists())
+        log = (self.store.log_dir / 'deliver-drops.log').read_text(encoding='utf-8')
+        self.assertEqual(len(log.splitlines()), 1)        # 一行，含名字、消息编号与原因
+        self.assertIn('X', log)
+        self.assertIn('m1', log)
+        self.assertIn('未注册', log)
+        self.store.register('X', 'sid-X', 'local', '')
+        self.assertTrue(self.store.deliver('X', msg))     # 注册后照投
+        self.assertTrue((self.store.inbox_dir('X') / 'm1.json').exists())
+        self.assertTrue(self.store.deliver('X', msg))     # 重复投同一 id：幂等跳过也算 True
+        self.assertEqual(len(list(self.store.inbox_dir('X').glob('*.json'))), 1)
+        self.assertEqual(len((self.store.log_dir / 'deliver-drops.log').read_text(
+            encoding='utf-8').splitlines()), 1)           # 成功的投递不再记 drop
+
+    def test_deliver_corrupted_record_still_counts(self):
+        # 存在性只看 agents/<名>.json 在不在：读不出的坏记录也算注册过，照投不丢
+        (self.store.agents_dir / 'Y.json').write_text('坏文件', encoding='utf-8')
+        msg = {'id': 'm1', 'from': 'A', 'body': 'x', 'ts': 1}
+        self.assertTrue(self.store.deliver('Y', msg))
+        self.assertTrue((self.store.inbox_dir('Y') / 'm1.json').exists())
+        self.assertFalse((self.store.log_dir / 'deliver-drops.log').exists())
 
     def test_deliver_no_redelivery_after_poll(self):
         # 已被收取（归档）的消息不得重投——崩溃重放不得造成重复（验收 6）
@@ -501,6 +545,15 @@ class TestDoorkeepers(unittest.TestCase):
         self.assertEqual([r['harness'] for r in recs], ['wb', 'zcode'])  # 按文件名排序，坏文件跳过
         self.assertEqual(recs[0]['session_id'], 'sess-wb')               # 记录本身的原样带出
         self.assertEqual(recs[1]['session_id'], 'sess-zc')
+
+    def test_list_doorkeepers_filename_wins_over_hand_edited_key(self):
+        # 记录里手改塞了 harness 键也盖不过文件名（docstring：部门名从文件名来、不落盘）——
+        # 反查 doorkeeper_by_session 的答案跟着文件名走
+        write_json(self.store.doorkeepers_dir / 'wb.json',
+                   {'session_id': 'sess-wb', 'harness': 'zcode'})
+        recs = self.store.list_doorkeepers()
+        self.assertEqual([r['harness'] for r in recs], ['wb'])
+        self.assertEqual(self.store.doorkeeper_by_session('sess-wb'), 'wb')
 
     # ---- 旧三件：委托 zcode 部门 ----
 
