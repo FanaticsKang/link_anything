@@ -1,5 +1,6 @@
 """可视化界面：snapshot 把 data/ 组装成一份 JSON 快照（数据层），UiServer 起只听 127.0.0.1 的 http 服务
-（页面本身、带令牌的 /api/state 与带令牌的 POST /api/department/name），run 是 link ui 的入口。
+（页面本身、不需要令牌的 /logo/<harness>.png、带令牌的 /api/state 与带令牌的 POST /api/department/name），
+run 是 link ui 的入口。
 
 快照只读：读文件不改名、不删除、不持目录锁，不调用任何收取类函数（poll_inbox、poll_spool、claim*）；待收的消息
 留在收件箱里，等 agent 自己收取。本模块唯一的写入是改名（POST /api/department/name）：经 ops.save_department_name
@@ -9,14 +10,15 @@
 快照的字段（页面按它取值，名字固定）：
   now、router_alive、errors：当前时间、router 在不在线、读不出或不可用的记录（每项一个文件）；
   departments：每个部门（某台机器上的一个 harness）一块，按 (harness, machine) 排序，含 harness、machine、
-    name（显示名：改过名是改过的名字，否则是 machine）、renamed（是否改过名）、doorkeeper（registered /
-    last_patrol / stale）、agents；每个 agent 含 name、harness、desc、session_id、enrolled_at、last_seen、
-    channel、pending、stuck、groups；
+    name（显示名：改过名是改过的名字，否则是 machine）、renamed（是否改过名）、logo（图标的地址
+    '/logo/<harness>.png'，没有图标是 null）、doorkeeper（registered / last_patrol / stale）、agents；
+    每个 agent 含 name、harness、desc、session_id、enrolled_at、last_seen、channel、pending、stuck、groups；
   groups：接着线的 agent 连成的一组，含 id（成员名用逗号连接）、members、wires（from / to）、truncated、messages；
     每条消息含 id、ts、from、kind、body、to（持有它的成员）、unread（它还在收件箱里的成员）。
 http 服务：只监听 127.0.0.1；令牌用 secrets 生成，只存在服务进程的内存里，地址形如
-http://127.0.0.1:<端口>/#token=<令牌>。GET 只有两条路：/ 返回页面本身（不含任何数据）；/api/state 验过令牌后
-返回 snapshot 的 JSON，读数据出错回 500（原因在终端留一行，连续相同的只打一次）。POST 只有 /api/department/name：
+http://127.0.0.1:<端口>/#token=<令牌>。GET 只有三条路：/ 返回页面本身（不含任何数据）；/api/state 验过令牌后
+返回 snapshot 的 JSON，读数据出错回 500（原因在终端留一行，连续相同的只打一次）；/logo/<harness>.png 返回部门的
+图标，不需要令牌（图里没有任何数据）。POST 只有 /api/department/name：
 Host、路径、令牌依次验过之后才读请求体、改名；回 200，或出错时固定的一句（JSON），保存出错的原因同样在终端留一行。
 验过令牌之后、发出任何回应之前，先把声明的请求体读完（最多 DRAIN_MAX）。拒绝的请求与被拒的其它方法（PUT、DELETE、
 PATCH、HEAD）则在回应发出之后、关连接之前，把声明了却还没读的请求体限时读掉（只丢不解析，至多 DRAIN_SECONDS、
@@ -24,7 +26,8 @@ DRAIN_MAX；没声明请求体或已读完的不碰套接字）——带着没�
 防线（拿不准一律拒绝）：Host 头不是 127.0.0.1:<端口> 或 localhost:<端口> 的 403；Authorization 头与
 'Bearer <令牌>' 不是整串相等的 403；POST 只认 POST_ROUTES 里的路径，检查顺序与 GET 一致（Host、路径、令牌）；
 PUT、DELETE、PATCH、HEAD 回 405，其余方法（含 OPTIONS）由标准库回 501，同样是拒绝；其余路径 404；不返回 CORS 头；
-响应带 Cache-Control: no-store，页面响应另带 CSP。
+/logo/<harness>.png：路径只认 LOGO_PATH_RE（不做百分号解码），且文件存在才 200，否则 404；
+响应带 Cache-Control: no-store，页面响应另带 CSP（原有的几项之外放开 img-src 'self'：图标也是本服务给的）。
 """
 import json
 import math
@@ -46,6 +49,8 @@ HOST = '127.0.0.1'
 # 归档线性增长（约 0.14 毫秒一个文件）；读取的优化留待后续迭代（见《可视化界面设计.md》第 9 节）
 MAX_MESSAGES = 200
 INDEX = Path(__file__).resolve().parent / 'static' / 'index.html'
+# 各部门的图标（每个 harness 一张，文件名是 <harness>.png）放在这里；以后接新的 harness，放一张图进去就行
+LOGO_DIR = Path(__file__).resolve().parent / 'static' / 'logos'
 
 
 def _agent_records(store, errors) -> list[tuple[str, dict]]:
@@ -183,6 +188,24 @@ def _doorkeeper(store, key, ts, errors) -> dict:
     return info
 
 
+def logo_url(harness: object) -> str | None:
+    """一个 harness 的图标地址 '/logo/<harness>.png'；没有图标是 None。
+
+    要三样都齐：harness 是字符串；拼出来的路径匹配 LOGO_PATH_RE（名字只许 1 到 64 个字母、数字、下划线、连字符，
+    名字里有别的字符的 harness 永远没有 logo）；LOGO_DIR/<harness>.png 是文件。快照与 GET /logo/ 用的是同一条正则，
+    快照里给出的地址路由一定认。判不出是不是文件（OSError，比如没有权限看这个目录）也当作没有图标。"""
+    if not isinstance(harness, str):
+        return None
+    url = '/logo/%s.png' % harness
+    if not LOGO_PATH_RE.match(url):
+        return None
+    try:
+        found = (LOGO_DIR / (harness + '.png')).is_file()
+    except OSError:
+        found = False   # 判不出是不是文件：当作没有
+    return url if found else None
+
+
 def snapshot(store, ts=None) -> dict:
     """把 data/ 组装成一份快照（只读）；ts 省略时取当前时间。
 
@@ -239,6 +262,7 @@ def snapshot(store, ts=None) -> dict:
             'machine': machine,
             'name': display,
             'renamed': renamed,
+            'logo': logo_url(harness),
             'doorkeeper': _doorkeeper(store, key, ts, errors),
             'agents': by_department[key],
         })
@@ -260,10 +284,10 @@ def snapshot(store, ts=None) -> dict:
 
 # ---- http 服务与防线 ----
 
-# 页面响应的内容安全策略：页面是单个文件，脚本与样式都内联，数据请求只发往本服务，所以只放开这三样；
-# 其余来源一概不许
+# 页面响应的内容安全策略：页面是单个文件，脚本与样式都内联，数据请求与图标（/logo/）都只来自本服务，所以只放开
+# 这四样；其余来源一概不许
 CSP = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-       "connect-src 'self'; base-uri 'none'; form-action 'none'")
+       "connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'")
 # 拒绝时的正文：各一句中文说明（text/plain），不带请求里的任何内容
 _DENIED = '拒绝访问\n'.encode('utf-8')         # 403：Host 不对或令牌不对，正文不区分是哪一个
 _NOT_FOUND = '没有这个路径\n'.encode('utf-8')   # 404
@@ -282,11 +306,16 @@ DRAIN_MAX = 65536
 DRAIN_SECONDS = 0.5
 # POST 只认这些路径，其余 404
 POST_ROUTES = ('/api/department/name',)
+# GET /logo/<harness>.png 只认这个形状，其余 404：harness 是图标文件的文件名，只许 1 到 64 个字母、数字、下划线、
+# 连字符——名字里有别的字符的 harness 永远没有 logo（logo_url 用的是同一条）。不做百分号解码，%2F、%20 都不认。
+# 用 \A...\Z 而不是 ^...$：$ 还会放过尾随换行（同 _LENGTH_RE）
+LOGO_PATH_RE = re.compile(r'\A/logo/([A-Za-z0-9_-]{1,64})\.png\Z')
 
 
 class _Handler(BaseHTTPRequestHandler):
-    """只处理三个请求：GET /（页面本身，不含任何数据）、GET /api/state（验过令牌后的快照 JSON）、
-    POST /api/department/name（验过令牌后给部门改名）。其余一律拒绝；拿不准的请求（头缺失、畸形、对不上）也一律拒绝。
+    """只处理四个请求：GET /（页面本身，不含任何数据）、GET /api/state（验过令牌后的快照 JSON）、
+    GET /logo/<harness>.png（部门的图标，不需要令牌）、POST /api/department/name（验过令牌后给部门改名）。
+    其余一律拒绝；拿不准的请求（头缺失、畸形、对不上）也一律拒绝。
 
     带着没读完的请求体关连接，Windows 会发 RST，客户端有一定概率收不到刚发出的回应。所以 POST 与被拒的其它方法
     （PUT、DELETE、PATCH、HEAD）回应之后、关连接之前，要把声明了却还没读的请求体限时读掉（_drain_left，只丢不解析）。
@@ -298,10 +327,13 @@ class _Handler(BaseHTTPRequestHandler):
             self._reply(403, _DENIED)
             return
         path = self._path()
+        logo = LOGO_PATH_RE.match(path)
         if path == '/':
             self._reply(200, INDEX.read_bytes(), 'text/html; charset=utf-8', csp=True)
         elif path == '/api/state':
             self._state()
+        elif logo:
+            self._logo(logo.group(1))
         else:
             self._reply(404, _NOT_FOUND)
 
@@ -376,6 +408,19 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self.server.last_state_error = None   # 快照成功：同一个错下次再出现要重新打
         self._reply(200, body, 'application/json; charset=utf-8')
+
+    def _logo(self, harness: str) -> None:
+        """GET /logo/<harness>.png（harness 已匹配 LOGO_PATH_RE）：发这个 harness 的图标，不需要令牌——图里没有任何数据。
+        LOGO_DIR 里没有这张图（logo_url 为 None）、或者读的时候读不出（刚好被删了、被占用）都 404：拿不准一律拒绝。"""
+        if logo_url(harness) is None:
+            self._reply(404, _NOT_FOUND)
+            return
+        try:
+            body = (LOGO_DIR / (harness + '.png')).read_bytes()
+        except OSError:
+            self._reply(404, _NOT_FOUND)
+            return
+        self._reply(200, body, 'image/png')
 
     def _declared(self):
         """请求怎么声明请求体，返回 (长度, 长度是否靠得住)；_read_body 与 _drain_left 都拿它判，两处不会走样。

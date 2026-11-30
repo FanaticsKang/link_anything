@@ -4,6 +4,7 @@ import http.client
 import io
 import json
 import re
+import struct
 import tempfile
 import threading
 import unittest
@@ -277,6 +278,18 @@ class _SnapshotTest(unittest.TestCase):
         self.assertEqual([(d['name'], d['renamed']) for d in snap['departments']], [('ZHUANZ', False)])
         self.assertEqual(snap['errors'], ['departments.json'])
 
+    def test_department_logo_in_snapshot(self):
+        rec = self.store.agent('C')
+        rec['harness'] = 'a b'                                     # 名字里有别的字符：永远没有 logo
+        write_json(self.store.agents_dir / 'C.json', rec)
+        self.store.register('B', 'sid-B', 'local', '')
+        rec = self.store.agent('B')
+        rec['harness'] = 'chatgpt'                                 # 名字合法，但目录里没有它的图
+        write_json(self.store.agents_dir / 'B.json', rec)
+        snap = ui.snapshot(self.store, ts=1000.0)
+        self.assertEqual([(d['harness'], d['logo']) for d in snap['departments']],
+                         [('a b', None), ('chatgpt', None), ('zcode', '/logo/zcode.png')])
+
 
 class _ServerTest(unittest.TestCase):
 
@@ -310,6 +323,23 @@ class _ServerTest(unittest.TestCase):
         self.assertEqual(headers['Cache-Control'], 'no-store')
         self.assertIn("default-src 'none'", headers['Content-Security-Policy'])
         self.assertNotIn('Access-Control-Allow-Origin', headers)
+        self.assertIn("img-src 'self'", headers['Content-Security-Policy'])
+
+    def test_logo_route(self):
+        status, headers, body = self._get('/logo/zcode.png')
+        self.assertEqual((status, headers['Content-Type'], headers['Cache-Control']),
+                         (200, 'image/png', 'no-store'))
+        self.assertEqual(body, (ui.LOGO_DIR / 'zcode.png').read_bytes())
+        for bad in ('/logo/nope.png', '/logo/zcode.txt', '/logo/zcode.png/x', '/logo/..%2Fcli',
+                    '/logo/..%2F..%2Fcli.py.png', '/logo/' + 'a' * 65 + '.png', '/logo/a%20b.png',
+                    '/logo/', '/logo/.png'):
+            self.assertEqual(self._get(bad)[0], 404, msg=bad)
+        self.assertEqual(self._get('/logo/zcode.png', {'Host': 'evil.example'})[0], 403)   # Host 照旧先验
+
+    def test_logo_unreadable_is_404(self):
+        # 判过"是文件"之后、读之前文件刚好被删了，或者被占用读不出：拿不准一律拒绝，回 404
+        with mock.patch.object(Path, 'read_bytes', side_effect=OSError('读不出')):
+            self.assertEqual(self._get('/logo/zcode.png')[0], 404)
 
     def test_state_requires_token(self):
         self.assertEqual(self._get('/api/state')[0], 403)
@@ -635,6 +665,15 @@ class TestPage(unittest.TestCase):
         self.assertIn('POLL_MS = 2000', self.html)        # 2 秒一轮；验收"5 秒内出现"靠它
         for needle in ('sessionStorage', 'Authorization', 'document.hidden', 'token='):
             self.assertIn(needle, self.html)
+
+
+class TestLogoAsset(unittest.TestCase):
+
+    def test_zcode_logo_is_a_small_64px_png(self):
+        data = (ui.LOGO_DIR / 'zcode.png').read_bytes()
+        self.assertEqual(data[:8], b'\x89PNG\r\n\x1a\n')
+        self.assertEqual(struct.unpack('>II', data[16:24]), (64, 64))
+        self.assertLess(len(data), 16384)
 
 
 if __name__ == '__main__':
