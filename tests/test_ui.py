@@ -965,6 +965,12 @@ class TestPage(unittest.TestCase):
         for needle in ('sessionStorage', 'Authorization', 'document.hidden', 'token='):
             self.assertIn(needle, self.html)
 
+    def test_router_status_is_a_button_that_asks_before_stopping(self):
+        self.assertRegex(self.html, r'<button[^>]*id="router"')
+        self.assertIn("confirm('停止 router？')", self.html)
+        for needle in ('/api/router/start', '/api/router/stop', '正在启动 router', '正在停止 router', '点击启动'):
+            self.assertIn(needle, self.html)
+
 
 class TestLogoAsset(unittest.TestCase):
 
