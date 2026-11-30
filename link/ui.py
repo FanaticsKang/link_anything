@@ -1,31 +1,56 @@
 """可视化界面：snapshot 把 data/ 组装成一份 JSON 快照（数据层），UiServer 起只听 127.0.0.1 的 http 服务
-（页面本身与带令牌的 /api/state），run 是 link ui 的入口。
+（页面本身、不需要令牌的 /logo/<harness>.png、带令牌的 /api/state，与带令牌的三条 POST：/api/department/name、
+/api/router/start、/api/router/stop），run 是 link ui 的入口。
 
-只读：本模块只读文件——不改名、不删除、不持目录锁，不调用任何收取类函数（poll_inbox、poll_spool、claim*）；
-待收的消息留在收件箱里，等 agent 自己收取。Store(data_root) 与其它 link 命令一样，在新的或空的数据根下会建出
-标准骨架目录；除此之外不写、不改名、不删除任何文件。正在被写、被挪走的文件读不到就当它不存在，下一轮刷新再看。
+快照只读：读文件不改名、不删除、不持目录锁，不调用任何收取类函数（poll_inbox、poll_spool、claim*）；待收的消息
+留在收件箱里，等 agent 自己收取。写入只有三处：改名（POST /api/department/name）经 ops.save_department_name
+持数据根的目录锁，读—改—写 departments.json（取锁会在数据根下留一个 .lock 文件，同其它目录锁）；停止 router
+（POST /api/router/stop）经 ops.stop_router 往数据根下写停止标记 router.stop（router 看到就删掉并退出）；启动 router
+（POST /api/router/start）经 ops.start_router 把 cli.py serve 当作后台进程拉起来，拉起时以追加方式打开
+<数据根>/log/router-stderr.log（之后由那个进程自己写）。其余不写、不改名、不删除任何文件。
+Store(data_root) 与其它 link 命令一样，在新的或空的数据根下会建出标准骨架目录。正在被写、被挪走的
+文件读不到就当它不存在，下一轮刷新再看。
 快照的字段（页面按它取值，名字固定）：
   now、router_alive、errors：当前时间、router 在不在线、读不出或不可用的记录（每项一个文件）；
-  harnesses：每个 harness 一块，含 name、doorkeeper（registered / last_patrol / stale）和 agents；
+  departments：每个部门（某台机器上的一个 harness）一块，按 (harness, machine) 排序，含 harness、machine、
+    name（显示名：改过名是改过的名字，否则是 machine）、renamed（是否改过名）、logo（图标的地址
+    '/logo/<harness>.png'，没有图标是 null）、doorkeeper（registered / last_patrol / stale）、agents；
     每个 agent 含 name、harness、desc、session_id、enrolled_at、last_seen、channel、pending、stuck、groups；
   groups：接着线的 agent 连成的一组，含 id（成员名用逗号连接）、members、wires（from / to）、truncated、messages；
     每条消息含 id、ts、from、kind、body、to（持有它的成员）、unread（它还在收件箱里的成员）。
 http 服务：只监听 127.0.0.1；令牌用 secrets 生成，只存在服务进程的内存里，地址形如
-http://127.0.0.1:<端口>/#token=<令牌>。只有两个路径：/ 返回页面本身（不含任何数据）；/api/state 验过令牌后
-返回 snapshot 的 JSON，读数据出错回 500（原因在终端留一行，连续相同的只打一次）。
+http://127.0.0.1:<端口>/#token=<令牌>。GET 只有三条路：/ 返回页面本身（不含任何数据）；/api/state 验过令牌后
+返回 snapshot 的 JSON，读数据出错回 500（原因在终端留一行，连续相同的只打一次）；/logo/<harness>.png 返回部门的
+图标，不需要令牌（图里没有任何数据）。POST 有三条：/api/department/name——Host、路径、令牌依次验过之后才读
+请求体、改名；/api/router/start 与 /api/router/stop——同样验过之后启停 router，都不接收请求体（带了就 400）。
+三条都回 200，或出错时固定的一句（JSON）——处理函数里 ops 抛的任何异常都回 500 固定正文（不枚举异常类型），
+原因经 report_state_error 在终端留一行。
+启动接口另有一把锁（UiServer.start_lock）：同一时刻只许一个请求在拉起 router，其余回 409。
+验过令牌之后、发出任何回应之前，先把声明的请求体读完（最多 DRAIN_MAX）。拒绝的请求与被拒的其它方法（PUT、DELETE、
+PATCH、HEAD）则在回应发出之后、关连接之前，把声明了却还没读的请求体限时读掉（只丢不解析，至多 DRAIN_SECONDS、
+DRAIN_MAX；没声明请求体或已读完的不碰套接字）——这是回应（包括拒绝）能到达客户端的机制：Windows 上带着没读的
+数据关连接会发 RST，刚发出的回应就丢了。本服务按 HTTP/1.0 应答（没设 protocol_version，用的是 BaseHTTPRequestHandler
+的默认，也就没有 keep-alive），每条连接只服务一个请求；排空结束时还有没读的请求体（长度不明，或到时限、出错、读满
+DRAIN_MAX 时声明的还没读完）就把 close_connection 置真——这句现在没有作用，是防御性不变量：将来若升级 HTTP/1.1
+真有长连接，带残余请求体的连接也不许被复用。
 防线（拿不准一律拒绝）：Host 头不是 127.0.0.1:<端口> 或 localhost:<端口> 的 403；Authorization 头与
-'Bearer <令牌>' 不是整串相等的 403；POST、PUT、DELETE、PATCH、HEAD 回 405，其余方法由标准库回 501，
-同样是拒绝；其余路径 404；不返回 CORS 头；响应带 Cache-Control: no-store，页面响应另带 CSP。
+'Bearer <令牌>' 不是整串相等的 403；POST 只认 POST_ROUTES 里的路径，检查顺序与 GET 一致（Host、路径、令牌）；
+PUT、DELETE、PATCH、HEAD 回 405，其余方法（含 OPTIONS）由标准库回 501，同样是拒绝；其余路径 404；不返回 CORS 头；
+/logo/<harness>.png：路径只认 LOGO_PATH_RE（不做百分号解码），且文件存在才 200，否则 404；
+响应带 Cache-Control: no-store，页面响应另带 CSP（原有的几项之外放开 img-src 'self'：图标也是本服务给的）。
 """
 import json
 import math
+import re
 import secrets
 import sys
+import threading
+import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from link import wake
+from link import ops, wake
 from link.ported import now, read_text_retry, valid_key
 from link.store import Store
 
@@ -34,9 +59,9 @@ HOST = '127.0.0.1'
 # 每个群只返回最近这么多条消息。它只限制响应的条数：_messages 每一轮仍要读取并解析归档里的每一个文件，耗时随
 # 归档线性增长（约 0.14 毫秒一个文件）；读取的优化留待后续迭代（见《可视化界面设计.md》第 9 节）
 MAX_MESSAGES = 200
-# 记录里没有 harness 字段（或它不是非空字符串）的 agent 算这个 harness；现有的那一份值守记录也算它的
-DEFAULT_HARNESS = 'zcode'
 INDEX = Path(__file__).resolve().parent / 'static' / 'index.html'
+# 各部门的图标（每个 harness 一张，文件名是 <harness>.png）放在这里；以后接新的 harness，放一张图进去就行
+LOGO_DIR = Path(__file__).resolve().parent / 'static' / 'logos'
 
 
 def _agent_records(store, errors) -> list[tuple[str, dict]]:
@@ -154,14 +179,14 @@ def _messages(store, members) -> tuple[list[dict], bool]:
     return msgs[-MAX_MESSAGES:], len(msgs) > MAX_MESSAGES
 
 
-def _doorkeeper(store, harness, ts, errors) -> dict:
-    """harness 标题栏的三个字段：registered、last_patrol、stale。
+def _doorkeeper(store, key, ts, errors) -> dict:
+    """部门标题栏的三个字段：registered、last_patrol、stale；key 是部门的键 (harness, machine)。
 
-    值守记录现在只有一份，算 DEFAULT_HARNESS 这个 harness 的，别的 harness 一律未登记。
+    值守记录现在只有一份，算 ops.DEFAULT_HARNESS 在这台机器上的那个部门的，别的部门一律未登记。
     last_patrol 不是时间戳（_time_or_none）按空值。读登记、判失联出错（文件读不出、不是 JSON、记录不是字典、
     last_patrol 不是数字）时只报 'doorkeeper.json'，按未登记处理。"""
     info = {'registered': False, 'last_patrol': None, 'stale': False}
-    if harness != DEFAULT_HARNESS:
+    if key != (ops.DEFAULT_HARNESS, ops.this_machine()):
         return info
     try:
         rec = store.doorkeeper()
@@ -172,6 +197,24 @@ def _doorkeeper(store, harness, ts, errors) -> dict:
     except (OSError, ValueError, TypeError, AttributeError):
         errors.append('doorkeeper.json')
     return info
+
+
+def logo_url(harness: object) -> str | None:
+    """一个 harness 的图标地址 '/logo/<harness>.png'；没有图标是 None。
+
+    要三样都齐：harness 是字符串；拼出来的路径匹配 LOGO_PATH_RE（名字只许 1 到 64 个字母、数字、下划线、连字符，
+    名字里有别的字符的 harness 永远没有 logo）；LOGO_DIR/<harness>.png 是文件。快照与 GET /logo/ 用的是同一条正则，
+    快照里给出的地址路由一定认。判不出是不是文件（OSError，比如没有权限看这个目录）也当作没有图标。"""
+    if not isinstance(harness, str):
+        return None
+    url = '/logo/%s.png' % harness
+    if not LOGO_PATH_RE.match(url):
+        return None
+    try:
+        found = (LOGO_DIR / (harness + '.png')).is_file()
+    except OSError:
+        found = False   # 判不出是不是文件：当作没有
+    return url if found else None
 
 
 def snapshot(store, ts=None) -> dict:
@@ -203,12 +246,11 @@ def snapshot(store, ts=None) -> dict:
         stuck = set()
         errors.append('wakestate')
 
-    by_harness = {}
+    dept_names = ops.load_departments(store, errors)   # {harness: {machine: 名字}}：读不出时已报进 errors、当作没有
+    by_department = {}
     for name, rec in records:
-        harness = rec.get('harness')
-        if not isinstance(harness, str) or not harness:
-            harness = DEFAULT_HARNESS
-        by_harness.setdefault(harness, []).append({
+        harness, machine = ops.department_of(rec)
+        by_department.setdefault((harness, machine), []).append({
             'name': name,
             'harness': harness,
             'desc': _text(rec.get('desc'), ''),
@@ -221,8 +263,20 @@ def snapshot(store, ts=None) -> dict:
             'groups': [group_of[name]] if name in group_of else [],
         })
 
-    harnesses = [{'name': h, 'doorkeeper': _doorkeeper(store, h, ts, errors),
-                  'agents': by_harness[h]} for h in sorted(by_harness)]
+    # 部门按 (harness, machine) 排序，不按显示名：改名不挪动部门的位置
+    departments = []
+    for key in sorted(by_department):
+        harness, machine = key
+        display, renamed = ops.display_name(dept_names, harness, machine)
+        departments.append({
+            'harness': harness,
+            'machine': machine,
+            'name': display,
+            'renamed': renamed,
+            'logo': logo_url(harness),
+            'doorkeeper': _doorkeeper(store, key, ts, errors),
+            'agents': by_department[key],
+        })
     groups = []
     for members in blocks:
         messages, truncated = _messages(store, members)
@@ -236,50 +290,116 @@ def snapshot(store, ts=None) -> dict:
             'messages': messages,
         })
     return {'now': ts, 'router_alive': router_alive, 'errors': errors,
-            'harnesses': harnesses, 'groups': groups}
+            'departments': departments, 'groups': groups}
 
 
 # ---- http 服务与防线 ----
 
-# 页面响应的内容安全策略：页面是单个文件，脚本与样式都内联，数据请求只发往本服务，所以只放开这三样；
-# 其余来源一概不许
+# 页面响应的内容安全策略：页面是单个文件，脚本与样式都内联，数据请求与图标（/logo/）都只来自本服务，所以只放开
+# 这四样；其余来源一概不许
 CSP = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-       "connect-src 'self'; base-uri 'none'; form-action 'none'")
+       "connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'")
 # 拒绝时的正文：各一句中文说明（text/plain），不带请求里的任何内容
 _DENIED = '拒绝访问\n'.encode('utf-8')         # 403：Host 不对或令牌不对，正文不区分是哪一个
 _NOT_FOUND = '没有这个路径\n'.encode('utf-8')   # 404
 _GET_ONLY = '只接受 GET\n'.encode('utf-8')      # 405
 # /api/state 读数据出错时的正文：固定一句说明，不带异常内容（页面显示"读取失败"，下一轮重试）
 _STATE_ERROR = json.dumps({'error': '读取数据失败，稍后重试'}, ensure_ascii=False).encode('utf-8')
+# Content-Length 只能恰好是一行、全是 ASCII 数字。用 \A...\Z 而不是 ^...$：$ 还会放过尾随换行；
+# 不拿 int() 判：它接受 '5_0' 与全角数字
+_LENGTH_RE = re.compile(r'\A[0-9]+\Z')
+# POST 的请求体最多这么多字节：声明的 Content-Length 超过它就拒绝
+MAX_BODY = 4096
+# 验过令牌后、发回应之前最多读完这么多字节，超出的丢掉：不读完就关连接，客户端有一定概率收不到回应
+DRAIN_MAX = 65536
+# 回应发出之后还剩声明了却没读的请求体时，关连接之前最多再花这么多秒把它读掉（_drain_left）。
+# 是总时长而不是单次读的超时：对端慢慢发，循环也要在时限内自己停
+DRAIN_SECONDS = 0.5
+# POST 只认这些路径，其余 404
+POST_ROUTES = ('/api/department/name', '/api/router/start', '/api/router/stop')
+# GET /logo/<harness>.png 只认这个形状，其余 404：harness 是图标文件的文件名，只许 1 到 64 个字母、数字、下划线、
+# 连字符——名字里有别的字符的 harness 永远没有 logo（logo_url 用的是同一条）。不做百分号解码，%2F、%20 都不认。
+# 用 \A...\Z 而不是 ^...$：$ 还会放过尾随换行（同 _LENGTH_RE）
+LOGO_PATH_RE = re.compile(r'\A/logo/([A-Za-z0-9_-]{1,64})\.png\Z')
 
 
 class _Handler(BaseHTTPRequestHandler):
-    """只处理两个请求：GET /（页面本身，不含任何数据）与 GET /api/state（验过令牌后的快照 JSON）。
-    其余一律拒绝；拿不准的请求（头缺失、畸形、对不上）也一律拒绝。"""
+    """只处理六个请求：GET /（页面本身，不含任何数据）、GET /api/state（验过令牌后的快照 JSON）、
+    GET /logo/<harness>.png（部门的图标，不需要令牌）、POST /api/department/name（验过令牌后给部门改名）、
+    POST /api/router/start 与 /api/router/stop（验过令牌后启动、停止 router）。
+    其余一律拒绝；拿不准的请求（头缺失、畸形、对不上）也一律拒绝。
+
+    带着没读完的请求体关连接，Windows 会发 RST，客户端有一定概率收不到刚发出的回应。所以 POST 与被拒的其它方法
+    （PUT、DELETE、PATCH、HEAD）都在回应发出之后、关连接之前，把声明了却还没读的请求体限时读掉（_drain_left，只丢
+    不解析）——这是回应（包括拒绝）能到达客户端的机制。拒绝的决定仍然是不读请求体就做出并发出的，读只为送达；
+    没声明请求体的、_read_body 已经读完的，不碰套接字。本服务按 HTTP/1.0 应答（没设 protocol_version，用的是
+    BaseHTTPRequestHandler 的默认），每条连接只服务一个请求：连接总是回完就关。do_POST 与 _drain_left 里那几句
+    close_connection = True 在此之下是重复保险——它们真正的作用是防御性不变量：将来若升级 HTTP/1.1 真有长连接，
+    带残余请求体（排空结束时还有没读的）的连接也不许被复用。"""
 
     def do_GET(self):
         if not self._host_ok():   # 先验 Host：不对的请求连页面也不给
             self._reply(403, _DENIED)
             return
-        # 路径取请求行里原样的目标，不用 self.path：标准库会先把开头的 // 折成 /（防开放重定向），
-        # 而 // 不是我们认的两个路径之一，应当 404
-        target = self.requestline.split()[1]
-        path = target.split('#', 1)[0].split('?', 1)[0]   # 去掉 # 与 ? 之后的部分再比较
+        path = self._path()
+        logo = LOGO_PATH_RE.match(path)
         if path == '/':
             self._reply(200, INDEX.read_bytes(), 'text/html; charset=utf-8', csp=True)
         elif path == '/api/state':
             self._state()
+        elif logo:
+            self._logo(logo.group(1))
         else:
             self._reply(404, _NOT_FOUND)
 
     def do_POST(self):
-        """POST、PUT、DELETE、PATCH、HEAD 都走这里（后四个是它的别名）：Host 不对 403，否则 405。"""
-        if not self._host_ok():
-            self._reply(403, _DENIED)
-        else:
-            self._reply(405, _GET_ONLY)
+        """顺序与 GET 一致：Host 不对 403；路径不在 POST_ROUTES 里 404；令牌不对 403。
+        三样都过了才由处理函数读请求体：没验过令牌的请求，不做任何取决于请求体的事。
+        每条路径回完之后都由 _drain_left 把声明了却没读的请求体限时读掉再关连接（每条连接只服务一个请求，见类
+        docstring）。"""
+        self._body_read = 0
+        try:
+            if not self._host_ok():
+                self._reply(403, _DENIED)
+                return
+            path = self._path()
+            if path not in POST_ROUTES:
+                self._reply(404, _NOT_FOUND)
+                return
+            if not self._auth_ok():
+                self._reply(403, _DENIED)
+                return
+            self.close_connection = True   # 本就会关（HTTP/1.0 一问一答）：重复保险，见类 docstring
+            if path == '/api/department/name':
+                self._rename()
+            elif path == '/api/router/start':
+                self._router_start()
+            elif path == '/api/router/stop':
+                self._router_stop()
+            else:
+                self._reply(404, _NOT_FOUND)        # POST_ROUTES 里有、却没有处理函数的路径
+        finally:
+            self._drain_left()
 
-    do_PUT = do_DELETE = do_PATCH = do_HEAD = do_POST
+    def _reject(self):
+        """PUT、DELETE、PATCH、HEAD 走这里：Host 不对 403，否则 405；回完同样经 _drain_left 排空再关连接
+        （每条连接只服务一个请求，见类 docstring）。"""
+        self._body_read = 0
+        try:
+            if not self._host_ok():
+                self._reply(403, _DENIED)
+            else:
+                self._reply(405, _GET_ONLY)
+        finally:
+            self._drain_left()
+
+    do_PUT = do_DELETE = do_PATCH = do_HEAD = _reject
+
+    def _path(self):
+        """请求的路径：请求行里原样的目标去掉 # 与 ? 之后的部分，GET 与 POST 都拿它比。
+        不用 self.path：标准库会先把开头的 // 折成 /（防开放重定向），而 // 不是我们认的路径之一，应当 404。"""
+        target = self.requestline.split()[1]
+        return target.split('#', 1)[0].split('?', 1)[0]
 
     def _host_ok(self):
         """Host 头恰好一行、且是 127.0.0.1:<端口> 或 localhost:<端口>；缺失、为空、重复、别的域名或别的端口都算不对。"""
@@ -287,13 +407,17 @@ class _Handler(BaseHTTPRequestHandler):
         hosts = self.headers.get_all('Host') or []
         return len(hosts) == 1 and hosts[0] in ('127.0.0.1:%d' % port, 'localhost:%d' % port)
 
+    def _auth_ok(self) -> bool:
+        """Authorization 头恰好一行、且与 'Bearer <令牌>' 整串相等才放行——不做任何解析、容错或大小写处理，
+        重复的头也不放行。"""
+        auths = self.headers.get_all('Authorization') or []
+        return len(auths) == 1 and auths[0] == 'Bearer ' + self.server.token
+
     def _state(self):
-        """验过令牌再读快照。令牌：Authorization 头恰好一行、且与 'Bearer <令牌>' 整串相等才放行——不做任何解析、
-        容错或大小写处理，重复的头也不放行；不相等 403。snapshot 抛任何异常、或快照序列化不成合法的 JSON
+        """验过令牌（_auth_ok）再读快照。snapshot 抛任何异常、或快照序列化不成合法的 JSON
         （allow_nan=False：混进了 NaN 或 Infinity），都回 500，正文是固定的一句，不带异常内容；原因交给
         UiServer.report_state_error 在终端留一行。"""
-        auths = self.headers.get_all('Authorization') or []
-        if len(auths) != 1 or auths[0] != 'Bearer ' + self.server.token:
+        if not self._auth_ok():
             self._reply(403, _DENIED)
             return
         try:
@@ -307,6 +431,200 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self.server.last_state_error = None   # 快照成功：同一个错下次再出现要重新打
         self._reply(200, body, 'application/json; charset=utf-8')
+
+    def _logo(self, harness: str) -> None:
+        """GET /logo/<harness>.png（harness 已匹配 LOGO_PATH_RE）：发这个 harness 的图标，不需要令牌——图里没有任何数据。
+        LOGO_DIR 里没有这张图（logo_url 为 None）、或者读的时候读不出（刚好被删了、被占用）都 404：拿不准一律拒绝。"""
+        if logo_url(harness) is None:
+            self._reply(404, _NOT_FOUND)
+            return
+        try:
+            body = (LOGO_DIR / (harness + '.png')).read_bytes()
+        except OSError:
+            self._reply(404, _NOT_FOUND)
+            return
+        self._reply(200, body, 'image/png')
+
+    def _declared(self):
+        """请求怎么声明请求体，返回 (长度, 长度是否靠得住)；_read_body 与 _drain_left 都拿它判，两处不会走样。
+
+          没有声明（没有 Content-Length，也没有 Transfer-Encoding）：(None, True)——没有请求体；
+          Content-Length 恰好一行、全是 ASCII 数字：(n, True)；
+          带了 Transfer-Encoding、Content-Length 重复或不匹配 _LENGTH_RE：(None, False)——有请求体，长度不明。
+        Transfer-Encoding 最先看：带了它，请求体的长度就不由 Content-Length 说了算，有没有 Content-Length 都按不明算。"""
+        if 'Transfer-Encoding' in self.headers:
+            return None, False
+        lengths = self.headers.get_all('Content-Length') or []
+        if not lengths:
+            return None, True
+        if len(lengths) != 1 or not _LENGTH_RE.match(lengths[0]):
+            return None, False
+        # 位数多得离谱的不交给 int()（Python 对超长的数字串会抛 ValueError）：超过 10 位必然远超上限，按读满即丢处理
+        digits = lengths[0]
+        return (int(digits) if len(digits) <= 10 else DRAIN_MAX + 1), True
+
+    def _read_body(self) -> tuple[bytes | None, int | None, str | None]:
+        """读请求体，返回 (正文, 声明的长度, 问题)。只在验过令牌之后、发任何回应之前调用。
+
+        没有问题（第三项是 None）时把声明的字节读完，最多读到 DRAIN_MAX——不读完就关连接，客户端有一定概率收不到
+        回应。三种返回（头的判法见 _declared）：
+          Content-Length 缺失：(b'', None, None)，不读——要不要请求体由各路由自己定，改名路由据此回 400；
+          恰好一行且匹配 _LENGTH_RE：(正文, n, None)；n 大于 MAX_BODY 时读完丢掉，(None, n, 'too_large')；
+          带了 Transfer-Encoding、Content-Length 重复或不匹配 _LENGTH_RE：(None, None, 'length')，不读。
+        读了多少记在 _body_read 里，_drain_left 据此算还剩多少没读。"""
+        n, ok = self._declared()
+        if not ok:
+            return None, None, 'length'
+        if n is None:
+            return b'', None, None
+        body = self.rfile.read(min(n, DRAIN_MAX))
+        self._body_read = len(body)
+        if n > MAX_BODY:
+            return None, n, 'too_large'
+        return body, n, None
+
+    def _drain_left(self):
+        """回应已经发出：把声明了却还没读完的请求体限时读掉，只丢不解析（为什么读见类 docstring）。
+
+        边界：没声明请求体、或 _read_body 已经读完的，不碰套接字就返回；总时长不超过 DRAIN_SECONDS，字节数不超过
+        DRAIN_MAX；读的时候出了 OSError 就算完（超时、对端断了、套接字已经关了）；套接字的超时在结束前恢复原样。
+        结束时还有没读的请求体——长度不明；或到时限、出错、读满 DRAIN_MAX 时声明的字节没读完——就把 close_connection
+        置真。本服务按 HTTP/1.0 一问一答即关，这句现在没有作用；它是防御性不变量：将来若升级 HTTP/1.1 真有长连接，
+        带残余请求体的连接也不许被复用（见类 docstring）。"""
+        n, ok = self._declared()
+        if ok:
+            if n is None:
+                return                              # 没声明请求体
+            left = n - self._body_read
+            if left <= 0:
+                return                              # 长度是 0，或 _read_body 已经读完
+            endless = left > DRAIN_MAX              # 声明的比一次排空读得下的多：读满也到不了头
+            left = min(left, DRAIN_MAX)
+        else:
+            left = DRAIN_MAX                        # 长度不明：读到对端关、超时或读满为止
+            endless = True
+        conn = self.connection
+        timeout = conn.gettimeout()
+        deadline = time.monotonic() + DRAIN_SECONDS
+        try:
+            try:
+                while left > 0:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break                       # 总时长到了：对端还在发也不等
+                    conn.settimeout(remaining)
+                    # read1：缓冲里有就只取缓冲里的，没有也只向套接字读一次。每次至多一次读，循环才守得住总时长
+                    chunk = self.rfile.read1(left)
+                    if not chunk:
+                        break                       # 对端关了：没有别的了
+                    left -= len(chunk)
+            finally:
+                conn.settimeout(timeout)
+        except OSError:
+            pass                                    # 超时、对端断了、套接字已经关了：读多少算多少
+        if endless or left > 0:
+            self.close_connection = True            # 还有没读的请求体：防御性不变量（见 docstring），现在没有作用
+
+    def _json(self, status: int, obj: dict) -> None:
+        """发一个 JSON 响应（POST 接口的回应都是 JSON）：application/json; charset=utf-8，照旧带 Cache-Control: no-store。"""
+        self._reply(status, json.dumps(obj, ensure_ascii=False).encode('utf-8'), 'application/json; charset=utf-8')
+
+    def _rename(self) -> None:
+        """POST /api/department/name：给部门改名。请求体是一个 JSON 对象 {"harness": …, "machine": …, "name": …}，
+        经 ops.save_department_name 写进 departments.json。出错的正文都是固定的一句（JSON），不带请求里的任何内容；
+        保存出错的原因经 report_state_error 在终端留一行。"""
+        body, length, problem = self._read_body()
+        if problem == 'length' or length is None:
+            self._json(400, {'error': '请求体不合法'})
+            return
+        if problem == 'too_large':
+            self._json(413, {'error': '请求体太大'})
+            return
+        ctype = (self.headers.get('Content-Type') or '').split(';', 1)[0].strip().lower()
+        if ctype != 'application/json':
+            self._json(415, {'error': '只接受 JSON'})
+            return
+        try:
+            req = json.loads(body.decode('utf-8'))
+        except (ValueError, RecursionError):  # 不是 UTF-8（UnicodeDecodeError）、不是 JSON，或嵌套得太深
+            req = None
+        if not isinstance(req, dict):
+            self._json(400, {'error': '请求体不是 JSON 对象'})
+            return
+        # known（现有部门）也在 try 里算：_agent_records 抛的不止 OSError（agent 记录嵌套太深时 json.loads
+        # 抛 RecursionError），同样走下面的兜底回 500，不让连接就这么断掉
+        try:
+            known = {ops.department_of(rec) for _f, rec in _agent_records(self.server.store, [])}  # 现有部门，现算
+            saved = ops.save_department_name(self.server.store, req.get('harness'), req.get('machine'),
+                                             req.get('name'), known)
+        except ops.NotFound:
+            self._json(404, {'error': '没有这个部门'})
+            return
+        except ops.Invalid:
+            self._json(400, {'error': '名字不合法'})
+            return
+        except Exception as e:  # noqa: BLE001  接任何异常，同 _router_start（比如嵌套太深的文件让 json.loads 抛 RecursionError）
+            self.server.report_state_error(e)
+            self._json(500, {'error': '保存失败，稍后重试'})
+            return
+        self.server.last_state_error = None   # 改名成功：同一个错下次再出现要重新打
+        self._json(200, {'ok': True, 'name': saved['name'], 'renamed': saved['renamed']})
+
+    def _body_refused(self) -> bool:
+        """router 的两个接口都不接收请求体：带了就回 400 并返回 True。没带 Content-Length、或长度是 0 才放行。
+        声明了的请求体先由 _read_body 读完再回（为什么读见类 docstring）。"""
+        body, _length, problem = self._read_body()
+        if problem is not None or body:
+            self._json(400, {'error': '不接收请求体'})
+            return True
+        return False
+
+    def _router_start(self) -> None:
+        """POST /api/router/start：把 router 拉起来并等它写出心跳（ops.start_router）。回应是固定的一句（JSON）：
+        带了请求体 400；已有一个启动在进行（start_lock 被占着）409，不再拉起；'started'、'already_running' 200；
+        拉起出错 500 'spawn_failed'；没等到心跳 500 'no_heartbeat'。后两种的原因经 report_state_error 在终端留一行。
+        start_lock 在 try/finally 里释放：ops.start_router 抛错也不会留着不放。"""
+        if self._body_refused():
+            return
+        if not self.server.start_lock.acquire(blocking=False):
+            self._json(409, {'error': 'starting'})
+            return
+        # 兜底接任何异常，不只 OSError：心跳文件坏了（不是 JSON、不是对象、ts 不是数字）时 router_alive() 抛的是
+        # ValueError、AttributeError、TypeError 之类，枚举总有漏的。三条 POST 与 /api/state 一致——ops 抛的任何异常
+        # 都回 500 固定正文，原因只打到终端（_rename、_router_stop 同此）
+        try:
+            outcome = ops.start_router(self.server.store)
+        except Exception as e:  # noqa: BLE001
+            self.server.report_state_error(e)
+            self._json(500, {'error': 'spawn_failed'})
+            return
+        finally:
+            self.server.start_lock.release()
+        if outcome == 'no_heartbeat':
+            self.server.report_state_error(
+                RuntimeError('router 拉起后 %s 秒内没有写出心跳，原因看 log/router-stderr.log' % ops.START_WAIT))
+            self._json(500, {'error': 'no_heartbeat'})
+            return
+        self.server.last_state_error = None   # 启动成功：同一个错下次再出现要重新打
+        self._json(200, {'outcome': outcome})
+
+    def _router_stop(self) -> None:
+        """POST /api/router/stop：请 router 退出并等它的心跳变旧（ops.stop_router）。回应是固定的一句（JSON）：
+        带了请求体 400；'stopped'、'not_running' 200；没停下来 500 'still_running'；写不了停止标记 500 'stop_failed'，
+        原因经 report_state_error 在终端留一行。"""
+        if self._body_refused():
+            return
+        try:
+            outcome = ops.stop_router(self.server.store)
+        except Exception as e:  # noqa: BLE001  接任何异常，同 _router_start（心跳文件坏了时 router_alive() 抛的不是 OSError）
+            self.server.report_state_error(e)
+            self._json(500, {'error': 'stop_failed'})
+            return
+        if outcome == 'still_running':
+            self._json(500, {'error': 'still_running'})
+            return
+        self.server.last_state_error = None   # 停止成功：同一个错下次再出现要重新打
+        self._json(200, {'outcome': outcome})
 
     def _reply(self, status, body, content_type='text/plain; charset=utf-8', csp=False):
         """发一个响应：状态行、Content-Type、Content-Length、Cache-Control: no-store，页面另带 CSP 头。
@@ -338,7 +656,8 @@ def _error_line(exc) -> str:
 
 class UiServer(ThreadingHTTPServer):
     """界面的 http 服务：只监听 127.0.0.1；令牌只存在本进程的内存里（self.token），不写任何文件。
-    令牌不能为空：空令牌时 'Bearer '（尾随空格）就能通过校验，所以构造时直接拒绝。"""
+    令牌不能为空：空令牌时 'Bearer '（尾随空格）就能通过校验，所以构造时直接拒绝。
+    start_lock：同一时刻只许一个请求在拉起 router——POST /api/router/start 非阻塞地取它，取不到回 409。"""
 
     # Windows 上 SO_REUSEADDR 会让两个进程绑同一个端口、请求被抢：关掉它，端口被占就报错
     allow_reuse_address = False
@@ -348,8 +667,9 @@ class UiServer(ThreadingHTTPServer):
             raise ValueError('token 不能为空')
         self.token = token
         self.store = Store(data_root)
-        # 上一次快照出错时打到终端的那一行（None：上一次快照是成功的）；report_state_error 拿它去重
+        # 上一次处理请求出错时打到终端的那一行（None：那之后成功过一次）；report_state_error 拿它去重
         self.last_state_error = None
+        self.start_lock = threading.Lock()
         # 绑定失败抛 OSError，原样交给调用方（run 据此报"端口被占用"）
         super().__init__((HOST, port), _Handler)
 
@@ -359,9 +679,10 @@ class UiServer(ThreadingHTTPServer):
         return 'http://127.0.0.1:%d/#token=%s' % (self.server_address[1], self.token)
 
     def report_state_error(self, exc):
-        """/api/state 读快照出错：往 stderr 留一行原因（响应正文里不带，页面只看到固定的一句）。
+        """处理请求出错（/api/state 读快照、POST /api/department/name 保存改名、POST /api/router/start 与
+        /api/router/stop 启停 router）：往 stderr 留一行原因，响应正文里不带，页面只看到固定的一句。
         连续相同的只打一次——页面每 2 秒轮询一次，同一个故障（比如数据目录指错了）不该每轮刷一行；
-        快照成功一次后 _Handler 把 last_state_error 清空，这个错再出现时重新打。"""
+        请求成功一次后 _Handler 把 last_state_error 清空，这个错再出现时重新打。"""
         line = _error_line(exc)
         if line != self.last_state_error:
             print(line, file=sys.stderr)

@@ -4,9 +4,10 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from link.ported import locked
-from link.store import MAX_BODY, Store
+from link.ported import locked, write_json
+from link.store import MAX_BODY, STOP_FILE, Store
 
 
 class TestStore(unittest.TestCase):
@@ -179,6 +180,21 @@ class TestStore(unittest.TestCase):
         self.assertFalse(self.store.router_alive())
         self.store.write_heartbeat()
         self.assertTrue(self.store.router_alive())
+
+    def test_stop_flag_roundtrip(self):
+        self.assertFalse(self.store.stop_requested())
+        write_json(self.store.root / STOP_FILE, {})
+        self.assertTrue(self.store.stop_requested())
+        self.store.clear_stop()
+        self.assertFalse(self.store.stop_requested())
+        self.store.clear_stop()                       # 没有标记时再清一次不出错
+
+    def test_clear_stop_reraises_other_oserror(self):
+        # FileNotFoundError 静默；别的 OSError（比如没有权限删）原样抛出，docstring 的承诺要有测试钉住
+        write_json(self.store.root / STOP_FILE, {})
+        with mock.patch.object(Path, 'unlink', side_effect=PermissionError('不让删')):
+            with self.assertRaises(PermissionError):
+                self.store.clear_stop()
 
     # ---- 中文全链路 ----
 

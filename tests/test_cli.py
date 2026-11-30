@@ -580,6 +580,14 @@ class TestCliUi(_CliTestBase):
         self.assertEqual(r.returncode, 2)
         self.assertIn('操作者命令', r.stderr)
 
+    def test_ui_help_does_not_say_read_only(self):
+        # 第二期起界面可以改部门名、启停 router：帮助文字不再写“只看”。
+        # 子命令的 help 字符串渲染在主命令帮助的子命令清单里（ui --help 只列用法与选项），所以用主命令的 --help 断言
+        rc, out, _err = self._run(['--help'], sid=None)
+        self.assertEqual(rc, 0)
+        self.assertIn('打开可视化界面', out)
+        self.assertNotIn('只看', out)
+
 
 if __name__ == '__main__':
     unittest.main()
