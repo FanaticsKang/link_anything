@@ -610,6 +610,7 @@ class TestCliWake(_CliTestBase):
         rc, out, _ = self._run(['doorkeeper'], sid=None)
         self.assertEqual(rc, 0)
         self.assertIn(wake.opening_prompt('x', 'y')[:20], out)   # 含开场白
+        self.assertIn('--harness', out)                          # ui3：部门登记/手工换值守一句
         rc, out, err = self._run(['doorkeeper'], sid='sess_x')
         self.assertEqual(rc, 2)                                  # 操作者防线
 
@@ -620,6 +621,66 @@ class TestCliWake(_CliTestBase):
         rc, out, err = self._run(['doorkeeper', '--session', 'bad id'], sid=None)
         self.assertEqual(rc, 1)
         self.assertEqual(self.store.doorkeeper()['session_id'], 'sess_dk')
+
+    # ---- doorkeeper-join / request-done / doorkeeper --harness（ui3：部门值守自登记与销账）----
+
+    def harness_request(self, **over):
+        """造一条界面会写的建部门请求（kind=harness，带令牌），并交到值守手里（认领进 claimed）。"""
+        rec = {'kind': 'harness', 'harness': 'wb', 'token': 'tok1'}
+        rec.update(over)
+        rec = self.store.write_request(rec)
+        self.store.claim_requests('wb')
+        return rec
+
+    def test_doorkeeper_join_happy_path(self):
+        rec = self.harness_request()
+        rc, out, err = self._run(['doorkeeper-join', '--harness', 'wb', '--token', 'tok1'],
+                                 sid='sid-dk')
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.store.doorkeeper_of('wb')['session_id'], 'sid-dk')
+        self.assertIsNone(self.store.request(rec['id']))         # 请求销账
+        self.assertIn('已登记值守会话（部门 wb）。', out)
+
+    def test_doorkeeper_join_wrong_token(self):
+        # 部门对、令牌错：对不上——登记不写、请求留在 claimed 原地等
+        rec = self.harness_request()
+        rc, out, err = self._run(['doorkeeper-join', '--harness', 'wb', '--token', 'wrong'],
+                                 sid='sid-dk')
+        self.assertEqual(rc, 1)
+        self.assertIsNone(self.store.doorkeeper_of('wb'))
+        self.assertIsNotNone(self.store.request(rec['id']))
+        self.assertIn('部门或令牌对不上', err)
+
+    def test_doorkeeper_join_requires_session_env(self):
+        # 会话 ID 取环境变量：不在 zcode 会话内执行时拒绝
+        self.harness_request()
+        rc, out, err = self._run(['doorkeeper-join', '--harness', 'wb', '--token', 'tok1'],
+                                 sid=None)
+        self.assertEqual(rc, 1)
+        self.assertIsNone(self.store.doorkeeper_of('wb'))
+        self.assertIn('ZCODE_SESSION_ID', err)
+
+    def test_request_done_consumes_and_is_idempotent(self):
+        # 销账一次成功；再跑一次（已销账）也成功，换一句提示——给手动归档兜底用
+        rec = self.harness_request()
+        rc, out, err = self._run(['request-done', rec['id']], sid='sid-dk')
+        self.assertEqual(rc, 0)
+        self.assertIsNone(self.store.request(rec['id']))
+        rc, out, err = self._run(['request-done', rec['id']], sid='sid-dk')
+        self.assertEqual(rc, 0)
+        self.assertIn('没有这个请求（可能已销账）。', out)
+
+    def test_request_done_unknown_id(self):
+        rc, out, err = self._run(['request-done', 'no-such-id'], sid='sid-dk')
+        self.assertEqual(rc, 0)
+        self.assertIn('没有这个请求（可能已销账）。', out)
+
+    def test_doorkeeper_registers_to_harness(self):
+        # --harness 登记到指定部门；默认部门（zcode）不动
+        rc, out, _ = self._run(['doorkeeper', '--session', 'sess_wb', '--harness', 'wb'], sid=None)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.store.doorkeeper_of('wb')['session_id'], 'sess_wb')
+        self.assertIsNone(self.store.doorkeeper_of('zcode'))
 
     def test_status_shows_wake_state(self):
         rc, out, _ = self._run(['status'], sid=None)
