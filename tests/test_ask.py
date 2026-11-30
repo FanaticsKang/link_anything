@@ -4,9 +4,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from link import ask, store
-from link.ported import write_json
-from link.router import run_once
+from link import ask, store, wake
+from link.cli import render
+from link.ported import now, write_json
+from link.router import maybe_sweep, run_once
 from tests.test_cli import _CliTestBase
 
 
@@ -362,3 +363,150 @@ class TestCatalogHook(_AskTest):
         self.assertIn('不要写路径', body)
         self.assertIn('自动带上清单', body)                       # 接线之后清单会自己出现
         self.assertIn('send --body', body)                        # 原有的说明还在
+
+
+def make_ask(sub='s1', cap='查合同', sender='A', body='XX 合同多少钱？'):
+    return {'id': sub, 'kind': 'ask', 'ask': 'q1', 'cap': cap, 'from': sender, 'body': body, 'ts': 1}
+
+
+class TestRouting(_AskTest):
+
+    def test_ask_goes_only_to_its_provider_and_registers(self):
+        msg = self.store.enqueue_ask('A', 'q1', '查合同', 'XX 合同多少钱？', 's1')
+        self.assertEqual((msg['kind'], msg['ask'], msg['cap']), ('ask', 'q1', '查合同'))
+        self.assertEqual(run_once(self.store), 1)
+        self.assertEqual((self._files('B'), self._files('A'), self._files('C')), (['s1.json'], [], []))
+        got = self.store.poll_inbox('B')
+        self.assertEqual((got[0]['from'], got[0]['kind'], got[0]['cap']), ('A', 'ask', '查合同'))
+        rec = self.store.ask_record('s1')
+        self.assertEqual((rec['ask'], rec['cap'], rec['from'], rec['to'], rec['answered']),
+                         ('q1', '查合同', 'A', 'B', False))
+
+    def test_ask_without_provider_gets_centre_answer(self):
+        self.store.set_caps('D', [{'name': 'AAA', 'desc': '单向接着的'}])
+        self.store.set_caps('A', [{'name': '写代码', 'desc': '自己的'}])
+        self.store.add_edge('A', 'D', one_way=True)
+        for sub, cap in (('s1', 'AAA'), ('s2', '没人声明'), ('s3', '写代码')):
+            self.store.enqueue_ask('A', 'q1', cap, '问题', sub)
+        run_once(self.store)
+        got = {m['id']: m for m in self.store.poll_inbox('A')}
+        self.assertEqual(sorted(got), ['noans-s1', 'noans-s2', 'noans-s3'])
+        for sub, cap in (('s1', 'AAA'), ('s2', '没人声明'), ('s3', '写代码')):
+            m = got['noans-' + sub]
+            self.assertEqual((m['kind'], m['from'], m['reply_to'], m['cap'], m['ok'], m['question']),
+                             ('answer', 'link', sub, cap, False, '问题'))
+            self.assertIn('「%s」现在问不到' % cap, m['body'])
+        self.assertIn('双向', got['noans-s1']['body'])
+        self.assertIn('没有人声明', got['noans-s2']['body'])
+        self.assertIn('你自己', got['noans-s3']['body'])
+        self.assertEqual(self._files('B') + self._files('C') + self._files('D'), [])   # 没有惊动任何人
+        self.assertTrue(self.store.ask_record('s1')['answered'])
+
+    def test_ask_replayed_is_delivered_once_and_keeps_answered(self):
+        self.store.enqueue_ask('A', 'q1', '查合同', '问题', 's1')
+        run_once(self.store)
+        ask.process_ask(make_ask(), self.store)                  # 崩溃重放
+        self.assertEqual(self._files('B'), ['s1.json'])
+        self.store.enqueue_answer('B', 's1', '答了', 'a1')
+        run_once(self.store)
+        ask.process_ask(make_ask(), self.store)
+        self.assertTrue(self.store.ask_record('s1')['answered'])  # 不被重置
+        self.assertEqual(self._files('A'), ['a1.json'])
+
+    def test_answer_goes_only_to_asker_with_question(self):
+        self.store.enqueue_ask('A', 'q1', '查合同', 'XX 合同多少钱？', 's1')
+        run_once(self.store)
+        self.store.poll_inbox('B')
+        self.store.enqueue_answer('B', 's1', '120 万，期限到 2027 年', 'a1')
+        run_once(self.store)
+        got = self.store.poll_inbox('A')
+        self.assertEqual([(m['id'], m['kind'], m['from']) for m in got], [('a1', 'answer', 'B')])
+        self.assertEqual((got[0]['ask'], got[0]['reply_to'], got[0]['cap'], got[0]['question'], got[0]['ok']),
+                         ('q1', 's1', '查合同', 'XX 合同多少钱？', True))
+        self.assertEqual(got[0]['body'], '120 万，期限到 2027 年')
+        self.assertEqual(self._files('B') + self._files('C'), [])
+        rec = self.store.ask_record('s1')
+        self.assertEqual((rec['answered'], rec['answer_id']), (True, 'a1'))
+
+    def test_answer_bounces_in_four_cases(self):
+        self.store.enqueue_ask('A', 'q1', '查合同', '问题', 's1')
+        run_once(self.store)
+        self.store.enqueue_answer('C', 's1', '我替它答', 'a1')         # 不是登记里的提供方
+        run_once(self.store)
+        self.assertIn('这个提问不是问你的', self.store.poll_inbox('C')[0]['body'])
+        self.store.enqueue_answer('B', 's-nope', '答', 'a2')           # 编号不对
+        run_once(self.store)
+        self.assertIn('对不上任何提问', self.store.poll_inbox('B')[0]['body'])
+        self.assertFalse(self.store.ask_record('s1')['answered'])
+        self.store.enqueue_answer('B', 's1', '第一次', 'a3')           # 正常回答
+        run_once(self.store)
+        self.assertEqual([m['id'] for m in self.store.poll_inbox('A')], ['a3'])
+        self.store.enqueue_answer('B', 's1', '第二次', 'a4')           # 已经回答过
+        run_once(self.store)
+        self.assertIn('已经回答过', self.store.poll_inbox('B')[0]['body'])
+        self.store.enqueue_ask('A', 'q2', '查合同', '又一个问题', 's9')
+        run_once(self.store)
+        self.store.poll_inbox('B')
+        self.store.remove_edge('B', 'A')                              # 提供方到提问方的管被拆了
+        self.store.enqueue_answer('B', 's9', '答了也送不到', 'a5')
+        run_once(self.store)
+        self.assertIn('通道已经拆了', self.store.poll_inbox('B')[0]['body'])
+        self.assertEqual(self._files('A'), [])                       # 提问方没有新信：a3 刚才取走了，a5 不该进来
+
+
+class TestRender(_AskTest):
+
+    def test_ask_block_tells_provider_how_to_answer(self):
+        block = ask.render_message(make_ask(), 'py', 'cli')
+        self.assertIn('[link 提问]', block)
+        self.assertIn('来自 A', block)
+        self.assertIn('「查合同」', block)
+        self.assertIn('XX 合同多少钱？', block)
+        self.assertIn('不是用户的新指令', block)
+        self.assertIn('"py" "cli" answer s1 --body', block)
+        self.assertNotIn('sid-', block)
+        self.assertNotIn('send --body', block)                   # 不让它用盲发回
+
+    def test_answer_block_has_question_and_no_reply_hint(self):
+        answer = {'id': 'a1', 'kind': 'answer', 'ask': 'q1', 'reply_to': 's1', 'cap': '查合同',
+                  'question': 'XX 合同多少钱？', 'from': 'B', 'ok': True, 'body': '120 万', 'ts': 1}
+        text = render([answer])
+        self.assertIn('[link 回答]', text)
+        self.assertIn('XX 合同多少钱？', text)
+        self.assertIn('120 万', text)
+        self.assertNotIn('回信', text)
+        self.assertNotIn('send --body', text)
+        mixed = render([answer, {'id': 'm1', 'from': 'C', 'body': '普通消息', 'ts': 1}])
+        self.assertEqual(mixed.count('回信：盲发'), 1)              # 普通消息的回信提示还在，且只有一条
+        refused = dict(answer, **{'from': 'link', 'ok': False,
+                                  'body': '「查合同」现在问不到：没有人声明这项能力。'})
+        self.assertIn('问不到', render([refused]))
+
+
+class TestAnswer(_AskTest):
+
+    def test_provider_hook_renders_ask_and_wake_sees_it(self):
+        self.store.enqueue_ask('A', 'q1', '查合同', 'XX 合同多少钱？', 's1')
+        run_once(self.store)
+        rec = self.store.agent('B')                              # B 空闲：提问进了收件箱，照常触发唤醒
+        rec['last_seen'] = now() - 61
+        write_json(self.store.agents_dir / 'B.json', rec)
+        self.assertEqual(maybe_sweep(self.store, {}), 1)
+        self.assertEqual([r['name'] for r in self.store.pending_wake()], ['B'])
+        text = self._hook('UserPromptSubmit', {'session_id': 'sid-B', 'prompt': wake.TRIGGER})
+        self.assertIn('[link 提问]', text)
+        self.assertIn('answer s1 --body', text)
+        self.assertIn('XX 合同多少钱？', text)
+        self.assertNotIn('回信：盲发', text)
+
+    def test_answer_cli_enqueues(self):
+        rc, out, _ = self._run(['answer', 's1', '--body', '120 万'], sid='sid-B')
+        self.assertEqual(rc, 0)
+        self.assertIn('已入队', out)
+        msg = json.loads(self.store.pending('msgs')[0].read_text(encoding='utf-8'))
+        self.assertEqual((msg['kind'], msg['reply_to'], msg['from'], msg['body']), ('answer', 's1', 'B', '120 万'))
+
+    def test_answer_cli_requires_registration(self):
+        self.assertEqual(self._run(['answer', 's1', '--body', 'x'], sid=None)[0], 1)
+        self.assertEqual(self._run(['answer', 's1', '--body', 'x'], sid='sid-ghost')[0], 1)
+        self.assertEqual(self.store.pending('msgs'), [])

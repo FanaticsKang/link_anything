@@ -18,7 +18,7 @@ if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
 from link import ask, wake
-from link.ported import now, read_text_retry, replace_retry, valid_key, write_json
+from link.ported import new_id, now, read_text_retry, replace_retry, valid_key, write_json
 from link.router import CHANNEL_CN
 from link.store import Store
 
@@ -277,6 +277,27 @@ def _cmd_caps(args) -> int:
     return 0
 
 
+def _cmd_answer(args) -> int:
+    """answer：把一条回答入队，由 router 按提问登记投给提问方；登记对不上时退回。"""
+    sid = require_session()
+    if not sid:
+        return 1
+    store = _store()
+    rec = store.agent_by_session(sid)
+    if rec is None:
+        print('错误：本会话尚未注册。', file=sys.stderr)
+        return 1
+    body = sys.stdin.read() if args.body == '-' else args.body
+    body = body.strip()
+    if not body:
+        print('错误：回答内容为空。', file=sys.stderr)
+        return 1
+    msg = store.enqueue_answer(rec['name'], args.id, body, new_id())
+    print('回答已入队（编号 %s）。' % msg['id'])
+    _warn_router(store)
+    return 0
+
+
 # ---- 操作者侧 ----
 
 def require_operator_terminal():
@@ -530,6 +551,9 @@ def main(argv):
     p.add_argument('--mine', action='store_true', help='只看自己声明的能力项')
     p.add_argument('--add', action='append', default=[], help='新增或更新一项能力，写成 名字=说明，可重复')
     p.add_argument('--remove', action='append', default=[], help='移除一项能力，可重复')
+    a = sub.add_parser('answer', help='回答一条提问（编号与命令见注入的 [link 提问]）')
+    a.add_argument('id', help='要回答的那条提问的编号')
+    a.add_argument('--body', default='-', help='回答内容，- 表示从 stdin 读')
     sub.add_parser('agents', help='（操作者）列出全部 agent')
     c = sub.add_parser('connect', help='（操作者）接线')
     c.add_argument('a')
@@ -585,6 +609,8 @@ def main(argv):
         return _cmd_wake_wait(args)
     if args.cmd == 'caps':
         return _cmd_caps(args)
+    if args.cmd == 'answer':
+        return _cmd_answer(args)
     if args.cmd == 'doorkeeper':
         return _cmd_doorkeeper(args)
     if args.cmd == 'ui':
