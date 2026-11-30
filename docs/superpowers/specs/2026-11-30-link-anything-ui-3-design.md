@@ -113,7 +113,7 @@ requests/pending/<id>.json                    agents/、edges/、caps/、wakesta
 
 1. 界面 POST `/api/harness/create`：生成登记令牌（`secrets.token_urlsafe`），写 `requests/pending/<id>.json`（kind=harness，含令牌）；
 2. 任意现有值守的巡检认领并注入（新 harness 还没有自己的值守，由现存的代建——眼下就是 zcode 值守）：固定模板指示值守 CreateSession 一个新会话，prompt 原样用 **harness 版开场白**——它由 `wake.opening_prompt` 改造：第 1 步改为"用 Bash 运行 `<PY> <CLI> doorkeeper-join --harness <名字> --token <令牌>`"（自登记，替代原来的 whoami 报数＋操作者终端登记），第 2 步 CronCreate 建每分钟巡检定时任务（参数原样），第 3 步回复"已就绪"；之后规则同现有开场白。开场白从此两个版本并存：现有 `opening_prompt`（whoami 报数＋操作者终端登记）原样保留，作手工兜底与换值守的路径；harness 版（doorkeeper-join 自登记）只在值守代建流程里用；
-3. 新值守会话跑 `doorkeeper-join`：CLI 从环境取本会话 ID，校验令牌与 `requests/claimed/<编号>.json` 里的一致，写 `doorkeepers/<harness>.json`（形状同现 doorkeeper.json，加 harness 字段），删请求文件销账。**令牌挡住任意会话抢值守位**——没有界面发起的请求与令牌，`doorkeeper-join` 拒绝；
+3. 新值守会话跑 `doorkeeper-join`：CLI 从环境取本会话 ID，校验令牌与 `requests/claimed/<编号>.json` 里的一致，写 `doorkeepers/<harness>.json`（形状同现 doorkeeper.json；harness 由文件名推导、不落盘，见第 6 节），删请求文件销账。**令牌挡住任意会话抢值守位**——没有界面发起的请求与令牌，`doorkeeper-join` 拒绝；
 4. 部门立即出现在通讯录（快照的部门从 agent 记录∪doorkeepers 记录归并推导，见 5.6），标题栏显示新值守的健康状况——哪怕还没有一个 agent。
 
 **多值守的底座改造**：
