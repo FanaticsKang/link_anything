@@ -261,3 +261,97 @@ class TestCapsCli(_AskTest):
         self.assertEqual(rc, 1)
         self.assertIn('名字=说明', err)
         self.assertEqual(self.store.pending('caps'), [])         # 整条不入队
+
+
+class TestCatalog(_AskTest):
+
+    def test_catalog_merges_two_way_providers_sorted(self):
+        self.store.set_caps('A', [{'name': '写代码', 'desc': '会写'}])
+        self.assertEqual(ask.catalog(self.store, 'A'),
+                         [{'name': '查合同', 'desc': '能查合同台账'}, {'name': '翻译', 'desc': '法文互译'}])
+        # 自己的能力项不在自己的清单里，但在对方的清单里
+        self.assertIn({'name': '写代码', 'desc': '会写'}, ask.catalog(self.store, 'B'))
+        self.assertNotIn({'name': '查合同', 'desc': '能查合同台账'}, ask.catalog(self.store, 'B'))
+
+    def test_catalog_excludes_one_way_orphans_and_bad_files(self):
+        self.store.set_caps('D', [{'name': 'AAA', 'desc': '单向接着的'}])
+        self.store.add_edge('A', 'D', one_way=True)             # 只能发，等不到答案
+        write_json(self.store.caps_dir / 'Z.json', {'name': 'Z', 'caps': [{'name': 'BBB', 'desc': '孤儿'}], 'ts': 1})
+        for edge in ('A__Z', 'Z__A'):                           # 悬空的边不算
+            write_json(self.store.edges_dir / (edge + '.json'), {'from': edge[0], 'to': edge[-1]})
+        (self.store.caps_dir / 'C.json').write_text('坏文件', encoding='utf-8')
+        self.assertEqual([c['name'] for c in ask.catalog(self.store, 'A')], ['查合同'])
+        self.assertEqual(ask.catalog(self.store, 'D'), [])
+        self.assertEqual(ask.catalog(self.store, '没这个人'), [])
+
+    def test_render_catalog_text(self):
+        text = ask.render_catalog(ask.catalog(self.store, 'A'), 'py', 'cli')
+        self.assertTrue(text.startswith('[link 能力清单]'), text)
+        self.assertIn('查合同   能查合同台账', text)
+        self.assertIn('翻译   法文互译', text)
+        self.assertIn('"py" "cli" ask "查合同" "<问题>"', text)        # 问一项
+        self.assertIn('"py" "cli" ask "查合同","翻译" "<问题>"', text)  # 问几项
+        self.assertIn('问几项：', text)
+        self.assertIn('才去问', text)
+        self.assertIn('由你判断', text)
+        self.assertIn('360000', text)
+        self.assertIn('告诉操作者', text)
+        self.assertIn('"py" "cli" caps', text)
+        for secret in ('sid-', '回答合同', '回答翻译', 'C:\\'):
+            self.assertNotIn(secret, text)
+        one = ask.render_catalog([{'name': '查合同', 'desc': '能查合同台账'}], 'py', 'cli')
+        self.assertNotIn('问几项：', one)                      # 只有一项时不给问几项的例子
+        self.assertNotIn('","', one)
+
+    def test_caps_cli_prints_catalog(self):
+        rc, out, _ = self._run(['caps'], sid='sid-A')
+        self.assertEqual(rc, 0)
+        self.assertIn('查合同', out)
+        self.assertIn('翻译', out)
+        rc, out, _ = self._run(['caps'], sid='sid-D')
+        self.assertEqual(rc, 0)
+        self.assertIn('清单为空', out)
+
+    def test_item_without_desc_counts_as_malformed(self):
+        # 手改过的文件：有一项只有名字、没有说明——整份不成形，宽容读法当成读不出
+        write_json(self.store.caps_dir / 'Z.json',
+                   {'name': 'Z', 'caps': [{'name': '没有说明'}], 'ts': 1})
+        self.assertNotIn('Z', self.store.all_caps())
+        self.assertEqual(self.store.caps('Z'), [])
+
+
+class TestCatalogHook(_AskTest):
+
+    def test_hook_injects_catalog_after_messages(self):
+        self.store.deliver('A', {'id': 'm1', 'from': 'B', 'body': '你好', 'ts': 1})
+        text = self._hook('UserPromptSubmit', {'session_id': 'sid-A', 'prompt': '干活'})
+        self.assertIn('你好', text)
+        self.assertIn('[link 能力清单]', text)
+        self.assertLess(text.index('你好'), text.index('[link 能力清单]'))     # 消息在前，清单在后
+        self.assertNotIn('sid-B', text)
+
+    def test_hook_catalog_alone_and_nothing_when_empty_or_posttooluse(self):
+        text = self._hook('UserPromptSubmit', {'session_id': 'sid-A', 'prompt': '干活'})
+        self.assertTrue(text.startswith('[link 能力清单]'), text)       # 只有清单、没有消息：不得多出别的字
+        self.assertIsNone(self._hook('UserPromptSubmit', {'session_id': 'sid-D', 'prompt': '干活'}))  # 清单为空
+        self.assertIsNone(self._hook('PostToolUse', {'session_id': 'sid-A'}))                          # 工具调用之间不注入
+
+    def test_hook_catalog_error_keeps_messages_and_never_fails(self):
+        self.store.deliver('A', {'id': 'm1', 'from': 'B', 'body': '你好', 'ts': 1})
+        with mock.patch.object(ask, 'catalog', side_effect=RuntimeError('清单坏了')):
+            text = self._hook('UserPromptSubmit', {'session_id': 'sid-A', 'prompt': '干活'})
+        self.assertIn('你好', text)
+        self.assertNotIn('[link 能力清单]', text)
+        with mock.patch.object(ask, 'catalog', side_effect=RuntimeError('清单坏了')):
+            self.assertIsNone(self._hook('UserPromptSubmit', {'session_id': 'sid-A', 'prompt': '干活'}))
+        self.assertTrue((self.tmp / 'log' / 'hook-errors.log').exists())
+        self.assertEqual(self.store.poll_inbox('A'), [])          # 那条消息确实被取走并注入了，没有丢
+
+    def test_welcome_explains_caps(self):
+        from link.router import process_reg
+        process_reg({'id': 'r9', 'kind': 'reg', 'name': 'N', 'session_id': 'sid-N',
+                     'machine': 'local', 'desc': '', 'ts': 1}, self.store)
+        body = self.store.poll_inbox('N')[0]['body']
+        self.assertIn('caps --add', body)
+        self.assertIn('不要写路径', body)
+        self.assertIn('send --body', body)                        # 原有的说明还在

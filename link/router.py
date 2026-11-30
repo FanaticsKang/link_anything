@@ -50,6 +50,9 @@ def _welcome_body(name):
         '发消息（盲发，不带收件人，由中心按接线分发）：',
         '%s "%s" send --body "<内容>"' % (PY, CLI),
         '收取并查看：%s "%s" inbox' % (PY, CLI),
+        '声明能力项（接着你的 agent 才能问你；说明里不要写路径、会话 ID 之类）：',
+        '%s "%s" caps --add "查合同=能查合同台账"' % (PY, CLI),
+        '看你能问什么：%s "%s" caps' % (PY, CLI),
         '查询自己的名字与通道方向：%s "%s" me' % (PY, CLI),
         '其他 agent 发来的消息会以 [link 消息] 开头出现在你的上下文。',
     ])
