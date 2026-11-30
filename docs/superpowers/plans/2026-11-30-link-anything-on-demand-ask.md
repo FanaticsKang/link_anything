@@ -277,7 +277,7 @@ Expected: 全部 ERROR 或 FAIL，原因是 `AttributeError`（`Store` 没有 `s
 Run: `<PY> -m unittest tests.test_ask -v`
 Expected: 全部 PASS。
 Run: `<PY> -m unittest discover -s tests`
-Expected: `OK`（155 + 14 = 169 个）。
+Expected: `OK`（155 + 14 = 169 个；执行后实际 177：修复轮加了 8 个）。
 
 - [ ] **Step 8: 提交**
 
@@ -390,6 +390,14 @@ class TestCatalogHook(_AskTest):
         self.assertTrue((self.tmp / 'log' / 'hook-errors.log').exists())
         self.assertEqual(self.store.poll_inbox('A'), [])          # 那条消息确实被取走并注入了，没有丢
 
+    def test_item_without_desc_counts_as_malformed(self):
+        # 手改过的文件：有一项只有名字、没有说明——整份不成形，宽容读法当成读不出
+        write_json(self.store.caps_dir / 'Z.json',
+                   {'name': 'Z', 'caps': [{'name': '没有说明'}], 'ts': 1})
+        self.assertNotIn('Z', self.store.all_caps())
+        self.assertEqual(self.store.caps('Z'), [])
+
+
     def test_welcome_explains_caps(self):
         from link.router import process_reg
         process_reg({'id': 'r9', 'kind': 'reg', 'name': 'N', 'session_id': 'sid-N',
@@ -455,7 +463,7 @@ def _with_catalog(store, name, text):
 Run: `<PY> -m unittest tests.test_ask -v`
 Expected: 全部 PASS。
 Run: `<PY> -m unittest discover -s tests`
-Expected: `OK`（169 + 8 = 177 个）。既有的钩子用例（`tests.test_cli.TestCliHookGate`、`tests.test_e2e`）必须一个不改就通过。
+Expected: `OK`（169 + 8 + 1 = 178 个；执行后实际 186：裁定加的 1 个在简报里，修复轮加强的是既有断言）。既有的钩子用例（`tests.test_cli.TestCliHookGate`、`tests.test_e2e`）必须一个不改就通过。
 
 - [ ] **Step 7: 提交**
 
@@ -701,7 +709,7 @@ Expected: ERROR / FAIL，原因是 `enqueue_ask`、`process_ask` 等不存在。
 Run: `<PY> -m unittest tests.test_ask -v`
 Expected: 全部 PASS。
 Run: `<PY> -m unittest discover -s tests`
-Expected: `OK`（177 + 10 = 187 个）。
+Expected: `OK`（177 + 10 = 187 个；执行后实际 199：修复轮加了 3 个）。
 
 - [ ] **Step 6: 提交**
 
@@ -1105,7 +1113,7 @@ Expected: ERROR / FAIL，原因是 `start_ask`、`wait_answers` 等不存在。
 Run: `<PY> -m unittest tests.test_ask -v`
 Expected: 全部 PASS（`test_ask_cli_round_trip` 应在几秒内结束）。
 Run: `<PY> -m unittest discover -s tests`
-Expected: `OK`（187 + 14 = 201 个）。
+Expected: `OK`（187 + 14 = 201 个；执行后实际 219：指针 1 个加修复轮 5 个）。
 
 - [ ] **Step 6: 提交**
 
@@ -1210,7 +1218,7 @@ Expected: `test_agents_lists_caps` FAIL（输出里没有“能力项”）。�
 - [ ] **Step 4: 跑全量回归**
 
 Run: `<PY> -m unittest discover -s tests`
-Expected: `OK`（201 + 4 = 205 个）。
+Expected: `OK`（201 + 4 = 205 个；执行后实际 223）。
 
 - [ ] **Step 5: 提交**
 
@@ -1299,5 +1307,7 @@ git commit -m "docs(ask): 记录真机验收结果"
 ---
 
 ## 自检记录
+
+执行期间的修订与裁定：记录在《按需提问设计.md》第 13 节（执行期间的裁定）与 SDD 台账（`.superpowers/sdd/…/progress.md`）；各任务的“执行后实际”测试数以台账为准。
 
 写完计划后对照 spec 第 9 节过了一遍：单元测试 1–10 分别落在 Task 1（1）、Task 2（2、3）、Task 3（4、5、8）、Task 4（6、7）、Task 5（9、10）；手动验收 11–20 在 Task 7。Review Focus 的七条各有所在的任务。各任务里接口的名字、参数顺序、记录与结果的字段在任务之间核对过一致；每条测试都对着夹具推演了一遍。`cli.py` 与 `router.py` 只有接线，各自的改动远低于一半。
