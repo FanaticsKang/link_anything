@@ -345,9 +345,53 @@ class Store:
                 reqs.append(rec)
         return reqs
 
-    def claim_wake(self):
-        """持目录锁读走全部唤醒请求，改名进 archive/wake/。"""
-        return self._drain(self.wake_dir, self.archive_root / 'wake')
+    def claim_wake(self, harness=None):
+        """持 wake 目录锁读走唤醒请求，改名进 archive/wake/。
+
+        harness 为 None 时整箱搬走（老行为；gate 迁移前的过渡也靠它）；给了 harness 时逐个读：
+        请求的 agent 注册记录在、且其部门等于给定值才搬，其余原地不动——别部门的请求留给别部门
+        的值守。部门是记录里的 harness 字段，不是非空字符串按 DEFAULT_HARNESS（与
+        ops.department_of 同一条规则；store 不能 import ops，会成环，这里内联重复一份）。
+        读不出的请求文件、读不出或不成形的注册记录都认不出部门，同样原地不动。"""
+        if harness is None:
+            return self._drain(self.wake_dir, self.archive_root / 'wake')
+        if not self.wake_dir.is_dir():
+            return []
+        archive = self.archive_root / 'wake'
+        archive.mkdir(parents=True, exist_ok=True)
+        got = []
+        with locked(self.wake_dir):
+            for f in sorted(self.wake_dir.glob('*.json')):
+                try:
+                    text = read_text_retry(f)
+                except (FileNotFoundError, PermissionError):
+                    continue
+                try:
+                    req = json.loads(text)
+                except ValueError:
+                    continue  # 读不出内容：认不出是哪个部门的，原地不动
+                if not isinstance(req, dict):
+                    continue
+                name = req.get('name')
+                if not valid_key(name):
+                    continue  # 名字不合法：注册表里不可能有它的记录，认不出部门
+                try:
+                    rec = read_json(self.agents_dir / (name + '.json'))
+                except (ValueError, OSError):
+                    continue  # 注册记录读不出（坏文件）：认不出部门，原地不动
+                if not isinstance(rec, dict):
+                    continue  # 注册记录不成形（手改过、写一半）：同上
+                h = rec.get('harness')
+                if not isinstance(h, str) or not h:
+                    h = DEFAULT_HARNESS
+                if h != harness:
+                    continue  # 别部门的请求：留给它的值守
+                try:
+                    replace_retry(f, archive / f.name)
+                except (FileNotFoundError, PermissionError):
+                    continue  # 另一个收取者已经取走
+                got.append(req)
+        return got
 
     def wake_state(self, name):
         """某 agent 的唤醒重试状态；没有记录返回 {}。"""

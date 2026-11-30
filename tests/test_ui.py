@@ -196,7 +196,8 @@ class _SnapshotTest(unittest.TestCase):
         self.assertEqual(snap['departments'][0]['doorkeeper'],
                          {'registered': False, 'last_patrol': None, 'stale': False})
         self.assertEqual(sorted(snap['errors']),
-                         ['agents/C.json', 'agents/D.json', 'agents/F.json', 'doorkeeper.json', 'wakestate'])
+                         ['agents/C.json', 'agents/D.json', 'agents/F.json',
+                          'doorkeepers/zcode.json', 'wakestate'])
         self.assertEqual(snap['departments'][0]['agents'][0]['stuck'], False)
 
     def test_corrupt_heartbeat_reports_router_down(self):
@@ -255,12 +256,24 @@ class _SnapshotTest(unittest.TestCase):
     def test_snapshot_survives_unreadable_doorkeeper_file(self):
         # 值守文件读不出（比如正被别的进程占着）：只报错、按未登记处理，不让这一轮整页"读取失败"
         self.store.set_doorkeeper('sess_dk')
-        with mock.patch.object(self.store, 'doorkeeper', side_effect=PermissionError):
+        with mock.patch.object(self.store, 'doorkeeper_of', side_effect=PermissionError):
             snap = ui.snapshot(self.store, ts=1000.0)
         self.assertEqual(snap['departments'][0]['doorkeeper'],
                          {'registered': False, 'last_patrol': None, 'stale': False})
-        self.assertEqual(sorted(snap['errors']), ['doorkeeper.json'])
+        self.assertEqual(sorted(snap['errors']), ['doorkeepers/zcode.json'])
         self.assertEqual([a['name'] for a in snap['departments'][0]['agents']], ['A', 'C'])
+
+    def test__doorkeeper_reads_own_harness(self):
+        # ui3：部门标题栏的值守栏读本部门（harness）的记录——zcode 的值守不算 wb 部门的
+        rec = self.store.agent('C')
+        rec['harness'] = 'wb'
+        write_json(self.store.agents_dir / 'C.json', rec)
+        self.store.set_doorkeeper('sess_dk')
+        self.store.update_doorkeeper(last_patrol=900.0)
+        snap = ui.snapshot(self.store, ts=1000.0)
+        self.assertEqual([(d['harness'], d['doorkeeper']) for d in snap['departments']],
+                         [('wb', {'registered': False, 'last_patrol': None, 'stale': False}),
+                          ('zcode', {'registered': True, 'last_patrol': 900.0, 'stale': False})])
 
     def test_departments_are_harness_on_a_machine(self):
         self.store.register('B', 'sid-B', '171docker', '')            # zcode 在另一台机器上
@@ -273,9 +286,9 @@ class _SnapshotTest(unittest.TestCase):
                          [('chatgpt', 'ZHUANZ', 'ZHUANZ', False, ['C']),
                           ('zcode', '171docker', '171docker', False, ['B']),
                           ('zcode', 'ZHUANZ', 'ZHUANZ', False, ['A'])])
-        self.store.set_doorkeeper('sess_dk')                          # 值守记录只算 zcode@这台机器 的
+        self.store.set_doorkeeper('sess_dk')                          # 值守记录按部门存：zcode 的记录算 zcode 部门的，与机器无关
         snap = ui.snapshot(self.store, ts=1000.0)
-        self.assertEqual([d['doorkeeper']['registered'] for d in snap['departments']], [False, False, True])
+        self.assertEqual([d['doorkeeper']['registered'] for d in snap['departments']], [False, True, True])
 
     def test_department_names_come_from_departments_json(self):
         write_json(Path(self._tmp.name) / 'departments.json', {'zcode': {'ZHUANZ': '研发部'}})
