@@ -432,15 +432,16 @@ class Store:
             write_json(path, rec)
 
     def ask_record(self, sub_id: str) -> dict | None:
-        """编号为 sub_id 的提问登记；没有、或文件读不出（不是 JSON、解不成 UTF-8、被占着）返回 None。
-        读不出当作登记不在：回答的人收到退回，等待的一方等到超时。
+        """编号为 sub_id 的提问登记；没有、文件读不出（不是 JSON、解不成 UTF-8、被占着）、或读出来不是
+        对象（手改过）都返回 None。读不出或不成形，当作登记不在：回答的人收到退回，等待的一方等到超时。
         编号来自回答方给的 answer 参数：不合法的（valid_key 不过）也当成没有登记，不拿去拼路径。"""
         if not valid_key(sub_id):
             return None  # 带路径的编号会读到登记目录之外的文件
         try:
-            return read_json(self.asks_dir / (sub_id + '.json'))
+            rec = read_json(self.asks_dir / (sub_id + '.json'))
         except (ValueError, OSError):
             return None  # 读不出
+        return rec if isinstance(rec, dict) else None
 
     def mark_answered(self, sub_id: str, answer_id: str) -> None:
         """持 asks_dir 的目录锁把登记标成已回答，记下回答的编号与时间；登记不在时静默。"""
