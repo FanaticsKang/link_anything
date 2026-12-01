@@ -55,6 +55,13 @@ class TestStore(unittest.TestCase):
         self.store.register('B', 'sid2', 'local', '')
         self.assertNotIn('harness', self.store.agent('B'))
 
+    def test_register_records_project(self):
+        # ui4：project（项目归属）非空时写进记录；空＝不写字段，老记录不带
+        self.store.register('a1', 'sess_a1', 'local', 'd', 'zcode', project='link_anything')
+        self.assertEqual(self.store.agent('a1')['project'], 'link_anything')
+        self.store.register('a2', 'sess_a2', 'local', 'd')   # 不带：记录无 'project' 键
+        self.assertNotIn('project', self.store.agent('a2'))
+
     # ---- 拓扑 ----
 
     def test_channel_directions(self):
@@ -116,6 +123,11 @@ class TestStore(unittest.TestCase):
         old = self.store.enqueue_reg('B', 'sid2', 'local', '')
         self.assertNotIn('harness', old)
         self.assertNotIn('harness', read_json(self.store.queue_dir / 'regs' / (old['id'] + '.json')))
+
+    def test_enqueue_reg_project_field(self):
+        # ui4：project（项目归属）随注册请求入队；空就不写字段
+        self.assertIn('project', self.store.enqueue_reg('a1', 'sess_a1', project='changan'))
+        self.assertNotIn('project', self.store.enqueue_reg('a2', 'sess_a2'))
 
     # ---- 投递与收取 ----
 

@@ -109,6 +109,13 @@ class TestRouter(unittest.TestCase):
         process_reg(dict(make_reg('Y', 'sid-Y')), self.store)
         self.assertNotIn('harness', self.store.agent('Y'))
 
+    def test_process_reg_stores_project(self):
+        # ui4：带 project 的请求：项目归属落进 agent 记录；老请求不带：没有该字段
+        process_reg(dict(make_reg('X', 'sid-X'), project='link_anything'), self.store)
+        self.assertEqual(self.store.agent('X')['project'], 'link_anything')
+        process_reg(dict(make_reg('Y', 'sid-Y')), self.store)
+        self.assertNotIn('project', self.store.agent('Y'))
+
     # ---- 通道通知 ----
 
     def test_process_topo_notices(self):

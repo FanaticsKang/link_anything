@@ -128,7 +128,7 @@ class Store:
 
     # ---- 注册表 ----
 
-    def register(self, name, session_id, machine='', desc='', harness=''):
+    def register(self, name, session_id, machine='', desc='', harness='', project=''):
         if not valid_key(name) or name == RESERVED_NAME:
             raise ValueError('invalid or reserved name: %s' % name)
         if '__' in name:
@@ -147,6 +147,9 @@ class Store:
             if harness:
                 # 部门（harness）只在非空时写进记录：没有这个字段的照旧推导成 zcode
                 rec['harness'] = harness
+            if project:
+                # 项目归属（注册表标题）同样只在非空时写：没填就是没有
+                rec['project'] = project
             write_json(path, rec)
             return dict(rec)
 
@@ -214,11 +217,13 @@ class Store:
         write_json(self.queue_dir / 'msgs' / (msg['id'] + '.json'), msg)
         return msg
 
-    def enqueue_reg(self, name, session_id, machine='', desc='', harness=''):
+    def enqueue_reg(self, name, session_id, machine='', desc='', harness='', project=''):
         req = {'id': new_id(), 'kind': 'reg', 'name': name, 'session_id': session_id,
                'machine': machine, 'desc': desc, 'ts': now()}
         if harness:
             req['harness'] = harness  # 空＝不写字段：老请求不带部门
+        if project:
+            req['project'] = project  # 空＝不写字段：老请求不带项目归属
         write_json(self.queue_dir / 'regs' / (req['id'] + '.json'), req)
         return req
 

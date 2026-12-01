@@ -524,7 +524,8 @@ class TestTemplates(unittest.TestCase):
             '- 请求编号 r1（创建 agent）：调用 CreateSession，project 参数传你所在的项目'
             '（可用 ListProjects 查到），prompt 必须原样使用下面这一段（别的参数都不要传）：',
             '你是 link_anything 的 agent。用 Bash 运行 "C:/py.exe" "C:/cli.py" '
-            'register --request r1，注册完成后结束本轮，不要做别的。',
+            'register --request r1，注册完成后按输出里「建议：」开头的那一行调用 RenameSession '
+            '工具改本会话标题，然后结束本轮，不要做别的。',
             '全部处理完后：下面有唤醒名单就按名单下方的说明执行；没有名单就结束本轮。',
         ])
         self.assertEqual(wake.render_jobs(jobs, self.PY, self.CLI), expected)
@@ -540,10 +541,26 @@ class TestTemplates(unittest.TestCase):
             'register --request r2。',
             '注册完成后：探索当前工作目录的仓库（README、设计文档、目录结构），总结你能回答什么，'
             '再用 Bash 运行 "C:/py.exe" "C:/cli.py" caps --add "名字=说明"（一条一项、可重复）'
-            '自我声明 3～8 条能力项——说明里不要写路径、会话 ID——然后结束本轮。',
+            '自我声明 3～8 条能力项——说明里不要写路径、会话 ID——然后按 register 输出里'
+            '「建议：」开头的那一行调用 RenameSession 工具改本会话标题，最后结束本轮。',
             '全部处理完后：下面有唤醒名单就按名单下方的说明执行；没有名单就结束本轮。',
         ])
         self.assertEqual(wake.render_jobs(jobs, self.PY, self.CLI), expected)
+
+    def test_agent_prompt_manual_rename_step(self):
+        # ui4：manual 档全文（brief 逐字）——注册后按 register 输出里「建议：」开头的那一行
+        # 自改名；改名步骤按标记（「建议：」）引用，不按行位置，模板里无表单值
+        self.assertEqual(wake._agent_prompt('r1', self.PY, self.CLI, 'manual'),
+            '你是 link_anything 的 agent。用 Bash 运行 "%s" "%s" register --request r1，'
+            '注册完成后按输出里「建议：」开头的那一行调用 RenameSession 工具改本会话标题，'
+            '然后结束本轮，不要做别的。' % (self.PY, self.CLI))
+
+    def test_agent_prompt_auto_rename_step(self):
+        # ui4：auto 档第 1 行不动，第 2 行末尾插自改名步骤（brief 逐字）
+        p = wake._agent_prompt('r1', self.PY, self.CLI, 'auto')
+        self.assertIn('然后按 register 输出里「建议：」开头的那一行调用 RenameSession 工具'
+                      '改本会话标题，最后结束本轮。', p)
+        self.assertTrue(p.startswith('你是 link_anything 的 agent。先用 Bash 运行 '))
 
     def test_render_jobs_harness_block_and_opening_prompt_harness_template(self):
         jobs = [{'id': 'r3', 'kind': 'harness', 'harness': 'wb', 'token': 'tok-1'}]
