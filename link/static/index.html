@@ -210,7 +210,8 @@ span.dept-logo.fallback {
 }
 .dept-add:hover { color: var(--text); }
 .ops { max-height: 208px; overflow-y: auto; border-top: 1px solid var(--line); }
-.ops-title { padding: 8px 14px 2px; color: var(--muted); font-size: 12px; font-weight: 600; }
+/* 小标题条：横带的「进行中的操作」与部门块里的项目分组条（row-group）共用一条规则——小号灰字加粗 */
+.ops-title, .row-group { padding: 8px 14px 2px; color: var(--muted); font-size: 12px; font-weight: 600; }
 .op-row { display: flex; align-items: center; gap: 8px; padding: 5px 14px; }
 .op-row:hover { background: var(--hover); }
 .op-kind { flex: none; font-size: 12px; color: var(--muted); white-space: nowrap; }
@@ -293,7 +294,7 @@ span.dept-logo.fallback {
 .form-sub { margin: 0 0 14px; color: var(--muted); font-size: 12px; }
 .field { margin: 0 0 12px; }
 .field-label { margin-bottom: 4px; font-weight: 600; }
-.field input[type="text"], .field textarea {
+.field input[type="text"], .field textarea, .field select {
   width: 100%;
   padding: 4px 8px;
   border: 1px solid var(--line);
@@ -888,6 +889,46 @@ function buildAgentRow(agent) {
   return row;
 }
 
+// ---- 项目分组（第四期）：部门块里的成员按所属项目分桶，每桶前一条小标题 ----
+
+// 注册表里的项目标题（快照 projects 的宽容读）：只留非空字符串，按注册表顺序去重——
+// 桶序与添加成员表单的下拉选项都按这一份来
+function projectTitles() {
+  const titles = state && Array.isArray(state.projects) ? state.projects : [];
+  return Array.from(new Set(titles.filter((t) => typeof t === 'string' && t)));
+}
+
+// 项目分组条：一桶成员的小标题。div、不是按钮、不可点；观感与左栏底部「进行中的操作」的
+// 标题条一致（.row-group 与 .ops-title 共用一条样式规则）。默认桶的标题传 null，文案「默认」
+function buildProjectRow(title) {
+  return el('div', 'row-group', title || '默认');
+}
+
+// 一个部门的成员按项目分桶：桶序＝注册表里标题出现的先后；project 是 null、空串或不在注册
+// 表里的一律归默认桶（桶的标题用 null 表示——注册表里真有个叫「默认」的项目也撞不上键）且殿后。
+// 只返回有成员的桶：注册表里有、这个部门没人挂的项目不出标题。返回 [[标题, 该桶成员]…]
+function projectBuckets(agents) {
+  const titles = projectTitles();
+  const known = new Set(titles);
+  const byTitle = new Map();
+  const fallback = [];
+  for (const a of agents) {
+    const title = a.project;
+    if (typeof title === 'string' && known.has(title)) {
+      if (!byTitle.has(title)) byTitle.set(title, []);
+      byTitle.get(title).push(a);
+    } else {
+      fallback.push(a);
+    }
+  }
+  const buckets = [];
+  for (const title of titles) {
+    if (byTitle.has(title)) buckets.push([title, byTitle.get(title)]);
+  }
+  if (fallback.length) buckets.push([null, fallback]);
+  return buckets;
+}
+
 // ---- 在途请求：部门块里的幽灵行与左栏底部的横带（都只从快照 requests 派生，页面自己不记状态） ----
 
 // 这一部门在途的成员创建请求：harness 对得上、kind 是 agent 的每条一条（名字还没落进注册表）
@@ -1014,8 +1055,9 @@ function buildDepartmentHead(d, isFolded) {
   return head;
 }
 
-// 左栏：每个部门一个块（标题栏，展开时下面是它的 agent，各一行；在途的创建请求排成幽灵行垫在后面）。
-// 标题栏的“最近巡检”和行的“最近活动”跟着每一份快照走：重画判据里只放“有没有这个时间”，时间戳本身由 retime 每轮换新
+// 左栏：每个部门一个块（标题栏，展开时下面是它的 agent 按项目分桶——每桶一条分组条加成员行；
+// 在途的创建请求排成幽灵行垫在全部桶后面）。标题栏的“最近巡检”和行的“最近活动”跟着每一份快照走：
+// 重画判据里只放“有没有这个时间”，时间戳本身由 retime 每轮换新
 function renderContacts() {
   groupsEl.hidden = true;
   newGroupEl.hidden = true;
@@ -1036,10 +1078,16 @@ function renderContacts() {
       rows.push(['d:' + key, sig, () => buildDepartmentHead(d, folded), (head) => retime(head, dk.last_patrol)]);
     }
     if (!folded) {
-      for (const a of d.agents) {
-        rows.push(['a:' + a.name, JSON.stringify([a.desc, a.channel, a.pending, a.stuck, isTime(a.last_seen)]),
-                   () => buildAgentRow(a), (row) => retime(row, a.last_seen)]);
+      // 成员按项目分桶（第四期）：每桶先一条分组条、再是它的成员行。成员行的 key/sig 照旧（'a:'+名字），
+      // 挪桶只是挪位置不重画；分组条的 key 由 deptKey 与桶标题拼成：部门、桶一对一
+      for (const [title, bucket] of projectBuckets(d.agents)) {
+        rows.push(['p:' + JSON.stringify([key, title]), title, () => buildProjectRow(title)]);
+        for (const a of bucket) {
+          rows.push(['a:' + a.name, JSON.stringify([a.desc, a.channel, a.pending, a.stuck, isTime(a.last_seen)]),
+                     () => buildAgentRow(a), (row) => retime(row, a.last_seen)]);
+        }
       }
+      // 幽灵行照旧垫在全部桶之后：在途的创建请求还没落项目，不进任何桶
       for (const req of agentRequestsOf(d.harness)) {
         rows.push(['g:' + req.id, JSON.stringify([req.name, req.state]), () => buildGhostRow(req)]);
       }
@@ -1235,7 +1283,8 @@ function openModal(form) {
 }
 
 // 一张弹层表单的公共骨架：标题、副题、若干字段、错误行、按钮排。提交只走按钮与回车（原生 submit 一律
-// 拦下）；回车在 textarea 里是换行，组合中的回车是确认输入法候选——都不当提交，照改名输入框的做法
+// 拦下）；回车在 textarea 里是换行、在 select 上是展开选项列表（第四期加的项目下拉），组合中的回车是
+// 确认输入法候选——都不当提交，照改名输入框的做法
 function buildForm(title, sub, fields, submitLabel, onSubmit) {
   const form = el('form', 'modal');
   form.addEventListener('submit', (event) => event.preventDefault());
@@ -1255,9 +1304,10 @@ function buildForm(title, sub, fields, submitLabel, onSubmit) {
   form.append(error, actions);
   form.addEventListener('keydown', (event) => {
     if (event.isComposing) return;   // 组合中的回车是确认输入法候选，不是提交——没上屏的中间值不能发
-    // 焦点在取消/提交按钮上时走按钮的原生行为（click 触发各自的监听），这里不再抢一次提交
+    // 焦点在取消/提交按钮上时走按钮的原生行为（click 触发各自的监听），这里不再抢一次提交；
+    // select（项目下拉）上的回车走原生行为：展开选项列表，不当提交
     if (event.key === 'Enter' && event.target.tagName !== 'TEXTAREA'
-        && event.target.tagName !== 'BUTTON') {
+        && event.target.tagName !== 'BUTTON' && event.target.tagName !== 'SELECT') {
       event.preventDefault();
       onSubmit();
     }
@@ -1358,6 +1408,19 @@ function openAgentForm(key) {
   descInput.maxLength = 500;
   const descBox = el('div', 'field');
   descBox.append(el('div', 'field-label', '说明'), descInput);
+  // 项目（第四期）：注册表里的标题一项一个；第一项「默认（不选）」的值是空串——服务端把空串
+  // 归默认档。下拉不需要校验：值不是空串就是注册表里的标题
+  const projectInput = el('select');
+  const noProject = el('option', '', '默认（不选）');
+  noProject.value = '';
+  projectInput.append(noProject);
+  for (const title of projectTitles()) {
+    const option = el('option', '', title);
+    option.value = title;
+    projectInput.append(option);
+  }
+  const projectBox = el('div', 'field');
+  projectBox.append(el('div', 'field-label', '项目'), projectInput);
   // 能力档：手填／自动
   const manualInput = el('input');
   manualInput.type = 'radio';
@@ -1386,7 +1449,7 @@ function openAgentForm(key) {
   };
   manualInput.addEventListener('change', syncMode);
   autoInput.addEventListener('change', syncMode);
-  const parts = buildForm('添加成员', '加进部门：' + d.name, [nameBox, descBox, modeBox, capsBox], '提交', doSubmit);
+  const parts = buildForm('添加成员', '加进部门：' + d.name, [nameBox, descBox, projectBox, modeBox, capsBox], '提交', doSubmit);
   function doSubmit() {
     if (modalBusy) return;
     const name = nameInput.value;
@@ -1406,9 +1469,11 @@ function openAgentForm(key) {
       }
       caps = parsed.caps;
     }
-    // auto 时 caps 忽略（服务端不校验也不落盘）：字段仍要带上，接口按缺字段算 400
+    // auto 时 caps 忽略（服务端不校验也不落盘）：字段仍要带上，接口按缺字段算 400。
+    // project 空串＝默认档，服务端把空串归 None
     sendForm('/api/agent/create',
-             { harness: d.harness, name: name, desc: descInput.value, caps_mode: capsMode, caps: caps },
+             { harness: d.harness, name: name, desc: descInput.value, project: projectInput.value,
+               caps_mode: capsMode, caps: caps },
              parts);
   }
   const sync = () => {
