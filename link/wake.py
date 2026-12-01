@@ -226,6 +226,9 @@ def gate(store, sid, prompt, py, cli, ts=None):
     创建请求（claim_requests；kind=harness 的建部门请求没有自己的值守，哪个部门先巡到哪个认领）。
     名单与请求都空才拦下；有名单照旧起算本轮预算（wait_started）。放行时注入先待办段
     （render_jobs）后名单（render_wake），两段之间空一行；只有其一就只注入那一段。
+    ui4：should_sync_projects(ts) 为 True（注册表过期且过了退避；判定与写全局尝试标记一体）
+    时同步块（projects_sync_block）是 parts[0]——先同步后待办/名单；三段全空才拦，安静系统
+    也靠这一轮建起注册表。
 
     承接 Task 2 评审指针：pending 里解不成 UTF-8 的请求文件会让整轮认领抛
     UnicodeDecodeError（ValueError 子类）——这里接住（OSError 一并），这一轮的待办段按空
@@ -245,6 +248,8 @@ def gate(store, sid, prompt, py, cli, ts=None):
         jobs = []  # 这一轮的待办按空处理：巡检继续，名单不被人质，坏文件留原地
     store.update_harness_doorkeeper(harness, last_patrol=ts)
     parts = []
+    if store.should_sync_projects(ts):
+        parts.append(projects_sync_block(py, cli))
     if jobs:
         parts.append(render_jobs(jobs, py, cli))
     if roster:
@@ -347,6 +352,20 @@ def render_jobs(jobs, py, cli):
     lines += blocks
     lines.append('全部处理完后：下面有唤醒名单就按名单下方的说明执行；没有名单就结束本轮。')
     return '\n'.join(lines)
+
+
+def projects_sync_block(py, cli):
+    """项目清单同步块（brief 逐字模板）：项目注册表到期时注入的第一段（parts[0]）。
+    值守照它把 ListProjects 返回的每个项目逐条 projects-add 进暂存、最后 projects-commit
+    换正本——安静系统（没待办没名单）也靠这一段建起注册表。文案里只有受控值（PY/CLI
+    路径）与固定格式样例，不含任何表单值（设计 §5.7 防注入）。"""
+    return '\n'.join([
+        '先做项目清单同步，三步：',
+        '第 1 步：调用 ListProjects。',
+        '第 2 步：对返回的每一个项目，用 Bash 运行一条命令（一项一条，参数整体带引号）：',
+        '"%s" "%s" projects-add "标题=projectId=sourceServerId"' % (py, cli),
+        '第 3 步：全部运行完后，用 Bash 运行 "%s" "%s" projects-commit' % (py, cli),
+    ])
 
 
 def opening_prompt(py, cli):

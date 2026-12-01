@@ -455,6 +455,13 @@ class TestCliOperator(_CliTestBase):
 
 class TestCliHookGate(_CliTestBase):
 
+    def setUp(self):
+        super().setUp()
+        # ui4 裁定：先建一份新鲜的项目注册表——安静轮的巡检照旧拦下（三段全空才拦），
+        # 不被到期同步块放行
+        self.store.projects_add('a=%s=local' % UUID1)
+        self.store.projects_commit()
+
     def _run_hook_subprocess(self, sid, prompt):
         # 真实调用形状：hooks 按绝对路径直调 cli.py，stdin 是 JSON
         cli = Path(__file__).resolve().parent.parent / 'link' / 'cli.py'
