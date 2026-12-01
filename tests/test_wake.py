@@ -10,6 +10,8 @@ from link.store import Store
 
 # ui4：项目注册表用例的 projectId（与 test_store/test_cli 里的 UUID1 同值）
 UUID1 = '9a441417-c3f7-4639-bf6a-bb65fbc4d3f2'
+# ui4：render_jobs 按项目渲染用例的第二个 projectId（与 test_store 里的 UUID2 同值）
+UUID2 = 'dcba5422-c725-477f-a536-d5c489df5b84'
 
 
 def make_idle(store, name, ts):
@@ -616,6 +618,48 @@ class TestTemplates(unittest.TestCase):
             '"%s" "%s" projects-add "标题=projectId=sourceServerId"\n'
             '第 3 步：全部运行完后，用 Bash 运行 "%s" "%s" projects-commit'
         ) % (self.PY, self.CLI, self.PY, self.CLI))
+
+
+class TestRenderJobsProjects(unittest.TestCase):
+    """ui4：render_jobs 按项目渲染——请求带 project（注册表标题）时，agent 块的项目行换成
+    注册表里的 CreateSession project 对象字面量（受控值：kind/projectId/sourceServerId；
+    标题本身不进注入，设计 §5.7 防注入）；标题在注册表里找不到时整块跳过且不进条数
+    （与认不出的 kind 同待遇）；没有 project、非字符串、store 为 None（当没有注册表）
+    时一律默认档。"""
+
+    PY, CLI = 'C:/py.exe', 'C:/cli.py'
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.store = Store(Path(self._tmp.name))
+
+    def test_render_jobs_agent_with_project_object(self):
+        self.store.projects_add('changan=%s=local' % UUID2)
+        self.store.projects_commit()
+        jobs = [{'id': 'r1', 'kind': 'agent', 'caps_mode': 'manual', 'project': 'changan'}]
+        out = wake.render_jobs(jobs, self.PY, self.CLI, self.store)
+        self.assertIn('project 参数原样传 {"kind": "app", "projectId": "%s", '
+                      '"sourceServerId": "local"}，' % UUID2, out)
+
+    def test_render_jobs_agent_without_project_keeps_default_line(self):
+        jobs = [{'id': 'r1', 'kind': 'agent', 'caps_mode': 'manual'}]
+        out = wake.render_jobs(jobs, self.PY, self.CLI, self.store)
+        self.assertIn('project 参数传你所在的项目（可用 ListProjects 查到），', out)
+
+    def test_render_jobs_skips_agent_when_project_missing_from_registry(self):
+        self.store.projects_add('a=%s=local' % UUID1)
+        self.store.projects_commit()
+        jobs = [{'id': 'r1', 'kind': 'agent', 'caps_mode': 'manual', 'project': '已删项目'},
+                {'id': 'r2', 'kind': 'agent', 'caps_mode': 'manual'}]
+        out = wake.render_jobs(jobs, self.PY, self.CLI, self.store)
+        self.assertNotIn('r1', out)
+        self.assertIn('有 1 项操作', out)   # 跳过的不进条数
+
+    def test_render_jobs_store_none_renders_default(self):
+        jobs = [{'id': 'r1', 'kind': 'agent', 'caps_mode': 'manual', 'project': 'changan'}]
+        out = wake.render_jobs(jobs, self.PY, self.CLI, None)
+        self.assertIn('project 参数传你所在的项目', out)
 
 
 if __name__ == '__main__':
