@@ -69,31 +69,35 @@ WorkBuddy 话题，续轮续问同一话题；WorkBuddy 话题自持上下文，
 | 1 | 自定义供应商可指本机回环（现役 `changan-intranet` 即 `anthropic-messages`＋`http://127.0.0.1:8712/api`） | 读 v2/provider_config.json |
 | 2 | 请求路径＝`POST {baseUrl}/v1/messages` | echo 日志 |
 | 3 | 头：`anthropic-version: 2023-06-01`；`x-api-key` 与 `Authorization: Bearer` 同值；**`x-session-id`＝ZCode 会话 ID**（body 的 `metadata.user_id` 里还有一份）——**对话身份免内容指纹** | echo 日志 |
-| 4 | `x-zcode-query-source`：`main_turn`／`session_title`——每会话首条消息并行发一个**起标题请求**（system＝"Generate a concise title…"、非流式、max_tokens 5000、仅首轮） | echo 日志 |
+| 4 | `x-zcode-query-source` 实测三种：`main_turn`（主回合，SSE）；`session_title`（**首回合完成后**触发的起标题请求，system＝"Generate a concise title…"、非流式、max_tokens 5000——首轮 spike 里与主回合"同秒并行"是 echo 即答造成的假象，170s 延迟测试把它拆开了）；**`project_memory_extract`（每回合完成后都触发**，带全量历史跑「记忆提取子代理」，非流式——没有允许清单的话，WorkBuddy 话题每轮都会被塞进一段提取提示词的垃圾）。后台调用不止一种、频率不低，允许清单（§6.16）是必需品不是保险 | echo 日志两轮 spike 交叉验证 |
 | 5 | 主回合 `stream: true`（SSE）；起标题非流式。**两种响应形态均被接受并原生显示**（实测 3 轮往返全通） | 测试会话回读 |
 | 6 | 每轮**全量历史重发**（实测第 2 轮：user＋assistant＋user，body 201KB）；用户消息内混 `<system-reminder>` 块（首条 user 消息含 23,692 字环境注入）——转发前必须剥 | echo 日志 |
 | 7 | 请求带 `tools`/`tool_choice`（忽略之）；`max_tokens` 128000；`thinking` adaptive | echo 日志 |
 | 8 | 客户端静等 ≥40 秒（延迟 40s 的回答照常显示；未测更久，保险起见 ping 保活照做） | 延迟测试 |
 | 9 | **v2/provider_config.json 热加载**：文件改完 `ListModels` 立即可见，无需重启应用——供应商可由命令幂等安装 | spike 全程 |
 | 10 | 配置形状（schemaVersion=1）：`providerRules[{providerId, providerName, templateId, config{group, access{type,apiKey}, api{type,baseUrl}, personalModelIds, modelOrder}}]`＋`providerOrder`＋`providerModelRules[{modelId, providerId, config{enabled}}]`；spike 按 此形插入并精确摘除成功 | patch＋回滚实测 |
+| 11 | **直接 patch 进配置的字面量 apiKey 被原样传输**（实证：写入 `spike-no-key` → 请求头 `x-api-key: spike-no-key`）；UI 录入的密钥才会被应用脱敏进 credentials.json（配置里留 `[已脱敏:…]` 占位）；**应用会周期性重写该文件**（对已有条目重脱敏），spike 窗口（约 40 分钟）内未动外部插入的条目（移除时与备份逐字段一致） | echo 日志＋builder check 实测 |
+| 12 | **起标题响应的纯文本也被直接用作标题**（实测：测试会话标题＝echo 固定回答原文，未按 JSON 解析失败处理）——本地起标题按请求自带契约回 `{"title": "…"}`，即使形状不合也有兜底 | 归档会话标题回查 |
+| 13 | **生产形态超时定谳（通过）**：先发 SSE 头＋每 10 秒 `event: ping`、**170 秒后一次交付——回答照常显示、无断连**（请求 14:54:06→交付 14:56:56；覆盖桥 180 秒硬超时全程；纯静默〔无头无 ping〕已另验 40 秒）——「等答案一次交付」模型成立，真流式稳留 v2 | 第二轮 spike（170s 延迟＋ping） |
 
 **（b）link 侧——代码审读（main@de861bb）**：
 
 | # | 事实 | 验证方式 |
 |---|---|---|
-| 11 | answer 通道仍截在 `MAX_BODY=8000`（store.py:32；test_ask.py:462–464 钉死）——分支 d27b1af 的放宽需重做：**只做 `MAX_ANSWER_BODY=32000` 上限，显示层截断不再需要**（答案原生显示，无上下文成本） | 代码审读＋分支对照 |
-| 12 | ask/answer 按 `asks/<编号>.json` 登记路由，answer 只投提问者；等待/超时/collect/心跳语义白拿（旧稿事实 9 沿用） | 代码审读 |
-| 13 | 注册→caps 时序坑：早发 caps 被拒走 spool 静默失败（旧稿事实 14 沿用；分支 §6.15 时序照搬） | 代码审读 |
-| 14 | `wake.sweep` 会盯有信且无 hook 心跳的固定 sid——服务 sid 前缀排除沿用（旧稿 §6.12） | 代码审读 |
-| 15 | ui 群聊页读 inbox＋archive（ui.py:158）——网关发的 ask（JSON body）天然出现在群聊页＝诚实留痕 | 代码审读 |
-| 16 | serve 单进程、停止标记、界面/终端两条拉起路径读同一 bridge.json（旧稿事实 10 沿用） | 代码审读 |
+| 14 | answer 通道仍截在 `MAX_BODY=8000`（store.py:32；test_ask.py:462–464 钉死）——分支 d27b1af 的放宽需重做：**只做 `MAX_ANSWER_BODY=32000` 上限，显示层截断不再需要**（答案原生显示，无上下文成本） | 代码审读＋分支对照 |
+| 15 | ask/answer 按 `asks/<编号>.json` 登记路由，answer 只投提问者；等待/超时/collect/心跳语义白拿（旧稿事实 9 沿用） | 代码审读 |
+| 16 | 注册→caps 时序坑：早发 caps 被拒走 spool 静默失败（旧稿事实 14 沿用；分支 §6.15 时序照搬） | 代码审读 |
+| 17 | `wake.sweep` 会盯有信且无 hook 心跳的固定 sid——服务 sid 前缀排除沿用（旧稿 §6.12）；**`SERVICE_SID_PREFIX` 与 `link bridge` 命令在 main 上不存在，需随摘回重做** | 代码审读（builder check 复核） |
+| 18 | ui 群聊页读 inbox＋archive（ui.py:169）——网关发的 ask（JSON body）天然出现在群聊页＝诚实留痕 | 代码审读 |
+| 19 | serve 单进程、停止标记、界面/终端两条拉起路径读同一 bridge.json（旧稿事实 10 沿用） | 代码审读 |
 
 **（c）WorkBuddy/CDP 侧——W2 六轮实锤（全部在分支 `workbuddy-bridge-w2@fdeab9b`）**：
 
 | # | 事实 | 出处 |
 |---|---|---|
-| 17 | 选择器全套已定谳：input=`[data-slate-editor="true"]`、send=`button.cr-send-button`（disabled⇔空，React 启用延迟）、new_chat=`button.workspace-new-task-button`（点击换装编辑器）、replies=`.cr-frame--left`、正文=`.cr-agent__content > :last-child`（与状态行/页脚分离）、busy=`.cr-collapse:not(.cr-collapse--completed)`（真信号；data-status 出生即 complete 不可用）；打字要清残留（execCommand 打断 Slate，改 CDP 键盘事件）、空正文不判完、零宽水印 `&#8203;` 要洗 | wbcdp.py＋wbmark.py（fdeab9b 等 6 提交） |
-| 18 | **侧栏任务列表选择器未勘察**（回切依赖，W1' 待办）；WorkBuddy 侧边栏每个话题一个任务条目 | 未验 |
+| 20 | 选择器全套已定谳：input=`[data-slate-editor="true"]`、send=`button.cr-send-button`（disabled⇔空，React 启用延迟）、new_chat=`button.workspace-new-task-button`（点击换装编辑器）、replies=`.cr-frame--left`、正文=`.cr-agent__content > :last-child`（与状态行/页脚分离）、busy=`.cr-collapse:not(.cr-collapse--completed)`（真信号；data-status 出生即 complete 不可用）；打字要清残留（execCommand 打断 Slate，改 CDP 键盘事件）、空正文不判完、零宽水印 `&#8203;` 要洗 | wbcdp.py＋wbmark.py（fdeab9b 等 6 提交） |
+| 21 | **侧栏任务列表选择器未勘察**（回切依赖，W1' 待办）；WorkBuddy 侧边栏每个话题一个任务条目 | 未验 |
+| 22 | **分支与 main 的分叉比 w2 时代大**：ui-3 并入后 store.py +286 行、wake.py +201 行、cli.py +180 行、router.py ±72 行，桥挂载点（bridge.json 读取、serve 挂线程、`link bridge` 命令）被并掉——摘回是重新对接，不是纯 cherry-pick | git diff --stat（builder check 复核） |
 
 ## 4. 方案选择（已与用户确认）
 
@@ -175,7 +179,8 @@ WorkBuddy.exe --remote-debugging-port=9222（用户专用快捷方式启动）
 8. **只做问答等价操作**：桥不读问答界面之外的数据，不点问答流程之外的东西（继承）。
 9. **起标题本地应答**：识别 `x-zcode-query-source: session_title`（或 system 起首特征
    兜底），取问题文本剥 reminder 后前 30 字，回 `{"title": "…"}` 纯文本——零 token、
-   不进队列、不打 WorkBuddy。识别不了也算安全失败（标题空着无碍）。
+   不进队列、不打 WorkBuddy。**兜底已实测**（事实 12）：响应即使是普通文本也会被直接
+   用作标题，按 JSON 契约回只是更稳，识别不了也不出事。
 10. **system-reminder 剥离**：最新 user 消息剥 `<system-reminder>…</system-reminder>` 块
     再作为 q 转发；剥完为空的按错误文本回。
 11. **SSE 形状**：等待期每 10 秒发 `event: ping`；答案到后一次交付（message_start →
@@ -189,8 +194,17 @@ WorkBuddy.exe --remote-debugging-port=9222（用户专用快捷方式启动）
 14. **markdown 还原**（继承）：答案 innerHTML→markdown，代码答案回会话可直接用；零宽
     水印照洗。
 15. **唤醒排除**（继承）：两个服务 sid 都带 `link-bridge-` 前缀，sweep 一行跳过。
-16. **网关鉴权**：bridge.json 存 token（装模型时随机生成，同写进供应商 apiKey）；请求
-    Bearer 不符回 403。仅绑 127.0.0.1。
+16. **允许清单与鉴权（v1 不校验 token）**。允许清单：只转发
+    `x-zcode-query-source: main_turn`；`session_title` 本地应答（§6.9）；
+    **`project_memory_extract` 与一切未知来源 → 本地最小占位应答＋记 log/bridge.log，
+    绝不转发**——后台调用（记忆提取**每回合完成后都来**，事实 4；起标题在首回合完成后；
+    将来可能的摘要/建议类）不得污染 WorkBuddy 话题、不得占用串行队列；桥对话的内容也
+    不该经模型写进项目记忆，跳过是正确行为而非妥协。鉴权：v1 **不校验**——依赖①仅绑
+    127.0.0.1；②不发 CORS 头
+    （浏览器跨源 POST 被预检挡住）；③本地进程威胁与已接受的 9222 调试端口同信任级。
+    不设 token 的直接原因：应用会周期性重写 provider_config.json（事实 11），双写的
+    token 可能被重脱敏悄悄破坏、表现为全线 403。安装命令仍写随机占位 apiKey（配置
+    schema 非空；事实 11 证明字面量会被原样传输，但不校验它）。
 17. **停止收尾**（继承＋网关侧）：桥＝守护线程＋停止事件＋有界 join 190 秒，当条答完
     落队、下次投出；网关线程也守护，退出时对在途请求尽力回「桥正在停止」错误文本再
     断开，回不了的由客户端显示原生连接错误。
@@ -201,10 +215,10 @@ WorkBuddy.exe --remote-debugging-port=9222（用户专用快捷方式启动）
 
 ## 7. 操作者与部署
 
-- 启用：`link bridge on`（写 bridge.json：`{"workbuddy": true, "port": 8765, "token":
-  "<随机>"}`）→ 重启 router（界面停止/启动按钮）；
+- 启用：`link bridge on`（写 bridge.json：`{"workbuddy": true, "port": 8765}`，v1 不写
+  token——见 §6.16）→ 重启 router（界面停止/启动按钮）；
 - 装模型：`link bridge model`（把供应商 `workbuddy-bridge`＋模型 `workbuddy:chat` 写进
-  ZCode，token 自动填好；`link bridge model --remove` 摘除）；漂移时按打印的手动步骤做；
+  ZCode，apiKey 填随机占位；`link bridge model --remove` 摘除）；漂移时按打印的手动步骤做；
 - WorkBuddy 启动：专用快捷方式带 `--remote-debugging-port=9222`（沿用）；
 - **使用姿势**：新建对话 → 模型选 `workbuddy:chat` → 打字。多轮直接续问；想换干净上下
   文就再开一条新对话（＝新 WorkBuddy 话题）；
@@ -220,7 +234,7 @@ WorkBuddy.exe --remote-debugging-port=9222（用户专用快捷方式启动）
 
 | # | 测什么 | 怎么测 |
 |---|---|---|
-| T1 | 网关协议分流 | 构造 anthropic 请求：session_title→本地标题 JSON；main_turn→转发路径；reminder 剥离（含首条 23k 注入形状）；剥后为空的错误文本 |
+| T1 | 网关协议分流（允许清单） | 构造 anthropic 请求：session_title→本地标题 JSON；main_turn→转发路径；**project_memory_extract 与未知 source→本地占位＋记日志、不进队列**；reminder 剥离（含首条 23k 注入形状）；剥后为空的错误文本 |
 | T2 | SSE 编码与保活 | 假答案延迟到达：ping 间隔事件序列、一次交付的六事件、非流式整段 JSON（假时钟） |
 | T3 | 网关身份时序 | 注册→等 agents 文件→ask（照搬分支时序测试形状），失败重试记 log |
 | T4 | 全回路 e2e | 桥挂 echo 假驱动：HTTP 请求→ask 入队→run_once→桥认领→answer→run_once→网关取到→SSE 响应文本正确 |
@@ -228,7 +242,7 @@ WorkBuddy.exe --remote-debugging-port=9222（用户专用快捷方式启动）
 | T6 | 串行并发 | 两个并发请求 → 假驱动收到的处理顺序串行、两个响应各自正确 |
 | T7 | 失败路径 | 驱动抛错→错误文本进响应；桥关→「没有人声明这项能力」代答进响应；挂等 200s 超时→错误文本 |
 | T8 | answer 32000 | store 层：answer 不截在 8000、超 32000 截断；send/ask 仍 8000（更新 test_ask.py:462 钉的用例） |
-| T9 | 供应商安装 | 幂等插入、精确摘除、schema 漂移拒改＋打印手动步骤、token 双写 |
+| T9 | 供应商安装 | 幂等插入、精确摘除、schema 漂移拒改＋打印手动步骤、apiKey 占位写入 |
 | T10 | 停止收尾 | 停止事件后网关不接新请求、在途尽力回错误；桥的当条照旧完成（沿用分支测试） |
 | T11 | 唤醒排除 | 两个服务 sid 有信不触发 sweep（沿用分支测试形状） |
 | T12 | 驱动与还原 | wbws/wbmark/wbcdp 的分支测试套件随文件摘回跑绿（含 mock_chat.html＋无头 Chrome 冒烟） |
@@ -254,6 +268,8 @@ WorkBuddy.exe --remote-debugging-port=9222（用户专用快捷方式启动）
   （新话题＋ctx，答案仍有上下文，但话题分叉）。
 - 模型只回文本：编码 agent 会话选 `workbuddy:chat` 会得到纯文本回复、不执行工具——
   v1 定位聊天，这是设计边界不是缺陷。
+- **桥对话不进项目记忆**：每回合后的记忆提取请求被网关本地跳过（§6.16）——桥对话
+  的内容不该经模型写进项目记忆，这是设计选择；副作用是桥对话不会贡献任何记忆。
 - 进程被硬杀丢当条（继承）；停止按钮/Ctrl+C/正常重启不丢（§6.17）。
 - WorkBuddy 改版→选择器失效→响亮失败；维护＝更新 wbcdp 常量＋mock 同步改（六轮实锤
   的既有纪律）。
@@ -269,7 +285,8 @@ WorkBuddy.exe --remote-debugging-port=9222（用户专用快捷方式启动）
   已验可用）与线程生命周期；
 - 从分支摘回的清单与方式：wbws/wbmark/wbcdp/bridge＋对应测试＋mock_chat.html 原样；
   d27b1af 只取 `MAX_ANSWER_BODY=32000` 半（显示截断不要）；bridge.py 需改造（JSON body、
-  同步三层、conv 状态）；
+  同步三层、conv 状态）。**摘回是重新对接不是 cherry-pick**（事实 22：ui-3 之后
+  store/wake/cli/router 分叉数百行，桥挂载点在 main 上已不存在——按当前代码重写挂载）；
 - 文档同步：《link_anything设计.md》「harness 的两种用法」补模型面一段；桥设计两版
   （2026-11-30／本稿）互指。
 
@@ -285,5 +302,5 @@ WorkBuddy.exe --remote-debugging-port=9222（用户专用快捷方式启动）
 | conv 状态 | data/bridge-conv.json 持久化（重启不丢映射） | 改内存态＝重启后全部走降级 |
 | 网关挂等上限 | 200 秒（桥 180＋余量） | 调常数 |
 | ping 间隔 | 10 秒 | 调常数 |
-| 网关鉴权 | 默认装模型时生成随机 token 双写 | 关掉＝bridge.json 不写 token |
+| 网关鉴权 | **不校验**（127.0.0.1＋无 CORS＋与 9222 同信任级；token 会被应用重脱敏破坏，见 §6.16） | 加回 token：装模型时生成随机值双写、403 拦截 |
 | 安装命令 | 自动 patch v2/provider_config.json，漂移退手动 | 改纯手动（删命令） |
