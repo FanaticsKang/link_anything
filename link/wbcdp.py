@@ -11,11 +11,15 @@ wbws.WSClient 当通道：send 每次自增 id 发 {'id','method','params'}，�
 (returnByValue=True)，页面脚本抛错（exceptionDetails）转 CDPError。
 
 聊天驱动（SELECTORS / WorkBuddyDriver）：把传输层当通道，驱动 WorkBuddy
-聊天页走「连接→新建→（有残留时键盘清空）→打字→等按钮启用→发送→等完成→
-读回复→关连接」一条流程。选择器集中在 SELECTORS 常量表（值是勘察真实页面后回填
+聊天页走「连接→新建（续问时跳过）→（有残留时键盘清空）→打字→等按钮启用→发送→
+等完成→读回复→关连接」一条流程。选择器集中在 SELECTORS 常量表（值是勘察真实页面后回填
 的，逻辑不随值变）。ask 一问一连：等完成期间的轮询每步都是独立 evaluate，
 任何一步超时连接都会被传输层作废，所以一问用一条全新连接、完毕（无论成败）
-立刻 close，绝不复用。完成信号（W2 逐拍实测）：**回答帧状态行的
+立刻 close，绝不复用。对话同步三层还靠两个侧栏读法：switch_topic(title) 点
+侧栏文本匹配条目切回旧话题（找不到返回 False，桥侧据此降级）；
+current_topic_title() 读侧栏当前话题条目标题（读不到返回 ''，桥侧用问题前
+30 字兜底）——sidebar_item 选择器 W1' 勘察未做、值先空串，两个读法都不开
+连接直接报「读不到」。完成信号（W2 逐拍实测）：**回答帧状态行的
 cr-collapse--completed 类**——生成中状态行挂 --streaming（深度思考中）、
 过程态无 completed 类（继续处理任务过程），都算还在答（忙碌态优先，
 此期间文本稳定不得抢答）；挂上 --completed＝答完。状态行不在的界面
@@ -156,6 +160,10 @@ SELECTORS = {
     #   .cr-collapse 状态行——生成中挂 --streaming（深度思考中）、过程态无
     #   completed 类（继续处理任务过程）、完成才挂 --completed。状态行整个
     #   不在的界面版本不误报忙碌，落文本稳定兜底）
+    'sidebar_item': '',
+    # ↑ 侧栏话题条目（对话同步三层的回切/读标题靠它）。W1' 勘察未做：值先空串
+    #   ＝未勘察，switch_topic/current_topic_title 不开连接直接报「读不到」，
+    #   桥侧回切一律走降级、标题一律走 q 前 30 字兜底；勘察后回填
 }
 
 
@@ -182,22 +190,75 @@ class WorkBuddyDriver:
             self._selectors.update(selectors)
         self.log = log
 
-    def ask(self, question):
+    def ask(self, question, new_topic=True):
         """把问题发给 WorkBuddy 聊天页并等回复，返回 markdown 文本。
 
-        连不上目标页抛 ConnectError；回复还原后 strip 为空抛
+        new_topic=False 跳过 _click_new_chat（续问：同话题直接打字，对话同步
+        三层的第一层）；True＝点新建开新话题（带压缩历史前缀的首条由调用侧拼
+        好传进来）。连不上目标页抛 ConnectError；回复还原后 strip 为空抛
         CDPError('没读到回复')。一问一连：本趟无论成败，返回前都 close 掉
         这条连接——传输层的超时语义会让作废连接不可复用，换新连接重来。
         """
         ws_url = find_page(self._port, self._url_pattern, timeout=self._step_timeout)
         page = CDPPage(ws_url, timeout=self._step_timeout)
         try:
-            self._click_new_chat(page)
+            if new_topic:
+                self._click_new_chat(page)
             self._type_question(page, question)
             baseline = self._count_replies(page)
             self._click_send(page)
             truncated = self._wait_completion(page, baseline)
             return self._read_reply(page, truncated)
+        finally:
+            page.close()
+
+    # ---- 话题侧栏（对话同步三层的回切与读标题；选择器 W1' 待勘察） ----
+
+    def switch_topic(self, title) -> bool:
+        """点侧栏里标题文本匹配的话题条目，切回旧话题；条目不在返回 False（不抛
+        ——调用侧据此降级：新建话题＋压缩历史）。sidebar_item 选择器还是空串
+        （W1' 未勘察）时同样 False：不开连接、不碰页面。一问一连的同款纪律：
+        本趟无论成败都关连接。
+
+        匹配＝条目文本 trim 后与标题全等（精确优先，逻辑不随选择器值变）。
+        """
+        selector = self._selectors['sidebar_item']
+        if not selector:
+            return False
+        ws_url = find_page(self._port, self._url_pattern, timeout=self._step_timeout)
+        page = CDPPage(ws_url, timeout=self._step_timeout)
+        try:
+            found = page.evaluate(
+                '(function(){var items=document.querySelectorAll(%s);'
+                'for(var i=0;i<items.length;i++){'
+                'var t=(items[i].textContent||"").trim();'
+                'if(t===%s){items[i].click();return true;}}'
+                'return false;})()' % (_js(selector), _js(title)))
+            return bool(found)
+        finally:
+            page.close()
+
+    def current_topic_title(self) -> str:
+        """读侧栏当前话题条目的标题文本；读不到返回 ''（调用侧用问题前 30 字
+        兜底）。读不到＝侧栏不在、没有当前条目、或 sidebar_item 选择器还是
+        空串（W1' 未勘察，不开连接直接 ''）。当前条目＝带 aria-current/
+        aria-selected 属性、或类名含 active/current/selected 的那个条目
+        （W1' 勘察后按真实形态收紧）。一问一连的同款纪律：读完就关连接。
+        """
+        selector = self._selectors['sidebar_item']
+        if not selector:
+            return ''
+        ws_url = find_page(self._port, self._url_pattern, timeout=self._step_timeout)
+        page = CDPPage(ws_url, timeout=self._step_timeout)
+        try:
+            title = page.evaluate(
+                '(function(){var items=document.querySelectorAll(%s);'
+                'for(var i=0;i<items.length;i++){var el=items[i];'
+                'if(el.getAttribute("aria-current")||el.getAttribute("aria-selected")'
+                '||/active|current|selected/i.test(el.className)){'
+                'return (el.textContent||"").trim();}}'
+                'return "";})()' % _js(selector))
+            return title if isinstance(title, str) else ''
         finally:
             page.close()
 

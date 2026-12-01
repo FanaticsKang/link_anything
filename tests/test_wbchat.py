@@ -1,14 +1,19 @@
 """WorkBuddyDriver 冒烟测试：起一个无头 Chrome 挂模拟聊天页（tests/html/
 mock_chat.html），走真 CDP 通道跑通「打字→发送→等完成→读回复→关连接」全流程。
-找不到 Chrome 或调试端口起不来时整类 skip。七条用例：①默认页（帧状态信号＋
+找不到 Chrome 或调试端口起不来时整类 skip。用例：①默认页（帧状态信号＋
 5 段流式）markdown 往返；②?nobusy 页帧不带 data-status，靠文本稳定兜底判完成
 且答案完整；③?stall 页 busy 亮着的思考期文本长时间不动——稳定兜底不得抢答，
 答案照常完整；④?forever 页流式不结束，硬超时到点带 [截断] 返回；⑤端口没人
 听＝ConnectError；⑥new_chat 选择器找不到＝降级续在当前对话且经 log 回调记
-一行；⑦答案只含正文——状态行与消耗页脚在 reply_body 节点之外，不得混进来。
-模拟页自带两处真实页的坑：发送键延迟启用（驱动必须等启用再点）与发送后的
-输入框残影（驱动必须先清空再打字）——回归即红。Chrome 进程与临时 profile
-由类级清理链收干净，unittest 不挂。"""
+一行；⑦答案只含正文——状态行与消耗页脚在 reply_body 节点之外，不得混进来；
+⑧续问（ask(new_topic=False)）不点新建——消息区不清空、回答帧累积；⑨侧栏
+回切——建两个话题后 current_topic_title 读得到当前标题、switch_topic 点旧
+条目切回、条目不在返回 False（mock 页带 ul.workspace-task-list 侧栏：新建＝
+加一条占位条目、首轮答完起标题、点条目＝清空消息区模拟换话题）。另有一个
+不依赖 Chrome 的类钉 sidebar_item 未勘察（值空串）时两个侧栏读法不开连接就
+报「读不到」。模拟页自带两处真实页的坑：发送键延迟启用（驱动必须等启用再
+点）与发送后的输入框残影（驱动必须先清空再打字）——回归即红。Chrome 进程
+与临时 profile 由类级清理链收干净，unittest 不挂。"""
 import os
 import shutil
 import socket
@@ -240,6 +245,58 @@ class TestWorkBuddyDriverSmoke(unittest.TestCase):
         driver = wbcdp.WorkBuddyDriver(port=free_port(), url_pattern='mock_chat')
         with self.assertRaises(wbcdp.ConnectError):
             driver.ask('x')
+
+    # ---- 对话同步三层在模拟页上的冒烟（侧栏条目由 mock 脚本增删） ----
+
+    def test_continue_without_new_topic_keeps_frames(self):
+        # 续问（new_topic=False）＝不点新建：消息区不被清空，回答帧累积——
+        # 点了新建的话 mock 会清掉全部消息，帧数会回到 1
+        self._open()
+        driver = wbcdp.WorkBuddyDriver(port=self.port, url_pattern='mock_chat',
+                                       stable_seconds=0.3)
+        out1 = driver.ask('你好')
+        out2 = driver.ask('再问', new_topic=False)
+        self.assertIn('收到：你好', out1)
+        self.assertIn('收到：再问', out2)
+        page = wbcdp.CDPPage(wbcdp.find_page(self.port, 'mock_chat', timeout=10.0),
+                             timeout=10.0)
+        try:
+            frames = page.evaluate('document.querySelectorAll(".cr-frame--left").length')
+        finally:
+            page.close()
+        self.assertEqual(frames, 2)    # 第一轮的帧还在＝第二轮没点新建
+
+    def test_new_topic_and_switch_topic_roundtrip(self):
+        # 侧栏回切全回路：建两个话题（各一轮，mock 在答完时起标题）→ 读当前
+        # 标题 → 点旧条目切回（mock 清空消息区模拟换话题）→ 条目不在＝False
+        self._open()
+        driver = wbcdp.WorkBuddyDriver(port=self.port, url_pattern='mock_chat',
+                                       stable_seconds=0.3,
+                                       selectors={'sidebar_item': 'li.workspace-task-item'})
+        self.assertEqual(driver.current_topic_title(), '')       # 还没建话题：读不到
+        driver.ask('第一个问题')
+        self.assertEqual(driver.current_topic_title(), '第一个问题')  # 答完起了标题
+        driver.ask('第二个问题')                                   # 新话题＝新建条目
+        self.assertEqual(driver.current_topic_title(), '第二个问题')
+        self.assertTrue(driver.switch_topic('第一个问题'))         # 点旧条目切回
+        self.assertEqual(driver.current_topic_title(), '第一个问题')
+        self.assertFalse(driver.switch_topic('没有这个话题'))      # 条目不在：False 不抛
+        out = driver.ask('续问', new_topic=False)                  # 切回后续问
+        self.assertIn('收到：续问', out)
+
+
+class TestSidebarDefaults(unittest.TestCase):
+    """sidebar_item 未勘察（SELECTORS 值空串）时的形状：两个侧栏读法在开连接
+    之前就返回「读不到」——W1' 勘察回填前，回切一律走降级、标题一律走兜底。"""
+
+    def test_sidebar_item_selector_defaults_to_empty(self):
+        self.assertEqual(wbcdp.SELECTORS['sidebar_item'], '')
+
+    def test_empty_selector_short_circuits_without_connecting(self):
+        # port=1 没人听：短路发生在 find_page 之前，去连了就会 ConnectError 红
+        driver = wbcdp.WorkBuddyDriver(port=1, url_pattern='mock_chat')
+        self.assertEqual(driver.current_topic_title(), '')
+        self.assertFalse(driver.switch_topic('任意话题'))
 
 
 if __name__ == '__main__':
