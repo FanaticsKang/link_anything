@@ -99,6 +99,12 @@ class TestCliAgent(_CliTestBase):
         req2 = [r for r in reqs if r['session_id'] == 'sid-new2'][0]
         self.assertEqual(req2['name'], 's2')
 
+    def test_register_manual_prints_suggestion(self):
+        # ui4：手工路径同样打印改名建议行（新会话把标题改成 <name>@link）
+        rc, out, _err = self._run(['register', '--name', 'a1', '--desc', 'd'], sid='sess_y')
+        self.assertEqual(rc, 0)
+        self.assertIn('建议：调用 RenameSession 工具把本会话（sess_y）标题改为 a1@link。', out)
+
     # ---- register --request（ui3：按已交值守的创建请求自注册，表单值只进请求文件）----
 
     def agent_request(self, **over):
@@ -133,6 +139,19 @@ class TestCliAgent(_CliTestBase):
         self.assertIn('张三', out)
         self.assertIn('已入队', out)
         self.assertIn('不在线', out)                        # router 不在线提示照旧
+
+    def test_register_request_writes_project_and_prints_suggestion(self):
+        # ui4：请求带的 project（注册表标题）随注册链路落进入队的 regs 文件；
+        # 末行建议新会话调用 RenameSession 把标题改为 <name>@link
+        rec = self.agent_request(name='a1', project='link_anything')
+        rc, out, _err = self._run(['register', '--request', rec['id']], sid='sess_x')
+        self.assertEqual(rc, 0)
+        self.assertIn('建议：调用 RenameSession 工具把本会话（sess_x）标题改为 a1@link。', out)
+        pending = self.store.pending('regs')
+        self.assertEqual(len(pending), 1)
+        req = json.loads(pending[0].read_text(encoding='utf-8'))
+        self.assertEqual(req['project'], 'link_anything')
+        self.assertIsNone(self.store.request(rec['id']))    # 请求销账
 
     def test_register_request_auto_mode_ignores_caps(self):
         # auto 档：能力由新会话自己声明（caps --add），请求里带着 caps 也不入队

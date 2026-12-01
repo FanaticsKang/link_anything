@@ -176,7 +176,8 @@ def _request_caps(rec):
 
 def _register_from_request(store, sid, rid):
     """register --request：按已交值守的创建请求注册（表单值只进请求文件，一个字不进 prompt）。
-    会话 ID 取环境变量：新会话被 CreateSession 起来后，自己跑这条命令完成自注册。"""
+    会话 ID 取环境变量：新会话被 CreateSession 起来后，自己跑这条命令完成自注册。
+    ui4：请求带的 project（注册表标题，非字符串按没有）随注册入队，由 router 落进 agent 记录。"""
     rec = store.request(rid)
     if rec is None or rec.get('kind') != 'agent':
         print('错误：没有这个待创建请求', file=sys.stderr)
@@ -189,12 +190,15 @@ def _register_from_request(store, sid, rid):
         if problem is not None:
             print('错误：%s' % problem, file=sys.stderr)
             return 1
-    store.enqueue_reg(name, sid, 'local', rec.get('desc') or '', rec.get('harness') or '')
+    project = rec.get('project') if isinstance(rec.get('project'), str) else ''
+    store.enqueue_reg(name, sid, 'local', rec.get('desc') or '', rec.get('harness') or '',
+                      project)
     if caps:
         store.enqueue_caps(name, sid, caps, [])
     store.consume_request(rid)
     print('注册请求已入队（名字 %s）。' % name)
     _warn_router(store)
+    print('建议：调用 RenameSession 工具把本会话（%s）标题改为 %s@link。' % (sid, name))
     return 0
 
 
@@ -212,6 +216,7 @@ def _cmd_register(args):
     store.enqueue_reg(name, sid, 'local', args.desc or '')
     print('注册请求已入队（名字 %s）。' % name)
     _warn_router(store)
+    print('建议：调用 RenameSession 工具把本会话（%s）标题改为 %s@link。' % (sid, name))
     return 0
 
 

@@ -305,16 +305,21 @@ def _plain(rec, key):
 def _agent_prompt(rid, py, cli, caps_mode):
     """给新 agent 会话的 CreateSession prompt（brief 逐字模板）。caps_mode 为 'auto' 用自动档
     （注册后自己探索仓库、自我声明能力项）；其余一切取值——含缺字段的手改记录——都按
-    manual 档：保守的一档，新会话少做事。正文只有编号与命令路径，不含任何表单值。"""
+    manual 档：保守的一档，新会话少做事。正文只有编号与命令路径，不含任何表单值。
+    ui4：两档末尾都加自改名一步——按 register 输出里「建议：」开头的那一行（按标记找，
+    不按行位置）调用 RenameSession 把会话标题改成 <名字>@link；名字不进本模板，
+    由 register 输出按它自己入队的名字给全。"""
     if caps_mode == 'auto':
         return '\n'.join([
             '你是 link_anything 的 agent。先用 Bash 运行 "%s" "%s" register --request %s。' % (py, cli, rid),
             '注册完成后：探索当前工作目录的仓库（README、设计文档、目录结构），总结你能回答什么，'
             '再用 Bash 运行 "%s" "%s" caps --add "名字=说明"（一条一项、可重复）自我声明 3～8 条能力项——'
-            '说明里不要写路径、会话 ID——然后结束本轮。' % (py, cli),
+            '说明里不要写路径、会话 ID——然后按 register 输出里「建议：」开头的那一行调用 RenameSession 工具'
+            '改本会话标题，最后结束本轮。' % (py, cli),
         ])
     return ('你是 link_anything 的 agent。用 Bash 运行 "%s" "%s" register --request %s，'
-            '注册完成后结束本轮，不要做别的。' % (py, cli, rid))
+            '注册完成后按输出里「建议：」开头的那一行调用 RenameSession 工具改本会话标题，'
+            '然后结束本轮，不要做别的。' % (py, cli, rid))
 
 
 def render_jobs(jobs, py, cli, store=None):
