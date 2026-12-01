@@ -1,6 +1,6 @@
 """bridgegw.py 测试：纯函数区（允许清单分类、取当前问、reminder 剥净、本地标题、
-LOCAL_MINIMAL 占位、ask body 编码、ctx 压缩三上限、SSE 帧编码、六事件序列与
-非流式整段响应——断言逐字面量）＋ Gateway 类（HTTP 线程、ask 回路、SSE ping
+LOCAL_MINIMAL 占位、ask body 编码与超限预算、ctx 压缩三上限、SSE 帧编码、六事件
+序列与非流式整段响应——断言逐字面量）＋ Gateway 类（HTTP 线程、ask 回路、SSE ping
 保活、e2e 全回路、并发、失败路径、身份时序）。纯函数夹具照 spike 实测形状
 （spec §3 事实 3-7）：main_turn 全量历史带 23k 环境注入、session_title 的
 Generate a concise title system、project_memory_extract 来源、content 块数组。
@@ -23,12 +23,13 @@ from unittest import mock
 
 from link import bridgegw
 from link.bridge import (BRIDGE_HARNESS, CAP_NAME, ERR_CONNECT, GW_HARNESS,
-                         GW_SID, Bridge, startup_service)
+                         GW_SID, Bridge, parse_ask_body, startup_service)
 from link.bridgegw import (EMPTY_QUESTION_TEXT, Gateway, LOCAL_MINIMAL,
                            answer_events, build_body, classify, compact_ctx,
-                           json_response, latest_user_text, local_title,
-                           sse_chunk, strip_reminders)
+                           fit_body, json_response, latest_user_text,
+                           local_title, sse_chunk, strip_reminders)
 from link.router import run_once
+from link.store import MAX_BODY
 from link.wbcdp import ConnectError
 from tests.test_bridge import _Sync, _nosleep
 from tests.test_cli import _CliTestBase
@@ -235,6 +236,68 @@ class TestBuildBody(unittest.TestCase):
         self.assertEqual(json.loads(body), {'conv': 'c1', 'q': '问', 'ctx': '上下文'})
         self.assertEqual(parse_ask_body(body),
                          {'conv': 'c1', 'q': '问', 'ctx': '上下文'})
+
+
+class TestFitBody(unittest.TestCase):
+    """fit_body 预算（终审 F1，ask 通道 MAX_BODY 硬限 §6.13）：不超原样；超限先砍
+    ctx 保 q 完整；q 自己超才截 q 并逐字带 '[问题超长已截断]'；换行密集 ctx（JSON
+    转义 \\n 翻倍形状）按编码后长度生效；任何形状返回的都是合法 JSON 且 ≤ limit
+    ——不预算的话 store 会把超长 JSON 无脑截到 MAX_BODY，截坏的 body 桥侧
+    parse_ask_body 认不出协议、整块垃圾当问题打给 WorkBuddy。"""
+
+    def test_within_limit_returns_build_body_verbatim(self):
+        # 不超：原样返回（默认上限就是 store 的 MAX_BODY，显式传同值同结果）
+        self.assertEqual(fit_body('c1', '问题', '历史'),
+                         build_body('c1', '问题', '历史'))
+        self.assertEqual(fit_body('c1', '问题', '历史', MAX_BODY),
+                         build_body('c1', '问题', '历史'))
+
+    def test_over_limit_cuts_ctx_keeps_q_complete(self):
+        # 超限：先砍 ctx——q 一字不少，ctx 截尾缩到能放下；返回仍是桥认得出的协议
+        q, ctx = '问题' * 30, '历史' * 400       # 编码后远超 200
+        body = fit_body('c1', q, ctx, 200)
+        self.assertLessEqual(len(body), 200)
+        parsed = parse_ask_body(body)
+        self.assertIsNotNone(parsed, '预算后必须仍是合法协议 JSON')
+        self.assertEqual(parsed['conv'], 'c1')
+        self.assertEqual(parsed['q'], q)                   # q 完整保住
+        self.assertTrue(ctx.startswith(parsed['ctx']))     # ctx 是原 ctx 的前缀（截尾）
+        self.assertLess(len(parsed['ctx']), len(ctx))
+
+    def test_q_alone_over_limit_truncates_with_marker(self):
+        # q 自己就超（ctx 已是空）：截 q 到能放下并逐字追加标记（标记也占预算）
+        q = '甲' * 300
+        body = fit_body('c1', q, '', 100)
+        self.assertLessEqual(len(body), 100)
+        parsed = json.loads(body)
+        self.assertTrue(parsed['q'].endswith('[问题超长已截断]'))   # 标记文本逐字
+        self.assertTrue(q.startswith(parsed['q'][:-11]))           # 截的是前缀＋标记
+        self.assertLess(len(parsed['q']), len(q))
+
+    def test_newline_dense_ctx_escaping_doubles_still_fits(self):
+        # 换行密集 ctx：每个 \n 编码成两字，6000 字 ctx 能编到 ~9000——预算必须按
+        # 编码后长度算，砍完刚好放得下且 q 完整
+        q, ctx = '问题', '\n' * 900
+        self.assertGreater(len(build_body('c1', q, ctx)), 300)     # 转义翻倍形状钉住
+        body = fit_body('c1', q, ctx, 300)
+        self.assertLessEqual(len(body), 300)
+        parsed = json.loads(body)
+        self.assertEqual(parsed['q'], q)
+        self.assertEqual(set(parsed['ctx']), {'\n'})
+        self.assertLess(len(parsed['ctx']), 900)
+
+    def test_degenerate_shapes_keep_json_valid_within_limit(self):
+        # conv 异常巨大（x-session-id 是客户端给的，不设防）：连 conv 一起截仍保
+        # 协议形状；limit 连最小形状都容不下：极限兜底 '{}'——不变式（合法 JSON
+        # 且 ≤ limit）任何形状不破
+        body = fit_body('x' * 500, '问', '', 60)
+        self.assertLessEqual(len(body), 60)
+        parsed = parse_ask_body(body)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed['q'], '[问题超长已截断]')   # 只放得下标记本身
+        tiny = fit_body('x' * 500, '问', '', 10)
+        self.assertLessEqual(len(tiny), 10)
+        self.assertEqual(json.loads(tiny), {})             # 合法 JSON 兜底
 
 
 class TestCompactCtx(unittest.TestCase):
@@ -867,6 +930,41 @@ class TestGatewayE2E(_GatewayTestBase):
         # 线程不崩：网关照常答下一条
         status, _, body = self._post(gw, self._turn('再来一问'))
         self.assertIn('答：再来一问', body.decode('utf-8'))
+
+    def test_long_q_and_dense_ctx_body_stays_valid_json_under_cap(self):
+        # 终审 F1 回归钉：长 q（贴代码/日志形状）＋换行密集长 ctx——编码后超
+        # MAX_BODY（8000），网关预算先砍 ctx 保 q 完整；桥收到的 body 必须仍是
+        # 合法 JSON 且 ≤8000（不预算的话 store 无脑截到 8000，截坏的 JSON 被桥
+        # 当旧语义垃圾问题打给 WorkBuddy，还会清掉 conv 指针让下轮话题分叉）
+        gw = self._mount_gateway()
+        self._mount_bridge(lambda: _Sync(self.actions))
+        q = '问' * 2000
+        turns = [('问%d\n' % i + '行\n' * 490, '答%d\n' % i + '行\n' * 490)
+                 for i in range(1, 7)]        # 6 轮换行密集历史 → compact_ctx 压满 6000 字
+        payload = self._turn(q, history=turns, stream=False)
+        full_ctx = compact_ctx(payload['messages'])
+        self.assertGreater(len(build_body('sess-big', q, full_ctx)), 8000)  # 必须超限才有效
+        with mock.patch.object(self.store, 'enqueue_ask',
+                               wraps=self.store.enqueue_ask) as spy:
+            status, _, body = self._post(gw, payload, session='sess-big')
+        self.assertEqual(status, 200)
+        self.assertEqual(spy.call_count, 1)
+        sent = spy.call_args.args[3]          # 网关发进 ask 通道的正文
+        self.assertLessEqual(len(sent), 8000)                 # ≤ ask 通道上限
+        parsed = parse_ask_body(sent)
+        self.assertIsNotNone(parsed, '入队 body 必须仍是合法协议 JSON（没被截坏）')
+        self.assertEqual(parsed['conv'], 'sess-big')
+        self.assertEqual(parsed['q'], q)                       # q 完整保住
+        self.assertTrue(full_ctx.startswith(parsed['ctx']))    # ctx 砍剩的是前缀
+        self.assertLess(len(parsed['ctx']), len(full_ctx))
+        self.assertTrue(any('ask body 超限截断' in l for l in self.gwlog))  # 截断记一行
+        # 回路照常走完：桥按协议解出（新 conv 带 ctx 前缀），整问完整进驱动
+        asks = [a for a in self.actions if a[0] == 'ask']
+        self.assertEqual(len(asks), 1)
+        self.assertTrue(asks[0][1].startswith('先前对话：'))
+        self.assertTrue(asks[0][1].endswith(q))
+        text = json.loads(body.decode('utf-8'))['content'][0]['text']
+        self.assertTrue(text.startswith('答：'))
 
 
 if __name__ == '__main__':

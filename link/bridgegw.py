@@ -9,7 +9,7 @@ x-zcode-query-source 分三种——main_turn（主回合，SSE，唯一允许�
 session_title（首回合完成后的起标题请求，非流式，本地答）、project_memory_extract
 （每回合完成后的记忆提取，非流式，本地跳过）。纯函数先把协议形状钉死；Gateway
 那层薄成胶水：分流调 classify、应答调 local_title/answer_events/json_response、
-转发的 body 用 build_body＋compact_ctx 编码。
+转发的 body 用 build_body＋compact_ctx 编码、超限过 fit_body 预算。
 
 规矩逐条对应设计：①允许清单（§6.16）只认 main_turn，其余（含头缺失的 None）一律
 local——后台调用（记忆提取每回合都来、起标题每会话一次、将来的摘要类）不得污染
@@ -27,6 +27,11 @@ ask body 不随全量历史膨胀——每轮重发的 anthropic 请求 body 实
 ⑦失败要响（§6.7）：答案文本原样透传——夹在 answer 里的 ERR_*、问不到的代答、
 挂等超时文本都照发；⑧停止收尾（§6.17）：置停止事件，serve 循环 ≤0.3 秒自查
 收尾、在途请求尽力回「桥正在停止」。鉴权 v1 不校验（仅绑 127.0.0.1，§6.16）。
+fit_body 是压缩之后的第二道闸：compact_ctx 只保形状不保硬限——多轮长问或换行
+密集的历史（JSON 转义 \\n 翻倍）编码后仍可能超 ask 通道的 MAX_BODY（§6.13 钉死
+不许动），超了就在网关侧先砍 ctx 保 q 完整、q 自己超才截 q 带标记，截断记一行
+日志——不预算的话 store 会把超长 JSON 无脑截到 MAX_BODY，截完不再是合法 JSON，
+桥侧 parse_ask_body 认不出协议、整块垃圾当问题打给 WorkBuddy。
 """
 import json
 import re
@@ -38,6 +43,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from link import ask
 from link.bridge import (BRIDGE_HARNESS, CAP_NAME, GW_HARNESS, GW_SID,
                          run_cli, startup_service)
+from link.store import MAX_BODY
 
 LOCAL_MINIMAL = '（桥接会话的后台调用，本地跳过）'   # 后台来源的本地占位答案（§6.16）
 REMINDER_RE = re.compile(r'<system-reminder>.*?</system-reminder>', re.S)
@@ -92,6 +98,53 @@ def build_body(conv: str, q: str, ctx: str) -> str:
     问题, ctx: 压缩历史（可空）}。与网络面旧语义共用一个解析口（桥侧
     parse_ask_body），这里只管编码成串；ensure_ascii=False，中文原样。"""
     return json.dumps({'conv': conv, 'q': q, 'ctx': ctx}, ensure_ascii=False)
+
+
+# 截 q 时逐字追加的标记（终审钉死文本）：看见它就知道问题被预算截过
+Q_TRUNC_MARK = '[问题超长已截断]'
+
+
+def fit_body(conv: str, q: str, ctx: str, limit: int = MAX_BODY) -> str:
+    """预算版 build_body（ask 通道 MAX_BODY 硬限，§6.13）：返回的总是合法 JSON
+    且 len ≤ limit。编码后不超 → 原样返回 build_body 的结果；超了先砍 ctx——q
+    完整保留，ctx 缩到能放下（砍剩的截尾即可，旧的在前的更值钱）；重编码仍超
+    （q 自己就超）才截 q——截到能放下并逐字追加 Q_TRUNC_MARK（标记也占预算）；
+    conv 异常巨大（头是客户端给的，怪形状不设防）连最小形状都放不下时连 conv
+    一起截，极限兜底回 '{}'——任何情况下都不发会被 store 截坏的非法 JSON。
+    截的口径是字符不是字节：store 的 MAX_BODY 本就按字符切（str(body)[:MAX_BODY]），
+    两边一致。截断本身不记日志——handler 持有网关的 _log，由它记。"""
+    body = build_body(conv, q, ctx)
+    if len(body) <= limit:
+        return body
+    keep = _max_fit(len(ctx), lambda k: len(build_body(conv, q, ctx[:k])) <= limit)
+    body = build_body(conv, q, ctx[:keep])
+    if len(body) <= limit:
+        return body                         # 砍 ctx 就放下了：q 完整
+    keep = _max_fit(len(q),
+                    lambda k: len(build_body(conv, q[:k] + Q_TRUNC_MARK, '')) <= limit)
+    body = build_body(conv, q[:keep] + Q_TRUNC_MARK, '')
+    if len(body) <= limit:
+        return body                         # 截 q 带标记
+    keep = _max_fit(len(conv),
+                    lambda k: len(build_body(conv[:k], Q_TRUNC_MARK, '')) <= limit)
+    body = build_body(conv[:keep], Q_TRUNC_MARK, '')
+    if len(body) <= limit:
+        return body                         # conv 异常巨大：连 conv 一起截
+    return '{}'                             # limit 连最小形状都容不下：合法 JSON 兜底
+
+
+def _max_fit(n: int, fits) -> int:
+    """0..n 里最大的 k 使 fits(k) 成立（二分；不成立也返回 0）。fits 必须单调——
+    k 变大更难成立。对「编码长度 ≤ limit」这类谓词天然成立：JSON 字符串的转义逐
+    字符独立（每个字符贡献 ≥1 个输出字符），前缀的编码长度随前缀单调不减。"""
+    lo, hi = 0, n
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if fits(mid):
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
 
 
 def compact_ctx(messages, max_turns=6, per_turn=1000, total=6000) -> str:
@@ -325,8 +378,14 @@ class _GwHandler(BaseHTTPRequestHandler):
         if stream:
             self._start_sse()           # 先发头：客户端立刻拿到 200＋事件流
         if q:
-            body = build_body(self.headers.get('x-session-id') or '', q,
-                              compact_ctx(payload.get('messages')))
+            conv_id = self.headers.get('x-session-id') or ''
+            ctx = compact_ctx(payload.get('messages'))
+            body = build_body(conv_id, q, ctx)
+            if len(body) > MAX_BODY:   # ask 通道硬限（§6.13）：先预算再入队，否则 store 无脑截坏 JSON
+                fitted = fit_body(conv_id, q, ctx, MAX_BODY)
+                gw._log('ask body 超限截断：原文 %d 字 → %d 字'
+                        % (len(body), len(fitted)))
+                body = fitted
             rec = ask.start_ask(gw.store, GW_HARNESS, [CAP_NAME], body)
             wait_sleep = gw._ping_sleep(self._write_frame if stream else None)
             try:
