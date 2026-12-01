@@ -1,10 +1,14 @@
 """router.py 测试：查出边 fan-out、退回、注册裁决、通道通知、崩溃恢复。"""
+import contextlib
+import io
+import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from link import router, wake
+from link import cli, router, wake
 from link.router import (
     decision,
     maybe_sweep,
@@ -108,6 +112,59 @@ class TestRouter(unittest.TestCase):
         self.assertEqual(self.store.agent('X')['harness'], 'wb')
         process_reg(dict(make_reg('Y', 'sid-Y')), self.store)
         self.assertNotIn('harness', self.store.agent('Y'))
+
+    # ---- register --harness（task4：--name 路径带部门入队，run_once 后落进记录）----
+
+    def _cli(self, argv, sid):
+        """进程内跑一条 cli 命令（环境只留 LINK_DATA 与会话 ID，输出收进 StringIO）：
+        --harness 是命令行旗标，得从 cli.main 进来才钉得住。"""
+        env = {k: v for k, v in os.environ.items() if k != 'ZCODE_SESSION_ID'}
+        env['LINK_DATA'] = str(self.store.root)
+        env['ZCODE_SESSION_ID'] = sid
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                rc = cli.main(argv)
+            except SystemExit as e:  # argparse 不认识的旗标：退出码 2，不当成功
+                rc = e.code if isinstance(e.code, int) else 1
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_register_cli_harness_lands_in_agent_record(self):
+        rc, _, _ = self._cli(['register', '--name', 'wb1', '--desc', '服务',
+                              '--harness', 'workbuddy'], 'sid-wb1')
+        self.assertEqual(rc, 0)
+        run_once(self.store)
+        self.assertEqual(self.store.agent('wb1')['harness'], 'workbuddy')
+
+    def test_register_cli_without_harness_keeps_old_shape(self):
+        # 不给 --harness：入队的请求与裁决后的记录都没有 harness 字段，照旧落 zcode 部门
+        rc, _, _ = self._cli(['register', '--name', 'z1', '--desc', '本地'], 'sid-z1')
+        self.assertEqual(rc, 0)
+        req = json.loads(self.store.pending('regs')[0].read_text(encoding='utf-8'))
+        self.assertNotIn('harness', req)
+        run_once(self.store)
+        self.assertNotIn('harness', self.store.agent('z1'))
+
+    def test_register_cli_harness_conflicts_with_request(self):
+        # --harness 与 --request 同给：与 --name/--desc 同款互斥报错，什么都不入队、请求不消费
+        rec = self.store.write_request({'kind': 'agent', 'harness': 'wb', 'name': '张三',
+                                        'desc': '表单说明', 'caps_mode': 'auto'})
+        self.store.claim_requests('wb')
+        rc, _, err = self._cli(['register', '--request', rec['id'], '--harness', 'workbuddy'],
+                               'sid-new')
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.store.pending('regs'), [])
+        self.assertIsNotNone(self.store.request(rec['id']))
+        self.assertIn('--request', err)
+        self.assertIn('不能同时使用', err)
+
+    def test_register_cli_rejects_bad_harness(self):
+        # 部门名不过 valid_key：与 doorkeeper --harness 同款报错，不入队
+        rc, _, err = self._cli(['register', '--name', 'wb2', '--harness', '部门 一'], 'sid-wb2')
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.store.pending('regs'), [])
+        self.assertIn('部门名不合法', err)
 
     # ---- 通道通知 ----
 
