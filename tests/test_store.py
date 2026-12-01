@@ -1,5 +1,6 @@
 """store.py 数据层测试：注册表、有向边、三路队列、唤醒请求队列、收件箱、spool、心跳、
 请求目录（requests/ 的 pending/claimed 生命周期）。"""
+import os
 import tempfile
 import threading
 import time
@@ -568,6 +569,85 @@ class TestDoorkeepers(unittest.TestCase):
         self.assertEqual(DEFAULT_HARNESS, 'zcode')
         self.assertEqual(ops.DEFAULT_HARNESS, 'zcode')
         self.assertIs(ops.DEFAULT_HARNESS, DEFAULT_HARNESS)
+
+
+UUID1 = '9a441417-c3f7-4639-bf6a-bb65fbc4d3f2'
+UUID2 = 'dcba5422-c725-477f-a536-d5c489df5b84'
+
+
+class TestProjects(unittest.TestCase):
+    """项目注册表（projects.json）：add 进暂存、commit 原子换正本；过期与退避标记。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.store = Store(Path(self._tmp.name))
+
+    def test_projects_add_and_commit_roundtrip(self):
+        self.assertNotEqual(self.store.projects_add('link_anything=%s=local' % UUID1), '')
+        self.assertNotEqual(self.store.projects_add('changan=%s=local' % UUID2), '')
+        self.store.projects_commit()
+        self.assertEqual(self.store.projects(), [
+            {'title': 'link_anything', 'project_id': UUID1, 'source_server_id': 'local'},
+            {'title': 'changan', 'project_id': UUID2, 'source_server_id': 'local'}])
+        self.assertEqual(self.store.project_by_title('changan')['project_id'], UUID2)
+        self.assertFalse(self.store.projects_stale())
+
+    def test_projects_add_rsplit_keeps_equals_in_title(self):
+        self.store.projects_add('a=b=%s=local' % UUID1)
+        self.store.projects_commit()
+        self.assertEqual(self.store.projects()[0]['title'], 'a=b')
+
+    def test_projects_add_skips_remote(self):
+        msg = self.store.projects_add('171开发机=%s=remote:server:x' % UUID1)
+        self.assertIn('已跳过远端项目', msg)
+        with self.assertRaises(ValueError):
+            self.store.projects_commit()   # 暂存空：不换正本
+
+    def test_projects_add_rejects_bad_entries(self):
+        for bad in ('', 'x', 'x=not-a-uuid=local', 'x' * 81 + '=%s=local' % UUID1,
+                    'x\ny=%s=local' % UUID1):
+            with self.assertRaises(ValueError):
+                self.store.projects_add(bad)
+
+    def test_projects_add_dedupe_last_wins(self):
+        self.store.projects_add('a=%s=local' % UUID1)
+        self.store.projects_add('a=%s=local' % UUID2)
+        self.store.projects_commit()
+        self.assertEqual(self.store.projects(),
+                         [{'title': 'a', 'project_id': UUID2, 'source_server_id': 'local'}])
+
+    def test_projects_staging_stale_resets(self):
+        self.store.projects_add('a=%s=local' % UUID1)
+        st = self.store.root / 'projects.staging.json'
+        old = time.time() - 700
+        os.utime(st, (old, old))          # 暂存拨回 700 秒前：上轮残留
+        self.store.projects_add('b=%s=local' % UUID2)
+        self.store.projects_commit()
+        self.assertEqual([p['title'] for p in self.store.projects()], ['b'])
+
+    def test_projects_commit_empty_rejects(self):
+        with self.assertRaises(ValueError):
+            self.store.projects_commit()
+        self.assertEqual(self.store.projects(), [])
+
+    def test_projects_tolerant_read(self):
+        (self.store.root / 'projects.json').write_text('{bad', encoding='utf-8')
+        self.assertEqual(self.store.projects(), [])
+        self.assertTrue(self.store.projects_stale())
+        self.assertIsNone(self.store.project_by_title('x'))
+
+    def test_should_sync_projects_backoff(self):
+        self.assertTrue(self.store.should_sync_projects())    # 无正本、无标记：要同步，并写下标记
+        self.assertFalse(self.store.should_sync_projects())   # 退避窗内：不再注入（值守失败也不空烧）
+        old = time.time() - 700
+        os.utime(self.store.root / 'projects.attempt.json', (old, old))
+        self.assertTrue(self.store.should_sync_projects())    # 过了退避窗：再试
+
+    def test_should_sync_false_when_fresh(self):
+        self.store.projects_add('a=%s=local' % UUID1)
+        self.store.projects_commit()
+        self.assertFalse(self.store.should_sync_projects())   # 正本新鲜：不同步
 
 
 if __name__ == '__main__':

@@ -1,7 +1,9 @@
 """数据层：注册表、有向边、四路队列、唤醒请求队列、收件箱、归档、spool、路由器心跳、
 能力项（caps/）、提问登记（asks/）、提问方的本地记录（outbox/）与请求目录（requests/：
 可视化界面写 pending，巡检闸门认领进 claimed，值守执行后消费）、值守登记（doorkeepers/
-<harness>.json：每个部门一份，构造时把旧的单份 doorkeeper.json 迁给 zcode 部门）。
+<harness>.json：每个部门一份，构造时把旧的单份 doorkeeper.json 迁给 zcode 部门）、项目
+注册表（projects.json：agent 项目归属清单，add 进 projects.staging.json 暂存、commit 原子
+换正本，projects.attempt.json 是同步退避标记）。
 
 全部落文件；写操作持目录锁；控制消息（welcome/bounce/notice）用确定性 id，
 配合 deliver 的同名跳过，router 崩溃重放天然幂等（见 SDD ledger 预检裁定）。
@@ -15,6 +17,7 @@ claim_answers 只认领属于某次提问的回答，别的消息原地不动。
 """
 import json
 import os
+import re
 import time
 from pathlib import Path
 
@@ -38,9 +41,45 @@ STOP_FILE = 'router.stop'
 # ops 经 import 转发导出（老引用 ops.DEFAULT_HARNESS 不动）
 DEFAULT_HARNESS = 'zcode'
 
+# 项目注册表（projects.json）的三个时间常数与标题上限：
+# 正本过期阈（超过就该重新同步）、同步退避窗（两次尝试至少隔这么久，值守失败也不空烧）、
+# 暂存新鲜期（超过就是上轮 add 中断留下的残留，作废重建）
+PROJECTS_STALE = 3600.0
+PROJECTS_SYNC_RETRY = 600.0
+PROJECTS_STAGING_FRESH = 600.0
+PROJECTS_TITLE_MAX = 80
+# 严格 UUID（8-4-4-4-12 布局，36 位）：projectId 用；\A\Z 而非 ^$，尾随换行过不了
+_UUID_RE = re.compile(r'\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-'
+                      r'[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z')
+
 
 def _edge_file(a, b):
     return '%s__%s.json' % (a, b)
+
+
+def _check_project_title(title):
+    """项目标题的规矩：非空、不超过 PROJECTS_TITLE_MAX、不含换行。projects_add 的解析与
+    projects_commit 的暂存校验共用这一条；不是字符串（手改过的暂存条目）同样不过。"""
+    if not isinstance(title, str) or not title:
+        raise ValueError('项目标题为空')
+    if len(title) > PROJECTS_TITLE_MAX:
+        raise ValueError('项目标题超过 %d 字：%r' % (PROJECTS_TITLE_MAX, title[:50]))
+    if '\n' in title or '\r' in title:
+        raise ValueError('项目标题含换行')
+
+
+def _check_project_entry(entry):
+    """一个暂存条目的校验（commit 换正本前的把关）：必须是带合法标题、严格 UUID 的
+    project_id、且 source_server_id 恰为 'local'（本机项目）的对象，否则抛 ValueError。
+    add 写进暂存的条目天然过检；过不了的是手改坏的那类——拦在这里，不进正本。"""
+    if not isinstance(entry, dict):
+        raise ValueError('暂存里有不成形的项目条目：%r' % (entry,))
+    _check_project_title(entry.get('title'))
+    pid = entry.get('project_id')
+    if not isinstance(pid, str) or not _UUID_RE.match(pid):
+        raise ValueError('projectId 不是合法 UUID：%r' % (pid,))
+    if entry.get('source_server_id') != 'local':
+        raise ValueError('暂存里有非本机的项目条目：%r' % (entry,))
 
 
 class Store:
@@ -63,6 +102,10 @@ class Store:
         self.outbox_root = self.root / 'outbox'
         self.requests_dir = self.root / 'requests'
         self.doorkeepers_dir = self.root / 'doorkeepers'
+        # 项目注册表三个根级文件：正本、暂存、同步尝试标记——都是文件不是目录，不 mkdir
+        self.projects_path = self.root / 'projects.json'
+        self.projects_staging_path = self.root / 'projects.staging.json'
+        self.projects_attempt_path = self.root / 'projects.attempt.json'
         for d in [self.agents_dir, self.edges_dir, self.inbox_root,
                   self.archive_root, self.spool_root, self.log_dir,
                   self.quarantine_dir, self.wake_dir, self.wake_state_dir,
@@ -798,3 +841,128 @@ class Store:
         except (FileNotFoundError, PermissionError):
             return False  # 不在 claimed，或改名抢输了
         return True
+
+    # ---- 项目注册表（projects.json：add 进暂存、commit 原子换正本、attempt 标记退避） ----
+
+    def projects(self) -> list[dict]:
+        """正本里的项目清单（宽容读）：文件缺、读不出（不是 JSON、解不成 UTF-8、被占着）、读出来
+        不是对象、projects 不是列表都返回 []；列表里不是对象的条目跳过——条目顺序＝写入序
+        （commit 时的暂存序），没有别的稳定键。读不持锁：换正本是原子的，读到新旧哪份都整份。"""
+        try:
+            rec = read_json(self.projects_path)
+        except (ValueError, OSError):
+            return []
+        if not isinstance(rec, dict) or not isinstance(rec.get('projects'), list):
+            return []
+        return [p for p in rec['projects'] if isinstance(p, dict)]
+
+    def project_by_title(self, title) -> dict | None:
+        """按标题找项目：正本里第一个标题对得上的条目；没有返回 None（宽容读，见 projects）。"""
+        for p in self.projects():
+            if p.get('title') == title:
+                return p
+        return None
+
+    def projects_stale(self, ts=None) -> bool:
+        """正本是否过期：文件缺、读不出、读出来不是对象（手改坏）都算没有正本——过期；否则
+        mtime 距 ts 超过 PROJECTS_STALE 才过期。新鲜度看 mtime 不看内容里的 synced_at：
+        换正本走改名（mtime 必换），内容字段手改就失真。"""
+        ts = now() if ts is None else ts
+        try:
+            rec = read_json(self.projects_path)
+        except (ValueError, OSError):
+            return True  # 读不出：当作没有正本
+        if not isinstance(rec, dict):
+            return True  # 不是对象（手改过、写一半）：同上
+        try:
+            mtime = self.projects_path.stat().st_mtime
+        except OSError:
+            return True  # 读得出但 stat 不到（刚被换走）：当作没有正本
+        return (ts - mtime) > PROJECTS_STALE
+
+    def should_sync_projects(self, ts=None) -> bool:
+        """值守该不该去同步项目清单：正本过期，且距上次尝试超过 PROJECTS_SYNC_RETRY 才 True
+        ——退避窗内不再返回 True，值守失败也不空烧。返回 True 的同时把 {"ts": ts} 原子写进
+        projects.attempt.json（root 锁）：标记是全局的，抢到锁先复核一遍再写，同一时刻只有
+        一个部门的值守能拿到 True，别的部门在退避窗内直接让位，不会两路同步。"""
+        ts = now() if ts is None else ts
+        if not self.projects_stale(ts):
+            return False
+        age = self._attempt_age(ts)
+        if age is not None and age <= PROJECTS_SYNC_RETRY:
+            return False  # 退避窗内
+        with locked(self.root):
+            age = self._attempt_age(ts)
+            if age is not None and age <= PROJECTS_SYNC_RETRY:
+                return False  # 抢锁的间隙里别的部门刚写下标记：它去同步，本轮让位
+            write_json(self.projects_attempt_path, {'ts': ts})
+        return True
+
+    def projects_add(self, entry: str) -> str:
+        """一条 "标题=projectId=sourceServerId" 进暂存（projects.staging.json）：从右侧按 =
+        切两刀（rsplit('=', 2)），标题可含 =。标题非空、不超过 PROJECTS_TITLE_MAX、不含换行，
+        projectId 严格 UUID——不过抛 ValueError。source_server_id 不是 'local' 的是远端项目：
+        跳过不算错，返回「已跳过远端项目 X」。同标题后写覆盖先写；暂存 mtime 距今超过
+        PROJECTS_STAGING_FRESH 的是上轮残留，作废重建。持 root 锁读改写暂存。"""
+        parts = entry.rsplit('=', 2)
+        if len(parts) != 3:
+            raise ValueError('条目应为 标题=projectId=sourceServerId：%r' % (entry,))
+        title, project_id, source_server_id = parts
+        _check_project_title(title)
+        if not _UUID_RE.match(project_id):
+            raise ValueError('projectId 不是合法 UUID：%r' % (project_id,))
+        if source_server_id != 'local':
+            return '已跳过远端项目 %s' % title
+        rec = {'title': title, 'project_id': project_id, 'source_server_id': 'local'}
+        with locked(self.root):
+            entries = [e for e in self._load_staging()
+                       if not (isinstance(e, dict) and e.get('title') == title)]
+            entries.append(rec)
+            write_json(self.projects_staging_path, {'projects': entries})
+        return '已暂存项目 %s' % title
+
+    def projects_commit(self) -> str:
+        """把暂存换成正本：暂存空（没有文件、读不出、上轮残留作废后空了都算）抛 ValueError，
+        含非法条目（手改坏）同样抛——都不换正本。过了就组 {"synced_at": now(), "projects":
+        [...]}，写 projects.json.tmp 后 replace_retry 换掉 projects.json（root 锁＋原子换：
+        读的一方看到的要么整份旧正本、要么整份新正本），再删暂存。返回提交了多少项。"""
+        with locked(self.root):
+            entries = self._load_staging()
+            if not entries:
+                raise ValueError('暂存区为空：先 add 再 commit')
+            for e in entries:
+                _check_project_entry(e)
+            payload = {'synced_at': now(), 'projects': entries}
+            tmp = self.root / 'projects.json.tmp'
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
+            replace_retry(tmp, self.projects_path)
+            try:
+                self.projects_staging_path.unlink()
+            except FileNotFoundError:
+                pass  # 暂存已经不在（被别的提交抢先换走）：正本换好了就行
+            return '已提交 %d 个项目' % len(entries)
+
+    def _load_staging(self, ts=None) -> list:
+        """暂存区里的条目（add/commit 这些持 root 锁的写者内部用）：文件缺、读不出、读出来不是
+        对象、projects 不是列表都当作空暂存；条目本身不筛——合不合法是 add 解析与 commit 校验
+        的事。暂存 mtime 距 ts 超过 PROJECTS_STAGING_FRESH 的是上轮残留（add 后没 commit），
+        同样当作空：下一轮从头重建，不把陈年条目提交进正本。"""
+        ts = now() if ts is None else ts
+        try:
+            rec = read_json(self.projects_staging_path)
+            mtime = self.projects_staging_path.stat().st_mtime
+        except (ValueError, OSError):
+            return []
+        if not isinstance(rec, dict) or not isinstance(rec.get('projects'), list):
+            return []
+        if (ts - mtime) > PROJECTS_STAGING_FRESH:
+            return []  # 上轮残留：作废
+        return list(rec['projects'])
+
+    def _attempt_age(self, ts) -> float | None:
+        """同步尝试标记距 ts 多久（projects.attempt.json 的 mtime）；没有标记返回 None。
+        标记的年龄看 mtime：写标记必换文件，mtime 跟着换（测试也靠 utime 拨回标记验证退避）。"""
+        try:
+            return ts - self.projects_attempt_path.stat().st_mtime
+        except OSError:
+            return None  # 没有标记（stat 不到文件）
