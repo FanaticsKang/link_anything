@@ -22,6 +22,12 @@
   其内部正文 .cr-markdown 里 setInterval 分 5 段流式填写（每段都是完整 DOM 文本，
   任何瞬间 innerHTML 都是良构的），完毕把 data-status 置 complete。
 
+  侧栏任务列表（ul.workspace-task-list，钉对话同步三层的选择器）：新建对话＝
+  追加一条 li.workspace-task-item（占位标题「新任务」）并标成当前
+  （workspace-task-item--current 类）；首轮回答完成＝当前条目改成问题前 30 字
+  （模拟真实页首回合后自动起标题，续问不改名）；点条目＝换话题（清空消息区、
+  点中条目标成当前）——wbcdp 的 switch_topic / current_topic_title 在这页上冒烟。
+
   URL 查询参数（可叠加）：
   ?nobusy  —— 帧不带 data-status：驱动只能靠「文本稳定」兜底判完成；
   ?forever —— data-status 恒为 streaming：流式永不收尾，只能靠硬超时截断；
@@ -39,10 +45,16 @@
   [data-slate-editor="true"] { border: 1px solid #999; min-height: 2em; padding: 4px; }
   .cr-frame--left { margin-top: 12px; padding: 8px; background: #f5f5f5; }
   .cr-markdown pre { background: #eee; padding: 6px; }
+  ul.workspace-task-list { list-style: none; padding: 0; margin: 8px 0; }
+  li.workspace-task-item { padding: 4px 8px; border: 1px solid #ccc; margin: 2px 0; }
+  li.workspace-task-item--current { background: #e0e8f0; }
 </style>
 </head>
 <body>
 <button class="workspace-new-task-button" type="button">新建对话</button>
+<ul class="workspace-task-list">
+  <!-- 话题条目由脚本增删：新建对话＝加一条（占位标题），首轮答完起标题，点条目＝换话题 -->
+</ul>
 <div data-slate-editor="true" role="textbox" contenteditable="true"></div>
 <button class="cr-send-button" type="button" aria-label="发送" disabled>发送</button>
 <div class="conversation-timeline">
@@ -58,6 +70,23 @@
   var input = document.querySelector('[data-slate-editor="true"]');
   var send = document.querySelector('button.cr-send-button');
   var list = document.querySelector('.cr-message-list');
+  var sidebar = document.querySelector('ul.workspace-task-list');
+
+  function markCurrent(li) {
+    var items = sidebar.querySelectorAll('li.workspace-task-item');
+    for (var i = 0; i < items.length; i++) {
+      items[i].classList.toggle('workspace-task-item--current', items[i] === li);
+    }
+  }
+
+  // 点侧栏条目＝换话题：点中条目标成当前、消息区清空（mock 里那个话题的消息
+  // 不复现，清空即「切过去了」）——wbcdp.switch_topic 的点击落点
+  sidebar.addEventListener('click', function (ev) {
+    var li = ev.target && ev.target.closest ? ev.target.closest('li.workspace-task-item') : null;
+    if (!li) { return; }
+    markCurrent(li);
+    list.textContent = '';
+  });
 
   function setEnabledByInput() {
     var has = input.textContent.trim().length > 0;
@@ -76,6 +105,12 @@
   }
 
   document.querySelector('button.workspace-new-task-button').addEventListener('click', function () {
+    // 新建对话＝侧栏加一条新任务（占位标题，首轮答完起真标题）＋清空全部消息
+    var li = document.createElement('li');
+    li.className = 'workspace-task-item workspace-task-item--current';
+    li.textContent = '新任务';
+    markCurrent(li);
+    sidebar.appendChild(li);
     list.textContent = '';            // 新建对话＝清空全部消息
     input.textContent = '';
     send.disabled = true;
@@ -149,6 +184,12 @@
           if (row) {
             row.className = 'cr-collapse cr-collapse--completed';
             row.textContent = '已完成';
+          }
+          // 首回合完成＝侧栏给当前话题起标题（模拟真实页的自动起名；mock 取
+          // 问题前 30 字）。只在还是占位标题「新任务」时改一次——续问不改名
+          var cur = sidebar.querySelector('li.workspace-task-item--current');
+          if (cur && cur.textContent === '新任务') {
+            cur.textContent = question.slice(0, 30);
           }
         }
         return;
