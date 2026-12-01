@@ -24,6 +24,9 @@ def msg(mid, sender, body, ts, **extra):
     return m
 
 
+UUID1 = '9a441417-c3f7-4639-bf6a-bb65fbc4d3f2'   # 项目注册表测试项的 projectId（与 test_store.py 同一值）
+
+
 class _SnapshotTest(unittest.TestCase):
 
     def setUp(self):
@@ -113,6 +116,27 @@ class _SnapshotTest(unittest.TestCase):
         self.assertEqual([r['id'] for r in snap['requests']], [good['id']])
         self.assertEqual(sorted(snap['errors']), ['requests/bad.json', 'requests/worse.json'])
         self.assertEqual([a['name'] for a in snap['departments'][0]['agents']], ['A', 'C'])
+
+    def test_snapshot_includes_projects_and_agent_project(self):
+        # 第四期：顶层 projects（注册表标题、注册表顺序）；agent 记录带了 project 就下发
+        self.store.projects_add('link_anything=%s=local' % UUID1)
+        self.store.projects_commit()
+        # register 的 project 形参要到后面 Task 7 才加：照本类既有样式直接写记录文件
+        write_json(self.store.agents_dir / 'x.json',
+                   {'name': 'x', 'session_id': 'sess_x', 'machine': 'local', 'desc': 'd',
+                    'enrolled_at': 1.0, 'last_seen': 1.0, 'last_poll': 0.0, 'project': 'link_anything'})
+        snap = ui.snapshot(self.store, ts=1000.0)
+        self.assertEqual(snap['projects'], ['link_anything'])
+        agent = [a for d in snap['departments'] for a in d['agents'] if a['name'] == 'x'][0]
+        self.assertEqual(agent['project'], 'link_anything')
+
+    def test_snapshot_agent_project_none_when_absent(self):
+        self.store.register('old', 'sess_old', 'local', 'd')   # 老记录：无 project 字段
+        snap = ui.snapshot(self.store, ts=1000.0)
+        agent = [a for d in snap['departments'] for a in d['agents'] if a['name'] == 'old'][0]
+        self.assertIsNone(agent['project'])
+        self.assertEqual(snap['projects'], [])                  # 注册表未建：空数组，不报 errors
+        self.assertEqual(snap['errors'], [])
 
     def test_agent_flags_pending_and_stuck(self):
         self.store.deliver('A', msg('m1', 'C', '在吗', 1))
@@ -961,6 +985,37 @@ class _ServerTest(unittest.TestCase):
         status, rec = self._write('/api/agent/create', form)
         self.assertEqual((status, rec['ok']), (200, True))
         self.assertEqual(len(self.server.store.pending_requests()[0]['caps']), 20)
+
+    def test_agent_create_post_with_project(self):
+        # 第四期：表单的可选 project——在注册表里才收得下，不在 400 参数不合法；缺席或空串当没填
+        self.store.set_harness_doorkeeper('wb', 'sess-wb')
+        self.store.projects_add('link_anything=%s=local' % UUID1)
+        self.store.projects_commit()
+        form = {'harness': 'wb', 'name': 'zhang3', 'desc': '说明', 'caps_mode': 'auto', 'caps': None}
+        # ① 带项目：200，写下的请求记录里 rec['project'] == 'link_anything'
+        #（auto 档 caps 不落请求——与 test_auto_mode_ignores_caps 同一条规矩）
+        status, rec = self._write('/api/agent/create', {**form, 'project': 'link_anything'})
+        pending = self.server.store.pending_requests()
+        self.assertEqual((status, rec['ok']), (200, True))
+        self.assertEqual([r['id'] for r in pending], [rec['id']])
+        self.assertEqual(pending[0], {'kind': 'agent', 'harness': 'wb', 'name': 'zhang3',
+                                      'desc': '说明', 'caps_mode': 'auto',
+                                      'project': 'link_anything',
+                                      'id': rec['id'], 'ts': pending[0]['ts']})
+        # ② 项目不在清单里：400 参数不合法，一条都不写（pending 里还是只有 ① 那一条）
+        self.assertEqual(self._write('/api/agent/create', {**form, 'name': 'li4', 'project': '不存在'}),
+                         (400, {'error': '参数不合法'}))
+        self.assertEqual([r['name'] for r in self.server.store.pending_requests()], ['zhang3'])
+        # ③ 不带 project 键或给空串：都当没填，记录里没有 project 键
+        for body in ({**form, 'name': 'wang5'},                      # 缺席
+                     {**form, 'name': 'zhao6', 'project': ''}):      # 空串
+            with self.subTest(body=body):
+                self.assertEqual(self._write('/api/agent/create', body)[0], 200)
+        by_name = {r['name']: r for r in self.server.store.pending_requests()}
+        self.assertEqual(sorted(by_name), ['wang5', 'zhang3', 'zhao6'])
+        self.assertEqual(by_name['zhang3']['project'], 'link_anything')
+        self.assertNotIn('project', by_name['wang5'])
+        self.assertNotIn('project', by_name['zhao6'])
 
     def test_harness_create_route(self):
         status, rec = self._write('/api/harness/create', {'harness': 'wb'})

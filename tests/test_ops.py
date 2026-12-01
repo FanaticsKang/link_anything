@@ -269,6 +269,9 @@ class TestRouterControl(_NamesFileTest):
 
 # ---- ui3：界面的写请求、建群与删除 ----
 
+UUID1 = '9a441417-c3f7-4639-bf6a-bb65fbc4d3f2'   # 项目注册表测试项的 projectId（与 test_store.py 同一值）
+
+
 class TestRequestAgent(_NamesFileTest):
     """request_agent：表单校验全过才写 pending，返回写下的完整记录（编号只在返回值里）。"""
 
@@ -354,6 +357,37 @@ class TestRequestAgent(_NamesFileTest):
         self.assertEqual(rec['caps_mode'], 'auto')
         self.assertNotIn('caps', rec)
         self.assertIsNone(self.store.pending_requests()[0].get('caps'))
+
+    def test_request_agent_with_project(self):
+        # 第四期：project 填的是注册表里的标题 → 随请求落字段
+        self.store.projects_add('link_anything=%s=local' % UUID1)
+        self.store.projects_commit()
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        rec = ops.request_agent(self.store, 'zcode', 'a1', 'd', 'manual', [], project='link_anything')
+        self.assertEqual(rec['project'], 'link_anything')
+
+    def test_request_agent_rejects_unknown_project(self):
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        with self.assertRaises(ops.Invalid):
+            ops.request_agent(self.store, 'zcode', 'a1', 'd', 'manual', [], project='不存在')
+        self.assertEqual(self.store.pending_requests(), [])   # 一条都不写
+
+    def test_request_agent_rejects_non_string_project(self):
+        # 手工构造的请求体里 project 可能是数字、列表：同样按不在清单里整条拒绝
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        for project in (5, ['link_anything'], True):
+            with self.subTest(project=project):
+                with self.assertRaises(ops.Invalid):
+                    ops.request_agent(self.store, 'zcode', 'a1', 'd', 'manual', [], project=project)
+        self.assertEqual(self.store.pending_requests(), [])
+
+    def test_request_agent_without_project_omits_field(self):
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        for i, empty in enumerate((None, '')):
+            # 每轮换名字：同名请求在途会被拦（那是 ② 的既有规矩，不是这里要验的）
+            rec = ops.request_agent(self.store, 'zcode', 'a%d' % (i + 1), 'd', 'manual', [],
+                                    project=empty)
+            self.assertNotIn('project', rec)
 
 
 class TestRequestHarness(_NamesFileTest):
