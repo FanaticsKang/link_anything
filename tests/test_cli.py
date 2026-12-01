@@ -451,6 +451,72 @@ class TestCliOperator(_CliTestBase):
         self.assertNotIn('hooks', cfg)   # 只剩我们的事件时，整个键消失
         self.assertEqual(cfg['other'], 'x')
 
+    # ---- bridge（操作者命令：写数据根的 bridge.json） ----
+
+    def _bridge_cfg(self):
+        return json.loads((self.tmp / 'bridge.json').read_text(encoding='utf-8'))
+
+    def test_bridge_refused_in_session(self):
+        # 操作者防线：会话内一律拒绝（rc 2），配置不落盘
+        rc, out, err = self._run(['bridge', 'on'], sid='sid-A')
+        self.assertEqual(rc, 2)
+        self.assertIn('操作者命令', err)
+        self.assertFalse((self.tmp / 'bridge.json').exists())
+
+    def test_bridge_on_writes_true_with_default_port(self):
+        rc, out, _ = self._run(['bridge', 'on'], sid=None)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self._bridge_cfg(), {'workbuddy': True, 'port': 8765})
+        self.assertNotIn('需重启', out)                      # router 不在线：不提示重启
+
+    def test_bridge_on_preserves_existing_port(self):
+        # 已有的 port 字段原样保留（换端口是手改配置的事，on/off 不动它）
+        write_json(self.tmp / 'bridge.json', {'workbuddy': False, 'port': 9999})
+        rc, _, _ = self._run(['bridge', 'on'], sid=None)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self._bridge_cfg(), {'workbuddy': True, 'port': 9999})
+
+    def test_bridge_off_writes_false(self):
+        write_json(self.tmp / 'bridge.json', {'workbuddy': True})
+        rc, _, _ = self._run(['bridge', 'off'], sid=None)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self._bridge_cfg(), {'workbuddy': False})
+
+    def test_bridge_off_preserves_port(self):
+        write_json(self.tmp / 'bridge.json', {'workbuddy': True, 'port': 9999})
+        rc, _, _ = self._run(['bridge', 'off'], sid=None)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self._bridge_cfg(), {'workbuddy': False, 'port': 9999})
+
+    def test_bridge_status_off_on_fresh_root(self):
+        # 新数据根：读不出按关
+        rc, out, _ = self._run(['bridge'], sid=None)
+        self.assertEqual(rc, 0)
+        self.assertIn('workbuddy 桥：关', out)
+
+    def test_bridge_status_on_and_off_by_config(self):
+        write_json(self.tmp / 'bridge.json', {'workbuddy': True})
+        rc, out, _ = self._run(['bridge'], sid=None)
+        self.assertEqual(rc, 0)
+        self.assertIn('workbuddy 桥：开', out)
+        write_json(self.tmp / 'bridge.json', {'workbuddy': False})
+        rc, out, _ = self._run(['bridge'], sid=None)
+        self.assertIn('workbuddy 桥：关', out)
+
+    def test_bridge_on_hints_restart_when_router_online(self):
+        self.store.write_heartbeat()
+        rc, out, _ = self._run(['bridge', 'on'], sid=None)
+        self.assertEqual(rc, 0)
+        self.assertIn('需重启 router 生效', out)
+
+    def test_bridge_model_placeholder(self):
+        # Task 9 的供应商安装命令：本任务只装骨架——占位文案，不写任何配置
+        for argv in (['bridge', 'model'], ['bridge', 'model', '--remove']):
+            rc, out, _ = self._run(argv, sid=None)
+            self.assertEqual(rc, 0)
+            self.assertIn('未实现', out)
+        self.assertFalse((self.tmp / 'bridge.json').exists())
+
 
 class TestCliHookGate(_CliTestBase):
 

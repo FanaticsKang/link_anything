@@ -1,5 +1,5 @@
 """cli：link_anything 命令行——agent 侧（register / send / inbox / me / caps / ask / answer / collect）、
-操作者侧（agents / connect / disconnect / graph / status / serve / hooks / doorkeeper / ui）、
+操作者侧（agents / connect / disconnect / graph / status / serve / hooks / doorkeeper / ui / bridge）、
 值守会话侧（whoami / wake-wait / doorkeeper-join / request-done）与 hook 入口。
 
 操作者命令在 zcode 会话内一律拒绝（退出 2）。hook 永远放行：任何异常吞掉、写 log/hook-errors.log、exit 0；只有闸门拦下（wake.Blocked）时退出 2。
@@ -20,7 +20,8 @@ if _PROJECT_ROOT not in sys.path:
 
 from link import ask, wake
 from link.ported import new_id, now, read_text_retry, replace_retry, valid_key, write_json
-from link.router import CHANNEL_CN
+from link.router import (BRIDGE_DEFAULT_PORT, CHANNEL_CN, _bridge_conf,
+                         _bridge_on)
 from link.store import DEFAULT_HARNESS, Store
 
 DATA_ROOT = Path(__file__).resolve().parent.parent / 'data'
@@ -661,6 +662,30 @@ def _cmd_doorkeeper(args):
     return 0
 
 
+def _cmd_bridge(args):
+    """bridge：无参看状态；on/off 直接改写数据根的 bridge.json（v1 只认 workbuddy 项，
+    已有的 port 字段原样保留，不经队列）；model 是模型供应商安装命令（Task 9 落地，
+    本任务只装骨架与「未实现」占位文案，--remove 摘除同此）。配置在 serve() 启动时
+    读取——改了配置要重启 router 才生效，router 在线时提示。"""
+    store = _store()
+    if args.action is None:
+        print('workbuddy 桥：%s' % ('开' if _bridge_on(store) else '关'))
+        return 0
+    if args.action == 'model':
+        print('尚未实现：bridge model（模型供应商安装；--remove 摘除）。')
+        return 0
+    conf = _bridge_conf(store)
+    conf['workbuddy'] = args.action == 'on'
+    if args.action == 'on':
+        # 开着时的完整形状：{"workbuddy": true, "port": 8765}——已有 port（含手改的）不动
+        conf.setdefault('port', BRIDGE_DEFAULT_PORT)
+    write_json(_data_root() / 'bridge.json', conf)
+    print('已%s workbuddy 桥。' % ('开启' if args.action == 'on' else '停用'))
+    if store.router_alive():
+        print('router 在线，需重启 router 生效。')
+    return 0
+
+
 def _cmd_ui(args):
     """打开可视化界面（可以改部门名、启停 router）：前台服务到 Ctrl+C，退出码是 ui.run 的返回值。
     会话内走不到这里（前面已被操作者防线拒绝），link.ui 也就不会加载。"""
@@ -757,10 +782,16 @@ def main(argv):
     dk.add_argument('--harness', default=DEFAULT_HARNESS, help='登记到哪个部门（默认 zcode）')
     u = sub.add_parser('ui', help='（操作者）打开可视化界面')
     u.add_argument('--port', type=int, default=0, help='省略时自动挑一个空闲端口')
+    bri = sub.add_parser('bridge',
+                         help='（操作者）workbuddy 桥：无参看状态；on/off 启停'
+                              '（serve 启动时生效）；model 装模型供应商（--remove 摘除）')
+    bri.add_argument('action', nargs='?', default=None, choices=['on', 'off', 'model'])
+    bri.add_argument('--remove', dest='remove', action='store_true',
+                     help='（model）摘除已装的供应商而不是安装')
     args = parser.parse_args(argv)
 
     operator_cmds = ('agents', 'connect', 'disconnect', 'graph',
-                     'status', 'serve', 'hooks', 'doorkeeper', 'ui')
+                     'status', 'serve', 'hooks', 'doorkeeper', 'ui', 'bridge')
     if args.cmd in operator_cmds:
         require_operator_terminal()
 
@@ -808,6 +839,8 @@ def main(argv):
         return _cmd_doorkeeper(args)
     if args.cmd == 'ui':
         return _cmd_ui(args)
+    if args.cmd == 'bridge':
+        return _cmd_bridge(args)
     return 0
 
 
