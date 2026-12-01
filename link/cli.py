@@ -1,6 +1,6 @@
 """cli：link_anything 命令行——agent 侧（register / send / inbox / me / caps / ask / answer / collect）、
 操作者侧（agents / connect / disconnect / graph / status / serve / hooks / doorkeeper / ui）、
-值守会话侧（whoami / wake-wait / doorkeeper-join / request-done）与 hook 入口。
+值守会话侧（whoami / wake-wait / doorkeeper-join / request-done / projects-add / projects-commit）与 hook 入口。
 
 操作者命令在 zcode 会话内一律拒绝（退出 2）。hook 永远放行：任何异常吞掉、写 log/hook-errors.log、exit 0；只有闸门拦下（wake.Blocked）时退出 2。
 数据根：环境变量 LINK_DATA 覆盖，默认 <项目>/data（测试与第二步远端复用同一份代码）。
@@ -317,6 +317,32 @@ def _cmd_request_done(args):
         return 0
     store.consume_request(args.id)
     print('已销账（编号 %s）。' % args.id)
+    return 0
+
+
+def _cmd_projects_add(args):
+    """projects-add：把一条项目登记进暂存（值守巡检经 Bash 注入用）。不涉身份，
+    任何会话可跑（不 require_session）；条目不合法时 ValueError——「错误：…」进
+    stderr、退出 1。远端项目不是错：跳过消息照打 stdout，退出 0。"""
+    try:
+        msg = _store().projects_add(args.entry)
+    except ValueError as e:
+        print('错误：%s' % e, file=sys.stderr)
+        return 1
+    print(msg)
+    return 0
+
+
+def _cmd_projects_commit(_args):
+    """projects-commit：把暂存的项目清单换成正本（值守巡检经 Bash 注入用）。不涉
+    身份，任何会话可跑。暂存空或含非法条目时 ValueError——同样「错误：…」进
+    stderr、退出 1，正本不换。"""
+    try:
+        msg = _store().projects_commit()
+    except ValueError as e:
+        print('错误：%s' % e, file=sys.stderr)
+        return 1
+    print(msg)
     return 0
 
 
@@ -713,6 +739,10 @@ def main(argv):
     rd = sub.add_parser('request-done',
                         help='销账一条已交值守的请求（值守销账或操作者兜底都行，不要求会话内；不存在也算成功）')
     rd.add_argument('id', help='请求编号')
+    pa = sub.add_parser('projects-add',
+                        help='（值守巡检注入用）登记一个项目，参数形如 "标题=projectId=sourceServerId"')
+    pa.add_argument('entry')
+    pc = sub.add_parser('projects-commit', help='（值守巡检注入用）把暂存的项目清单换成正本')
     p = sub.add_parser('caps', help='查我能问的能力项；--mine 看自己声明的；--add/--remove 改自己声明的')
     p.add_argument('--mine', action='store_true', help='只看自己声明的能力项')
     p.add_argument('--add', action='append', default=[], help='新增或更新一项能力，写成 名字=说明，可重复')
@@ -789,6 +819,10 @@ def main(argv):
         return _cmd_doorkeeper_join(args)
     if args.cmd == 'request-done':
         return _cmd_request_done(args)
+    if args.cmd == 'projects-add':
+        return _cmd_projects_add(args)
+    if args.cmd == 'projects-commit':
+        return _cmd_projects_commit(args)
     if args.cmd == 'caps':
         return _cmd_caps(args)
     if args.cmd == 'answer':

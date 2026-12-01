@@ -21,6 +21,7 @@ from link.store import Store
 
 HOOK_PY = 'C:/Users/kang/AppData/Local/Programs/Python/Python312/python.exe'
 HOOK_CLI = 'C:/Users/kang/Documents/project/link_anything/link/cli.py'
+UUID1 = '9a441417-c3f7-4639-bf6a-bb65fbc4d3f2'
 
 
 class _CliTestBase(unittest.TestCase):
@@ -754,6 +755,25 @@ class TestCliUi(_CliTestBase):
         self.assertEqual(rc, 0)
         self.assertIn('打开可视化界面', out)
         self.assertNotIn('只看', out)
+
+
+class TestCliProjects(_CliTestBase):
+
+    def test_projects_add_and_commit(self):
+        rc, out, _err = self._run(['projects-add', 't=%s=local' % UUID1])
+        self.assertEqual(rc, 0)
+        self.assertNotIn('已跳过', out)
+        rc, out, _err = self._run(['projects-commit'])
+        self.assertEqual(rc, 0)
+        self.assertEqual([p['title'] for p in self.store.projects()], ['t'])
+
+    def test_projects_add_rejects_and_commit_empty(self):
+        rc, _out, err = self._run(['projects-add', 'bad-entry'])
+        self.assertEqual(rc, 1)                       # ValueError → stderr「错误：…」、退出 1
+        self.assertIn('错误', err)
+        rc, _out, err = self._run(['projects-commit'])
+        self.assertEqual(rc, 1)                       # 暂存空：同样退出 1，正本不换
+        self.assertIn('错误', err)
 
 
 if __name__ == '__main__':
