@@ -1,5 +1,5 @@
 """wake.py 测试：巡检三个条件、去重、冷却、重试上限与降频、认领、挂等与每轮预算、
-闸门（含 ui3 的待办段认领注入）与注入模板的逐字断言。"""
+闸门（含 ui3 的待办段认领注入、ui4 的项目清单同步块注入）与注入模板的逐字断言。"""
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,6 +7,9 @@ from pathlib import Path
 from link import wake
 from link.ported import write_json
 from link.store import Store
+
+# ui4：项目注册表用例的 projectId（与 test_store/test_cli 里的 UUID1 同值）
+UUID1 = '9a441417-c3f7-4639-bf6a-bb65fbc4d3f2'
 
 
 def make_idle(store, name, ts):
@@ -302,6 +305,10 @@ class TestGate(_WakeTest):
     def setUp(self):
         super().setUp()
         self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        # ui4 裁定：先建一份新鲜的项目注册表——闸门会把到期同步块注进 parts[0]，
+        # 原有安静轮断言（三段全空才拦）要求注册表不过期；需要同步块的用例自己删正本
+        self.store.projects_add('a=%s=local' % UUID1)
+        self.store.projects_commit()
 
     def gate(self, prompt, sid='sess_dk'):
         return wake.gate(self.store, sid, prompt, self.PY, self.CLI)
@@ -466,6 +473,36 @@ class TestGate(_WakeTest):
         for needle in ('hooks on', 'doorkeeper --session', '删除旧会话的定时任务'):
             self.assertIn(needle, howto)
 
+    # ---- ui4：项目清单同步块（注册表到期时注入 parts[0]，先同步后待办/名单）----
+
+    def _drop_registry(self):
+        """删掉正本：需要同步块的用例自己动手（setUp 已按裁定建好新鲜正本）。"""
+        self.store.projects_path.unlink()
+
+    def test_gate_injects_projects_sync_when_stale(self):
+        self._drop_registry()
+        out = self.gate(wake.PATROL_PROMPT)          # 没待办没名单、注册表缺失：不拦
+        self.assertIsInstance(out, str)
+        self.assertIn('先做项目清单同步', out)
+        self.assertIn('projects-commit', out)
+
+    def test_gate_sync_backoff_blocks_second_round(self):
+        self._drop_registry()
+        self.assertIsInstance(self.gate(wake.PATROL_PROMPT), str)   # 第一次：注入并记尝试
+        self.assertIsInstance(self.gate(wake.PATROL_PROMPT), wake.Blocked)  # 退避窗内：安静轮照旧拦（值守失败不空烧）
+
+    def test_gate_no_sync_when_fresh(self):
+        self.store.projects_add('a=%s=local' % UUID1)
+        self.store.projects_commit()
+        self.assertIsInstance(self.gate(wake.PATROL_PROMPT), wake.Blocked)
+
+    def test_gate_sync_block_precedes_jobs(self):
+        self._drop_registry()
+        self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': 'A',
+                                  'desc': '', 'caps_mode': 'manual'})
+        out = self.gate(wake.PATROL_PROMPT)
+        self.assertLess(out.index('先做项目清单同步'), out.index('【link 值守】有'))
+
 
 class TestTemplates(unittest.TestCase):
     """ui3：render_jobs 与 opening_prompt_harness 的逐字模板（brief Step 3＋终审裁定）。
@@ -570,6 +607,15 @@ class TestTemplates(unittest.TestCase):
         self.assertIn('（创建 agent）：', text)
         self.assertIn('register --request r9，注册完成后', text)   # 缺 caps_mode：manual 档
         self.assertIn('doorkeeper-join --harness wb --token tok', text)
+
+    def test_projects_sync_block_text(self):
+        self.assertEqual(wake.projects_sync_block(self.PY, self.CLI), (
+            '先做项目清单同步，三步：\n'
+            '第 1 步：调用 ListProjects。\n'
+            '第 2 步：对返回的每一个项目，用 Bash 运行一条命令（一项一条，参数整体带引号）：\n'
+            '"%s" "%s" projects-add "标题=projectId=sourceServerId"\n'
+            '第 3 步：全部运行完后，用 Bash 运行 "%s" "%s" projects-commit'
+        ) % (self.PY, self.CLI, self.PY, self.CLI))
 
 
 if __name__ == '__main__':
