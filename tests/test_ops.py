@@ -1,4 +1,5 @@
-"""ops.py 测试：部门的推导、部门名的读写与校验、router 的启动与停止。"""
+"""ops.py 测试：部门的推导、部门名的读写与校验、router 的启动与停止；
+第三期（可视化界面）的写请求（建 agent/建部门）、建群与删 agent。"""
 import ctypes
 import json
 import os
@@ -12,7 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 from link import ops
-from link.ported import read_json, write_json
+from link.ported import read_json, valid_key, write_json
 from link.store import STOP_FILE, Store
 
 
@@ -264,6 +265,316 @@ class TestRouterControl(_NamesFileTest):
             self.assertEqual(popen.call_args.kwargs['env']['LINK_DATA'],
                              str(Path('rel-data').resolve()))
             self.assertTrue(os.path.isabs(popen.call_args.kwargs['env']['LINK_DATA']))
+
+
+# ---- ui3：界面的写请求、建群与删除 ----
+
+class TestRequestAgent(_NamesFileTest):
+    """request_agent：表单校验全过才写 pending，返回写下的完整记录（编号只在返回值里）。"""
+
+    def setUp(self):
+        super().setUp()
+        self.store.set_harness_doorkeeper('wb', 'sid-wb')
+
+    def test_happy_path_writes_pending_request(self):
+        rec = ops.request_agent(self.store, 'wb', 'zhang3', '表单里的说明', 'manual',
+                                 [{'name': '查合同', 'desc': '能查合同台账', '多余的': 1}])
+        pending = self.store.pending_requests()
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0], rec)                       # 返回的就是落盘的那条
+        self.assertEqual(rec['kind'], 'agent')
+        self.assertEqual(rec['harness'], 'wb')
+        self.assertEqual(rec['name'], 'zhang3')
+        self.assertEqual(rec['desc'], '表单里的说明')
+        self.assertEqual(rec['caps_mode'], 'manual')
+        self.assertEqual(rec['caps'], [{'name': '查合同', 'desc': '能查合同台账'}])  # 只留 name/desc
+        self.assertTrue(valid_key(rec['id']))
+        self.assertIsInstance(rec['ts'], float)
+
+    def test_harness_without_doorkeeper_is_invalid(self):
+        with self.assertRaises(ops.Invalid) as cm:
+            ops.request_agent(self.store, 'nope', 'zhang3', '说明', 'auto', None)
+        self.assertEqual(str(cm.exception), '该部门没有值守，先建立部门')
+        for harness in (None, 5, ''):
+            with self.subTest(harness=harness), self.assertRaises(ops.Invalid):
+                ops.request_agent(self.store, harness, 'zhang3', '说明', 'auto', None)
+        self.assertEqual(self.store.pending_requests(), [])     # 一条都没写
+
+    def test_bad_names_are_invalid(self):
+        self.store.register('taken', 'sid-taken')
+        for name in ('taken', 'link', 'a__b', '不合法', 'x' * 81, '', 5, None):
+            with self.subTest(name=name), self.assertRaises(ops.Invalid):
+                ops.request_agent(self.store, 'wb', name, '说明', 'auto', None)
+        self.assertEqual(self.store.pending_requests(), [])
+
+    def test_inflight_agent_request_blocks_same_name(self):
+        self.store.write_request({'kind': 'agent', 'harness': 'wb', 'name': 'zhang3'})
+        with self.assertRaises(ops.Invalid):
+            ops.request_agent(self.store, 'wb', 'zhang3', '说明', 'auto', None)   # pending 里挂着
+        self.store.claim_requests('wb')
+        with self.assertRaises(ops.Invalid):
+            ops.request_agent(self.store, 'wb', 'zhang3', '说明', 'auto', None)   # claimed 里同样算
+        ops.request_agent(self.store, 'wb', 'li4', '说明', 'auto', None)          # 别的名字不受牵连
+        self.assertEqual(len(self.store.pending_requests()), 1)
+
+    def test_bad_desc_is_invalid(self):
+        for desc in ('字' * 501, 5, None, ['x']):
+            with self.subTest(desc=desc), self.assertRaises(ops.Invalid):
+                ops.request_agent(self.store, 'wb', 'zhang3', desc, 'auto', None)
+        self.assertEqual(self.store.pending_requests(), [])
+        rec = ops.request_agent(self.store, 'wb', 'zhang3', '字' * 500, 'auto', None)
+        self.assertEqual(rec['desc'], '字' * 500)               # 500 字正好可以
+
+    def test_bad_caps_mode_is_invalid(self):
+        for mode in ('Manual', 'both', '', 5, None):
+            with self.subTest(mode=mode), self.assertRaises(ops.Invalid):
+                ops.request_agent(self.store, 'wb', 'zhang3', '说明', mode, None)
+        self.assertEqual(self.store.pending_requests(), [])
+
+    def test_request_agent_rejects_bad_caps(self):
+        bad = ([{'name': '查合同', 'desc': 'x' * 201}],        # 说明超过 200 字
+               [{'name': '查合同', 'desc': '第一行\n第二行'}],  # 说明换行
+               [{'name': '', 'desc': '说明'}],                 # 名字为空
+               [{'name': '查合同'}],                           # 缺说明
+               ['查合同=说明'],                                 # 条目不是 {name, desc}
+               [{'name': 'c%d' % i, 'desc': '说明'} for i in range(21)],  # 超过 20 条
+               None, 5, '查合同')                              # 根本不是列表
+        for caps in bad:
+            with self.subTest(caps=caps), self.assertRaises(ops.Invalid):
+                ops.request_agent(self.store, 'wb', 'zhang3', '说明', 'manual', caps)
+        self.assertEqual(self.store.pending_requests(), [])     # 整条拒绝：pending 为空
+        rec = ops.request_agent(self.store, 'wb', 'zhang3', '说明', 'manual',
+                                [{'name': 'c%d' % i, 'desc': '说明%d' % i} for i in range(20)])
+        self.assertEqual(len(rec['caps']), 20)                  # 20 条正好可以
+
+    def test_auto_mode_ignores_caps(self):
+        # auto 档：能力由新会话自己声明——放着过不了校验的东西也不拒、也不落盘
+        rec = ops.request_agent(self.store, 'wb', 'zhang3', '说明', 'auto',
+                                [{'name': '不', 'desc': '管', 'junk': 1}])
+        self.assertEqual(rec['caps_mode'], 'auto')
+        self.assertNotIn('caps', rec)
+        self.assertIsNone(self.store.pending_requests()[0].get('caps'))
+
+
+class TestRequestHarness(_NamesFileTest):
+    """request_harness：部门名校验＋不与现有部门重名，令牌随请求下发。"""
+
+    def test_happy_path(self):
+        rec = ops.request_harness(self.store, 'wb')
+        pending = self.store.pending_requests()
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0], rec)
+        self.assertEqual(rec['kind'], 'harness')
+        self.assertEqual(rec['harness'], 'wb')
+        self.assertGreaterEqual(len(rec['token']), 24)          # token_urlsafe(24) 有 32 个字符
+        self.assertEqual(pending[0]['token'], rec['token'])
+        self.assertTrue(all(c.isalnum() or c in '_-' for c in rec['token']))
+
+    def test_bad_names_are_invalid(self):
+        for bad in ('link', 'a__b', 'a b', '部门', '', 5, None, 'x' * 65):
+            with self.subTest(bad=bad), self.assertRaises(ops.Invalid):
+                ops.request_harness(self.store, bad)
+        self.assertEqual(self.store.pending_requests(), [])
+        ops.request_harness(self.store, 'x' * 64)               # 64 字正好可以
+        self.assertEqual(len(self.store.pending_requests()), 1)
+
+    def test_duplicate_with_existing_department_is_invalid(self):
+        self.store.set_harness_doorkeeper('wb', 'sid-wb')       # 登记过值守的部门
+        self.store.register('A', 'sid-A', 'local', '', 'dev')   # agents 记录里的部门
+        self.store.register('B', 'sid-B', 'local', '')          # 没写 harness：推导成 zcode
+        for h in ('wb', 'dev', 'zcode'):
+            with self.subTest(h=h), self.assertRaises(ops.Invalid):
+                ops.request_harness(self.store, h)
+        self.assertEqual(self.store.pending_requests(), [])
+
+    def test_duplicate_with_inflight_harness_request_is_invalid(self):
+        self.store.write_request({'kind': 'harness', 'harness': 'wb', 'token': 't1'})
+        with self.assertRaises(ops.Invalid):
+            ops.request_harness(self.store, 'wb')               # pending 里挂着
+        self.store.claim_requests('any')                        # kind=harness 哪个部门都认领
+        with self.assertRaises(ops.Invalid):
+            ops.request_harness(self.store, 'wb')               # claimed 里挂着同样算
+        ops.request_harness(self.store, 'dev')                  # 别的部门不受牵连
+        self.assertEqual(len(self.store.pending_requests()), 1)
+
+
+class TestCreateGroup(_NamesFileTest):
+    """create_group：去重排序、全员两两双向接线（每对一个方向一个文件）、一条 topo 事件。"""
+
+    def setUp(self):
+        super().setUp()
+        for name, sid in (('A', 'sid-A'), ('B', 'sid-B'), ('C', 'sid-C')):
+            self.store.register(name, sid, 'local', '')
+
+    def _edge_files(self):
+        return sorted(p.name for p in self.store.edges_dir.glob('*.json'))
+
+    def test_two_members_both_directions_and_one_topo(self):
+        result = ops.create_group(self.store, ['B', 'A', 'B'])
+        self.assertEqual(result, {'members': ['A', 'B'], 'pairs': 1})
+        self.assertEqual(self._edge_files(), ['A__B.json', 'B__A.json'])
+        self.assertEqual(len(self.store.pending('topo')), 1)
+        evt = read_json(self.store.pending('topo')[0])
+        self.assertEqual(evt['kind'], 'topo')
+        self.assertEqual(evt['names'], ['A', 'B'])
+
+    def test_three_members_pairwise(self):
+        result = ops.create_group(self.store, ['C', 'A', 'B'])
+        self.assertEqual(result, {'members': ['A', 'B', 'C'], 'pairs': 3})
+        self.assertEqual(self._edge_files(),
+                         ['A__B.json', 'A__C.json', 'B__A.json', 'B__C.json',
+                          'C__A.json', 'C__B.json'])
+        evt = read_json(self.store.pending('topo')[0])
+        self.assertEqual(evt['names'], ['A', 'B', 'C'])
+
+    def test_fewer_than_two_after_dedup_is_invalid(self):
+        for members in ([], ['A'], ['A', 'A'], None, 'A', [5, 6], ['A', 5]):
+            with self.subTest(members=members), self.assertRaises(ops.Invalid):
+                ops.create_group(self.store, members)
+        self.assertEqual(self._edge_files(), [])
+        self.assertEqual(self.store.pending('topo'), [])
+
+    def test_unregistered_member_is_not_found(self):
+        for members in (['A', 'ghost'], ['ghost', 'A']):
+            with self.subTest(members=members), self.assertRaises(ops.NotFound):
+                ops.create_group(self.store, members)
+        self.assertEqual(self._edge_files(), [])                # 一条边都没落
+        self.assertEqual(self.store.pending('topo'), [])        # topo 事件也没有
+
+    def test_member_name_failing_valid_key_is_not_found(self):
+        # 名字过不了 valid_key（'../x' 之类）按未注册抛 NotFound：不拿去拼 agents/、edges/ 的路径。
+        # 界外有同名文件时（数据根下的 x.json）store.agent('../x') 会读到它、注册检查形同虚设，
+        # add_edge 还会把边写到 edges/ 之外——这道检查就是拦这条路的
+        write_json(self.store.root / 'x.json', {'name': 'x'})
+        with self.assertRaises(ops.NotFound):
+            ops.create_group(self.store, ['A', '../x'])
+        self.assertEqual(self._edge_files(), [])                # 一条边都没落
+        self.assertEqual(list(self.store.edges_dir.iterdir()), [])   # 连子目录也没造出来
+        self.assertFalse((self.store.root / 'x__A.json').exists())   # edges/ 之外的界外落盘没有
+        self.assertEqual(self.store.pending('topo'), [])
+
+
+class TestDeleteAgent(_NamesFileTest):
+    """delete_agent：spec §5.3 的删除面（含对照文件只删 A 的）、注销通知与归档请求。"""
+
+    def _full_face(self, harness=''):
+        """把删除面的每一处都放上 A 的文件，并给 B 放上对照文件（删完只剩 B 的）。"""
+        self.store.register('A', 'sid-A', 'local', 'A 的说明', harness)
+        self.store.register('B', 'sid-B', 'local', 'B 的说明')
+        self.store.add_edge('A', 'B')
+        self.store.deliver('A', {'id': 'm1', 'from': 'B', 'kind': 'msg', 'body': '你好', 'ts': 1.0})
+        self.store.poll_inbox('A')                              # m1 收走，进归档
+        self.store.deliver('A', {'id': 'm2', 'from': 'B', 'kind': 'msg', 'body': '在吗', 'ts': 2.0})
+        self.store.set_caps('A', [{'name': '查合同', 'desc': '能查合同台账'}])
+        self.store.set_caps('B', [{'name': '查天气', 'desc': '能查天气'}])
+        self.store.set_wake_state('A', {'tries': 3})
+        self.store.set_wake_state('B', {'tries': 1})
+        self.store.request_wake('A', 'sid-A')
+        self.store.request_wake('B', 'sid-B')
+        self.store.enqueue_reg('A', 'sid-A')
+        self.store.enqueue_reg('B', 'sid-B')
+        self.store.enqueue_msg('A', 'A 发的')
+        self.store.enqueue_msg('B', 'B 发的')
+        self.store.save_outbox('A', {'ask': 'ask1', 'from': 'A', 'items': [], 'body': '问', 'ts': 1.0})
+        self.store.save_outbox('B', {'ask': 'ask2', 'from': 'B', 'items': [], 'body': '问', 'ts': 1.0})
+        write_json(self.store.asks_dir / 'ask1.json', {'id': 'ask1', 'ask': 'ask1', 'from': 'A'})
+        (self.store.queue_dir / 'msgs' / 'garbage.json').write_text('不是 JSON', encoding='utf-8')
+
+    def test_full_sweep(self):
+        self._full_face()
+        result = ops.delete_agent(self.store, 'A')
+        self.assertEqual(result, {'name': 'A', 'session_id': 'sid-A', 'leftovers': []})
+        # 身份文件与两方向的边
+        self.assertFalse((self.store.agents_dir / 'A.json').exists())
+        self.assertTrue((self.store.agents_dir / 'B.json').exists())
+        self.assertEqual(list(self.store.edges_dir.glob('*.json')), [])
+        # 能力项、唤醒重试状态、唤醒请求
+        self.assertFalse((self.store.caps_dir / 'A.json').exists())
+        self.assertTrue((self.store.caps_dir / 'B.json').exists())
+        self.assertFalse((self.store.wake_state_dir / 'A.json').exists())
+        self.assertTrue((self.store.wake_state_dir / 'B.json').exists())
+        self.assertFalse((self.store.wake_dir / 'A.json').exists())
+        self.assertTrue((self.store.wake_dir / 'B.json').exists())
+        # 队列：只删它的（regs 按名字、msgs 按发件人），别人的照留，读不出的跳过
+        regs = [read_json(p) for p in self.store.pending('regs')]
+        self.assertEqual([r['name'] for r in regs], ['B'])
+        kept = [read_json(p) for p in self.store.pending('msgs') if p.name != 'garbage.json']
+        self.assertEqual([m['from'] for m in kept], ['B'])
+        self.assertTrue((self.store.queue_dir / 'msgs' / 'garbage.json').exists())
+        # inbox／archive／outbox 三个目录整删
+        self.assertFalse((self.store.inbox_root / 'A').exists())
+        self.assertFalse((self.store.archive_root / 'A').exists())
+        self.assertFalse((self.store.outbox_root / 'A').exists())
+        self.assertTrue((self.store.outbox_root / 'B').is_dir())
+        # asks/ 不动（按编号归属、24 小时 TTL 自己清）
+        self.assertTrue((self.store.asks_dir / 'ask1.json').exists())
+        # 注销通知：spool 里一条，from=='link'，正文逐字
+        farewell_files = list((self.store.spool_root / 'sid-A').glob('*.json'))
+        self.assertEqual(len(farewell_files), 1)
+        farewell = read_json(farewell_files[0])
+        self.assertEqual(farewell['from'], 'link')
+        self.assertEqual(farewell['kind'], 'notice')
+        self.assertEqual(farewell['body'], '你已注销：agent A 已被操作者删除，你不再是 link 的 agent')
+        # 归档请求：pending 一条 kind=archive，带 A 的会话 ID 与部门（没写 harness 按 zcode）
+        pending = self.store.pending_requests()
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]['kind'], 'archive')
+        self.assertEqual(pending[0]['name'], 'A')
+        self.assertEqual(pending[0]['session_id'], 'sid-A')
+        self.assertEqual(pending[0]['harness'], 'zcode')
+
+    def test_archive_request_harness_derives_from_record(self):
+        self._full_face(harness='dev')
+        ops.delete_agent(self.store, 'A')
+        self.assertEqual(self.store.pending_requests()[0]['harness'], 'dev')
+
+    def test_unregistered_agent_is_not_found(self):
+        self.store.register('B', 'sid-B')
+        for name in ('ghost', '', 5, None, 'a__b'):
+            with self.subTest(name=name), self.assertRaises(ops.NotFound):
+                ops.delete_agent(self.store, name)
+        self.assertEqual(self.store.pending_requests(), [])     # 没写归档请求
+
+    def test_leftovers_on_occupied_file(self):
+        # 模拟占用：agents/A.json 这一文件的 unlink 每次都抛 PermissionError（别的照删）
+        self._full_face()
+        target = self.store.agents_dir / 'A.json'
+        real_unlink = Path.unlink
+
+        def flaky(self, *args, **kwargs):
+            if self == target:
+                raise PermissionError(32, '文件被别的进程占着')
+            return real_unlink(self, *args, **kwargs)
+
+        with mock.patch.object(Path, 'unlink', flaky):
+            result = ops.delete_agent(self.store, 'A')
+        self.assertEqual(result['leftovers'], [str(target)])
+        self.assertTrue(target.exists())                        # 删不掉的那份留在盘上
+        # 其余照删
+        self.assertEqual(list(self.store.edges_dir.glob('*.json')), [])
+        self.assertFalse((self.store.caps_dir / 'A.json').exists())
+        self.assertFalse((self.store.inbox_root / 'A').exists())
+        self.assertFalse((self.store.outbox_root / 'A').exists())
+        # 注销通知与归档请求照样写
+        self.assertEqual(len(list((self.store.spool_root / 'sid-A').glob('*.json'))), 1)
+        self.assertEqual(self.store.pending_requests()[0]['kind'], 'archive')
+
+    def test_record_without_session_id_finishes_without_spool(self):
+        # 手工改坏的记录缺 session_id：注销通知本来就无处投（跳过 spool 那一步，不抛），归档
+        # 请求照写、删除照常完成——身份已删，不能因为一个缺字段让整面删除卡在半路
+        self.store.register('A', 'sid-A')
+        rec = self.store.agent('A')
+        del rec['session_id']
+        write_json(self.store.agents_dir / 'A.json', rec)
+        result = ops.delete_agent(self.store, 'A')
+        self.assertEqual(result['name'], 'A')
+        self.assertIsNone(result['session_id'])
+        self.assertFalse((self.store.agents_dir / 'A.json').exists())   # 删除照常完成
+        self.assertEqual(list(self.store.spool_root.iterdir()), [])     # 没写注销通知
+        pending = self.store.pending_requests()                         # 归档请求在
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]['kind'], 'archive')
+        self.assertEqual(pending[0]['name'], 'A')
 
 
 class TestRealRouter(unittest.TestCase):

@@ -1,13 +1,18 @@
 """可视化界面：snapshot 把 data/ 组装成一份 JSON 快照（数据层），UiServer 起只听 127.0.0.1 的 http 服务
-（页面本身、不需要令牌的 /logo/<harness>.png、带令牌的 /api/state，与带令牌的三条 POST：/api/department/name、
-/api/router/start、/api/router/stop），run 是 link ui 的入口。
+（页面本身、不需要令牌的 /logo/<harness>.png、带令牌的 /api/state，与带令牌的九条 POST：/api/department/name、
+/api/router/start、/api/router/stop，与六个写接口 /api/agent/create、/api/harness/create、/api/group/create、
+/api/agent/delete、/api/request/cancel、/api/request/resend），run 是 link ui 的入口。
 
 快照只读：读文件不改名、不删除、不持目录锁，不调用任何收取类函数（poll_inbox、poll_spool、claim*）；待收的消息
-留在收件箱里，等 agent 自己收取。写入只有三处：改名（POST /api/department/name）经 ops.save_department_name
+留在收件箱里，等 agent 自己收取。写入原有三处：改名（POST /api/department/name）经 ops.save_department_name
 持数据根的目录锁，读—改—写 departments.json（取锁会在数据根下留一个 .lock 文件，同其它目录锁）；停止 router
 （POST /api/router/stop）经 ops.stop_router 往数据根下写停止标记 router.stop（router 看到就删掉并退出）；启动 router
 （POST /api/router/start）经 ops.start_router 把 cli.py serve 当作后台进程拉起来，拉起时以追加方式打开
-<数据根>/log/router-stderr.log（之后由那个进程自己写）。其余不写、不改名、不删除任何文件。
+<数据根>/log/router-stderr.log（之后由那个进程自己写）。第三期再加六个写接口（页面的写操作，都验过令牌才动盘）：
+建 agent（/api/agent/create）与建部门（/api/harness/create）各写一条请求进 requests/pending/（创建走值守代建）；
+建群（/api/group/create）两两双向落边＋一条 topo 事件；删 agent（/api/agent/delete）按删除面直删该 agent 的文件、
+给它的会话留注销通知、写一条归档请求；取消请求（/api/request/cancel）删 pending/claimed 里的请求文件；重发
+（/api/request/resend）把 claimed 里的请求挑回 pending。除此之外不写、不改名、不删除任何文件。
 Store(data_root) 与其它 link 命令一样，在新的或空的数据根下会建出标准骨架目录。正在被写、被挪走的
 文件读不到就当它不存在，下一轮刷新再看。
 快照的字段（页面按它取值，名字固定）：
@@ -15,16 +20,22 @@ Store(data_root) 与其它 link 命令一样，在新的或空的数据根下会
   departments：每个部门（某台机器上的一个 harness）一块，按 (harness, machine) 排序，含 harness、machine、
     name（显示名：改过名是改过的名字，否则是 machine）、renamed（是否改过名）、logo（图标的地址
     '/logo/<harness>.png'，没有图标是 null）、doorkeeper（registered / last_patrol / stale）、agents；
-    每个 agent 含 name、harness、desc、session_id、enrolled_at、last_seen、channel、pending、stuck、groups；
+    每个 agent 含 name、harness、desc、session_id、enrolled_at、last_seen、channel、pending、stuck、groups。
+    部门从 agent 记录推导，∪ 上只有值守登记、还没有 agent 的 harness（machine 取本机、agents 空数组）——
+    值守登记了哪个部门，页面就看得见哪个部门；
   groups：接着线的 agent 连成的一组，含 id（成员名用逗号连接）、members、wires（from / to）、truncated、messages；
     每条消息含 id、ts、from、kind、body、to（持有它的成员）、unread（它还在收件箱里的成员）。
+  requests：进行中的操作（界面写下的请求），pending 与 claimed 合并、按 id 排序，每项含 id、kind、
+    harness（记录里没有按 ''，不推导成 zcode）、name（记录里带 name 才有，哪种 kind 都可能带）、
+    state（'pending' 或 'claimed'）、ts。
 http 服务：只监听 127.0.0.1；令牌用 secrets 生成，只存在服务进程的内存里，地址形如
 http://127.0.0.1:<端口>/#token=<令牌>。GET 只有三条路：/ 返回页面本身（不含任何数据）；/api/state 验过令牌后
 返回 snapshot 的 JSON，读数据出错回 500（原因在终端留一行，连续相同的只打一次）；/logo/<harness>.png 返回部门的
-图标，不需要令牌（图里没有任何数据）。POST 有三条：/api/department/name——Host、路径、令牌依次验过之后才读
-请求体、改名；/api/router/start 与 /api/router/stop——同样验过之后启停 router，都不接收请求体（带了就 400）。
-三条都回 200，或出错时固定的一句（JSON）——处理函数里 ops 抛的任何异常都回 500 固定正文（不枚举异常类型），
-原因经 report_state_error 在终端留一行。
+图标，不需要令牌（图里没有任何数据）。POST 有九条：/api/department/name 与六个写接口（建 agent、建部门、建群、
+删 agent、取消与重发请求）都收一个 JSON 请求体——Host、路径、令牌依次验过之后才读（最多 MAX_BODY 字节）与
+解析（_read_json_body，改名与六条写接口共用）；/api/router/start 与 /api/router/stop——同样验过之后启停 router，
+都不接收请求体（带了就 400）。九条都回 200，或出错时固定的一句（JSON）——处理函数里 ops 抛的任何异常都回 500
+固定正文（不枚举异常类型），原因经 report_state_error 在终端留一行。
 启动接口另有一把锁（UiServer.start_lock）：同一时刻只许一个请求在拉起 router，其余回 409。
 验过令牌之后、发出任何回应之前，先把声明的请求体读完（最多 DRAIN_MAX）。拒绝的请求与被拒的其它方法（PUT、DELETE、
 PATCH、HEAD）则在回应发出之后、关连接之前，把声明了却还没读的请求体限时读掉（只丢不解析，至多 DRAIN_SECONDS、
@@ -182,21 +193,89 @@ def _messages(store, members) -> tuple[list[dict], bool]:
 def _doorkeeper(store, key, ts, errors) -> dict:
     """部门标题栏的三个字段：registered、last_patrol、stale；key 是部门的键 (harness, machine)。
 
-    值守记录现在只有一份，算 ops.DEFAULT_HARNESS 在这台机器上的那个部门的，别的部门一律未登记。
-    last_patrol 不是时间戳（_time_or_none）按空值。读登记、判失联出错（文件读不出、不是 JSON、记录不是字典、
-    last_patrol 不是数字）时只报 'doorkeeper.json'，按未登记处理。"""
+    值守登记按部门（harness）存：读本部门 key[0] 的记录（doorkeeper_of），记录不带机器，同
+    harness 的部门都算这一份。last_patrol 不是时间戳（_time_or_none）按空值。读登记、判失联
+    出错（文件读不出、不是 JSON、记录不是字典、last_patrol 不是数字）时只报
+    'doorkeepers/<harness>.json'，按未登记处理。"""
     info = {'registered': False, 'last_patrol': None, 'stale': False}
-    if key != (ops.DEFAULT_HARNESS, ops.this_machine()):
-        return info
     try:
-        rec = store.doorkeeper()
+        rec = store.doorkeeper_of(key[0])
         if isinstance(rec, dict) and rec:
             # 先判失联再改 info：判失联要再读一次登记，可能抛错；它抛错时 info 还是"未登记"，不会被改了一半
-            stale = wake.patrol_stale(store, ts)
+            stale = wake.patrol_stale(store, key[0], ts)
             info.update(registered=True, last_patrol=_time_or_none(rec.get('last_patrol')), stale=stale)
     except (OSError, ValueError, TypeError, AttributeError):
-        errors.append('doorkeeper.json')
+        errors.append('doorkeepers/%s.json' % key[0])
     return info
+
+
+def _requests(store, errors) -> list[dict]:
+    """进行中的操作（界面写下的请求）：pending 与 claimed 两处合并，每项
+    {id, kind, harness, name?, state: 'pending'|'claimed', ts}，按 id 排序。
+
+    读法照 _agent_records 的样式（逐个文件、按文件名排序）：读不出的（不是 JSON、解不成
+    UTF-8、被占着）与读出来不是对象（手改过、写一半）的报 'requests/<文件名>' 进 errors 后
+    跳过；正好被认领走、被取消的（FileNotFoundError）当它不存在，下一轮刷新再看。
+    id 从记录里来，记录里没有可用的（缺失、不是非空字符串）按文件名——requests/ 里它就叫
+    这个名字，页面拿 id 才指得回这条请求。kind 与 harness 是页面要直接显示的文字字段，照
+    _text 钉成字符串（缺失为 ''；harness 缺失不推导成 zcode——请求还没有 agent 记录）。
+    name 记录里带了才有（哪种 kind 都可能带，删 agent 写的 archive 请求也带），照 _text 钉成字符串——
+    手改的请求文件里它什么类型都可能有（JSON 的 NaN 读成 float），照原样下发会让整份快照发不成合法 JSON。
+    ts 是 store 写请求时补的浮点，照 _time_or_none 防一道（手改坏的按 None，不下发 NaN/Infinity）。"""
+    items = []
+    for state, folder in (('pending', store.requests_dir / 'pending'),
+                          ('claimed', store.requests_dir / 'claimed')):
+        if not folder.is_dir():
+            continue
+        for f in sorted(folder.glob('*.json')):
+            try:
+                rec = json.loads(read_text_retry(f))
+            except FileNotFoundError:
+                continue  # 正好在被认领、被取消：当它不存在
+            except (OSError, ValueError):
+                errors.append('requests/' + f.name)
+                continue
+            if not isinstance(rec, dict):
+                errors.append('requests/' + f.name)
+                continue
+            rid = rec.get('id')
+            if not (isinstance(rid, str) and rid):
+                rid = f.name[:-5]
+            item = {'id': rid, 'kind': _text(rec.get('kind'), ''),
+                    'harness': _text(rec.get('harness'), '')}
+            name = rec.get('name')
+            if name is not None:
+                item['name'] = _text(name, '')   # 不是字符串的转成字符串：快照要一直是合法 JSON
+            item['state'] = state
+            item['ts'] = _time_or_none(rec.get('ts'))
+            items.append(item)
+    items.sort(key=lambda r: r['id'])
+    return items
+
+
+def _doorkeeper_harnesses(store, errors) -> list[str]:
+    """有值守登记的部门名（harness），按文件名排序——部门推导的另一半：只有值守、
+    还没有 agent 的 harness 也算一个部门。
+
+    读法照 _requests：读不出的（不是 JSON、解不成 UTF-8、被占着）与读出来不是对象的报
+    'doorkeepers/<文件名>' 进 errors 后跳过（这样的 harness 认不出来，出不了部门块）；
+    正好在被改写、被替换的（FileNotFoundError）当它不存在。"""
+    if not store.doorkeepers_dir.is_dir():
+        return []
+    harnesses = []
+    for f in sorted(store.doorkeepers_dir.glob('*.json')):
+        try:
+            rec = json.loads(read_text_retry(f))
+        except FileNotFoundError:
+            continue  # 正好在被改写：当它不存在
+        except (OSError, ValueError):
+            errors.append('doorkeepers/' + f.name)
+            continue
+        if isinstance(rec, dict):
+            harnesses.append(f.name[:-5])
+        else:
+            errors.append('doorkeepers/' + f.name)
+    return harnesses
 
 
 def logo_url(harness: object) -> str | None:
@@ -246,6 +325,8 @@ def snapshot(store, ts=None) -> dict:
         stuck = set()
         errors.append('wakestate')
 
+    requests = _requests(store, errors)   # 进行中的操作：pending 与 claimed 里的请求
+
     dept_names = ops.load_departments(store, errors)   # {harness: {machine: 名字}}：读不出时已报进 errors、当作没有
     by_department = {}
     for name, rec in records:
@@ -262,6 +343,14 @@ def snapshot(store, ts=None) -> dict:
             'stuck': name in stuck,
             'groups': [group_of[name]] if name in group_of else [],
         })
+
+    # 门部门∪值守：只有值守登记、还没有 agent 的 harness 也出一块（machine 取本机、agents 空）——
+    # 值守在哪个部门，页面就看得见哪个部门。已有 agent 的 harness（哪怕都在别的机器上）不另出
+    # 本机的空块：它的块已经有了，值守栏本来就读本部门的登记、与机器无关
+    present = {harness for harness, _machine in by_department}
+    for harness in _doorkeeper_harnesses(store, errors):
+        if harness not in present:
+            by_department[(harness, ops.this_machine())] = []
 
     # 部门按 (harness, machine) 排序，不按显示名：改名不挪动部门的位置
     departments = []
@@ -290,7 +379,7 @@ def snapshot(store, ts=None) -> dict:
             'messages': messages,
         })
     return {'now': ts, 'router_alive': router_alive, 'errors': errors,
-            'departments': departments, 'groups': groups}
+            'departments': departments, 'groups': groups, 'requests': requests}
 
 
 # ---- http 服务与防线 ----
@@ -308,15 +397,18 @@ _STATE_ERROR = json.dumps({'error': '读取数据失败，稍后重试'}, ensure
 # Content-Length 只能恰好是一行、全是 ASCII 数字。用 \A...\Z 而不是 ^...$：$ 还会放过尾随换行；
 # 不拿 int() 判：它接受 '5_0' 与全角数字
 _LENGTH_RE = re.compile(r'\A[0-9]+\Z')
-# POST 的请求体最多这么多字节：声明的 Content-Length 超过它就拒绝
-MAX_BODY = 4096
+# POST 的请求体最多这么多字节：声明的 Content-Length 超过它就拒绝。8192 放得下一张顶格的"添加成员"表单
+# （20 项能力、说明 500 字，JSON 约 6KB）；第三期加写接口之前是 4096，放不下
+MAX_BODY = 8192
 # 验过令牌后、发回应之前最多读完这么多字节，超出的丢掉：不读完就关连接，客户端有一定概率收不到回应
 DRAIN_MAX = 65536
 # 回应发出之后还剩声明了却没读的请求体时，关连接之前最多再花这么多秒把它读掉（_drain_left）。
 # 是总时长而不是单次读的超时：对端慢慢发，循环也要在时限内自己停
 DRAIN_SECONDS = 0.5
-# POST 只认这些路径，其余 404
-POST_ROUTES = ('/api/department/name', '/api/router/start', '/api/router/stop')
+# POST 只认这些路径，其余 404（前三个是改名与 router 的启停，后六个是第三期的写接口）
+POST_ROUTES = ('/api/department/name', '/api/router/start', '/api/router/stop',
+               '/api/agent/create', '/api/harness/create', '/api/group/create',
+               '/api/agent/delete', '/api/request/cancel', '/api/request/resend')
 # GET /logo/<harness>.png 只认这个形状，其余 404：harness 是图标文件的文件名，只许 1 到 64 个字母、数字、下划线、
 # 连字符——名字里有别的字符的 harness 永远没有 logo（logo_url 用的是同一条）。不做百分号解码，%2F、%20 都不认。
 # 用 \A...\Z 而不是 ^...$：$ 还会放过尾随换行（同 _LENGTH_RE）
@@ -324,9 +416,10 @@ LOGO_PATH_RE = re.compile(r'\A/logo/([A-Za-z0-9_-]{1,64})\.png\Z')
 
 
 class _Handler(BaseHTTPRequestHandler):
-    """只处理六个请求：GET /（页面本身，不含任何数据）、GET /api/state（验过令牌后的快照 JSON）、
-    GET /logo/<harness>.png（部门的图标，不需要令牌）、POST /api/department/name（验过令牌后给部门改名）、
-    POST /api/router/start 与 /api/router/stop（验过令牌后启动、停止 router）。
+    """只处理十二个请求：GET /（页面本身，不含任何数据）、GET /api/state（验过令牌后的快照 JSON）、
+    GET /logo/<harness>.png（部门的图标，不需要令牌）；九条 POST——/api/department/name（验过令牌后给
+    部门改名）、/api/router/start 与 /api/router/stop（验过令牌后启动、停止 router），与六个写接口
+    （验过令牌后收一个 JSON 请求体：建 agent、建部门、建群、删 agent、取消与重发请求）。
     其余一律拒绝；拿不准的请求（头缺失、畸形、对不上）也一律拒绝。
 
     带着没读完的请求体关连接，Windows 会发 RST，客户端有一定概率收不到刚发出的回应。所以 POST 与被拒的其它方法
@@ -370,14 +463,19 @@ class _Handler(BaseHTTPRequestHandler):
                 self._reply(403, _DENIED)
                 return
             self.close_connection = True   # 本就会关（HTTP/1.0 一问一答）：重复保险，见类 docstring
-            if path == '/api/department/name':
-                self._rename()
-            elif path == '/api/router/start':
-                self._router_start()
-            elif path == '/api/router/stop':
-                self._router_stop()
-            else:
+            route = {'/api/department/name': self._rename,
+                     '/api/router/start': self._router_start,
+                     '/api/router/stop': self._router_stop,
+                     '/api/agent/create': self._agent_create,
+                     '/api/harness/create': self._harness_create,
+                     '/api/group/create': self._group_create,
+                     '/api/agent/delete': self._agent_delete,
+                     '/api/request/cancel': self._request_cancel,
+                     '/api/request/resend': self._request_resend}.get(path)
+            if route is None:
                 self._reply(404, _NOT_FOUND)        # POST_ROUTES 里有、却没有处理函数的路径
+            else:
+                route()
         finally:
             self._drain_left()
 
@@ -529,32 +627,47 @@ class _Handler(BaseHTTPRequestHandler):
         """发一个 JSON 响应（POST 接口的回应都是 JSON）：application/json; charset=utf-8，照旧带 Cache-Control: no-store。"""
         self._reply(status, json.dumps(obj, ensure_ascii=False).encode('utf-8'), 'application/json; charset=utf-8')
 
-    def _rename(self) -> None:
-        """POST /api/department/name：给部门改名。请求体是一个 JSON 对象 {"harness": …, "machine": …, "name": …}，
-        经 ops.save_department_name 写进 departments.json。出错的正文都是固定的一句（JSON），不带请求里的任何内容；
-        保存出错的原因经 report_state_error 在终端留一行。"""
+    def _read_json_body(self) -> tuple[dict | None, int | None]:
+        """读并解析一个 JSON 请求体（改名与六条写接口共用，这段原先内联在 _rename 里）。
+        返回 (解析好的对象, None)；出了问题把固定的一句回出去、返回 (None, 状态码)——调用方见第二项
+        不是 None 就直接 return，回应已经发过。各道防线（头的判法见 _read_body 与 _declared）：
+        长度不明或没声明 Content-Length：400 '请求体不合法'；声明的超过 MAX_BODY：413 '请求体太大'；
+        Content-Type 不是 application/json：415 '只接受 JSON'；解不出（不是 UTF-8、不是 JSON、嵌套得太深）
+        或解出来不是 JSON 对象：400 '请求体不是 JSON 对象'。"""
         body, length, problem = self._read_body()
         if problem == 'length' or length is None:
             self._json(400, {'error': '请求体不合法'})
-            return
+            return None, 400
         if problem == 'too_large':
             self._json(413, {'error': '请求体太大'})
-            return
+            return None, 413
         ctype = (self.headers.get('Content-Type') or '').split(';', 1)[0].strip().lower()
         if ctype != 'application/json':
             self._json(415, {'error': '只接受 JSON'})
-            return
+            return None, 415
         try:
             req = json.loads(body.decode('utf-8'))
         except (ValueError, RecursionError):  # 不是 UTF-8（UnicodeDecodeError）、不是 JSON，或嵌套得太深
             req = None
         if not isinstance(req, dict):
             self._json(400, {'error': '请求体不是 JSON 对象'})
+            return None, 400
+        return req, None
+
+    def _rename(self) -> None:
+        """POST /api/department/name：给部门改名。请求体是一个 JSON 对象 {"harness": …, "machine": …, "name": …}，
+        经 ops.save_department_name 写进 departments.json。出错的正文都是固定的一句（JSON），不带请求里的任何内容；
+        保存出错的原因经 report_state_error 在终端留一行。"""
+        req, problem = self._read_json_body()
+        if problem is not None:
             return
         # known（现有部门）也在 try 里算：_agent_records 抛的不止 OSError（agent 记录嵌套太深时 json.loads
-        # 抛 RecursionError），同样走下面的兜底回 500，不让连接就这么断掉
+        # 抛 RecursionError），同样走下面的兜底回 500，不让连接就这么断掉。部门＝agent 记录推导的 ∪ 只有
+        # 值守登记的（(harness, 本机)，与快照同一条推导）——值守登记了、还没有 agent 的部门也改得名
         try:
             known = {ops.department_of(rec) for _f, rec in _agent_records(self.server.store, [])}  # 现有部门，现算
+            known.update((rec['harness'], ops.this_machine())
+                         for rec in self.server.store.list_doorkeepers())
             saved = ops.save_department_name(self.server.store, req.get('harness'), req.get('machine'),
                                              req.get('name'), known)
         except ops.NotFound:
@@ -626,6 +739,149 @@ class _Handler(BaseHTTPRequestHandler):
         self.server.last_state_error = None   # 停止成功：同一个错下次再出现要重新打
         self._json(200, {'outcome': outcome})
 
+    # ---- 六条写接口（第三期：页面的写操作，请求体都经 _read_json_body 读与解析）----
+
+    def _agent_create(self) -> None:
+        """POST /api/agent/create：把"添加成员"的表单值交给 ops.request_agent 校验后写一条创建请求进
+        requests/pending/，200 回 {'ok': True, 'id': 请求编号}。请求体 {harness, name, desc, caps_mode, caps}，
+        五个字段都得在（缺了 400，与体不是对象同一句，不进 ops）；字段本身的校验是 ops 的事——
+        Invalid 400 '参数不合法'，其余异常 500 固定句、原因进终端（同 _rename 的兜底）。"""
+        req, problem = self._read_json_body()
+        if problem is not None:
+            return
+        if not all(key in req for key in ('harness', 'name', 'desc', 'caps_mode', 'caps')):
+            self._json(400, {'error': '请求体不是 JSON 对象'})
+            return
+        try:
+            rec = ops.request_agent(self.server.store, req['harness'], req['name'], req['desc'],
+                                    req['caps_mode'], req['caps'])
+        except ops.Invalid:
+            self._json(400, {'error': '参数不合法'})
+            return
+        except Exception as e:  # noqa: BLE001  接任何异常，同 _rename（不枚举异常类型）
+            self.server.report_state_error(e)
+            self._json(500, {'error': '处理失败，稍后重试'})
+            return
+        self.server.last_state_error = None   # 成功：同一个错下次再出现要重新打
+        self._json(200, {'ok': True, 'id': rec['id']})
+
+    def _harness_create(self) -> None:
+        """POST /api/harness/create：把"新建部门"的表单值交给 ops.request_harness 校验后写一条建部门请求
+        （kind=harness，带登记令牌）进 requests/pending/，200 回 {'ok': True, 'id': 请求编号}。
+        请求体 {harness}；校验（名字合法、不与现有部门重名）是 ops 的事——Invalid 400 '参数不合法'，
+        其余异常 500 固定句、原因进终端。"""
+        req, problem = self._read_json_body()
+        if problem is not None:
+            return
+        if 'harness' not in req:
+            self._json(400, {'error': '请求体不是 JSON 对象'})
+            return
+        try:
+            rec = ops.request_harness(self.server.store, req['harness'])
+        except ops.Invalid:
+            self._json(400, {'error': '参数不合法'})
+            return
+        except Exception as e:  # noqa: BLE001  接任何异常，同 _rename（不枚举异常类型）
+            self.server.report_state_error(e)
+            self._json(500, {'error': '处理失败，稍后重试'})
+            return
+        self.server.last_state_error = None   # 成功：同一个错下次再出现要重新打
+        self._json(200, {'ok': True, 'id': rec['id']})
+
+    def _group_create(self) -> None:
+        """POST /api/group/create：把成员名单交给 ops.create_group 建群（去重排序、两两双向落边＋一条
+        topo 事件），200 回 {'ok': True, 'members': 去重排序后的名单, 'pairs': 互接的对数}。请求体 {members}。
+        名单不是字符串数组、去重后不足两人：Invalid 400 '参数不合法'；有成员没注册：NotFound 404
+        '没有这个 agent'；其余异常 500 固定句、原因进终端。"""
+        req, problem = self._read_json_body()
+        if problem is not None:
+            return
+        if 'members' not in req:
+            self._json(400, {'error': '请求体不是 JSON 对象'})
+            return
+        try:
+            result = ops.create_group(self.server.store, req['members'])
+        except ops.Invalid:
+            self._json(400, {'error': '参数不合法'})
+            return
+        except ops.NotFound:
+            self._json(404, {'error': '没有这个 agent'})
+            return
+        except Exception as e:  # noqa: BLE001  接任何异常，同 _rename（不枚举异常类型）
+            self.server.report_state_error(e)
+            self._json(500, {'error': '处理失败，稍后重试'})
+            return
+        self.server.last_state_error = None   # 成功：同一个错下次再出现要重新打
+        self._json(200, {'ok': True, 'members': result['members'], 'pairs': result['pairs']})
+
+    def _agent_delete(self) -> None:
+        """POST /api/agent/delete：把 agent 名字交给 ops.delete_agent 按删除面整面直删（注销通知、
+        归档请求都由它写），200 回 {'ok': True, 'name', 'session_id', 'leftovers': 删不掉的残留}。
+        请求体 {name}。没注册（含名字不合法——合法的名字才注册得进来）NotFound 404 '没有这个 agent'；
+        其余异常 500 固定句、原因进终端。"""
+        req, problem = self._read_json_body()
+        if problem is not None:
+            return
+        if 'name' not in req:
+            self._json(400, {'error': '请求体不是 JSON 对象'})
+            return
+        try:
+            result = ops.delete_agent(self.server.store, req['name'])
+        except ops.NotFound:
+            self._json(404, {'error': '没有这个 agent'})
+            return
+        except Exception as e:  # noqa: BLE001  接任何异常，同 _rename（不枚举异常类型）
+            self.server.report_state_error(e)
+            self._json(500, {'error': '处理失败，稍后重试'})
+            return
+        self.server.last_state_error = None   # 成功：同一个错下次再出现要重新打
+        self._json(200, {'ok': True, 'name': result['name'], 'session_id': result['session_id'],
+                         'leftovers': result['leftovers']})
+
+    def _request_cancel(self) -> None:
+        """POST /api/request/cancel：取消一条进行中的请求（store.cancel_request：pending、claimed 里各找
+        一遍，删到哪个都算取消成功），200 回 {'ok': True}。请求体 {id}；编号不是字符串的按没有这条请求回
+        404（不拿去拼路径），两处都没有也回 404 '没有这个请求'。没有 ops 包装，处理函数直接调 store。"""
+        req, problem = self._read_json_body()
+        if problem is not None:
+            return
+        if 'id' not in req:
+            self._json(400, {'error': '请求体不是 JSON 对象'})
+            return
+        try:
+            done = isinstance(req['id'], str) and self.server.store.cancel_request(req['id'])
+        except Exception as e:  # noqa: BLE001  接任何异常，同六条写接口的其余五条（不枚举异常类型）
+            self.server.report_state_error(e)
+            self._json(500, {'error': '处理失败，稍后重试'})
+            return
+        if not done:
+            self._json(404, {'error': '没有这个请求'})
+            return
+        self.server.last_state_error = None   # 成功：同一个错下次再出现要重新打
+        self._json(200, {'ok': True})
+
+    def _request_resend(self) -> None:
+        """POST /api/request/resend：把已交值守的请求挑回 pending（store.resend_request，值守迟迟不执行时
+        用户重发），200 回 {'ok': True}。请求体 {id}；不在 claimed（还没被认领、已被消费或取消）回 404
+        '没有这个请求'，编号不是字符串的同样 404（不拿去拼路径）。没有 ops 包装，处理函数直接调 store。"""
+        req, problem = self._read_json_body()
+        if problem is not None:
+            return
+        if 'id' not in req:
+            self._json(400, {'error': '请求体不是 JSON 对象'})
+            return
+        try:
+            done = isinstance(req['id'], str) and self.server.store.resend_request(req['id'])
+        except Exception as e:  # noqa: BLE001  接任何异常，同六条写接口的其余五条（不枚举异常类型）
+            self.server.report_state_error(e)
+            self._json(500, {'error': '处理失败，稍后重试'})
+            return
+        if not done:
+            self._json(404, {'error': '没有这个请求'})
+            return
+        self.server.last_state_error = None   # 成功：同一个错下次再出现要重新打
+        self._json(200, {'ok': True})
+
     def _reply(self, status, body, content_type='text/plain; charset=utf-8', csp=False):
         """发一个响应：状态行、Content-Type、Content-Length、Cache-Control: no-store，页面另带 CSP 头。
         HEAD 的响应不带正文（HTTP 的规定），Content-Length 记 0。"""
@@ -680,7 +936,8 @@ class UiServer(ThreadingHTTPServer):
 
     def report_state_error(self, exc):
         """处理请求出错（/api/state 读快照、POST /api/department/name 保存改名、POST /api/router/start 与
-        /api/router/stop 启停 router）：往 stderr 留一行原因，响应正文里不带，页面只看到固定的一句。
+        /api/router/stop 启停 router、六个写接口调 ops/store 出错）：往 stderr 留一行原因，响应正文里不带，
+        页面只看到固定的一句。
         连续相同的只打一次——页面每 2 秒轮询一次，同一个故障（比如数据目录指错了）不该每轮刷一行；
         请求成功一次后 _Handler 把 last_state_error 清空，这个错再出现时重新打。"""
         line = _error_line(exc)
