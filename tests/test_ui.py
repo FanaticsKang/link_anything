@@ -25,6 +25,7 @@ def msg(mid, sender, body, ts, **extra):
 
 
 UUID1 = '9a441417-c3f7-4639-bf6a-bb65fbc4d3f2'   # 项目注册表测试项的 projectId（与 test_store.py 同一值）
+UUID2 = 'dcba5422-c725-477f-a536-d5c489df5b84'   # 第二个项目（与 test_store.py 的 UUID2 同值）
 
 
 class _SnapshotTest(unittest.TestCase):
@@ -129,6 +130,14 @@ class _SnapshotTest(unittest.TestCase):
         self.assertEqual(snap['projects'], ['link_anything'])
         agent = [a for d in snap['departments'] for a in d['agents'] if a['name'] == 'x'][0]
         self.assertEqual(agent['project'], 'link_anything')
+
+    def test_snapshot_projects_keeps_registry_order(self):
+        # 终审补测④：顶层 projects 按注册表插入序（commit 暂存序）下发——两项也照序
+        self.store.projects_add('link_anything=%s=local' % UUID1)
+        self.store.projects_add('changan=%s=local' % UUID2)
+        self.store.projects_commit()
+        snap = ui.snapshot(self.store, ts=1000.0)
+        self.assertEqual(snap['projects'], ['link_anything', 'changan'])
 
     def test_snapshot_agent_project_none_when_absent(self):
         self.store.register('old', 'sess_old', 'local', 'd')   # 老记录：无 project 字段

@@ -629,6 +629,45 @@ class TestProjects(unittest.TestCase):
         self.assertEqual(self.store.projects(),
                          [{'title': 'a', 'project_id': UUID2, 'source_server_id': 'local'}])
 
+    def test_projects_commit_survives_unlink_permission_error(self):
+        # 终审修复1：正本已原子换好之后删暂存撞上 PermissionError（AV/别的进程占着读）
+        # 不算失败——提交照常成功；删不掉的暂存留给下一轮 add 重建。不拦的话值守会看见
+        # 原生 traceback＋退出 1，重试又撞「暂存区为空」——一次成功的同步被演成失败。
+        self.store.projects_add('a=%s=local' % UUID1)
+        real_unlink = Path.unlink
+
+        def _unlink(self, *a, **k):
+            if self.name == 'projects.staging.json':
+                raise PermissionError(13, '文件被占用')
+            return real_unlink(self, *a, **k)
+
+        with mock.patch.object(Path, 'unlink', _unlink):
+            self.assertEqual(self.store.projects_commit(), '已提交 1 个项目')
+        self.assertEqual([p['title'] for p in self.store.projects()], ['a'])
+
+    def test_project_by_title_validates_entry_shape(self):
+        # 终审修复2：读侧校验——手改正本造出的「标题对得上但条目不成形」（缺 project_id、
+        # projectId 非 UUID、非本机）不命中，按「查不到→跳过」返回 None：缺键的条目会把
+        # render_jobs 打成 KeyError（整轮巡检 fail-closed），未校验的值也不该进注入（§5.9）。
+        write_json(self.store.projects_path, {'projects': [
+            {'title': '缺', 'source_server_id': 'local'},
+            {'title': '坏', 'project_id': 'not-a-uuid', 'source_server_id': 'local'},
+            {'title': '远', 'project_id': UUID1, 'source_server_id': 'remote:server:x'},
+            {'title': '好', 'project_id': UUID2, 'source_server_id': 'local'}]})
+        self.assertIsNone(self.store.project_by_title('缺'))
+        self.assertIsNone(self.store.project_by_title('坏'))
+        self.assertIsNone(self.store.project_by_title('远'))
+        self.assertEqual(self.store.project_by_title('好')['project_id'], UUID2)
+
+    def test_projects_add_drops_non_dict_staging_entries(self):
+        # 终审修复3：手改坏的暂存（合法 JSON 列表里混进非对象）在 add 的去重里过滤掉
+        # ——不然它每轮 add 都幸存、每次 commit 都 ValueError，卡死到操作者删文件为止。
+        write_json(self.store.projects_staging_path, {'projects': ['毒', 42]})
+        self.assertNotEqual(self.store.projects_add('a=%s=local' % UUID1), '')
+        self.assertIn('1 个项目', self.store.projects_commit())
+        self.assertEqual(self.store.projects(),
+                         [{'title': 'a', 'project_id': UUID1, 'source_server_id': 'local'}])
+
     def test_projects_staging_stale_resets(self):
         self.store.projects_add('a=%s=local' % UUID1)
         st = self.store.root / 'projects.staging.json'
@@ -637,6 +676,15 @@ class TestProjects(unittest.TestCase):
         self.store.projects_add('b=%s=local' % UUID2)
         self.store.projects_commit()
         self.assertEqual([p['title'] for p in self.store.projects()], ['b'])
+
+    def test_projects_commit_rejects_hand_poisoned_staging(self):
+        # 终审补测①：手改坏的暂存条目（标题合法但 projectId 非 UUID）在 commit 换正本前
+        # 被拦——ValueError、正本不换（把 commit 侧校验这条路钉进测试）。
+        write_json(self.store.projects_staging_path, {'projects': [
+            {'title': 't', 'project_id': 'not-a-uuid', 'source_server_id': 'local'}]})
+        with self.assertRaises(ValueError):
+            self.store.projects_commit()
+        self.assertEqual(self.store.projects(), [])
 
     def test_projects_commit_empty_rejects(self):
         with self.assertRaises(ValueError):

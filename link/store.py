@@ -862,9 +862,17 @@ class Store:
         return [p for p in rec['projects'] if isinstance(p, dict)]
 
     def project_by_title(self, title) -> dict | None:
-        """按标题找项目：正本里第一个标题对得上的条目；没有返回 None（宽容读，见 projects）。"""
+        """按标题找项目：正本里第一个标题对得上且条目成形的项；没有返回 None（宽容读，
+        见 projects）。读侧校验：标题得是字符串、project_id 得过 _UUID_RE、source_server_id
+        得恰为 'local'——与写侧 _check_project_entry 同一套规矩（§5.9 的受控值不能只在写时
+        把关，读时同样把关）。手改坏但标题恰好对得上的条目按「查不到→跳过」走：缺键的
+        条目若照旧命中，render_jobs 会 KeyError（整轮巡检 fail-closed），不成形的值更不该
+        进值守注入。"""
         for p in self.projects():
-            if p.get('title') == title:
+            if (isinstance(p.get('title'), str) and p.get('title') == title
+                    and isinstance(p.get('project_id'), str)
+                    and _UUID_RE.match(p['project_id'])
+                    and p.get('source_server_id') == 'local'):
                 return p
         return None
 
@@ -907,7 +915,8 @@ class Store:
         """一条 "标题=projectId=sourceServerId" 进暂存（projects.staging.json）：从右侧按 =
         切两刀（rsplit('=', 2)），标题可含 =。标题非空、不超过 PROJECTS_TITLE_MAX、不含换行，
         projectId 严格 UUID——不过抛 ValueError。source_server_id 不是 'local' 的是远端项目：
-        跳过不算错，返回「已跳过远端项目 X」。同标题后写覆盖先写；暂存 mtime 距今超过
+        跳过不算错，返回「已跳过远端项目 X」。同标题后写覆盖先写；暂存里不成形的条目
+        （手改混进的非对象）顺手滤掉，不让它卡死往后的每次 commit；暂存 mtime 距今超过
         PROJECTS_STAGING_FRESH 的是上轮残留，作废重建。持 root 锁读改写暂存。"""
         parts = entry.rsplit('=', 2)
         if len(parts) != 3:
@@ -921,7 +930,7 @@ class Store:
         rec = {'title': title, 'project_id': project_id, 'source_server_id': 'local'}
         with locked(self.root):
             entries = [e for e in self._load_staging()
-                       if not (isinstance(e, dict) and e.get('title') == title)]
+                       if isinstance(e, dict) and e.get('title') != title]
             entries.append(rec)
             write_json(self.projects_staging_path, {'projects': entries})
         return '已暂存项目 %s' % title
@@ -930,7 +939,8 @@ class Store:
         """把暂存换成正本：暂存空（没有文件、读不出、上轮残留作废后空了都算）抛 ValueError，
         含非法条目（手改坏）同样抛——都不换正本。过了就组 {"synced_at": now(), "projects":
         [...]}，写 projects.json.tmp 后 replace_retry 换掉 projects.json（root 锁＋原子换：
-        读的一方看到的要么整份旧正本、要么整份新正本），再删暂存。返回提交了多少项。"""
+        读的一方看到的要么整份旧正本、要么整份新正本），再删暂存（删不成也不算失败：
+        正本已换好，暂存留给下一轮 add 重建）。返回提交了多少项。"""
         with locked(self.root):
             entries = self._load_staging()
             if not entries:
@@ -943,8 +953,11 @@ class Store:
             replace_retry(tmp, self.projects_path)
             try:
                 self.projects_staging_path.unlink()
-            except FileNotFoundError:
-                pass  # 暂存已经不在（被别的提交抢先换走）：正本换好了就行
+            except (FileNotFoundError, PermissionError):
+                # 暂存已经不在（被别的提交抢先换走），或被 AV/别的进程占着读删不掉：
+                # 正本都已原子换好，同步事实上成功——不抛。删不掉的暂存持锁读改写，
+                # 下一轮 add 会重建（守卫类别与 cancel_request/requeue_request 同款）。
+                pass
             return '已提交 %d 个项目' % len(entries)
 
     def _load_staging(self, ts=None) -> list:

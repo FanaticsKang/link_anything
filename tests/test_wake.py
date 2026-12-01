@@ -673,6 +673,12 @@ class TestRenderJobsProjects(unittest.TestCase):
         self.assertNotIn('r1', out)
         self.assertIn('有 1 项操作', out)   # 跳过的不进条数
 
+    def test_render_jobs_agent_nonstring_project_renders_default(self):
+        # 终审补测③：project 不是字符串（手改过的请求记录）走默认档项目行，不查注册表
+        jobs = [{'id': 'r1', 'kind': 'agent', 'caps_mode': 'manual', 'project': 42}]
+        out = wake.render_jobs(jobs, self.PY, self.CLI, self.store)
+        self.assertIn('project 参数传你所在的项目（可用 ListProjects 查到），', out)
+
     def test_render_jobs_store_none_renders_default(self):
         jobs = [{'id': 'r1', 'kind': 'agent', 'caps_mode': 'manual', 'project': 'changan'}]
         out = wake.render_jobs(jobs, self.PY, self.CLI, None)

@@ -793,6 +793,12 @@ class TestCliProjects(_CliTestBase):
         self.assertEqual(rc, 0)
         self.assertEqual([p['title'] for p in self.store.projects()], ['t'])
 
+    def test_projects_add_remote_says_skipped(self):
+        # 终审补测②：远端项目是成功路径——退出 0、stdout 打「已跳过」（正值此前没测过）
+        rc, out, _err = self._run(['projects-add', '远端X=%s=remote:server:x' % UUID1])
+        self.assertEqual(rc, 0)
+        self.assertIn('已跳过', out)
+
     def test_projects_add_rejects_and_commit_empty(self):
         rc, _out, err = self._run(['projects-add', 'bad-entry'])
         self.assertEqual(rc, 1)                       # ValueError → stderr「错误：…」、退出 1
