@@ -1,26 +1,43 @@
-"""bridgegw：WorkBuddy 模型网关的协议纯函数区（设计 §6.9/§6.10/§6.11/§6.16）。
+"""bridgegw：WorkBuddy 模型网关——协议纯函数区（设计 §6.9/§6.10/§6.11/§6.16）
+＋ Gateway HTTP 线程与 ask 回路（§5/§6.2/§6.4/§6.17，Task 8 的 serve 挂载用）。
 
 ZCode 把网关当 anthropic-messages 供应商用（spike 实测，spec §3 事实 3-7）：POST
-/v1/messages，body 是 {model, max_tokens, metadata{user_id}, system[块], messages[
-{role, content[块]}], stream, tools, tool_choice, thinking}，头 x-zcode-query-source
-分三种——main_turn（主回合，SSE，唯一允许转发的）、session_title（首回合完成后
-的起标题请求，非流式，本地答）、project_memory_extract（每回合完成后的记忆提取，
-非流式，本地跳过）。本模块只放无 IO、无线程的纯函数，先把协议形状钉死在这里；
-HTTP 线程、ask 回路、SSE 保活是 Gateway 类（后续任务）的事，那层应该薄成胶水。
+{baseUrl}/v1/messages（baseUrl 形如 http://127.0.0.1:8765/api，路径即
+/api/v1/messages），body 是 {model, max_tokens, metadata{user_id}, system[块],
+messages[{role, content[块]}], stream, tools, tool_choice, thinking}，头
+x-zcode-query-source 分三种——main_turn（主回合，SSE，唯一允许转发的）、
+session_title（首回合完成后的起标题请求，非流式，本地答）、project_memory_extract
+（每回合完成后的记忆提取，非流式，本地跳过）。纯函数先把协议形状钉死；Gateway
+那层薄成胶水：分流调 classify、应答调 local_title/answer_events/json_response、
+转发的 body 用 build_body＋compact_ctx 编码。
 
 规矩逐条对应设计：①允许清单（§6.16）只认 main_turn，其余（含头缺失的 None）一律
 local——后台调用（记忆提取每回合都来、起标题每会话一次、将来的摘要类）不得污染
 WorkBuddy 话题、不得占用串行队列，未知来源默认拒绝；②user 消息文本剥
 <system-reminder> 块再作为 q 转发（§6.10，首条 user 可含 23k 环境注入；「剥净」＝
-删块再去首尾空白，剥完为空的由调用侧按空问题回错误文本）；③session_title 取问题
-前 30 字回 {"title": …}（§6.9——spike 实测纯文本也会被直接用作标题，按请求自带
-契约回 JSON 只是更稳）；④答案一次交付的六事件 SSE（§6.11）与非流式整段 JSON 两种
-形态都被客户端原生接受；⑤compact_ctx 把除当前问外的历史压成 '用户：…\\n助手：…'
-（降级新建话题时补上下文用，§6.5），三上限（轮数/每轮/总量）保住 ask body 不随
-全量历史膨胀——每轮重发的 anthropic 请求 body 实测可到 201KB，不压就爆。
+删块再去首尾空白，剥完为空的按空问题错误文本直接回，不打扰 WorkBuddy）；③
+session_title 取问题前 30 字回 {"title": …}（§6.9——spike 实测纯文本也会被直接
+用作标题，按请求自带契约回 JSON 只是更稳）；④答案一次交付的六事件 SSE（§6.11）
+与非流式整段 JSON 两种形态都被客户端原生接受，等待期每 GW_PING_INTERVAL 秒一帧
+ping 保活（170 秒生产形态已证）；⑤compact_ctx 把除当前问外的历史压成 '用户：…
+\\n助手：…'（降级新建话题时补上下文用，§6.5），三上限（轮数/每轮/总量）保住
+ask body 不随全量历史膨胀——每轮重发的 anthropic 请求 body 实测可到 201KB，
+不压就爆；⑥队列不抄近路（§6.2）：网关以 workbuddy-gw 的 link 身份发 ask
+（start_ask/wait_answers 进程内直调）、桥 answer 入队，全部复用既有路由；
+⑦失败要响（§6.7）：答案文本原样透传——夹在 answer 里的 ERR_*、问不到的代答、
+挂等超时文本都照发；⑧停止收尾（§6.17）：置停止事件，serve 循环 ≤0.3 秒自查
+收尾、在途请求尽力回「桥正在停止」。鉴权 v1 不校验（仅绑 127.0.0.1，§6.16）。
 """
 import json
 import re
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from link import ask
+from link.bridge import (BRIDGE_HARNESS, CAP_NAME, GW_HARNESS, GW_SID,
+                         run_cli, startup_service)
 
 LOCAL_MINIMAL = '（桥接会话的后台调用，本地跳过）'   # 后台来源的本地占位答案（§6.16）
 REMINDER_RE = re.compile(r'<system-reminder>.*?</system-reminder>', re.S)
@@ -184,3 +201,304 @@ def _history_turns(messages) -> list[tuple[str, str]]:
     if user is not None:
         turns.append((user, '\n'.join(asst)))
     return turns
+
+
+# ---------------------------------------------------------------------------
+# Gateway：HTTP 线程与 ask 回路（设计 §5、§6.2/§6.4/§6.7/§6.11/§6.17）。纯函数区
+# 在上，这一层薄成胶水。身份零重构：注册时序复用 bridge.startup_service（网关身份
+# GW_SID 经 run_cli 的 sid 参数注入子进程，与桥同一套注册→等确认→能力三步，只是
+# 无 caps）；提问与取答在进程内直调 ask（网关不是会话，没有 cli 入口）。桥侧串行
+# 由 Task 5 的既有结构保证；网关侧每请求一线程各自挂等（ThreadingHTTPServer），
+# wait_answers 的收件箱锁冲突自带容错（拿不到锁当本轮没认领到）。
+# ---------------------------------------------------------------------------
+
+GW_DESC = '桥接用法：WorkBuddy 模型网关（serve 宿）'
+GW_WAIT_TIMEOUT = 200.0                     # 挂等答案的上限（桥 180 秒硬超时＋余量）
+GW_PING_INTERVAL = 10.0                     # SSE 等待期 ping 保活的间隔
+EMPTY_QUESTION_TEXT = '（空问题）本次请求没有可转发的正文'
+GW_STOPPING_TEXT = '桥正在停止'              # 停止收尾时在途请求的尽力应答（§6.17）
+_MESSAGES_PATH = '/api/v1/messages'         # baseUrl（http://127.0.0.1:<port>/api）＋ /v1/messages
+
+
+class _ClientGone(Exception):
+    """客户端已断开（ping/答案写入失败）：已记一行日志，本请求线程到此收尸。"""
+
+
+class _Stopping(Exception):
+    """等待期命中停止事件：在途请求尽力回「桥正在停止」。"""
+
+
+class _ServeStopped(Exception):
+    """serve 循环看到停止事件：从 serve_forever 里退出来收尾（不用 shutdown()——
+    它要求 serve_forever 已在跑，先停后开的竞态下会死等）。"""
+
+
+class _GwServer(ThreadingHTTPServer):
+    """网关 HTTP 服务器（仅绑 127.0.0.1）：每请求一线程（daemon——§6.4 网关线程
+    按请求并发挂等）。serve 循环每 0.3 秒一拍 service_actions，在那里轮询停止
+    事件——置位就抛出来收尾；顺带把「已开局」立到网关的 _serving 上（挂载方与
+    测试等这个）。请求线程没被 handler 接住的异常兜底记一行日志（不打 stderr 栈，
+    网关的响亮失败都进 bridge.log）。"""
+
+    daemon_threads = True
+
+    def __init__(self, addr, handler, gateway=None):
+        self.gateway = gateway
+        super().__init__(addr, handler)
+
+    def service_actions(self):
+        gw = self.gateway
+        if gw is None:
+            return
+        gw._serving.set()
+        if gw.stop_event.is_set():
+            raise _ServeStopped()
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if self.gateway is not None:
+            self.gateway._log('请求线程异常（已吞）：%s: %s' % (type(exc).__name__, exc))
+
+
+class _GwHandler(BaseHTTPRequestHandler):
+    """一个 POST 的处理（ThreadingHTTPServer 每请求一线程；网关经 self.server.gateway
+    拿到）。流程照简报：允许清单分流——title 本地起标题、local 本地占位（记一行
+    来源）、turn 走 ask 回路（流式先发 200＋text/event-stream 头再挂等，等待期
+    ping 保活，答案到后六事件一次交付；非流式整段 JSON）。答案文本原样透传：
+    夹在 answer 里的 ERR_*、问不到的代答、超时文本都照发（响亮失败）；所有响应
+    写入过 _write_frame——客户端断开（BrokenPipeError/ConnectionResetError 一类
+    OSError）记一行日志、结束本请求线程，网关线程不崩。"""
+
+    protocol_version = 'HTTP/1.1'
+
+    def do_POST(self):
+        gw = self.server.gateway
+        self._head_sent = False
+        try:
+            self._handle()
+        except _ClientGone:
+            pass                        # 已记一行日志：客户端断开，本请求线程收尸
+        except OSError as exc:          # 头部阶段的断开（send_header 直接写 socket）
+            gw._log('响应写入失败（客户端已断开）：%s: %s' % (type(exc).__name__, exc))
+        except Exception as exc:        # noqa: BLE001  请求线程永不把异常抛给服务循环
+            gw._log('请求处理异常（已吞）：%s: %s' % (type(exc).__name__, exc))
+            if not self._head_sent:     # 还没回过头：尽力回 500（回过头的没法再回）
+                try:
+                    self._respond(500, json.dumps(
+                        {'type': 'error',
+                         'error': {'type': 'api_error', 'message': '网关内部错误'}},
+                        ensure_ascii=False), 'application/json')
+                except (_ClientGone, OSError):
+                    pass
+
+    def _handle(self):
+        gw = self.server.gateway
+        # 先把请求体吃净再应答：不读就关连接，Windows 会用 RST 收尾——连着还没送达
+        # 的响应字节一起被丢（客户端 WinError 10053）。404/title/local 用不上正文，
+        # 也得先读完再回
+        length = int(self.headers.get('Content-Length') or 0)
+        raw = self.rfile.read(length) if length else b''
+        if self.path.split('?', 1)[0] != _MESSAGES_PATH:
+            self._respond(404, '（网关只服务 %s）' % _MESSAGES_PATH,
+                          'text/plain; charset=utf-8')
+            return
+        try:
+            payload = json.loads(raw.decode('utf-8'))
+        except (ValueError, UnicodeDecodeError):
+            payload = {}                # 坏 body 当空请求：分类照走（多半落 local）
+        if not isinstance(payload, dict):
+            payload = {}
+        source = self.headers.get('x-zcode-query-source')
+        kind = classify(source)
+        if kind == 'title':             # 起标题：本地生成，不进队列、不打 WorkBuddy
+            self._respond(200, local_title(strip_reminders(latest_user_text(payload))),
+                          'application/json')
+            return
+        if kind == 'local':             # 后台调用：本地占位跳过，记一行来源
+            gw._log('本地跳过（x-zcode-query-source=%s）：%s' % (source, LOCAL_MINIMAL))
+            self._respond(200, LOCAL_MINIMAL, 'text/plain; charset=utf-8')
+            return
+        # 主回合：唯一允许转发的来源
+        model = payload.get('model') if isinstance(payload.get('model'), str) else ''
+        stream = bool(payload.get('stream'))
+        q = strip_reminders(latest_user_text(payload))
+        if stream:
+            self._start_sse()           # 先发头：客户端立刻拿到 200＋事件流
+        if q:
+            body = build_body(self.headers.get('x-session-id') or '', q,
+                              compact_ctx(payload.get('messages')))
+            rec = ask.start_ask(gw.store, GW_HARNESS, [CAP_NAME], body)
+            wait_sleep = gw._ping_sleep(self._write_frame if stream else None)
+            try:
+                result = ask.wait_answers(gw.store, GW_HARNESS, rec['ask'],
+                                          timeout=GW_WAIT_TIMEOUT, sleep=wait_sleep)
+            except _Stopping:           # 等待期命中停止：尽力回停止文本
+                answer = GW_STOPPING_TEXT
+            else:
+                answer = _answer_text(result)
+        else:                           # 剥完为空：空问题错误文本，不问 WorkBuddy
+            answer = EMPTY_QUESTION_TEXT
+        if stream:
+            for event, data in answer_events(answer, model):
+                self._write_frame(sse_chunk(event, data))
+        else:
+            self._respond(200, json.dumps(json_response(answer, model),
+                                          ensure_ascii=False), 'application/json')
+
+    # ---- 应答写出（都过 _write_frame 兜底断开） ----
+
+    def _respond(self, status, text, content_type):
+        """整段应答（非流式）：Content-Length 齐的 HTTP/1.1 响应。"""
+        data = text.encode('utf-8') if isinstance(text, str) else text
+        self.send_response(status)
+        self.send_header('Content-Type', content_type)
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self._head_sent = True
+        self._write_frame(data)
+
+    def _start_sse(self):
+        """流式开局：200＋text/event-stream＋Connection: close（无 Content-Length，
+        关连接收尾——spike 已验可用）；此后 ping 帧与六事件逐帧写。"""
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.send_header('Cache-Control', 'no-cache')
+        self.send_header('Connection', 'close')
+        self.end_headers()
+        self._head_sent = True
+
+    def _write_frame(self, data: bytes):
+        """写一帧并兜底：客户端断开（BrokenPipeError/ConnectionResetError 一类
+        OSError）记一行日志、抛 _ClientGone 结束本请求线程——网关线程不崩。"""
+        try:
+            self.wfile.write(data)
+            self.wfile.flush()
+        except OSError as exc:
+            self.server.gateway._log('响应写入失败（客户端已断开）：%s: %s'
+                                     % (type(exc).__name__, exc))
+            raise _ClientGone() from exc
+
+    def log_message(self, format, *args):   # noqa: A002  基类签名如此
+        """http.server 默认把访问日志打去 stderr：网关日志走 bridge.log，这里静音。"""
+
+
+def _answer_text(result: dict) -> str:
+    """wait_answers 的结果 → 答案文本：items[0]['answer']['body'] 原样透传——
+    夹在 answer 消息里的 ERR_*（桥连不上/选择器失效）与问不到的代答都照发
+    （响亮失败，会话里看得见）；answer 是 None＝挂等到点未归，回超时文本
+    （'桥 %d 秒'＝实际等待上限取整）。"""
+    items = result.get('items') or []
+    got = items[0].get('answer') if items else None
+    if isinstance(got, dict):
+        return got['body'] if isinstance(got.get('body'), str) else ''
+    return '桥 %d 秒内未归答案' % int(GW_WAIT_TIMEOUT)
+
+
+class Gateway:
+    """WorkBuddy 模型网关（serve 宿线程，Task 8 挂载用 .start()/.stop()/.join()）。
+    本地 HTTP 收 anthropic-messages 请求，允许清单分流后以 workbuddy-gw 的 link
+    身份发 ask、挂等答案（流式等待期 ping 保活，上限 GW_WAIT_TIMEOUT）。停止＝置
+    停止事件：serve 循环 ≤0.3 秒自查收尾、等待中的在途请求由 _ping_sleep 的停止
+    检查尽力回「桥正在停止」。sleep 可注入（测试操舵启动与等待节奏）。"""
+
+    def __init__(self, store, port=8765, stop_event=None, sleep=time.sleep, log=None):
+        self.store = store
+        self.port = port
+        self.stop_event = stop_event if stop_event is not None else threading.Event()
+        self.sleep = sleep
+        self._log_fn = log
+        self._thread = None
+        self._server = None
+        self._serving = threading.Event()    # HTTP 已开局（注册确认之后）
+
+    # ---- 线程生命周期 ----
+
+    def start(self) -> threading.Thread:
+        """守护线程跑 run()，返回该线程（serve 收尾时 join 用）。"""
+        self._thread = threading.Thread(target=self.run,
+                                        name='link-bridge-%s' % GW_HARNESS, daemon=True)
+        self._thread.start()
+        return self._thread
+
+    def stop(self) -> None:
+        """置停止事件：serve 循环 ≤0.3 秒内自查到并收尾（不再接新请求）；
+        等待中的在途请求由 _ping_sleep 的停止检查回「桥正在停止」。"""
+        self.stop_event.set()
+
+    def join(self, timeout: float | None = None) -> None:
+        if self._thread is not None:
+            self._thread.join(timeout)
+
+    def run(self) -> None:
+        """线程主循环：先走注册时序（startup_service，注册确认前不开 HTTP——早开
+        也只会攒一堆问不到的 ask），再绑 127.0.0.1 起 serve（serve_forever 换成
+        停止事件轮询：service_actions 每拍查、置位即收尾）。绑定失败与循环异常
+        都只记日志退出——网关线程不把异常带给 serve 进程。"""
+        self._log('网关线程启动：%s' % GW_SID)
+        try:
+            ok = startup_service(self.store, GW_HARNESS, GW_SID, GW_DESC,
+                                 BRIDGE_HARNESS, None, self._cli,
+                                 self.stop_event, self.sleep, self._log)
+            if not ok:
+                self._log('停止收尾（注册未完成，HTTP 未开局）')
+                return
+            server = _GwServer(('127.0.0.1', self.port), _GwHandler, gateway=self)
+            self._server = server
+            self.port = server.server_address[1]   # port=0 时反查系统分配的端口
+            server.serve_forever(poll_interval=0.3)  # 停止＝service_actions 抛出收尾
+        except _ServeStopped:
+            pass                                    # 正常停止路径
+        except OSError as exc:
+            self._log('HTTP 绑定/服务失败（127.0.0.1:%s）：%s' % (self.port, exc))
+        except Exception as exc:  # noqa: BLE001  网关线程永不冒异常出去
+            self._log('网关线程异常（已吞）：%s: %s' % (type(exc).__name__, exc))
+        finally:
+            if self._server is not None:
+                self._server.server_close()
+            self._log('停止收尾')
+
+    # ---- 等待侧的注入件 ----
+
+    def _ping_sleep(self, write=None, now_fn=time.monotonic):
+        """wait_answers 的 sleep 注入点（ping 保活与停止检查都挂在等待循环上）：
+        每次被叫（ASK_POLL=0.3 一拍）先看停止事件（置位抛 _Stopping，在途请求由
+        handler 回「桥正在停止」），距上次 ping 满 GW_PING_INTERVAL 且带 write
+        （流式）才写一帧 ping，然后照睡 secs——轮询拍与 ping 间隔在此解耦。
+        now_fn 可注入假时钟（测试钉间隔），默认单调钟。"""
+        last = [now_fn()]
+
+        def tick(secs):
+            if self.stop_event.is_set():
+                raise _Stopping()
+            if write is not None and now_fn() - last[0] >= GW_PING_INTERVAL:
+                write(sse_chunk('ping', {'type': 'ping'}))
+                last[0] = now_fn()
+            self.sleep(secs)
+
+        return tick
+
+    # ---- 身份子进程与日志 ----
+
+    def _cli(self, args, input=None):
+        """以网关身份（GW_SID）跑一次 cli 子进程（注册用；提问与取答在进程内直调
+        ask，不走子进程）：rc≠0 记一行失败日志（与 Bridge._cli 同款），绝不抛。"""
+        rc, out, err = run_cli(self.store.root, args, input=input, sid=GW_SID)
+        if rc != 0:
+            self._log('cli 子进程失败（%s）：rc=%d，stderr：%s'
+                      % (args[0], rc, ' '.join(err.split())[-200:]))
+        return rc, out
+
+    def _log(self, text: str) -> None:
+        """一行一条写 <数据根>/log/bridge.log（与桥同一份——网关的事件也进
+        bridge.log，§6.16）；注入了 log 就直调它（测试收集）。写不出不拖垮网关。"""
+        if self._log_fn is not None:
+            self._log_fn(text)
+            return
+        try:
+            path = self.store.log_dir / 'bridge.log'
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, 'a', encoding='utf-8') as f:
+                f.write('%s %s\n' % (time.strftime('%Y-%m-%d %H:%M:%S'),
+                                     ' '.join(str(text).split())))
+        except OSError:
+            pass

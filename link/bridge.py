@@ -9,8 +9,9 @@ CDP 与 WorkBuddy 选择器——驱动由 driver_factory 注入，一问一个�
 既有依赖）——身份零重构，serve 本体环境不受污染；答案正文经 stdin 传给 answer
 子进程并用 communicate 并发写读（32k 中文约百 KB 字节，先写后等会塞死管道）。
 
-启动三步时序（注册确认前不发 caps）：① 注册请求入队（带 --harness workbuddy：
-桥注册进自己的部门）→ ② 轮询等 agents/<名>.json 出现（session_id 不是本桥＝名字
+启动三步时序（注册确认前不发 caps；抽成模块级 startup_service，Task 7 的网关
+Gateway 共用同一套）：① 注册请求入队（带 --harness workbuddy：桥注册进自己的
+部门）→ ② 轮询等 agents/<名>.json 出现（session_id 不是本桥＝名字
 被别人占，记日志后重试①）→ ③ 才发能力项请求——早发会被 router 拒掉且不留痕，
 是静默失败。轮询每 POLL_INTERVAL 秒看一眼收件箱目录，无文件零子进程；有信先
 子进程 inbox 整箱认领，只答 kind=='ask' 的，其余（注册欢迎、caps 回执、bounce、
@@ -99,24 +100,73 @@ def save_conv_map(store, mapping) -> None:
     write_json(Path(store.root) / CONV_MAP_NAME, mapping)
 
 
-def run_cli(root: Path, args: list[str], input: str | None = None) -> tuple[int, str, str]:
-    """以桥身份跑一次 cli 子进程，返回 (rc, stdout, stderr) 文本三元组。
+def run_cli(root: Path, args: list[str], input: str | None = None,
+            sid: str = BRIDGE_SID) -> tuple[int, str, str]:
+    """以指定服务身份（默认桥身份 BRIDGE_SID，网关传 GW_SID）跑一次 cli 子进程，
+    返回 (rc, stdout, stderr) 文本三元组。
 
     解释器用 sys.executable、cli 路径取 link/cli.py 的真实位置（worktree 内自洽，
-    不硬编码主检出路径）。环境在 os.environ 上盖三件：ZCODE_SESSION_ID、LINK_DATA
-    （数据根绝对路径）、PYTHONUTF8=1。正文（input）编码成 UTF-8 字节经 stdin 传，
-    communicate 并发写读——不许先 wait 再读，32k 正文会先塞死管道。rc 与 stderr
-    原样交回调用侧：失败要响由调用侧记日志，本函数不判断成败、不抛——子进程
-    失败不该让桥线程冒异常出去打断串行队列。
+    不硬编码主检出路径）。环境在 os.environ 上盖三件：ZCODE_SESSION_ID（sid，
+    服务身份）、LINK_DATA（数据根绝对路径）、PYTHONUTF8=1。正文（input）编码成
+    UTF-8 字节经 stdin 传，communicate 并发写读——不许先 wait 再读，32k 正文会
+    先塞死管道。rc 与 stderr 原样交回调用侧：失败要响由调用侧记日志，本函数
+    不判断成败、不抛——子进程失败不该让服务线程冒异常出去打断串行队列。
     """
     proc = subprocess.Popen(
         [sys.executable, str(Path(__file__).with_name('cli.py')), *args],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        env=dict(os.environ, ZCODE_SESSION_ID=BRIDGE_SID,
+        env=dict(os.environ, ZCODE_SESSION_ID=sid,
                  LINK_DATA=str(Path(root).resolve()), PYTHONUTF8='1'))
     out, err = proc.communicate(input.encode('utf-8') if input is not None else None)
     return (proc.returncode, out.decode('utf-8', errors='replace'),
             err.decode('utf-8', errors='replace'))
+
+
+def startup_service(store, name, sid, desc, harness, caps_spec, cli, stop_event,
+                    sleep, log) -> bool:
+    """服务身份的启动三步时序（Bridge 与网关 Gateway 共用，身份零重构）：① 注册
+    请求入队（--harness harness：服务注册进自己的部门）→ ② 轮询等 agents/<名>.json
+    出现且 session_id 是本服务（名字被占＝记日志、歇一个轮询间隔后重试①——注册
+    会被 router 拒掉，但不自作主张换名）→ ③ 能力项请求（caps_spec 为 None 时只
+    注册不发——网关就没有能力项）。②没完成绝不发③；停止事件置位时返回 False
+    （未发③），一路走通返回 True。cli 是注入的子进程通道（(args, input) ->
+    (rc, stdout)，会话 ID 身份由注入方决定——Bridge 传 self._cli，网关传自己的）。"""
+    while True:
+        if stop_event.is_set():
+            return False
+        cli(['register', '--name', name, '--desc', desc, '--harness', harness])
+        log('注册请求已入队：%s' % name)
+        confirmed = _wait_registered(store, name, sid, stop_event, sleep, log)
+        if confirmed is None:      # 停止
+            return False
+        if confirmed:              # 注册确认 → ③
+            break
+        sleep(POLL_INTERVAL)       # 名字被占（已记日志）：歇一轮再重试 ①
+    if caps_spec is not None:
+        cli(['caps', '--add', caps_spec])
+        log('能力项请求已入队：%s' % caps_spec.split('=', 1)[0])
+    return True
+
+
+def _wait_registered(store, name, sid, stop_event, sleep, log):
+    """② 轮询等注册确认。True＝确认（可发能力项）；False＝名字被占（外层重试①）；
+    None＝停止事件置位（不再往下走）。读不出的 agent 记录当作还没出现，继续等——
+    router 处理完注册之前，等就是唯一正确的事。"""
+    while True:
+        if stop_event.is_set():
+            log('停止请求：注册等待中止（未发能力项）')
+            return None
+        try:
+            rec = store.agent(name)
+        except (ValueError, OSError):
+            rec = None  # 文件手改坏或被占着：当作还没出现
+        if rec is not None:
+            if rec.get('session_id') == sid:
+                log('注册确认：agents/%s.json' % name)
+                return True
+            log('名字被占：agents/%s.json 的 session_id 不是本服务，稍后重试注册' % name)
+            return False
+        sleep(POLL_INTERVAL)
 
 
 def _parse_inbox(text: str) -> list[dict]:
@@ -186,45 +236,12 @@ class Bridge:
     # ---- 启动三步时序 ----
 
     def startup(self) -> None:
-        """① 注册请求入队（--harness workbuddy：桥进自己的部门）→ ② 等注册确认
-        （agents/<名>.json 出现且 session_id 是本桥）→ ③ 能力项请求。②没完成绝不
-        发③；名字被占时记日志、歇一个轮询间隔后重试①（注册会被 router 拒掉，
-        但桥不自作主张换名）；停止事件置位时直接返回，不发③。"""
-        while True:
-            if self.stop_event.is_set():
-                return
-            self._cli(['register', '--name', BRIDGE_HARNESS, '--desc', AGENT_DESC,
-                       '--harness', BRIDGE_HARNESS])
-            self._log('注册请求已入队：%s' % BRIDGE_HARNESS)
-            confirmed = self._wait_registered()
-            if confirmed is None:      # 停止
-                return
-            if confirmed:              # 注册确认 → ③
-                break
-            self.sleep(POLL_INTERVAL)  # 名字被占（已记日志）：歇一轮再重试 ①
-        self._cli(['caps', '--add', CAP_NAME + '=' + CAP_DESC])
-        self._log('能力项请求已入队：%s' % CAP_NAME)
-
-    def _wait_registered(self):
-        """② 轮询等注册确认。True＝确认（可发能力项）；False＝名字被占（外层重试①）；
-        None＝停止事件置位（不再往下走）。读不出的 agent 记录当作还没出现，继续等——
-        router 处理完注册之前，等就是唯一正确的事。"""
-        while True:
-            if self.stop_event.is_set():
-                self._log('停止请求：注册等待中止（未发能力项）')
-                return None
-            try:
-                rec = self.store.agent(BRIDGE_HARNESS)
-            except (ValueError, OSError):
-                rec = None  # 文件手改坏或被占着：当作还没出现
-            if rec is not None:
-                if rec.get('session_id') == BRIDGE_SID:
-                    self._log('注册确认：agents/%s.json' % BRIDGE_HARNESS)
-                    return True
-                self._log('名字被占：agents/%s.json 的 session_id 不是本桥，稍后重试注册'
-                          % BRIDGE_HARNESS)
-                return False
-            self.sleep(POLL_INTERVAL)
+        """启动三步时序（抽成模块级 startup_service，Bridge 与网关共用；本方法只剩
+        身份装配——名字/会话 ID/部门/能力项）。②没完成绝不发③；名字被占时记日志、
+        歇一个轮询间隔后重试①；停止事件置位时直接返回，不发③。"""
+        startup_service(self.store, BRIDGE_HARNESS, BRIDGE_SID, AGENT_DESC,
+                        BRIDGE_HARNESS, CAP_NAME + '=' + CAP_DESC, self._cli,
+                        self.stop_event, self.sleep, self._log)
 
     # ---- 轮询认领与回信 ----
 
@@ -259,6 +276,9 @@ class Bridge:
         body = msg.get('body', '')
         parsed = parse_ask_body(body)
         if parsed is None:
+            # 旧语义问每问新开话题：页面话题已换，清掉 conv 指针——下一条同 conv
+            # 的协议问才会走回切/降级，而不是续进错话题（Task 5 复审的携带修复）
+            self._current_conv = None
             self._log('认领提问：%s（来自 %s，%d 字，旧语义普通提问，每问新开话题）：%s'
                       % (qid, msg.get('from', '?'),
                          len(body) if isinstance(body, str) else 0, _snippet(body)))

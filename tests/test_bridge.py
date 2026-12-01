@@ -248,6 +248,25 @@ class TestBridge(_CliTestBase):
         self.assertFalse((self.tmp / 'bridge-conv.json').exists())  # 旧语义不写映射
         self.assertIn('旧语义', self._log_text())                   # 每条记日志
 
+    def test_old_semantics_question_clears_current_conv(self):
+        # 携带修复（Task 5 复审）：旧语义问每问新开话题、页面话题已换——不清
+        # _current_conv 的话，下一条同 conv 协议问会续进错话题（页面当前其实是
+        # 旧语义问开的新话题）。协议问→旧语义问→同 conv 协议问：第三问必须走
+        # 回切/降级（先 switch、新建），不能续问（续问＝直接 ask(new_topic=False)，
+        # 连 switch 都不碰）
+        self._ask_json('q1', 'c1', '一问')
+        self._ask_in_inbox(qid='q2', body='插一个普通问题')
+        self._ask_json('q3', 'c1', '三问')
+        actions = []
+        b = Bridge(self.store, lambda: _Sync(actions, switch_ok=False), sleep=_nosleep)
+        b.poll_once()
+        self.assertEqual(actions, [
+            ('ask', '一问', True), ('title',),
+            ('ask', '插一个普通问题', True),
+            ('switch', '一问'),      # 第三问先试回切（映射里有 c1）
+            ('ask', '三问', True),   # 回切失败＝降级新建，不是续问（续问会是 False）
+            ('title',)])
+
     # ---- 全回路 e2e ----
 
     def test_full_loop_e2e(self):
