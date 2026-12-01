@@ -2,13 +2,13 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 让空闲的 agent 收到消息后自动被唤醒处理：router 巡检写唤醒请求，值守会话的 hook 做闸门，值守会话用 `SendToSession` 叫醒目标，目标自己的 hook 把消息注入——满足《自动唤醒设计.md》第 9 节验收 1–13。
+**Goal:** 让空闲的 agent 收到消息后自动被唤醒处理：router 巡检写唤醒请求，值守会话的 hook 做闸门，值守会话用 `SendToSession` 叫醒目标，目标自己的 hook 把消息注入——满足《2026-11-28-link-anything-auto-wake-design.md》第 9 节验收 1–13。
 
 **Architecture:** 新增 `link/wake.py` 承载唤醒域的全部纯逻辑（巡检、认领、挂等、闸门、值守文案），文件 IO 全部经 `store`。`store.py` 增加唤醒请求队列、每个 agent 的冷却与重试状态、值守登记（含挂等预算与巡检时间）。`router.py` 的 serve 循环每 5 秒巡检一次。`cli.py` 在既有 `UserPromptSubmit` hook 里加闸门，并新增 `whoami` / `wake-wait` / `doorkeeper` 命令与 `status` 增项。hooks 配置不变。
 
 **Tech Stack:** Python 3.12.9 纯标准库（unittest）。无第三方依赖。
 
-**Spec:** `C:\Users\kang\Documents\project\link_anything\自动唤醒设计.md`（已批准；第 8 节是实测事实；第 12 节是评审后的修订，本计划已按修订后的 spec 写）。背景约束见 `link_anything设计.md` 第 3、6、7 节。执行者必须同时读 spec 与本计划。
+**Spec:** `C:\Users\kang\Documents\project\link_anything\docs\superpowers\specs\2026-11-28-link-anything-auto-wake-design.md`（已批准；第 8 节是实测事实；第 12 节是评审后的修订，本计划已按修订后的 spec 写）。背景约束见 `docs/superpowers/specs/2026-11-28-link-anything-design.md` 第 3、6、7 节。执行者必须同时读 spec 与本计划。
 
 **项目根：** `C:\Users\kang\Documents\project\link_anything`（下文相对路径都基于它）。
 **分支：** 执行开始时从 `main` 建 `auto-wake` 分支（用 superpowers:using-git-worktrees）。
@@ -57,7 +57,7 @@
 - [ ] **Step 1: 提交 spec 与本计划**
 
 ```bash
-git add 自动唤醒设计.md docs/superpowers/plans/2026-11-28-link-anything-auto-wake.md
+git add docs/superpowers/specs/2026-11-28-link-anything-auto-wake-design.md docs/superpowers/plans/2026-11-28-link-anything-auto-wake.md
 git commit -m "docs: 自动唤醒设计与实施计划入库"
 ```
 
@@ -959,4 +959,4 @@ git commit -m "feat(wake): 值守会话读投递返回值，被拒时 OpenSessio
 ## 收尾
 
 - 全部任务完成后用 superpowers:finishing-a-development-branch 决定并入方式。
-- 主 spec `link_anything设计.md` 第 8 节仍写着唤醒在第二步、命令表也没有新命令——本计划不改它；要不要同步，由用户决定。
+- 主 spec `2026-11-28-link-anything-design.md` 第 8 节仍写着唤醒在第二步、命令表也没有新命令——本计划不改它；要不要同步，由用户决定。

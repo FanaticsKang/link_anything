@@ -2,13 +2,13 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 满足《可视化界面第二期设计.md》第 8 节验收 1–11：通讯录的部门标题栏变成“logo + 部门名”、可折叠、可改名（默认名是机器名 ZHUANZ），顶栏的 router 状态变成按钮，不在线时点一下把 router 拉起来、在线时点一下停掉。
+**Goal:** 满足《2026-11-30-link-anything-ui-2-design.md》第 8 节验收 1–11：通讯录的部门标题栏变成“logo + 部门名”、可折叠、可改名（默认名是机器名 ZHUANZ），顶栏的 router 状态变成按钮，不在线时点一下把 router 拉起来、在线时点一下停掉。
 
 **Architecture:** 新增 `link/ops.py` 放界面替操作者做的写操作（部门名的读写与校验、拉起 router、写停止标记），不碰 http；`link/ui.py` 的快照从“按 harness 分组”改成“按部门（某台机器上的一个 harness）分组”，http 服务多一个 logo 路径和三个带令牌的 POST。`router.serve()` 只多“认停止标记”一件事。页面改通讯录标题栏和顶栏。
 
 **Tech Stack:** Python 3.12.9 纯标准库（`http.server`、`subprocess`、`threading`、`platform`；unittest）。页面是手写的单个 HTML 文件，无框架、无构建、无 node。
 
-**Spec:** `可视化界面第二期设计.md`（已批准，2026-11-30）；它是《可视化界面设计.md》的增补，两者都要读。背景约束见 `link_anything设计.md` 第 3、7 节。执行者必须同时读 spec 与本计划。
+**Spec:** `docs/superpowers/specs/2026-11-30-link-anything-ui-2-design.md`（已批准，2026-11-30）；它是《2026-11-29-link-anything-ui-design.md》的增补，两者都要读。背景约束见 `docs/superpowers/specs/2026-11-28-link-anything-design.md` 第 3、7 节。执行者必须同时读 spec 与本计划。
 
 **项目根：** `C:\Users\kang\.zcode\worktrees\8929\link_anything`（下文相对路径都基于它）。
 主检出 `C:\Users\kang\Documents\project\link_anything` 是活代码——所有会话的钩子按绝对路径调用它的 `link/cli.py`。**不得在主检出里改任何文件、跑任何会写文件的命令，也不得读写它的 `data/`。** 测试和冒烟一律用临时目录。
@@ -94,7 +94,7 @@
 
 ```bash
 git switch -c ui-2
-git add 可视化界面第二期设计.md docs/superpowers/plans/2026-11-30-link-anything-ui-2.md
+git add docs/superpowers/specs/2026-11-30-link-anything-ui-2-design.md docs/superpowers/plans/2026-11-30-link-anything-ui-2.md
 git commit -m "docs(ui): 第二期设计文档与实施计划"
 ```
 
@@ -1259,8 +1259,8 @@ git commit -m "feat(ui): 顶栏 router 按钮"
 **Files:**
 - Modify: `link/cli.py:425-429`（`_cmd_ui` 的 docstring）、`:488`（`ui` 的 help）
 - Modify: `link/ui.py:1-19`（模块 docstring）、`link/ops.py:1-` （模块 docstring）
-- Modify: `可视化界面设计.md`（开头加一行指向增补；四处说法加注）
-- Modify: `可视化界面第二期设计.md`（末尾加“验收记录”一节）
+- Modify: `2026-11-29-link-anything-ui-design.md`（开头加一行指向增补；四处说法加注）
+- Modify: `2026-11-30-link-anything-ui-2-design.md`（末尾加“验收记录”一节）
 - Test: `tests/test_cli.py`
 
 **Interfaces:**
@@ -1292,8 +1292,8 @@ Run: `<PY> -m unittest tests.test_cli -v` → 这一条 FAIL（现在的帮助�
    - 快照字段那一段按 Task 2、4 之后的实情写（`departments`，每块七个字段）。
    - CSP 一句加上 `img-src 'self'`。
 3. `link/ops.py` 模块 docstring：它写哪几处文件、拉起的 router 的命令与环境、等待的两个上限。
-4. `可视化界面设计.md`：
-   - 开头“>”引用块里加一行：`> 第二期的增补见《可视化界面第二期设计.md》（已批准，2026-11-30）。本文里的“只看不操作”“只读”“只接受 GET”“只有两个路径”从第二期起以它为准。`
+4. `2026-11-29-link-anything-ui-design.md`：
+   - 开头“>”引用块里加一行：`> 第二期的增补见《2026-11-30-link-anything-ui-2-design.md》（已批准，2026-11-30）。本文里的“只看不操作”“只读”“只接受 GET”“只有两个路径”从第二期起以它为准。`
    - 四处说法各在句末加“（第二期起以增补为准）”：第 1 节“第一期的边界：**只看不操作**”那一句；第 4 节表里 `link/ui.py` 那一格的“只处理两个请求：页面本身和 `/api/state`，其余一律拒绝”；第 5.6 节的“只接受 GET；只提供两个路径”；第 6 节的“**只读**”那一条。第 9 节“第一期不做”里的“修改任何数据”后面也加“（第二期起可以改部门名、启停 router）”。
 5. `link/router.py` 模块 docstring 与 `link/store.py`“路由器心跳”一节的注释已在 Task 1 写过，这里只核对。
 
@@ -1311,7 +1311,7 @@ Run: `<PY> -m unittest tests.test_cli -v` → 全部 PASS；再 `<PY> -m unittes
 - [ ] **Step 6: Commit**
 
 ```bash
-git add link/cli.py link/ui.py link/ops.py 可视化界面设计.md 可视化界面第二期设计.md tests/test_cli.py
+git add link/cli.py link/ui.py link/ops.py docs/superpowers/specs/2026-11-29-link-anything-ui-design.md docs/superpowers/specs/2026-11-30-link-anything-ui-2-design.md tests/test_cli.py
 git commit -m "docs(ui): 第二期文档对齐与验收记录"
 ```
 
