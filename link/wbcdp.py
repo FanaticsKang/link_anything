@@ -1,0 +1,357 @@
+"""CDP 传输层＋WorkBuddy 聊天驱动。
+
+传输层（find_page / CDPPage）：目标发现与按 id 关联的命令收发，不懂上层
+聊天页语义。find_page 向 Chrome 调试端口的 /json/list 要目标列表，挑第一个
+type 为 page 且 url 含目标特征的 webSocketDebuggerUrl；CDPPage 把
+wbws.WSClient 当通道：send 每次自增 id 发 {'id','method','params'}，循环收
+帧直到 id 对上——中途到达的无 id 事件通知不是这趟命令的回音，跳过继续等；
+收到 error 抛 CDPError。等待响应超时＝整趟 send 失败：超时后流里可能残留半
+帧，续读会把余字节错当帧头（wbws 的 recv 语义），所以当场关掉连接作废，
+上层换新连接重来，本层不做重试。evaluate 包一层 Runtime.evaluate
+(returnByValue=True)，页面脚本抛错（exceptionDetails）转 CDPError。
+
+聊天驱动（SELECTORS / WorkBuddyDriver）：把传输层当通道，驱动 WorkBuddy
+聊天页走「连接→新建→（有残留时键盘清空）→打字→等按钮启用→发送→等完成→
+读回复→关连接」一条流程。选择器集中在 SELECTORS 常量表（值是勘察真实页面后回填
+的，逻辑不随值变）。ask 一问一连：等完成期间的轮询每步都是独立 evaluate，
+任何一步超时连接都会被传输层作废，所以一问用一条全新连接、完毕（无论成败）
+立刻 close，绝不复用。完成信号（W2 逐拍实测）：**回答帧状态行的
+cr-collapse--completed 类**——生成中状态行挂 --streaming（深度思考中）、
+过程态无 completed 类（继续处理任务过程），都算还在答（忙碌态优先，
+此期间文本稳定不得抢答）；挂上 --completed＝答完。状态行不在的界面
+版本才落文本稳定兜底（正文连续 stable_seconds 不变即判完，空正文不判
+完）。硬超时 total_timeout 到点带 [截断] 标记返回当前内容。纯标准库实现。
+"""
+import json
+import time
+import urllib.parse
+import urllib.request
+
+from link import wbmark, wbws
+
+
+class CDPError(Exception):
+    """CDP 调用层错误：响应报 error、传输失败、超时作废、响应不是 JSON。"""
+
+
+class ConnectError(CDPError):
+    """连接不上 CDP 端点：发现请求失败、握手失败、找不到目标页面。"""
+
+
+def find_page(port, url_pattern, timeout=10.0):
+    """GET http://127.0.0.1:<port>/json/list，返回第一个匹配页面的调试 ws 地址。
+
+    匹配条件：type=='page' 且 url_pattern 是 entry['url'] 的子串，取第一个。
+    连不上、响应不是合法 JSON、没有匹配项，都抛 ConnectError。回环调试端口
+    不走系统代理——urllib 默认会读系统代理，常驻代理（Clash 之类）会把回环
+    请求路由出去，这里显式建空代理的 opener 直连。
+    """
+    url = 'http://127.0.0.1:%d/json/list' % port
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(url, timeout=timeout) as resp:
+            data = resp.read()
+    except OSError as exc:                     # URLError/HTTPError/socket 错误都在 OSError 旗下
+        raise ConnectError('连不上 CDP 调试端口：%s' % exc) from exc
+    try:
+        entries = json.loads(data.decode('utf-8'))
+    except ValueError as exc:                  # 含 UnicodeDecodeError（也是 ValueError）
+        raise ConnectError('/json/list 返回的不是合法 JSON：%s' % exc) from exc
+    if not isinstance(entries, list):
+        raise ConnectError('/json/list 返回的不是目标列表')
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get('type') != 'page' or url_pattern not in entry.get('url', ''):
+            continue
+        ws_url = entry.get('webSocketDebuggerUrl')
+        if ws_url:
+            return ws_url
+    raise ConnectError('没有 url 含「%s」的 page 目标' % url_pattern)
+
+
+class CDPPage:
+    """一条 CDP 命令通道：一个 ws 连接上按自增 id 一问一答。"""
+
+    def __init__(self, ws_url, timeout=10.0):
+        """解析 ws://host:port/path 并立即完成握手；连不上或握手失败抛 ConnectError。"""
+        try:
+            parsed = urllib.parse.urlsplit(ws_url)
+            port = parsed.port
+        except ValueError as exc:              # 端口段不是数字等
+            raise CDPError('ws 地址不合法：%s' % ws_url) from exc
+        if parsed.scheme != 'ws' or not parsed.hostname or port is None:
+            raise CDPError('ws 地址不合法：%s' % ws_url)
+        self._ws = wbws.WSClient(parsed.hostname, port, parsed.path or '/', timeout=timeout)
+        self._id = 0
+        try:
+            self._ws.handshake()
+        except (wbws.WSError, OSError) as exc:  # handshake 前段的连接错误不包 WSError
+            raise ConnectError('CDP websocket 连不上：%s' % exc) from exc
+
+    def send(self, method, params=None):
+        """发一条命令并等到它自己的响应，返回 result 字段；失败抛 CDPError。
+
+        无 id 的事件通知（以及迟到的旧响应）不是这趟的回音，跳过继续等；
+        响应带 error 抛 CDPError。等待超时视作整趟失败并当场作废连接——
+        超时后流里可能残留半帧，续读会错位，上层必须换新连接重发。
+        """
+        self._id += 1
+        req_id = self._id
+        request = {'id': req_id, 'method': method, 'params': params or {}}
+        try:
+            self._ws.send_text(json.dumps(request, ensure_ascii=False))
+        except (wbws.WSError, OSError) as exc:
+            self._ws.close()                   # 发送半途失败同样会弄脏流，作废
+            raise CDPError('发送 %s 失败：%s' % (method, exc)) from exc
+        while True:
+            try:
+                text = self._ws.recv_text()
+            except TimeoutError:
+                self._ws.close()               # 超时＝连接作废，不得在同一 socket 上续读
+                raise CDPError('等待 %s（id=%d）响应超时，连接作废' % (method, req_id)) from None
+            except (wbws.WSError, OSError) as exc:
+                raise CDPError('等待 %s 响应时连接断开：%s' % (method, exc)) from exc
+            try:
+                message = json.loads(text)
+            except ValueError as exc:
+                raise CDPError('收到非 JSON 响应：%r' % text[:200]) from exc
+            if not isinstance(message, dict) or message.get('id') != req_id:
+                continue                       # 事件通知或别人的响应：不是这趟的回音
+            if 'error' in message:
+                err = message['error'] if isinstance(message['error'], dict) else {}
+                raise CDPError('%s 调用失败：%s' % (method, err.get('message', message['error'])))
+            return message.get('result', {})
+
+    def evaluate(self, expr):
+        """在页面里执行 JS 表达式并取回值（Runtime.evaluate，returnByValue）。
+
+        exceptionDetails 存在＝页面脚本抛了异常，转成 CDPError；正常时返回
+        result.value（无值则为 None）。
+        """
+        result = self.send('Runtime.evaluate', {'expression': expr, 'returnByValue': True})
+        details = result.get('exceptionDetails')
+        if details:
+            text = details.get('text', details) if isinstance(details, dict) else details
+            raise CDPError('Runtime.evaluate 执行抛错：%s' % text)
+        return (result.get('result') or {}).get('value')
+
+    def close(self):
+        """关掉这条 ws 通道（幂等，重复调用无副作用）。"""
+        self._ws.close()
+
+
+# WorkBuddy 聊天页选择器：值是对真实页面勘察后回填的常量表，逻辑不随值变
+SELECTORS = {
+    'new_chat': 'button.workspace-new-task-button',   # 侧边栏「新建任务」按钮；找不到＝降级续聊
+    'input': '[data-slate-editor="true"]',            # 聊天输入框（Slate 编辑器＝页面唯一 contenteditable）
+    'send': 'button.cr-send-button',                  # 发送按钮（aria-label「发送」）
+    'replies': '.cr-frame--left',                     # 回答帧（左列气泡）；最后一条＝NodeList 最后一个
+    'reply_body': '.cr-frame--left .cr-agent__content > :last-child',
+    # ↑ 帧内正文块：.cr-agent__content 的最后一个子节点是 markdown 正文；它前一个
+    #   子节点是状态行、它的兄弟节点是消耗页脚——都在正文之外，不混进答案（W2 实锤）
+    'busy': '.cr-frame--left .cr-collapse:not(.cr-collapse--completed)',
+    # ↑ 忙碌态＝最后回答帧的状态行还没挂 cr-collapse--completed（W2 逐拍实测：
+    #   帧的 data-status 从出生就是 "complete"，不是流式信号；真实信号在
+    #   .cr-collapse 状态行——生成中挂 --streaming（深度思考中）、过程态无
+    #   completed 类（继续处理任务过程）、完成才挂 --completed。状态行整个
+    #   不在的界面版本不误报忙碌，落文本稳定兜底）
+}
+
+
+def _js(value):
+    """Python 字符串 → JS 字符串字面量：json.dumps 的产物即合法 JS 字面量，
+    内嵌引号（如 input 选择器里的 "true"）会被转义。"""
+    return json.dumps(value)
+
+
+class WorkBuddyDriver:
+    """驱动 WorkBuddy 聊天页回答问题：ask 一次＝一条全新 CDP 连接。"""
+
+    def __init__(self, port=9222, url_pattern='app.asar/renderer', step_timeout=10.0,
+                 total_timeout=180.0, stable_seconds=4.0, selectors=None, log=None):
+        """selectors 传入时与 SELECTORS 合并，可只覆盖个别键；log 是可选回调
+        （收一行文本），桥用它接收「降级续聊」这类驱动侧事件，None＝不记。"""
+        self._port = port
+        self._url_pattern = url_pattern
+        self._step_timeout = step_timeout
+        self._total_timeout = total_timeout
+        self._stable_seconds = stable_seconds
+        self._selectors = dict(SELECTORS)
+        if selectors:
+            self._selectors.update(selectors)
+        self.log = log
+
+    def ask(self, question):
+        """把问题发给 WorkBuddy 聊天页并等回复，返回 markdown 文本。
+
+        连不上目标页抛 ConnectError；回复还原后 strip 为空抛
+        CDPError('没读到回复')。一问一连：本趟无论成败，返回前都 close 掉
+        这条连接——传输层的超时语义会让作废连接不可复用，换新连接重来。
+        """
+        ws_url = find_page(self._port, self._url_pattern, timeout=self._step_timeout)
+        page = CDPPage(ws_url, timeout=self._step_timeout)
+        try:
+            self._click_new_chat(page)
+            self._type_question(page, question)
+            baseline = self._count_replies(page)
+            self._click_send(page)
+            truncated = self._wait_completion(page, baseline)
+            return self._read_reply(page, truncated)
+        finally:
+            page.close()
+
+    # ---- 发问单步 ----
+
+    def _click_new_chat(self, page):
+        """点新建对话；按钮不在＝降级续在当前对话（log 给了就记一行），不算错。
+        点完歇半秒：从会话视图切到新建落地页时编辑器会被换装（旧元素连字带
+        焦点一起卸载），抢在卸载前打字会把字丢掉（W2 实锤）——给换装留时间。"""
+        found = page.evaluate(
+            '(function(){var el=document.querySelector(%s);'
+            'if(el){el.click();return true;}return false;})()'
+            % _js(self._selectors['new_chat']))
+        if not found and callable(self.log):
+            self.log('新建对话按钮找不到，降级续在当前对话')
+        time.sleep(0.5)
+
+    def _send_enabled(self, page) -> bool:
+        """发送按钮当前是否启用——WorkBuddy 的可靠语义：启用＝输入框 state 里有字
+        （空 state 时禁用，与发送中/完成与否无关，两个视图一致，W2 实测）。"""
+        return bool(page.evaluate(
+            '(function(){var b=document.querySelector(%s);'
+            'return !!(b && !b.disabled);})()' % _js(self._selectors['send'])))
+
+    def _press_key(self, page, key, code, vk, modifiers=0):
+        """向页面发一对真键盘事件（keyDown＋keyUp）。Slate 编辑器只认输入事件，
+        execCommand 式的 selectAll/delete 会打断它的状态与焦点（W2 实锤：
+        清空后 insertText 落空）——全选与退格都走 CDP 的 Input 键盘事件。"""
+        for kind in ('keyDown', 'keyUp'):
+            page.send('Input.dispatchKeyEvent', {
+                'type': kind, 'key': key, 'code': code,
+                'windowsVirtualKeyCode': vk, 'modifiers': modifiers})
+
+    def _clear_input(self, page):
+        """输入框里有上一条残留（发送按钮还亮着）时清空：聚焦→Ctrl+A→退格，
+        全走真键盘事件；最多等 2 秒按钮转禁用（state 清空的信号），没转＝
+        抛 CDPError 响亮失败。"""
+        self._press_key(page, 'a', 'KeyA', 65, modifiers=2)
+        self._press_key(page, 'Backspace', 'Backspace', 8)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if not self._send_enabled(page):
+                return
+            time.sleep(0.05)
+        raise CDPError('输入框清空失败')
+
+    def _wait_send_enabled(self, page, seconds) -> bool:
+        """最多等 seconds 秒发送按钮转启用——按钮亮＝输入框 state 收到了字
+        （两个视图语义一致，W2 实测）。"""
+        deadline = time.monotonic() + seconds
+        while True:
+            if self._send_enabled(page):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+
+    def _type_question(self, page, question):
+        """聚焦输入框、有残留先清（发送键亮＝state 有字）、Input.insertText 打字，
+        并确认字真的落下了：新建对话的换装窗口里第一下可能打在被卸载的旧
+        编辑器上——1.5 秒内发送键没亮就重新聚焦再打（最多 3 次；重打前若
+        state 里已有半截字，残留清理会先清掉，不黏连）。3 次仍没落下抛
+        CDPError。输入框不在抛 CDPError。"""
+        for _ in range(3):
+            page.evaluate(
+                '(function(){var el=document.querySelector(%s);'
+                "if(!el){throw new Error('找不到聊天输入框');}"
+                'el.focus();return true;})()' % _js(self._selectors['input']))
+            if self._send_enabled(page):
+                self._clear_input(page)
+            page.send('Input.insertText', {'text': question})
+            if self._wait_send_enabled(page, 1.5):
+                return
+        raise CDPError('打字没有落进输入框')
+
+    def _click_send(self, page):
+        """点发送按钮：打字后按钮要过一小会儿才启用（React 状态跟上输入有
+        窗口，未启用就点会静默落空——W2 实锤），先等它启用（上限
+        step_timeout，到点仍没启用抛 CDPError）；按钮不在抛 CDPError。"""
+        if not self._wait_send_enabled(page, self._step_timeout):
+            raise CDPError('发送按钮一直未启用')
+        page.evaluate(
+            '(function(){var el=document.querySelector(%s);'
+            "if(!el){throw new Error('找不到发送按钮');}"
+            'el.click();return true;})()' % _js(self._selectors['send']))
+
+    # ---- 等完成与读回复 ----
+
+    def _is_busy(self, page):
+        """忙碌态还在不在：busy 选择器命中＝在场的回答帧还没完成＝还在答。"""
+        return bool(page.evaluate(
+            '!!document.querySelector(%s)' % _js(self._selectors['busy'])))
+
+    def _count_replies(self, page) -> int:
+        """此刻在场的回答帧数量（发送前数一次当基线：新帧＝本轮的答案，
+        续聊模式下的旧帧不算）。"""
+        return int(page.evaluate(
+            'document.querySelectorAll(%s).length' % _js(self._selectors['replies'])) or 0)
+
+    def _last_body(self, page, prop):
+        """读最后一条回复的正文（reply_body 的 NodeList 取最后一个）的属性值，
+        prop 取 'innerText' 或 'innerHTML'；正文不在返回 ''。"""
+        return page.evaluate(
+            '(function(){var a=document.querySelectorAll(%s);'
+            "if(!a.length){return '';}"
+            'return a[a.length-1].%s||"";})()'
+            % (_js(self._selectors['reply_body']), prop))
+
+    def _wait_completion(self, page, baseline):
+        """等回复写完，返回是否硬超时截断。baseline＝发送前在场的回答帧数。
+
+        完成信号（W2 逐拍实测于真实页）：新回答帧出现（帧数超过基线）之后看
+        忙碌态——busy 命中＝帧的状态行还没挂 cr-collapse--completed＝还在答
+        （深度思考中／继续处理任务过程都算），此期间文本稳定兜底不得抢答；
+        状态行挂上 --completed＝答完。状态行不在的界面版本才允许文本稳定
+        兜底：正文 innerText 连续 stable_seconds 不变即判完——**正文为空时
+        两条判据都不生效**（帧已挂、首字未到≠答完，空正文稳定 4 秒会被当
+        成答完而交白卷——W2 实锤）。新帧还没出现（排队／首字未到）时同样
+        一直等到 total_timeout 用尽＝截断。轮询里每步 evaluate 的超时都是
+        构造时的 step_timeout。
+        """
+        deadline = time.monotonic() + self._total_timeout
+        poll = max(0.02, min(0.25, self._stable_seconds / 5.0))
+        seen_busy = False
+        last_text = None
+        last_change = time.monotonic()
+        while True:
+            if time.monotonic() >= deadline:
+                return True                 # 硬超时：截断
+            if self._count_replies(page) > baseline:
+                busy = self._is_busy(page)
+                if busy:
+                    seen_busy = True
+                text = self._last_body(page, 'innerText')
+                if text.strip():            # 空正文＝首字未到：不判完，继续等
+                    if not busy and seen_busy:
+                        return False        # busy 见过命中后转空：答完
+                    if text != last_text:
+                        last_text = text
+                        last_change = time.monotonic()
+                    elif not busy and time.monotonic() - last_change >= self._stable_seconds:
+                        return False        # 文本稳定：答完（兜底，busy 亮着不生效）
+            remaining = deadline - time.monotonic()
+            time.sleep(min(poll, remaining) if remaining > 0 else 0.0)
+
+    def _read_reply(self, page, truncated):
+        """读最后一条回复正文的 innerHTML 还原成 markdown（状态行与消耗页脚
+        在正文节点之外，不会混进答案）；strip 后为空抛
+        CDPError('没读到回复')。截断时在结尾补 '\\n\\n[截断]' 标记。"""
+        html = self._last_body(page, 'innerHTML')
+        text = wbmark.html_to_markdown(html if isinstance(html, str) else '')
+        if truncated:
+            text += '\n\n[截断]'
+        text = text.strip()
+        if not text:
+            raise CDPError('没读到回复')
+        return text

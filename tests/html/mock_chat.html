@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>mock_chat</title>
+<!--
+  WorkBuddy 模拟聊天页：给 tests/test_wbchat.py 的无头 Chrome 冒烟当靶子。
+  DOM 钩子对齐 wbcdp.SELECTORS 的 W2 勘察真实值（与真实页同一套选择器）——
+  button.workspace-new-task-button / [data-slate-editor="true"](contenteditable) /
+  button.cr-send-button / .cr-frame--left（回答帧）/
+  .cr-frame--left .cr-agent__content > :last-child（帧内正文）/ 状态行
+  .cr-collapse（生成中 --streaming、完成 --completed；帧的 data-status 从
+  出生就是 complete，不是流式信号）。
+
+  真实页的两处坑也照抄：
+  ① 发送键延迟启用：输入框有字后约 80ms（React 重渲染窗口）才启用——驱动必须
+     等启用再点，否则点击落空（W2 实锤的竞争）；
+  ② 消耗页脚在正文之外：.cr-agent__content 的最后一个子节点才是 markdown 正文，
+     前面的状态行与兄弟节点 .conversation-finished-footer（共消耗…）不得混进答案。
+
+  点发送：清空输入框，追加一条 .cr-frame--left（无 ?nobusy 时带 data-status），
+  其内部正文 .cr-markdown 里 setInterval 分 5 段流式填写（每段都是完整 DOM 文本，
+  任何瞬间 innerHTML 都是良构的），完毕把 data-status 置 complete。
+
+  URL 查询参数（可叠加）：
+  ?nobusy  —— 帧不带 data-status：驱动只能靠「文本稳定」兜底判完成；
+  ?forever —— data-status 恒为 streaming：流式永不收尾，只能靠硬超时截断；
+  ?stall   —— 第 2 段后停 8 拍（0.8 秒）：data-status 还在 streaming、文本不动，
+              钉「忙碌态优先」——这段静默期里稳定兜底不得提前判完成；
+  ?residue —— 载入时输入框预置残留文本（发送键亮着＝state 有字）：钉驱动
+              「残留时先真键盘清空再打字」——不清空会把残留黏进新问题；
+  ?remount —— 新建对话点击后 200ms 换装编辑器（旧元素连已打的字一起卸载）：
+              钉驱动「点完歇半秒＋落字验证重试」——换装窗口里丢的字要补回；
+  ?delayfirst —— 帧挂上后首段文字迟到 0.8 秒（配 ?nobusy＝无状态属性）：
+              钉「空正文不判完」——空着的正文稳定再久也不算答完。
+-->
+<style>
+  body { font-family: sans-serif; margin: 20px; }
+  [data-slate-editor="true"] { border: 1px solid #999; min-height: 2em; padding: 4px; }
+  .cr-frame--left { margin-top: 12px; padding: 8px; background: #f5f5f5; }
+  .cr-markdown pre { background: #eee; padding: 6px; }
+</style>
+</head>
+<body>
+<button class="workspace-new-task-button" type="button">新建对话</button>
+<div data-slate-editor="true" role="textbox" contenteditable="true"></div>
+<button class="cr-send-button" type="button" aria-label="发送" disabled>发送</button>
+<div class="conversation-timeline">
+  <div class="cr-message-list"></div>
+</div>
+<script>
+(function () {
+  var params = new URLSearchParams(location.search);
+  var noBusy = params.has('nobusy');
+  var forever = params.has('forever');
+  var stall = params.has('stall');
+  var delayFirst = params.has('delayfirst');
+  var input = document.querySelector('[data-slate-editor="true"]');
+  var send = document.querySelector('button.cr-send-button');
+  var list = document.querySelector('.cr-message-list');
+
+  function setEnabledByInput() {
+    var has = input.textContent.trim().length > 0;
+    // 真实页的延迟启用（React 重渲染窗口）：驱动必须等启用再点
+    setTimeout(function () { send.disabled = !has; }, 80);
+  }
+  function bindInput(el) {
+    el.addEventListener('input', setEnabledByInput);
+  }
+  bindInput(input);
+
+  // ?residue：载入即预置残留（发送键亮＝state 有字），钉驱动的清空步骤
+  if (params.has('residue')) {
+    input.textContent = '残留的旧问题';
+    send.disabled = false;   // 预置残留＝state 已有字，立即亮（不经 80ms 延迟）
+  }
+
+  document.querySelector('button.workspace-new-task-button').addEventListener('click', function () {
+    list.textContent = '';            // 新建对话＝清空全部消息
+    input.textContent = '';
+    send.disabled = true;
+    if (params.has('remount')) {
+      // 新建后 200ms 换装编辑器：旧元素（连监听带已打的字）卸载、新元素空着
+      // ——抢在卸载前打的字会丢，钉驱动「歇半秒＋落字验证重试」两道保险
+      setTimeout(function () {
+        var fresh = input.cloneNode(false);
+        input.parentNode.replaceChild(fresh, input);
+        input = fresh;
+        bindInput(input);
+        send.disabled = true;
+      }, 200);
+    }
+  });
+
+  send.addEventListener('click', function () {
+    var question = input.textContent.trim();
+    if (!question) { return; }
+    input.textContent = '';
+    send.disabled = true;
+    var frame = document.createElement('div');
+    frame.className = 'cr-frame cr-frame--left';
+    // 真实页（W2 逐拍实测）：帧从出生就带 data-status="complete"（不是流式
+    // 信号）；状态行在 .cr-agent__content 内当第一个子节点、生成中挂
+    // --streaming、完成才挂 --completed。?nobusy＝状态行整个不在：驱动落
+    // 文本稳定兜底
+    frame.setAttribute('data-status', 'complete');
+    frame.innerHTML = '<div class="cr-frame__content"><div class="cr-agent">'
+      + '<div class="cr-agent__header"><span class="cr-agent__name">WorkBuddy</span></div>'
+      + '<div class="cr-agent__body-row"><div class="cr-agent__body">'
+      + '<div class="cr-agent__content">'
+      + (noBusy ? '' : '<div class="cr-collapse cr-collapse--streaming">深度思考中</div>')
+      + '<div class="cr-text-block"><div class="cr-markdown"></div></div></div>'
+      + '<div class="conversation-finished-footer">共消耗 0.49 GLM-5.3-Flash</div>'
+      + '</div></div></div></div>';
+    list.appendChild(frame);
+    var md = frame.querySelector('.cr-markdown');
+    var p = document.createElement('p');
+    var pre = document.createElement('pre');
+    var code = document.createElement('code');
+    pre.appendChild(code);
+    md.appendChild(p);
+    md.appendChild(pre);
+    var steps = [
+      function () { p.textContent = '收到：' + question; },
+      function () { code.textContent = '答案代码'; },
+      function () { code.textContent += '\n流式第二段'; },
+      function () { code.textContent += '\n流式第三段'; },
+      function () { code.textContent += '\n流式第四段\n流式第五段'; }
+    ];
+    var done = 0;
+    var tick = 0;
+    var timer = setInterval(function () {
+      tick += 1;
+      // ?stall：第 2 段之后停 8 拍（0.8 秒）——busy 亮着、文本不动
+      if (stall && tick > 2 && tick <= 10) {
+        return;
+      }
+      // ?delayfirst：帧已挂、首段文字迟到 8 拍（0.8 秒）——正文空着的窗口
+      if (delayFirst && done === 0 && tick <= 8) {
+        return;
+      }
+      if (done < steps.length) {
+        steps[done]();
+        done += 1;
+        if (done === steps.length && !forever) {
+          clearInterval(timer);
+          // 完成信号：状态行换挂 --completed（真实页实测的完成形态）
+          var row = frame.querySelector('.cr-collapse');
+          if (row) {
+            row.className = 'cr-collapse cr-collapse--completed';
+            row.textContent = '已完成';
+          }
+        }
+        return;
+      }
+      code.textContent += '\n继续输出' + done;   // forever：永不收尾
+      done += 1;
+    }, 100);
+  });
+})();
+</script>
+</body>
+</html>
