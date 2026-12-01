@@ -30,6 +30,8 @@ from link.ported import (
 )
 
 MAX_BODY = 8000
+# answer 通道单独放宽（WorkBuddy 桥设计 §6.13）；send/ask 仍 MAX_BODY
+MAX_ANSWER_BODY = 32000
 RESERVED_NAME = 'link'
 QUEUE_KINDS = ('msgs', 'regs', 'topo', 'caps')
 STOP_FILE = 'router.stop'
@@ -540,9 +542,10 @@ class Store:
         return msg
 
     def enqueue_answer(self, sender: str, reply_to: str, body: str, mid: str) -> dict:
-        """一条回答进 msgs 队列：reply_to 是它回答的那条提问的编号。正文同样截到 MAX_BODY。"""
+        """一条回答进 msgs 队列：reply_to 是它回答的那条提问的编号。正文截到 MAX_ANSWER_BODY
+        （answer 通道单独放宽；send/ask 的正文仍截到 MAX_BODY）。"""
         msg = {'id': mid, 'kind': 'answer', 'reply_to': reply_to, 'from': sender,
-               'body': str(body)[:MAX_BODY], 'ts': now()}
+               'body': str(body)[:MAX_ANSWER_BODY], 'ts': now()}
         write_json(self.queue_dir / 'msgs' / (mid + '.json'), msg)
         return msg
 
