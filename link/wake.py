@@ -251,7 +251,7 @@ def gate(store, sid, prompt, py, cli, ts=None):
     if store.should_sync_projects(ts):
         parts.append(projects_sync_block(py, cli))
     if jobs:
-        parts.append(render_jobs(jobs, py, cli))
+        parts.append(render_jobs(jobs, py, cli, store))
     if roster:
         store.update_harness_doorkeeper(harness, wait_started=ts)
         parts.append(render_wake(roster, py, cli))
@@ -317,22 +317,37 @@ def _agent_prompt(rid, py, cli, caps_mode):
             '注册完成后结束本轮，不要做别的。' % (py, cli, rid))
 
 
-def render_jobs(jobs, py, cli):
+def render_jobs(jobs, py, cli, store=None):
     """注入值守会话的待办段（brief 逐字模板＋终审裁定）：已认领的创建请求按编号排序
     逐条一段，末尾一句交代与唤醒名单的衔接。注入只含受控值——编号、部门名、令牌、
     会话 ID——表单值（名字/说明/能力）一个字不进（设计 §5.7 防注入）：agent 行的
     标签不带名字（裁定：计划模板里的 {name} 无从合法填充，删去），任务由请求编号标识
     已足够，register --request 自会从请求文件读。
-    认不出的 kind（手改过的记录）整块跳过且不进条数；字段缺了按「?」兜底，不抛。"""
+    认不出的 kind（手改过的记录）整块跳过且不进条数；字段缺了按「?」兜底，不抛。
+    ui4：store 传项目注册表（gate 恒传）；agent 请求带 project（注册表标题）时项目行换成
+    注册表里的 CreateSession project 对象字面量——内容全是注册表受控值（projectId/
+    sourceServerId），标题本身不进注入。标题查不到时整块跳过且不进条数，与认不出的
+    kind 同待遇；没有 project、非字符串、store 为 None（当没有注册表，一切按默认档）
+    时项目行仍是现行那句默认文案。"""
     blocks = []
     for rec in sorted(jobs, key=lambda r: _plain(r, 'id')):
         rid = _plain(rec, 'id')
         kind = rec.get('kind')
         if kind == 'agent':
+            proj = rec.get('project')
+            if isinstance(proj, str) and proj and store is not None:
+                entry = store.project_by_title(proj)
+                if entry is None:
+                    continue  # 注册表里找不到（项目已删/改名）：整块跳过、不进条数
+                project_line = ('project 参数原样传 {"kind": "app", "projectId": "%s", '
+                                '"sourceServerId": "%s"}，'
+                                % (entry['project_id'], entry['source_server_id']))
+            else:
+                project_line = 'project 参数传你所在的项目（可用 ListProjects 查到），'
             blocks.append('\n'.join([
-                '- 请求编号 %s（创建 agent）：调用 CreateSession，'
-                'project 参数传你所在的项目（可用 ListProjects 查到），'
-                'prompt 必须原样使用下面这一段（别的参数都不要传）：' % rid,
+                '- 请求编号 %s（创建 agent）：调用 CreateSession，' % rid
+                + project_line
+                + 'prompt 必须原样使用下面这一段（别的参数都不要传）：',
                 _agent_prompt(rid, py, cli, rec.get('caps_mode')),
             ]))
         elif kind == 'harness':
