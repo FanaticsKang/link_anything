@@ -64,7 +64,7 @@ spike 会话标题以「这是一次 link 的功能验证」开头，第一次 B
 ### Task 2: store——项目注册表数据面
 
 **Files:**
-- Modify: `link/store.py`（`__init__` 两个路径属性；注册表一节新函数）
+- Modify: `link/store.py`（`__init__` 三个路径属性：projects.json／projects.staging.json／projects.attempt.json；注册表一节新函数）
 - Test: `tests/test_store.py`
 
 **Interfaces:**
