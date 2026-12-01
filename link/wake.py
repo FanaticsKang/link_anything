@@ -10,6 +10,7 @@ import math
 import time
 
 from link.ported import now, read_text_retry
+from link.store import DEFAULT_HARNESS
 
 # 巡检间隔（秒）：router 多久扫一遍全部 agent
 SWEEP_INTERVAL = 5.0
@@ -84,14 +85,15 @@ def sweep(store, ts=None, on_bad=None):
     return count
 
 
-def claim(store, ts=None):
-    """读走全部唤醒请求，逐个记一笔认领（重试计数加一、记冷却时间戳）。
+def claim(store, ts=None, harness=None):
+    """读走唤醒请求（给了 harness 只读那个部门的，见 Store.claim_wake），逐个记一笔认领
+    （重试计数加一、记冷却时间戳）。
 
     返回名单：只留 name 与 session_id，按名字排序，不含任何消息内容。
     """
     ts = now() if ts is None else ts
     roster = []
-    for req in store.claim_wake():
+    for req in store.claim_wake(harness):
         name = req['name']
         state = store.wake_state(name)
         state['claims'] = state.get('claims', 0) + 1
@@ -102,33 +104,57 @@ def claim(store, ts=None):
 
 
 def wait(store, timeout=WAIT_MAX, sleep=time.sleep, clock=now, sid=None):
-    """挂等：每 WAIT_POLL 秒看一眼队列，一有请求立刻认领并返回名单；超时或本轮预算用完返回 []。
+    """挂等：每 WAIT_POLL 秒看一眼队列，一有本部门的请求立刻认领并返回名单；超时或本轮预算
+    用完返回 []。挂着的只有别部门的请求时不算「有请求」：继续等本部门的，到点才超时——
+    空名单只属于超时、预算用完、换了值守会话三种情形，多一种的话，反复调用 wait 的循环
+    （wake-wait 的用法）就会不睡地空转。
     负数超时按 0 处理；NaN 当作默认值 WAIT_MAX（±inf 不另作处理：+inf 被夹到上限，-inf 按负数立刻返回）。
-    传了 sid（值守会话的 ID）时，每次认领之前都再验一次身份：挂等期间换了值守会话，
-    旧的这一次直接返回 []——不认领，也不再盖巡检章。"""
-    store.update_doorkeeper(last_patrol=clock())  # 值守还活着；未登记时是空操作
+    认领与记账（巡检章、本轮预算）都按部门：本会话是哪个部门的值守（经 doorkeeper_by_session
+    反查）就只认领哪个部门的请求，章也只盖在那个部门的登记上。传了 sid（值守会话的 ID）时，
+    每轮都重解一次身份：挂等期间换了值守会话（sid 不再登记在任何部门名下），旧的这一次直接
+    返回 []——不认领，也不再盖巡检章。没传 sid 是老用法：按 DEFAULT_HARNESS 那个部门算
+    （值守记录按部门存之前也只有这一份账）。"""
+
+    def dept():
+        # 本会话是哪个部门的值守；没传 sid 的老用法按默认部门算
+        return DEFAULT_HARNESS if sid is None else store.doorkeeper_by_session(sid)
+
+    def stamp(harness):
+        # 盖巡检章：解不出部门（sid 没登记在任何部门名下）时是空操作
+        if harness is not None:
+            store.update_harness_doorkeeper(harness, last_patrol=clock())
+
+    harness = dept()
+    stamp(harness)  # 值守还活着；未登记时是空操作
     # NaN 当作默认值：NaN 的任何比较都是假，流到下面的超时判断会让它永不成立，挂等停不下来。
     # 只拦 NaN、不拦 ±inf：交给下面的夹取就是对的（+inf → WAIT_MAX，-inf → 0），「负数按 0 处理」对 -inf 也成立
     t = float(timeout)
     if math.isnan(t):
         t = WAIT_MAX
     effective = min(max(t, 0.0), WAIT_MAX)
-    rec = store.doorkeeper()
-    if rec and rec.get('wait_started') is not None:
-        # 本轮预算由闸门放行时起算（wait_started），这里扣掉已经用掉的
-        effective = min(effective, WAIT_MAX - (clock() - rec['wait_started']))
+    if harness is not None:
+        rec = store.doorkeeper_of(harness)
+        if rec and rec.get('wait_started') is not None:
+            # 本轮预算由闸门放行时起算（wait_started），这里扣掉已经用掉的
+            effective = min(effective, WAIT_MAX - (clock() - rec['wait_started']))
     if effective <= 0:
         return []
     deadline = clock() + effective
     while True:
-        if sid is not None and not is_doorkeeper(store, sid):
+        # 每轮重解一次部门：换了值守会话（sid 不再登记在名下）就到此为止；本会话被改登到
+        # 别的部门名下则认领跟着走过去。dept() 与 is_doorkeeper 是同一个反查，这里一次取回
+        harness = dept()
+        if sid is not None and harness is None:
             return []  # 挂等期间换了人：这一批留给新的值守会话
         if store.pending_wake():
-            roster = claim(store, ts=clock())
-            store.update_doorkeeper(last_patrol=clock())
-            return roster
+            roster = claim(store, ts=clock(), harness=harness)
+            if roster:
+                stamp(harness)
+                return roster
+            # 认领回空：挂着的都是别部门的请求（认领按部门过滤，见 claim_wake），或刚好被
+            # 别的收取者抢走——都不算「有请求」，继续等本部门的，到点才超时
         if clock() >= deadline:
-            store.update_doorkeeper(last_patrol=clock())
+            stamp(harness)
             return []
         sleep(WAIT_POLL)
 
@@ -186,38 +212,55 @@ def is_trigger(prompt):
 
 
 def is_doorkeeper(store, sid):
-    """sid 是不是登记的值守会话。"""
-    rec = store.doorkeeper()
-    return bool(rec) and rec.get('session_id') == sid
+    """sid 是不是登记的值守会话：反查它是哪个部门的值守（store.doorkeeper_by_session），
+    登记在任何一个部门名下都算。"""
+    return store.doorkeeper_by_session(sid) is not None
 
 
 def gate(store, sid, prompt, py, cli, ts=None):
     """UserPromptSubmit 的闸门。不是巡检返回 None，其余 prompt 的行为完全不变。
 
     巡检落在未登记的会话：拦下，请求原地不动。
-    落在登记的值守会话：认领并记一笔巡检时间（拦与放都记，供 status 判断值守还在）；
-    没有请求就拦下，有则起算本轮预算（wait_started）并返回要注入的名单。
+    落在登记的值守会话（doorkeeper_by_session 反查它属于哪个部门）：认领并记一笔巡检时间
+    （拦与放都记，供 status 判断值守还在）；认领按部门——本部门的唤醒名单（claim）加本部门的
+    创建请求（claim_requests；kind=harness 的建部门请求没有自己的值守，哪个部门先巡到哪个认领）。
+    名单与请求都空才拦下；有名单照旧起算本轮预算（wait_started）。放行时注入先待办段
+    （render_jobs）后名单（render_wake），两段之间空一行；只有其一就只注入那一段。
+
+    承接 Task 2 评审指针：pending 里解不成 UTF-8 的请求文件会让整轮认领抛
+    UnicodeDecodeError（ValueError 子类）——这里接住（OSError 一并），这一轮的待办段按空
+    处理：巡检照常走，唤醒名单不被一个手改文件扣为人质，坏文件留在原地等下一次巡检。
     返回 str（注入文本）或 Blocked，由 cli 的 IO 层分别放行、退出 2。
     """
     if not is_patrol(prompt):
         return None
-    if not is_doorkeeper(store, sid):
+    harness = store.doorkeeper_by_session(sid)
+    if harness is None:
         return Blocked('[link] 值守巡检：本会话不是登记的值守会话，本轮拦下。')
     ts = now() if ts is None else ts
-    roster = claim(store, ts=ts)
-    store.update_doorkeeper(last_patrol=ts)
-    if not roster:
-        return Blocked('[link] 值守巡检：没有待唤醒的 agent，本轮拦下。')
-    store.update_doorkeeper(wait_started=ts)
-    return render_wake(roster, py, cli)
+    roster = claim(store, ts=ts, harness=harness)
+    try:
+        jobs = store.claim_requests(harness)
+    except (ValueError, OSError):
+        jobs = []  # 这一轮的待办按空处理：巡检继续，名单不被人质，坏文件留原地
+    store.update_harness_doorkeeper(harness, last_patrol=ts)
+    parts = []
+    if jobs:
+        parts.append(render_jobs(jobs, py, cli))
+    if roster:
+        store.update_harness_doorkeeper(harness, wait_started=ts)
+        parts.append(render_wake(roster, py, cli))
+    if not parts:
+        return Blocked('[link] 值守巡检：没有待唤醒的 agent，也没有待执行的操作，本轮拦下。')
+    return '\n\n'.join(parts)
 
 
-def patrol_stale(store, ts=None):
-    """值守是否失联：超过 PATROL_STALE_SECONDS 没有巡检过。
+def patrol_stale(store, harness, ts=None):
+    """某部门（harness）的值守是否失联：超过 PATROL_STALE_SECONDS 没有巡检过。
 
-    从没巡检过就从登记时间算起；没有登记返回 False。
+    从没巡检过就从登记时间算起；那个部门没有登记返回 False。
     """
-    rec = store.doorkeeper()
+    rec = store.doorkeeper_of(harness)
     if not rec:
         return False
     ts = now() if ts is None else ts
@@ -247,6 +290,65 @@ def render_wake(names, py, cli):
     return '\n'.join(lines)
 
 
+def _plain(rec, key):
+    """请求记录里当文本用的字段（编号/部门名/令牌/会话 ID）：非空字符串原样取用，其余
+    （缺字段、手改出的怪类型）按「?」——不让一个手改文件把渲染抛垮。"""
+    v = rec.get(key)
+    return v if isinstance(v, str) and v else '?'
+
+
+def _agent_prompt(rid, py, cli, caps_mode):
+    """给新 agent 会话的 CreateSession prompt（brief 逐字模板）。caps_mode 为 'auto' 用自动档
+    （注册后自己探索仓库、自我声明能力项）；其余一切取值——含缺字段的手改记录——都按
+    manual 档：保守的一档，新会话少做事。正文只有编号与命令路径，不含任何表单值。"""
+    if caps_mode == 'auto':
+        return '\n'.join([
+            '你是 link_anything 的 agent。先用 Bash 运行 "%s" "%s" register --request %s。' % (py, cli, rid),
+            '注册完成后：探索当前工作目录的仓库（README、设计文档、目录结构），总结你能回答什么，'
+            '再用 Bash 运行 "%s" "%s" caps --add "名字=说明"（一条一项、可重复）自我声明 3～8 条能力项——'
+            '说明里不要写路径、会话 ID——然后结束本轮。' % (py, cli),
+        ])
+    return ('你是 link_anything 的 agent。用 Bash 运行 "%s" "%s" register --request %s，'
+            '注册完成后结束本轮，不要做别的。' % (py, cli, rid))
+
+
+def render_jobs(jobs, py, cli):
+    """注入值守会话的待办段（brief 逐字模板＋终审裁定）：已认领的创建请求按编号排序
+    逐条一段，末尾一句交代与唤醒名单的衔接。注入只含受控值——编号、部门名、令牌、
+    会话 ID——表单值（名字/说明/能力）一个字不进（设计 §5.7 防注入）：agent 行的
+    标签不带名字（裁定：计划模板里的 {name} 无从合法填充，删去），任务由请求编号标识
+    已足够，register --request 自会从请求文件读。
+    认不出的 kind（手改过的记录）整块跳过且不进条数；字段缺了按「?」兜底，不抛。"""
+    blocks = []
+    for rec in sorted(jobs, key=lambda r: _plain(r, 'id')):
+        rid = _plain(rec, 'id')
+        kind = rec.get('kind')
+        if kind == 'agent':
+            blocks.append('\n'.join([
+                '- 请求编号 %s（创建 agent）：调用 CreateSession，'
+                'project 参数传你所在的项目（可用 ListProjects 查到），'
+                'prompt 必须原样使用下面这一段（别的参数都不要传）：' % rid,
+                _agent_prompt(rid, py, cli, rec.get('caps_mode')),
+            ]))
+        elif kind == 'harness':
+            harness = _plain(rec, 'harness')
+            blocks.append('\n'.join([
+                '- 请求编号 %s（建立部门 %s 的值守）：调用 CreateSession，'
+                'project 参数传你所在的项目（可用 ListProjects 查到），'
+                'prompt 必须原样使用下面这一段（别的参数都不要传）：' % (rid, harness),
+                opening_prompt_harness(harness, _plain(rec, 'token'), py, cli),
+            ]))
+        elif kind == 'archive':
+            sid = _plain(rec, 'session_id')
+            blocks.append('- 请求编号 %s（归档会话 %s）：对会话 %s 调用 SetSessionArchived'
+                          '（archived 填 true），完成后用 Bash 运行 "%s" "%s" request-done %s。'
+                          % (rid, sid, sid, py, cli, rid))
+    lines = ['【link 值守】有 %d 项操作待执行：' % len(blocks)]
+    lines += blocks
+    lines.append('全部处理完后：下面有唤醒名单就按名单下方的说明执行；没有名单就结束本轮。')
+    return '\n'.join(lines)
+
+
 def opening_prompt(py, cli):
     """值守会话的开场白：让它报出会话 ID、建每分钟的定时任务。"""
     return '\n'.join([
@@ -255,6 +357,30 @@ def opening_prompt(py, cli):
         '',
         '第 1 步：用 Bash 运行下面这条命令，把输出的会话 ID 原样告诉我：',
         '%s "%s" whoami' % (py, cli),
+        '',
+        '第 2 步：调用 CronCreate 新建定时任务，只用下面四个参数，必须原样使用：',
+        'title="link 值守巡检 每分钟"',
+        'cron="* * * * *"',
+        'recurring=true',
+        'prompt="%s"' % PATROL_PROMPT,
+        '',
+        '第 3 步：只回复「已就绪」，然后结束本轮。',
+        '',
+        '之后的规则：每分钟会收到一条以「%s」开头的提示。上下文里没有「【link 值守】」的名单时，'
+        '只回复 OK，不要调用任何工具；有名单时，严格按名单下方的说明执行。' % PATROL_MARKER,
+    ])
+
+
+def opening_prompt_harness(harness, token, py, cli):
+    """harness 版开场白（brief 逐字模板）：与 opening_prompt 只差第 1 步——新部门的值守会话
+    用 doorkeeper-join 凭令牌自登记，替代 whoami 报数＋操作者终端登记。只在值守代建部门的
+    流程里用（render_jobs 注入）；手工兜底与换值守仍用 opening_prompt，两版并存。"""
+    return '\n'.join([
+        '你是 link_anything %s 部门的值守会话。你不是 agent：不要注册、不要发消息、不要参与任何拓扑。' % harness,
+        '现在只做下面三步，不做任何别的事。',
+        '',
+        '第 1 步：用 Bash 运行下面这条命令：',
+        '"%s" "%s" doorkeeper-join --harness %s --token %s' % (py, cli, harness, token),
         '',
         '第 2 步：调用 CronCreate 新建定时任务，只用下面四个参数，必须原样使用：',
         'title="link 值守巡检 每分钟"',
@@ -279,6 +405,7 @@ def doorkeeper_howto(py, cli):
         '4. 会话报出会话 ID 后，在你自己的终端登记：',
         '   %s "%s" doorkeeper --session <会话ID>' % (py, cli),
         '   登记之前，巡检会被拦下，不会唤醒任何人。',
+        '   给特定部门登记（手工换值守也走这条路）：同一命令加 --harness <部门名>，省略时登记到 zcode 部门。',
         '停止值守：在应用的「自动化」页面删除定时任务。',
         '重建值守会话：先删除旧会话的定时任务，再新建会话登记；值守会话不保存任何状态。',
         '====',

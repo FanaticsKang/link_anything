@@ -98,6 +98,98 @@ class TestCliAgent(_CliTestBase):
         req2 = [r for r in reqs if r['session_id'] == 'sid-new2'][0]
         self.assertEqual(req2['name'], 's2')
 
+    # ---- register --request（ui3：按已交值守的创建请求自注册，表单值只进请求文件）----
+
+    def agent_request(self, **over):
+        """造一条界面会写的 agent 创建请求，并交到值守手里（认领进 claimed）。"""
+        rec = {'kind': 'agent', 'harness': 'wb', 'name': '张三', 'desc': '表单里的说明',
+               'caps_mode': 'manual', 'caps': [{'name': '查合同', 'desc': '能查合同台账'}]}
+        rec.update(over)
+        rec = self.store.write_request(rec)
+        self.store.claim_requests('wb')
+        return rec
+
+    def test_register_request_happy_path(self):
+        rec = self.agent_request()
+        rc, out, _ = self._run(['register', '--request', rec['id']], sid='sid-new')
+        self.assertEqual(rc, 0)
+        pending = self.store.pending('regs')
+        self.assertEqual(len(pending), 1)
+        req = json.loads(pending[0].read_text(encoding='utf-8'))
+        self.assertEqual(req['name'], '张三')
+        self.assertEqual(req['harness'], 'wb')
+        self.assertEqual(req['session_id'], 'sid-new')
+        self.assertEqual(req['machine'], 'local')
+        self.assertEqual(req['desc'], '表单里的说明')
+        caps = self.store.pending('caps')
+        self.assertEqual(len(caps), 1)
+        creq = json.loads(caps[0].read_text(encoding='utf-8'))
+        self.assertEqual(creq['name'], '张三')
+        self.assertEqual(creq['session_id'], 'sid-new')
+        self.assertEqual(creq['add'], [{'name': '查合同', 'desc': '能查合同台账'}])
+        self.assertEqual(creq['remove'], [])
+        self.assertIsNone(self.store.request(rec['id']))    # 请求销账：claimed 里文件没了
+        self.assertIn('张三', out)
+        self.assertIn('已入队', out)
+        self.assertIn('不在线', out)                        # router 不在线提示照旧
+
+    def test_register_request_auto_mode_ignores_caps(self):
+        # auto 档：能力由新会话自己声明（caps --add），请求里带着 caps 也不入队
+        rec = self.agent_request(caps_mode='auto')
+        rc, out, _ = self._run(['register', '--request', rec['id']], sid='sid-new')
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(self.store.pending('regs')), 1)
+        self.assertEqual(self.store.pending('caps'), [])
+        self.assertIsNone(self.store.request(rec['id']))
+
+    def test_register_request_rejects_bad_caps(self):
+        # 手填能力有一条不过（说明换行）：整条拒绝——两个队列都空、请求留在 claimed
+        rec = self.agent_request(caps=[{'name': '查合同', 'desc': '第一行\n第二行'}])
+        rc, out, err = self._run(['register', '--request', rec['id']], sid='sid-new')
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.store.pending('regs'), [])
+        self.assertEqual(self.store.pending('caps'), [])
+        self.assertIsNotNone(self.store.request(rec['id']))
+        self.assertIn('说明不能换行', err)
+
+    def test_register_request_unknown_id(self):
+        rc, out, err = self._run(['register', '--request', 'no-such-id'], sid='sid-new')
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.store.pending('regs'), [])
+        self.assertIn('没有这个待创建请求', err)
+
+    def test_register_request_wrong_kind(self):
+        # 已交值守的建部门请求不是 agent 创建请求：同一句报错
+        rec = self.store.write_request({'kind': 'harness', 'harness': 'wb', 'token': 't1'})
+        self.store.claim_requests('wb')
+        rc, out, err = self._run(['register', '--request', rec['id']], sid='sid-new')
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.store.pending('regs'), [])
+        self.assertIn('没有这个待创建请求', err)
+
+    def test_register_request_requires_session_env(self):
+        rec = self.agent_request()
+        rc, out, err = self._run(['register', '--request', rec['id']], sid=None)
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.store.pending('regs'), [])
+        self.assertIsNotNone(self.store.request(rec['id']))    # 没到消费那一步
+        self.assertIn('ZCODE_SESSION_ID', err)
+
+    def test_register_request_conflicts_with_name_or_desc(self):
+        # --request 与 --name/--desc 互斥：同给报错，什么都不入队、请求不消费
+        rec = self.agent_request()
+        rc, _, err = self._run(['register', '--request', rec['id'], '--name', '李四'],
+                               sid='sid-new')
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.store.pending('regs'), [])
+        self.assertEqual(self.store.pending('caps'), [])
+        self.assertIsNotNone(self.store.request(rec['id']))
+        rc, _, err = self._run(['register', '--request', rec['id'], '--desc', '手工说明'],
+                               sid='sid-new')
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.store.pending('regs'), [])
+        self.assertIsNotNone(self.store.request(rec['id']))
+
     # ---- me / inbox ----
 
     def test_me_prints_channel(self):
@@ -372,7 +464,8 @@ class TestCliHookGate(_CliTestBase):
                               input=payload, capture_output=True, env=env)
 
     def test_gate_exit_codes_and_injection(self):
-        self.store.set_doorkeeper('sess_dk')
+        self.store.register('A', 'sid-A', 'local', '')   # ui3：认领按部门——请求得挂在注册过的（zcode）agent 名下才认得出部门
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
         r = self._run_hook_subprocess('sess_dk', wake.PATROL_PROMPT)
         self.assertEqual((r.returncode, r.stdout), (2, b''))         # 没有请求 → 拦下，不注入
         self.store.request_wake('A', 'sid-A')
@@ -410,7 +503,7 @@ class TestCliHookGate(_CliTestBase):
         self.assertIsInstance(text, wake.Blocked)
 
     def test_ordinary_prompt_in_doorkeeper_session_unchanged(self):
-        self.store.set_doorkeeper('sess_dk')
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
         self.assertIsNone(self._hook('UserPromptSubmit', {'session_id': 'sess_dk', 'prompt': '你好'}))
 
     # ---- I3：闸门自身出错 ----
@@ -419,11 +512,14 @@ class TestCliHookGate(_CliTestBase):
         (self.tmp / 'doorkeeper.json').write_text('不是 JSON', encoding='utf-8')
 
     def test_gate_error_blocks_patrol(self):
-        # 闸门出错（这里是登记文件损坏）时巡检要拦下：放行的话巡检进模型，每分钟重复一次
-        self._break_doorkeeper_file()
-        r = self._run_hook_subprocess('sess_dk', wake.PATROL_PROMPT)
-        self.assertEqual((r.returncode, r.stdout), (2, b''))
-        self.assertIn('闸门出错', r.stderr.decode('utf-8'))
+        # 闸门出错时巡检要拦下：放行的话巡检进模型，每分钟重复一次。
+        # （ui3 之前用损坏的登记文件触发这一支；is_doorkeeper 改走宽容的 list_doorkeepers 后，
+        # 坏登记读作"没登记"，照旧拦下但走的是另一条分支——所以这里直接让闸门抛错）
+        with mock.patch.object(wake, 'gate', side_effect=RuntimeError('闸门坏了')):
+            text = self._hook('UserPromptSubmit',
+                              {'session_id': 'sess_dk', 'prompt': wake.PATROL_PROMPT})
+        self.assertIsInstance(text, wake.Blocked)
+        self.assertIn('闸门出错', text.reason)
         self.assertTrue((self.tmp / 'log' / 'hook-errors.log').exists())   # 日志照记
 
     def test_gate_error_leaves_ordinary_prompt_unchanged(self):
@@ -444,7 +540,7 @@ class TestCliHookGate(_CliTestBase):
     # ---- M1：stderr 写失败不改变「退出 2」 ----
 
     def test_block_still_exits_2_when_stderr_is_unwritable(self):
-        self.store.set_doorkeeper('sess_dk')
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
         payload = json.dumps({'session_id': 'sess_dk', 'prompt': wake.PATROL_PROMPT}).encode('utf-8')
         broken = mock.Mock()
         broken.buffer.write.side_effect = OSError('stderr 已关闭')
@@ -475,7 +571,10 @@ class TestCliWake(_CliTestBase):
         self.assertEqual(len(self.store.pending_wake()), 1)      # 没有被认领
 
     def test_wake_wait_claims_and_prints_json(self):
-        self.store.set_doorkeeper('sess_dk')
+        # 认领按部门过滤后要认得出请求属于哪个部门：A、B 都得先注册（zcode 部门）
+        self.store.register('A', 'sid-A', 'local', '')
+        self.store.register('B', 'sid-B', 'local', '')
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
         self.store.request_wake('B', 'sid-B')
         self.store.request_wake('A', 'sid-A')
         rc, out, _ = self._run(['wake-wait'], sid='sess_dk')
@@ -486,7 +585,7 @@ class TestCliWake(_CliTestBase):
         self.assertEqual((rc, out.strip()), (0, '[]'))
 
     def test_wake_wait_bad_timeout(self):
-        self.store.set_doorkeeper('sess_dk')
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
         rc, out, _ = self._run(['wake-wait', '--timeout', 'abc'], sid='sess_dk')
         self.assertEqual(rc, 2)                                  # argparse 用法错误
         rc, out, _ = self._run(['wake-wait', '--timeout', '-5'], sid='sess_dk')
@@ -495,7 +594,8 @@ class TestCliWake(_CliTestBase):
     def test_wake_wait_passes_timeout_to_wait(self):
         # 评审发现 1：上面两个用例只看 (0, '[]')，透传被删时它们睡满 540 秒照样通过。
         # 这里直接看 wait 收到了什么。队列里先放一条请求让挂等立刻返回——回归时也是立刻变红，不是先睡满 540 秒
-        self.store.set_doorkeeper('sess_dk')
+        self.store.register('A', 'sid-A', 'local', '')   # 认领按部门过滤：请求得有注册记录才认得出部门
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
         for argv, want in ((['wake-wait', '--timeout', '0.2'], 0.2), (['wake-wait'], wake.WAIT_MAX)):
             self.store.request_wake('A', 'sid-A')
             with mock.patch.object(wake, 'wait', wraps=wake.wait) as spy:
@@ -510,16 +610,77 @@ class TestCliWake(_CliTestBase):
         rc, out, _ = self._run(['doorkeeper'], sid=None)
         self.assertEqual(rc, 0)
         self.assertIn(wake.opening_prompt('x', 'y')[:20], out)   # 含开场白
+        self.assertIn('--harness', out)                          # ui3：部门登记/手工换值守一句
         rc, out, err = self._run(['doorkeeper'], sid='sess_x')
         self.assertEqual(rc, 2)                                  # 操作者防线
 
     def test_doorkeeper_registers_session(self):
         rc, out, _ = self._run(['doorkeeper', '--session', 'sess_dk'], sid=None)
         self.assertEqual(rc, 0)
-        self.assertEqual(self.store.doorkeeper()['session_id'], 'sess_dk')
+        self.assertEqual(self.store.doorkeeper_of('zcode')['session_id'], 'sess_dk')
         rc, out, err = self._run(['doorkeeper', '--session', 'bad id'], sid=None)
         self.assertEqual(rc, 1)
-        self.assertEqual(self.store.doorkeeper()['session_id'], 'sess_dk')
+        self.assertEqual(self.store.doorkeeper_of('zcode')['session_id'], 'sess_dk')
+
+    # ---- doorkeeper-join / request-done / doorkeeper --harness（ui3：部门值守自登记与销账）----
+
+    def harness_request(self, **over):
+        """造一条界面会写的建部门请求（kind=harness，带令牌），并交到值守手里（认领进 claimed）。"""
+        rec = {'kind': 'harness', 'harness': 'wb', 'token': 'tok1'}
+        rec.update(over)
+        rec = self.store.write_request(rec)
+        self.store.claim_requests('wb')
+        return rec
+
+    def test_doorkeeper_join_happy_path(self):
+        rec = self.harness_request()
+        rc, out, err = self._run(['doorkeeper-join', '--harness', 'wb', '--token', 'tok1'],
+                                 sid='sid-dk')
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.store.doorkeeper_of('wb')['session_id'], 'sid-dk')
+        self.assertIsNone(self.store.request(rec['id']))         # 请求销账
+        self.assertIn('已登记值守会话（部门 wb）。', out)
+
+    def test_doorkeeper_join_wrong_token(self):
+        # 部门对、令牌错：对不上——登记不写、请求留在 claimed 原地等
+        rec = self.harness_request()
+        rc, out, err = self._run(['doorkeeper-join', '--harness', 'wb', '--token', 'wrong'],
+                                 sid='sid-dk')
+        self.assertEqual(rc, 1)
+        self.assertIsNone(self.store.doorkeeper_of('wb'))
+        self.assertIsNotNone(self.store.request(rec['id']))
+        self.assertIn('部门或令牌对不上', err)
+
+    def test_doorkeeper_join_requires_session_env(self):
+        # 会话 ID 取环境变量：不在 zcode 会话内执行时拒绝
+        self.harness_request()
+        rc, out, err = self._run(['doorkeeper-join', '--harness', 'wb', '--token', 'tok1'],
+                                 sid=None)
+        self.assertEqual(rc, 1)
+        self.assertIsNone(self.store.doorkeeper_of('wb'))
+        self.assertIn('ZCODE_SESSION_ID', err)
+
+    def test_request_done_consumes_and_is_idempotent(self):
+        # 销账一次成功；再跑一次（已销账）也成功，换一句提示——给手动归档兜底用
+        rec = self.harness_request()
+        rc, out, err = self._run(['request-done', rec['id']], sid='sid-dk')
+        self.assertEqual(rc, 0)
+        self.assertIsNone(self.store.request(rec['id']))
+        rc, out, err = self._run(['request-done', rec['id']], sid='sid-dk')
+        self.assertEqual(rc, 0)
+        self.assertIn('没有这个请求（可能已销账）。', out)
+
+    def test_request_done_unknown_id(self):
+        rc, out, err = self._run(['request-done', 'no-such-id'], sid='sid-dk')
+        self.assertEqual(rc, 0)
+        self.assertIn('没有这个请求（可能已销账）。', out)
+
+    def test_doorkeeper_registers_to_harness(self):
+        # --harness 登记到指定部门；默认部门（zcode）不动
+        rc, out, _ = self._run(['doorkeeper', '--session', 'sess_wb', '--harness', 'wb'], sid=None)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.store.doorkeeper_of('wb')['session_id'], 'sess_wb')
+        self.assertIsNone(self.store.doorkeeper_of('zcode'))
 
     def test_status_shows_wake_state(self):
         rc, out, _ = self._run(['status'], sid=None)
@@ -527,19 +688,25 @@ class TestCliWake(_CliTestBase):
         self.assertIn('值守：未登记', out)
         self.assertNotIn('叫不醒', out)
         self.store.register('A', 'sid-A', 'local', '')
-        self.store.set_doorkeeper('sess_dk')
-        self.store.update_doorkeeper(last_patrol=now())
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        self.store.update_harness_doorkeeper('zcode', last_patrol=now())
+        self.store.set_harness_doorkeeper('wb', 'sess_wb')           # 第二个部门：一人一行
+        self.store.update_harness_doorkeeper('wb', last_patrol=now())
         self.store.request_wake('A', 'sid-A')
         self.store.set_wake_state('A', {'claims': wake.MAX_ATTEMPTS, 'claimed_at': now()})
         rc, out, _ = self._run(['status'], sid=None)
         self.assertIn('唤醒队列=1', out)
-        self.assertIn('值守：已登记（会话 sess_dk）；最近巡检 ', out)
+        self.assertIn('值守 zcode：已登记（会话 sess_dk）；最近巡检 ', out)
+        self.assertIn('值守 wb：已登记（会话 sess_wb）；最近巡检 ', out)
         self.assertNotIn('失联', out)
         self.assertNotIn('最近认领：无', out)
         self.assertIn('叫不醒：A（每 30 分钟重试一次）', out)
-        self.store.update_doorkeeper(last_patrol=now() - wake.PATROL_STALE_SECONDS - 1)
+        self.store.update_harness_doorkeeper('zcode', last_patrol=now() - wake.PATROL_STALE_SECONDS - 1)
         rc, out, _ = self._run(['status'], sid=None)
-        self.assertIn('失联', out)
+        zcode_line = [l for l in out.splitlines() if l.startswith('值守 zcode：')][0]
+        wb_line = [l for l in out.splitlines() if l.startswith('值守 wb：')][0]
+        self.assertTrue(zcode_line.endswith('；失联（超过 10 分钟没有巡检）'))   # 失联按部门算
+        self.assertFalse(wb_line.endswith('；失联（超过 10 分钟没有巡检）'))     # wb 还新鲜
 
 
 class TestCliUi(_CliTestBase):

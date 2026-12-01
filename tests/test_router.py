@@ -102,6 +102,13 @@ class TestRouter(unittest.TestCase):
         self.assertEqual(got[0]['kind'], 'rejection')
         self.assertIn('Zed', got[0]['body'])               # 拒绝原因指向已有身份
 
+    def test_process_reg_stores_harness(self):
+        # 带 harness 的请求：部门落进 agent 记录；老请求不带 harness：落名后没有该字段
+        process_reg(dict(make_reg('X', 'sid-X'), harness='wb'), self.store)
+        self.assertEqual(self.store.agent('X')['harness'], 'wb')
+        process_reg(dict(make_reg('Y', 'sid-Y')), self.store)
+        self.assertNotIn('harness', self.store.agent('Y'))
+
     # ---- 通道通知 ----
 
     def test_process_topo_notices(self):

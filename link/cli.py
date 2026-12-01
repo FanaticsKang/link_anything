@@ -1,6 +1,6 @@
 """cli：link_anything 命令行——agent 侧（register / send / inbox / me / caps / ask / answer / collect）、
 操作者侧（agents / connect / disconnect / graph / status / serve / hooks / doorkeeper / ui）、
-值守会话侧（whoami / wake-wait）与 hook 入口。
+值守会话侧（whoami / wake-wait / doorkeeper-join / request-done）与 hook 入口。
 
 操作者命令在 zcode 会话内一律拒绝（退出 2）。hook 永远放行：任何异常吞掉、写 log/hook-errors.log、exit 0；只有闸门拦下（wake.Blocked）时退出 2。
 数据根：环境变量 LINK_DATA 覆盖，默认 <项目>/data（测试与第二步远端复用同一份代码）。
@@ -21,7 +21,7 @@ if _PROJECT_ROOT not in sys.path:
 from link import ask, wake
 from link.ported import new_id, now, read_text_retry, replace_retry, valid_key, write_json
 from link.router import CHANNEL_CN
-from link.store import Store
+from link.store import DEFAULT_HARNESS, Store
 
 DATA_ROOT = Path(__file__).resolve().parent.parent / 'data'
 POLL_INTERVAL = 10.0
@@ -160,11 +160,54 @@ def _auto_name(store):
     return 's%d' % n
 
 
+def _request_caps(rec):
+    """请求里手填的能力项（manual 档）：[(名字, 说明), …]；auto 档忽略 caps，返回空。
+    不成形的条目（不是对象、缺字段）按缺名字/说明处理——接下来的校验会拒绝整条请求。"""
+    if rec.get('caps_mode') != 'manual':
+        return []
+    caps = []
+    for item in rec.get('caps') or []:
+        if isinstance(item, dict):
+            caps.append((item.get('name'), item.get('desc')))
+        else:
+            caps.append((None, None))
+    return caps
+
+
+def _register_from_request(store, sid, rid):
+    """register --request：按已交值守的创建请求注册（表单值只进请求文件，一个字不进 prompt）。
+    会话 ID 取环境变量：新会话被 CreateSession 起来后，自己跑这条命令完成自注册。"""
+    rec = store.request(rid)
+    if rec is None or rec.get('kind') != 'agent':
+        print('错误：没有这个待创建请求', file=sys.stderr)
+        return 1
+    name = rec.get('name') or ''
+    caps = _request_caps(rec)
+    # 先整条校验再入队：有一条手填能力不过，什么都不写、请求不消费，原地等改好重发
+    for n, d in caps:
+        problem = ask._cap_problem(n, d)
+        if problem is not None:
+            print('错误：%s' % problem, file=sys.stderr)
+            return 1
+    store.enqueue_reg(name, sid, 'local', rec.get('desc') or '', rec.get('harness') or '')
+    if caps:
+        store.enqueue_caps(name, sid, caps, [])
+    store.consume_request(rid)
+    print('注册请求已入队（名字 %s）。' % name)
+    _warn_router(store)
+    return 0
+
+
 def _cmd_register(args):
     sid = require_session()
     if not sid:
         return 1
     store = _store()
+    if args.request is not None:
+        if args.name is not None or args.desc is not None:
+            print('错误：--request 与 --name/--desc 不能同时使用。', file=sys.stderr)
+            return 1
+        return _register_from_request(store, sid, args.request)
     name = args.name or _auto_name(store)
     store.enqueue_reg(name, sid, 'local', args.desc or '')
     print('注册请求已入队（名字 %s）。' % name)
@@ -238,6 +281,42 @@ def _cmd_wake_wait(args):
               '（由操作者在终端执行 doorkeeper --session <会话ID> 登记）。', file=sys.stderr)
         return 1
     print(json.dumps(wake.wait(store, timeout=args.timeout, sid=sid), ensure_ascii=False))
+    return 0
+
+
+def _cmd_doorkeeper_join(args):
+    """doorkeeper-join：新部门的值守会话凭令牌自登记（会话 ID 取环境变量）。
+    扫已交值守的建部门请求，部门与令牌都对上才登记并销账；对不上时什么都不写，
+    请求留在原地。部门名要拼进 doorkeepers/ 的文件路径：不合法的部门也对不上任何
+    合法请求，跟扫不到一起走「对不上」的报错。"""
+    sid = require_session()
+    if not sid:
+        return 1
+    store = _store()
+    if valid_key(args.harness):
+        for rec in store.claimed_requests():
+            if rec.get('kind') != 'harness' or rec.get('harness') != args.harness:
+                continue
+            if rec.get('token') != args.token:
+                continue
+            store.set_harness_doorkeeper(args.harness, sid)
+            store.consume_request(rec.get('id') or '')
+            print('已登记值守会话（部门 %s）。' % args.harness)
+            return 0
+    print('错误：部门或令牌对不上（没有待认领的建部门请求）', file=sys.stderr)
+    return 1
+
+
+def _cmd_request_done(args):
+    """request-done：销账一条已交值守的请求（归档会话后值守自己跑；值守失联时
+    操作者手动归档后兜底也可以跑——不要求在会话内）。幂等：编号不在
+    （已销账、已取消）也成功退出 0。"""
+    store = _store()
+    if store.request(args.id) is None:
+        print('没有这个请求（可能已销账）。')
+        return 0
+    store.consume_request(args.id)
+    print('已销账（编号 %s）。' % args.id)
     return 0
 
 
@@ -514,16 +593,20 @@ def _cmd_status(_args):
         len(store.pending('topo'))))
     # 唤醒状态：以下几行格式固定，测试与手动验收按它核对
     print('唤醒队列=%d' % len(store.pending_wake()))
-    rec = store.doorkeeper()
-    if not rec:
+    recs = store.list_doorkeepers()
+    if not recs:
         print('值守：未登记')
     else:
-        last_patrol = rec.get('last_patrol')
-        line = '值守：已登记（会话 %s）；最近巡检 %s' % (
-            rec.get('session_id'), _stamp(last_patrol) if last_patrol is not None else '无')
-        if wake.patrol_stale(store):
-            line += '；失联（超过 10 分钟没有巡检）'
-        print(line)
+        # 值守登记按部门存：每个部门一行，失联与否也按各部门自己的巡检记录算
+        for rec in recs:
+            harness = rec['harness']
+            last_patrol = rec.get('last_patrol')
+            line = '值守 %s：已登记（会话 %s）；最近巡检 %s' % (
+                harness, rec.get('session_id'),
+                _stamp(last_patrol) if last_patrol is not None else '无')
+            if wake.patrol_stale(store, harness):
+                line += '；失联（超过 10 分钟没有巡检）'
+            print(line)
     claimed_at = wake.last_claim(store)
     print('最近认领：%s' % (_stamp(claimed_at) if claimed_at is not None else '无'))
     stuck = wake.stuck(store)
@@ -553,7 +636,8 @@ def _cmd_hooks(args):
 
 
 def _cmd_doorkeeper(args):
-    """不带参数：打印建立值守会话的步骤。--session <ID>：校验后登记为值守会话。"""
+    """不带参数：打印建立值守会话的步骤。--session <ID>：校验后登记为值守会话
+    （--harness 选部门，默认 zcode——手工兜底与换值守的路径）。"""
     if args.session is None:
         print(wake.doorkeeper_howto(PY, SELF))
         return 0
@@ -561,10 +645,14 @@ def _cmd_doorkeeper(args):
         print('错误：会话 ID 不合法（只允许字母、数字、下划线、连字符，长度不超过 80）：%r' % args.session,
               file=sys.stderr)
         return 1
+    if not valid_key(args.harness):
+        print('错误：部门名不合法（只允许字母、数字、下划线、连字符，长度不超过 80）：%r' % args.harness,
+              file=sys.stderr)
+        return 1
     # 换人只改登记记录：各 agent 的重试状态（含「叫不醒」的降频）原样保留
     store = _store()
-    store.set_doorkeeper(args.session)
-    print('已登记值守会话：%s' % args.session)
+    store.set_harness_doorkeeper(args.harness, args.session)
+    print('已登记值守会话（部门 %s）：%s' % (args.harness, args.session))
     return 0
 
 
@@ -606,7 +694,10 @@ def main(argv):
     h.add_argument('event')
     r = sub.add_parser('register', help='把本会话注册为一个 agent')
     r.add_argument('--name', default=None)
-    r.add_argument('--desc', default='')
+    # desc 默认 None（不是空串）：--desc 哪怕给空值也算"给了"，与 --request 的互斥才判得出来
+    r.add_argument('--desc', default=None)
+    r.add_argument('--request', default=None,
+                   help='按已交值守的创建请求注册（编号见值守注入的待办段，不能与 --name/--desc 同给）')
     s = sub.add_parser('send', help='盲发一条消息')
     s.add_argument('--body', default='-', help='消息内容，- 表示从 stdin 读')
     sub.add_parser('inbox', help='收取并打印发给自己的消息')
@@ -615,6 +706,13 @@ def main(argv):
     w = sub.add_parser('wake-wait', help='（仅登记的值守会话）挂等唤醒请求，认领后打印名单')
     w.add_argument('--timeout', type=float, default=wake.WAIT_MAX,
                    help='挂等秒数（默认与上限 %d 秒；负数按 0 处理；NaN 按默认值）' % wake.WAIT_MAX)
+    dj = sub.add_parser('doorkeeper-join',
+                        help='（会话侧）新部门的值守会话凭建部门请求里的令牌自登记')
+    dj.add_argument('--harness', required=True, help='部门名')
+    dj.add_argument('--token', required=True, help='建部门请求里的令牌')
+    rd = sub.add_parser('request-done',
+                        help='销账一条已交值守的请求（值守销账或操作者兜底都行，不要求会话内；不存在也算成功）')
+    rd.add_argument('id', help='请求编号')
     p = sub.add_parser('caps', help='查我能问的能力项；--mine 看自己声明的；--add/--remove 改自己声明的')
     p.add_argument('--mine', action='store_true', help='只看自己声明的能力项')
     p.add_argument('--add', action='append', default=[], help='新增或更新一项能力，写成 名字=说明，可重复')
@@ -645,8 +743,11 @@ def main(argv):
     k = sub.add_parser('hooks', help='（操作者）安装/卸载 zcode hooks')
     k.add_argument('action', choices=['on', 'off'])
     k.add_argument('--config', default=None)
-    dk = sub.add_parser('doorkeeper', help='（操作者）建立值守会话的步骤；--session 登记值守会话')
+    dk = sub.add_parser('doorkeeper',
+                        help='（操作者）建立值守会话的步骤；--session 登记值守会话'
+                             '（--harness 选部门，默认 zcode）')
     dk.add_argument('--session', default=None)
+    dk.add_argument('--harness', default=DEFAULT_HARNESS, help='登记到哪个部门（默认 zcode）')
     u = sub.add_parser('ui', help='（操作者）打开可视化界面')
     u.add_argument('--port', type=int, default=0, help='省略时自动挑一个空闲端口')
     args = parser.parse_args(argv)
@@ -684,6 +785,10 @@ def main(argv):
         return _cmd_whoami(args)
     if args.cmd == 'wake-wait':
         return _cmd_wake_wait(args)
+    if args.cmd == 'doorkeeper-join':
+        return _cmd_doorkeeper_join(args)
+    if args.cmd == 'request-done':
+        return _cmd_request_done(args)
     if args.cmd == 'caps':
         return _cmd_caps(args)
     if args.cmd == 'answer':

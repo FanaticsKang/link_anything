@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from link import ops, ui, wake
-from link.ported import now, write_json
+from link.ported import now, read_json, valid_key, write_json
 from link.store import Store
 
 
@@ -44,8 +44,8 @@ class _SnapshotTest(unittest.TestCase):
 
     def test_contacts_grouped_by_harness_with_doorkeeper(self):
         t0 = now()
-        self.store.set_doorkeeper('sess_dk')
-        self.store.update_doorkeeper(last_patrol=t0 - 3)
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        self.store.update_harness_doorkeeper('zcode', last_patrol=t0 - 3)
         snap = ui.snapshot(self.store, ts=t0)
         self.assertEqual(snap['now'], t0)
         self.assertEqual(snap['router_alive'], False)
@@ -63,6 +63,57 @@ class _SnapshotTest(unittest.TestCase):
                          ('both', 0, False, ['A,C']))
         self.assertEqual(a['enrolled_at'], self.store.agent('A')['enrolled_at'])
 
+    def test_requests_pending_and_claimed_merged(self):
+        # 快照下发 requests（进行中的操作）：pending 与 claimed 合并、按 id 排序；
+        # agent 请求带 name，archive 请求（删 agent 时写的）同样照记录带字段
+        arch = self.store.write_request({'kind': 'archive', 'harness': 'zcode',
+                                         'name': 'A', 'session_id': 'sid-A'})
+        self.store.claim_requests('zcode')                   # 交到值守手里：进 claimed
+        agent = self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': '张三'})
+        snap = ui.snapshot(self.store, ts=1000.0)
+        by_id = {r['id']: r for r in snap['requests']}
+        self.assertEqual(sorted(by_id), sorted([agent['id'], arch['id']]))    # 恰好两项
+        self.assertEqual(by_id[agent['id']],
+                         {'id': agent['id'], 'kind': 'agent', 'harness': 'zcode', 'name': '张三',
+                          'state': 'pending', 'ts': agent['ts']})
+        self.assertEqual(by_id[arch['id']],
+                         {'id': arch['id'], 'kind': 'archive', 'harness': 'zcode', 'name': 'A',
+                          'state': 'claimed', 'ts': arch['ts']})
+        self.assertEqual([r['id'] for r in snap['requests']], sorted(by_id))  # 按 id 排序
+
+    def test_requests_without_optional_fields_keep_page_tolerance(self):
+        # 裁定：记录里没有 harness 按 '' 下发（不推导成 zcode——请求还没有 agent）；
+        # 没有 name 就不带这个键；没有可用的 id 按文件名（requests/ 里它就叫这个名字）；
+        # ts 不是有限数字按 None（照 _time_or_none 防一道，不下发 NaN/Infinity）
+        write_json(self.store.requests_dir / 'pending' / 'a.json', {'kind': 'agent', 'ts': float('nan')})
+        write_json(self.store.requests_dir / 'pending' / 'b.json', {'kind': 'agent', 'ts': 5.0})
+        snap = ui.snapshot(self.store, ts=1000.0)
+        self.assertEqual(snap['requests'],
+                         [{'id': 'a', 'kind': 'agent', 'harness': '', 'state': 'pending', 'ts': None},
+                          {'id': 'b', 'kind': 'agent', 'harness': '', 'state': 'pending', 'ts': 5.0}])
+
+    def test_requests_name_field_is_coerced_to_a_string(self):
+        # 手改的请求文件里 name 不是字符串（JSON 的 NaN 读成 float）：照 _text 转成字符串再下发，
+        # 整份快照仍是合法 JSON——不然 /api/state 的 allow_nan=False 会把整页打成 500
+        (self.store.requests_dir / 'pending' / 'nan.json').write_text(
+            '{"id": "nan", "kind": "agent", "name": NaN}', encoding='utf-8')
+        snap = ui.snapshot(self.store, ts=1000.0)
+        self.assertEqual(snap['requests'],
+                         [{'id': 'nan', 'kind': 'agent', 'harness': '', 'name': 'nan',
+                           'state': 'pending', 'ts': None}])
+        json.dumps(snap, allow_nan=False)               # 合法 JSON，不会 500
+
+    def test_corrupt_request_files_are_reported_not_fatal(self):
+        # 坏请求文件（读不出、读出来不是对象）只报 'requests/<文件名>' 进 errors 后跳过：
+        # 好的照常下发、其余照常——不让一个坏文件拖垮整页
+        good = self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': '张三'})
+        (self.store.requests_dir / 'pending' / 'bad.json').write_text('根本不是 JSON', encoding='utf-8')
+        write_json(self.store.requests_dir / 'claimed' / 'worse.json', [1])   # 读得出但不是对象
+        snap = ui.snapshot(self.store, ts=1000.0)
+        self.assertEqual([r['id'] for r in snap['requests']], [good['id']])
+        self.assertEqual(sorted(snap['errors']), ['requests/bad.json', 'requests/worse.json'])
+        self.assertEqual([a['name'] for a in snap['departments'][0]['agents']], ['A', 'C'])
+
     def test_agent_flags_pending_and_stuck(self):
         self.store.deliver('A', msg('m1', 'C', '在吗', 1))
         self.store.set_wake_state('A', {'claims': wake.MAX_ATTEMPTS, 'claimed_at': 1.0})
@@ -74,11 +125,11 @@ class _SnapshotTest(unittest.TestCase):
         snap = ui.snapshot(self.store, ts=1000.0)
         self.assertEqual(snap['departments'][0]['doorkeeper'],
                          {'registered': False, 'last_patrol': None, 'stale': False})
-        self.store.set_doorkeeper('sess_dk')
-        self.store.update_doorkeeper(ts=1000.0)          # 登记后从没巡检过
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        self.store.update_harness_doorkeeper('zcode', ts=1000.0)          # 登记后从没巡检过
         dk = ui.snapshot(self.store, ts=1000.0 + wake.PATROL_STALE_SECONDS + 1)['departments'][0]['doorkeeper']
         self.assertEqual((dk['registered'], dk['last_patrol'], dk['stale']), (True, None, True))
-        self.store.update_doorkeeper(last_patrol=2000.0)  # 巡检过：从那次算起
+        self.store.update_harness_doorkeeper('zcode', last_patrol=2000.0)  # 巡检过：从那次算起
         fresh = ui.snapshot(self.store, ts=2000.0 + wake.PATROL_STALE_SECONDS)
         self.assertEqual(fresh['departments'][0]['doorkeeper']['stale'], False)
 
@@ -148,14 +199,20 @@ class _SnapshotTest(unittest.TestCase):
                          (True, 'm0050', 'm0249'))
 
     def test_snapshot_changes_nothing_on_disk(self):
-        self.store.set_doorkeeper('sess_dk')
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        # requests 两态、门部门∪值守的值守文件也都要读得到：快照只读，读多少都不改盘
+        self.store.set_harness_doorkeeper('wb', 'sess_wb')
+        self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': '张三'})
+        self.store.claim_requests('zcode')                   # 一条进 claimed
+        self.store.write_request({'kind': 'agent', 'harness': 'wb', 'name': '李四'})   # 留在 pending
         self.store.deliver('C', msg('m1', 'A', '待收', 100.0))
         self.store.request_wake('C', 'sid-C')
         write_json(Path(self._tmp.name) / 'departments.json', {'zcode': {'ZHUANZ': '研发部'}})
         before = self._tree()
-        ui.snapshot(self.store, ts=1000.0)
+        snap = ui.snapshot(self.store, ts=1000.0)
         self.assertEqual(self._tree(), before)
         self.assertEqual(len(list(self.store.inbox_dir('C').glob('*.json'))), 1)   # 信还在收件箱
+        self.assertEqual(len(snap['requests']), 2)           # 新读的两处确实读到了东西
 
     def test_unreadable_or_temp_files_are_ignored(self):
         self.store.deliver('C', msg('m1', 'A', '正文', 100.0))
@@ -183,7 +240,9 @@ class _SnapshotTest(unittest.TestCase):
         write_json(self.store.agents_dir / 'D.json', {'name': '../evil', 'session_id': 'sid-D'})
         write_json(self.store.agents_dir / 'E.json', {'name': 'E'})
         write_json(self.store.agents_dir / 'F.json', {'name': 'A', 'session_id': 'sid-A'})
-        write_json(Path(self._tmp.name) / 'doorkeeper.json',
+        # 值守记录按部门存（ui3 Task 3）后 zcode 部门的登记在 doorkeepers/zcode.json，
+        # 旧的根下 doorkeeper.json 构造时已迁移；坏记录（last_patrol 不是数字）种到现行位置
+        write_json(self.store.doorkeepers_dir / 'zcode.json',
                    {'session_id': 'sess_dk', 'last_patrol': 'abc'})
         (self.store.wake_state_dir / 'A.json').write_text('重试状态坏了', encoding='utf-8')
         snap = ui.snapshot(self.store, ts=1000.0)
@@ -194,7 +253,8 @@ class _SnapshotTest(unittest.TestCase):
         self.assertEqual(snap['departments'][0]['doorkeeper'],
                          {'registered': False, 'last_patrol': None, 'stale': False})
         self.assertEqual(sorted(snap['errors']),
-                         ['agents/C.json', 'agents/D.json', 'agents/F.json', 'doorkeeper.json', 'wakestate'])
+                         ['agents/C.json', 'agents/D.json', 'agents/F.json',
+                          'doorkeepers/zcode.json', 'wakestate'])
         self.assertEqual(snap['departments'][0]['agents'][0]['stuck'], False)
 
     def test_corrupt_heartbeat_reports_router_down(self):
@@ -220,7 +280,7 @@ class _SnapshotTest(unittest.TestCase):
         rec = self.store.agent('C')
         rec['harness'] = 'chatgpt'
         write_json(self.store.agents_dir / 'C.json', rec)
-        self.store.set_doorkeeper('sess_dk')
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
         snap = ui.snapshot(self.store, ts=1000.0)
         self.assertEqual([(d['harness'], d['machine'], [a['name'] for a in d['agents']])
                           for d in snap['departments']],
@@ -234,8 +294,8 @@ class _SnapshotTest(unittest.TestCase):
         rec = self.store.agent('A')
         rec.update(last_seen=float('nan'), enrolled_at='x', desc={'a': 1})
         write_json(self.store.agents_dir / 'A.json', rec)
-        self.store.set_doorkeeper('sess_dk')
-        self.store.update_doorkeeper(last_patrol=float('inf'))
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        self.store.update_harness_doorkeeper('zcode', last_patrol=float('inf'))
         snap = ui.snapshot(self.store, ts=1000.0)
         a = snap['departments'][0]['agents'][0]
         self.assertEqual((a['last_seen'], a['enrolled_at'], a['desc']), (None, None, "{'a': 1}"))
@@ -252,13 +312,61 @@ class _SnapshotTest(unittest.TestCase):
 
     def test_snapshot_survives_unreadable_doorkeeper_file(self):
         # 值守文件读不出（比如正被别的进程占着）：只报错、按未登记处理，不让这一轮整页"读取失败"
-        self.store.set_doorkeeper('sess_dk')
-        with mock.patch.object(self.store, 'doorkeeper', side_effect=PermissionError):
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        with mock.patch.object(self.store, 'doorkeeper_of', side_effect=PermissionError):
             snap = ui.snapshot(self.store, ts=1000.0)
         self.assertEqual(snap['departments'][0]['doorkeeper'],
                          {'registered': False, 'last_patrol': None, 'stale': False})
-        self.assertEqual(sorted(snap['errors']), ['doorkeeper.json'])
+        self.assertEqual(sorted(snap['errors']), ['doorkeepers/zcode.json'])
         self.assertEqual([a['name'] for a in snap['departments'][0]['agents']], ['A', 'C'])
+
+    def test__doorkeeper_reads_own_harness(self):
+        # ui3：部门标题栏的值守栏读本部门（harness）的记录——zcode 的值守不算 wb 部门的
+        rec = self.store.agent('C')
+        rec['harness'] = 'wb'
+        write_json(self.store.agents_dir / 'C.json', rec)
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        self.store.update_harness_doorkeeper('zcode', last_patrol=900.0)
+        snap = ui.snapshot(self.store, ts=1000.0)
+        self.assertEqual([(d['harness'], d['doorkeeper']) for d in snap['departments']],
+                         [('wb', {'registered': False, 'last_patrol': None, 'stale': False}),
+                          ('zcode', {'registered': True, 'last_patrol': 900.0, 'stale': False})])
+
+    def test_doorkeeper_only_harness_is_a_department(self):
+        # 门部门∪值守：登记了值守、还没有 agent 的 harness 也出一块——machine 取本机、
+        # agents 空数组、值守栏照读该部门的登记（registered=True）
+        self.store.set_harness_doorkeeper('wb', 'sess_wb')
+        snap = ui.snapshot(self.store, ts=1000.0)
+        self.assertEqual([(d['harness'], d['machine'], [a['name'] for a in d['agents']])
+                          for d in snap['departments']],
+                         [('wb', 'ZHUANZ', []), ('zcode', 'ZHUANZ', ['A', 'C'])])
+        wb = snap['departments'][0]
+        self.assertEqual((wb['name'], wb['renamed'], wb['logo']), ('ZHUANZ', False, None))
+        self.assertEqual(wb['doorkeeper'],
+                         {'registered': True, 'last_patrol': None, 'stale': False})
+        self.assertEqual(snap['errors'], [])
+
+    def test_doorkeeper_harness_with_agents_elsewhere_gets_no_empty_local_block(self):
+        # 值守登记的 harness 已有 agent（哪怕在别的机器上）就不另出本机的空块：
+        # 并集只补"只有值守、没有 agent"的 harness；值守栏照挂在该 harness 已有的块上
+        rec = self.store.agent('C')
+        rec.update(harness='wb', machine='171docker')
+        write_json(self.store.agents_dir / 'C.json', rec)
+        self.store.set_harness_doorkeeper('wb', 'sess_wb')
+        snap = ui.snapshot(self.store, ts=1000.0)
+        self.assertEqual([(d['harness'], d['machine'], len(d['agents'])) for d in snap['departments']],
+                         [('wb', '171docker', 1), ('zcode', 'ZHUANZ', 1)])
+        self.assertEqual(snap['departments'][0]['doorkeeper']['registered'], True)
+
+    def test_unreadable_doorkeeper_files_report_no_department(self):
+        # 值守文件读不出或不成（手改过、写一半）：报 'doorkeepers/<文件名>' 进 errors 后跳过，
+        # 该 harness 出不了部门块；其余照常
+        (self.store.doorkeepers_dir / 'wb.json').write_text('不是 JSON', encoding='utf-8')
+        write_json(self.store.doorkeepers_dir / 'worse.json', [1])   # 读得出但不是对象
+        snap = ui.snapshot(self.store, ts=1000.0)
+        self.assertEqual([(d['harness'], d['machine']) for d in snap['departments']],
+                         [('zcode', 'ZHUANZ')])
+        self.assertEqual(sorted(snap['errors']), ['doorkeepers/wb.json', 'doorkeepers/worse.json'])
 
     def test_departments_are_harness_on_a_machine(self):
         self.store.register('B', 'sid-B', '171docker', '')            # zcode 在另一台机器上
@@ -271,9 +379,9 @@ class _SnapshotTest(unittest.TestCase):
                          [('chatgpt', 'ZHUANZ', 'ZHUANZ', False, ['C']),
                           ('zcode', '171docker', '171docker', False, ['B']),
                           ('zcode', 'ZHUANZ', 'ZHUANZ', False, ['A'])])
-        self.store.set_doorkeeper('sess_dk')                          # 值守记录只算 zcode@这台机器 的
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')                          # 值守记录按部门存：zcode 的记录算 zcode 部门的，与机器无关
         snap = ui.snapshot(self.store, ts=1000.0)
-        self.assertEqual([d['doorkeeper']['registered'] for d in snap['departments']], [False, False, True])
+        self.assertEqual([d['doorkeeper']['registered'] for d in snap['departments']], [False, True, True])
 
     def test_department_names_come_from_departments_json(self):
         write_json(Path(self._tmp.name) / 'departments.json', {'zcode': {'ZHUANZ': '研发部'}})
@@ -400,6 +508,8 @@ class _ServerTest(unittest.TestCase):
         self.assertEqual(self._get('/', auth, method='PUT')[0], 405)
         for path in ('/index.html', '/static/index.html', '/data/agents/A.json',
                      '/api/', '/api/state/x', '//'):
+            self.assertEqual(self._get(path, auth)[0], 404, msg=path)
+        for path in ui.POST_ROUTES:                      # 九条 POST 路径都不是 GET 路径：GET 一律 404
             self.assertEqual(self._get(path, auth)[0], 404, msg=path)
 
     def test_no_access_log_noise(self):
@@ -603,12 +713,18 @@ class _ServerTest(unittest.TestCase):
 
     def test_oversized_body_is_drained_so_the_reply_arrives(self):
         # 不读完请求体就关连接，客户端有一定概率收不到回应：连发 30 次都必须拿到 413
-        raw = b'{"name": "' + b'x' * 5000 + b'"}'
+        # （体要超过 MAX_BODY=8192：第三期把上限从 4096 提到 8192，放得下一张顶格的表单）
+        raw = b'{"name": "' + b'x' * 9000 + b'"}'
         for _ in range(30):
             self.assertEqual(self._post('/api/department/name', raw, self._json_headers())[0], 413)
 
     def test_post_routes_and_methods(self):
         auth = {'Authorization': 'Bearer tok123'}
+        # POST 只认列出的九条，一条不多、一条不少（写接口加进来以后白名单照旧收紧）
+        self.assertEqual(ui.POST_ROUTES,
+                         ('/api/department/name', '/api/router/start', '/api/router/stop',
+                          '/api/agent/create', '/api/harness/create', '/api/group/create',
+                          '/api/agent/delete', '/api/request/cancel', '/api/request/resend'))
         self.assertEqual(self._post('/api/state', b'', auth)[0], 404)             # POST 只认列出的路径
         self.assertEqual(self._post('/', b'', auth)[0], 404)
         self.assertEqual(self._post('/api/nope', b'', auth)[0], 404)
@@ -786,6 +902,179 @@ class _ServerTest(unittest.TestCase):
                 contextlib.redirect_stderr(err):
             status, _h, raw = self._rename({'harness': 'zcode', 'machine': ops.this_machine(), 'name': '研发部'})
         self.assertEqual((status, json.loads(raw.decode('utf-8'))), (500, {'error': '保存失败，稍后重试'}))
+        self.assertEqual(err.getvalue().count('\n'), 1)
+        self.assertIn('RecursionError', err.getvalue())
+
+    def test_rename_covers_doorkeeper_only_departments(self):
+        # 门部门∪值守（Task 10）：只有值守登记、还没有 agent 的部门也改得名——known 除了 agent 记录
+        # 推导的部门，还要并上每个值守部门的 (harness, 本机)；不认识的 harness 仍然 404
+        self.store.set_harness_doorkeeper('wb', 'sess-wb')
+        body = {'harness': 'wb', 'machine': ops.this_machine(), 'name': '值守部'}
+        self.assertEqual(self._rename(body)[0], 200)
+        dept = [d for d in ui.snapshot(self.server.store)['departments'] if d['harness'] == 'wb'][0]
+        self.assertEqual((dept['name'], dept['renamed']), ('值守部', True))
+        self.assertEqual(self._rename({'harness': 'nope', 'machine': ops.this_machine(),
+                                       'name': 'x'})[0], 404)
+
+    # ---- 六条写接口（第三期：建 agent/建部门/建群、删 agent、取消与重发请求） ----
+
+    def _write(self, path, body):
+        """POST 一个 JSON 对象到写接口，返回 (状态码, 解析后的 JSON)。"""
+        status, _h, raw = self._post(path, json.dumps(body).encode('utf-8'), self._json_headers())
+        return status, json.loads(raw.decode('utf-8'))
+
+    def test_agent_create_writes_a_pending_request(self):
+        self.store.set_harness_doorkeeper('wb', 'sess-wb')
+        form = {'harness': 'wb', 'name': 'zhang3', 'desc': '表单里的说明', 'caps_mode': 'manual',
+                'caps': [{'name': '查合同', 'desc': '能查合同台账'}]}
+        status, headers, raw = self._post('/api/agent/create', json.dumps(form).encode('utf-8'),
+                                          self._json_headers())
+        rec = json.loads(raw.decode('utf-8'))
+        self.assertEqual((status, sorted(rec), rec['ok'], valid_key(rec['id'])),
+                         (200, ['id', 'ok'], True, True))
+        self.assertTrue(headers['Content-Type'].startswith('application/json'))
+        self.assertEqual(headers['Cache-Control'], 'no-store')
+        pending = self.server.store.pending_requests()
+        self.assertEqual([r['id'] for r in pending], [rec['id']])          # 写进 pending 的就是这一条
+        self.assertEqual(pending[0], {'kind': 'agent', **form, 'id': rec['id'], 'ts': pending[0]['ts']})
+
+    def test_agent_create_reports_invalid_forms(self):
+        self.store.set_harness_doorkeeper('wb', 'sess-wb')
+        ok = {'harness': 'wb', 'name': 'zhang3', 'desc': '说明', 'caps_mode': 'auto', 'caps': None}
+        for body in ({**ok, 'name': 'A'},                        # 名字被注册占住
+                     {**ok, 'harness': 'nope'},                  # 部门没值守
+                     {**ok, 'caps_mode': 'both'},                # 能力档不对
+                     {**ok, 'caps_mode': 'manual', 'caps': 5}):  # manual 时 caps 不是列表
+            with self.subTest(body=body):
+                self.assertEqual(self._write('/api/agent/create', body), (400, {'error': '参数不合法'}))
+        self.assertEqual(self.server.store.pending_requests(), [])         # 一条都没写
+
+    def test_agent_create_accepts_a_full_size_form(self):
+        # MAX_BODY 是 8192：一张顶格的表单（20 项能力、说明 500 字，JSON 约 6KB）要收得下，
+        # 不能因为超过旧的 4096 上限把整张表单 413 顶回去
+        self.store.set_harness_doorkeeper('wb', 'sess-wb')
+        caps = [{'name': 'cap-%02d' % i, 'desc': 'd' * 200} for i in range(20)]
+        form = {'harness': 'wb', 'name': 'zhang3', 'desc': 'x' * 500,
+                'caps_mode': 'manual', 'caps': caps}
+        self.assertGreater(len(json.dumps(form).encode('utf-8')), 4096)
+        self.assertLess(len(json.dumps(form).encode('utf-8')), 8192)
+        status, rec = self._write('/api/agent/create', form)
+        self.assertEqual((status, rec['ok']), (200, True))
+        self.assertEqual(len(self.server.store.pending_requests()[0]['caps']), 20)
+
+    def test_harness_create_route(self):
+        status, rec = self._write('/api/harness/create', {'harness': 'wb'})
+        self.assertEqual((status, sorted(rec), rec['ok'], valid_key(rec['id'])),
+                         (200, ['id', 'ok'], True, True))
+        pending = self.server.store.pending_requests()
+        self.assertEqual([r['id'] for r in pending], [rec['id']])
+        self.assertEqual((pending[0]['kind'], pending[0]['harness']), ('harness', 'wb'))
+        self.assertGreaterEqual(len(pending[0]['token']), 24)     # 登记令牌随请求下发
+        # 部门已存在（agent A 没写 harness，推导成 zcode）：400 参数不合法
+        self.assertEqual(self._write('/api/harness/create', {'harness': 'zcode'}),
+                         (400, {'error': '参数不合法'}))
+        self.assertEqual(len(self.server.store.pending_requests()), 1)
+
+    def test_group_create_route(self):
+        self.store.register('B', 'sid-B', 'local', '')
+        # 成员没注册：404 没有这个 agent，一条边、一条 topo 事件都不落
+        self.assertEqual(self._write('/api/group/create', {'members': ['A', 'ghost']}),
+                         (404, {'error': '没有这个 agent'}))
+        self.assertEqual(list(self.server.store.edges_dir.glob('*.json')), [])
+        # 去重后不足两人：400 参数不合法
+        self.assertEqual(self._write('/api/group/create', {'members': ['A', 'A']}),
+                         (400, {'error': '参数不合法'}))
+        # 成功：成员去重排序、两两双向落边＋一条 topo 事件
+        self.assertEqual(self._write('/api/group/create', {'members': ['B', 'A', 'B']}),
+                         (200, {'ok': True, 'members': ['A', 'B'], 'pairs': 1}))
+        self.assertEqual(sorted(p.name for p in self.server.store.edges_dir.glob('*.json')),
+                         ['A__B.json', 'B__A.json'])
+        self.assertEqual([read_json(p)['names'] for p in self.server.store.pending('topo')], [['A', 'B']])
+
+    def test_agent_delete_route(self):
+        status, rec = self._write('/api/agent/delete', {'name': 'A'})
+        self.assertEqual((status, rec), (200, {'ok': True, 'name': 'A', 'session_id': 'sid-A',
+                                               'leftovers': []}))
+        self.assertFalse((self.server.store.agents_dir / 'A.json').exists())   # 盘上的身份文件没了
+        # 归档请求留下来（交给值守去归档 ZCode 会话）
+        self.assertEqual([(r['kind'], r['name'], r['session_id'])
+                          for r in self.server.store.pending_requests()],
+                         [('archive', 'A', 'sid-A')])
+        # 没这个 agent：404
+        self.assertEqual(self._write('/api/agent/delete', {'name': 'ghost'}),
+                         (404, {'error': '没有这个 agent'}))
+
+    def test_request_cancel_route(self):
+        rec = self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': '张三'})
+        # 没这个请求：404
+        self.assertEqual(self._write('/api/request/cancel', {'id': 'nope'}),
+                         (404, {'error': '没有这个请求'}))
+        # pending 里的一条：取消成功，文件没了
+        self.assertEqual(self._write('/api/request/cancel', {'id': rec['id']}), (200, {'ok': True}))
+        self.assertEqual(self.server.store.pending_requests(), [])
+        # claimed 里的一条同样取消得掉（值守已认领、还没执行）
+        other = self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': '李四'})
+        self.store.claim_requests('zcode')
+        self.assertEqual(self._write('/api/request/cancel', {'id': other['id']}), (200, {'ok': True}))
+        self.assertEqual(self.server.store.claimed_requests(), [])
+        # 编号不是字符串：按没有这条请求回 404，不拿去拼路径
+        self.assertEqual(self._write('/api/request/cancel', {'id': 5}),
+                         (404, {'error': '没有这个请求'}))
+
+    def test_request_resend_route(self):
+        rec = self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': '张三'})
+        # 还在 pending（没被认领过）：不在 claimed，404，文件不动
+        self.assertEqual(self._write('/api/request/resend', {'id': rec['id']}),
+                         (404, {'error': '没有这个请求'}))
+        self.assertEqual(len(self.server.store.pending_requests()), 1)
+        # 认领进 claimed 之后：挑回 pending
+        self.store.claim_requests('zcode')
+        self.assertEqual(self._write('/api/request/resend', {'id': rec['id']}), (200, {'ok': True}))
+        self.assertEqual([r['id'] for r in self.server.store.pending_requests()], [rec['id']])
+        self.assertEqual(self.server.store.claimed_requests(), [])
+        # 没这个请求与编号不是字符串：都是 404
+        for rid in ('nope', 5):
+            with self.subTest(rid=rid):
+                self.assertEqual(self._write('/api/request/resend', {'id': rid}),
+                                 (404, {'error': '没有这个请求'}))
+
+    def test_write_routes_require_all_fields(self):
+        # 请求体是 JSON 对象、但缺了接口要的字段：400（与体不是对象同一句），不进 ops
+        ok = {'harness': 'wb', 'name': 'zhang3', 'desc': '说明', 'caps_mode': 'auto', 'caps': None}
+        for key in ('harness', 'name', 'desc', 'caps_mode', 'caps'):
+            with self.subTest(key=key):
+                body = {k: v for k, v in ok.items() if k != key}
+                self.assertEqual(self._write('/api/agent/create', body),
+                                 (400, {'error': '请求体不是 JSON 对象'}))
+        for path in ('/api/harness/create', '/api/group/create', '/api/agent/delete',
+                     '/api/request/cancel', '/api/request/resend'):
+            with self.subTest(path=path):
+                self.assertEqual(self._write(path, {}), (400, {'error': '请求体不是 JSON 对象'}))
+        self.assertEqual(self.server.store.pending_requests(), [])
+
+    def test_write_routes_share_the_defense_lines(self):
+        # 六条写接口与改名同一条防线：错令牌 403、错 Host 403、超大体 413、非 JSON 415、体不是对象 400
+        raw = json.dumps({'harness': 'wb'}).encode('utf-8')
+        for path in ('/api/agent/create', '/api/harness/create', '/api/group/create',
+                     '/api/agent/delete', '/api/request/cancel', '/api/request/resend'):
+            with self.subTest(path=path):
+                self.assertEqual(self._post(path, raw)[0], 403)                          # 没带令牌
+                self.assertEqual(self._post(path, raw, {'Authorization': 'Bearer wrong'})[0], 403)
+                self.assertEqual(self._post(path, raw, {**self._json_headers(),
+                                                        'Host': 'evil.example'})[0], 403)
+                self.assertEqual(self._post(path, b'x' * 9000, self._json_headers())[0], 413)
+                self.assertEqual(self._post(path, raw, {'Authorization': 'Bearer tok123',
+                                                        'Content-Type': 'text/plain'})[0], 415)
+                self.assertEqual(self._post(path, b'[1, 2]', self._json_headers())[0], 400)  # 体不是对象
+        self.assertEqual(self.server.store.pending_requests(), [])       # 全被拒：什么都没写
+
+    def test_write_routes_report_ops_failures_as_a_500(self):
+        # 处理函数里 ops/store 抛的任何异常：500 固定的一句，原因经 report_state_error 在终端留一行
+        err = io.StringIO()
+        with mock.patch('link.ops.request_harness', side_effect=RecursionError('嵌套太深')), \
+                contextlib.redirect_stderr(err):
+            status, rec = self._write('/api/harness/create', {'harness': 'wb'})
+        self.assertEqual((status, rec), (500, {'error': '处理失败，稍后重试'}))
         self.assertEqual(err.getvalue().count('\n'), 1)
         self.assertIn('RecursionError', err.getvalue())
 
@@ -981,12 +1270,56 @@ class TestPage(unittest.TestCase):
         for needle in ('dept-toggle', 'dept-rename', 'dept-edit', 'dept-logo'):
             self.assertIn(needle, self.html)
 
-    def test_page_polls_only_the_state_api_with_token(self):
+    def test_page_fetches_only_known_api_paths(self):
+        # fetch 仍然只有一处（全走 request()，自动带 Authorization 头）；页面里出现的每条 /api/ 路径
+        # 都对得上白名单——多写一个字母也算打错路。第三期把 GET 轮询扩成轮询＋六条写接口
         self.assertEqual(self.html.count('fetch('), 1)
-        self.assertIn('/api/state', self.html)
-        self.assertIn('POLL_MS = 2000', self.html)        # 2 秒一轮；验收"5 秒内出现"靠它
+        allowed = {'/api/state', '/api/department/name', '/api/router/start', '/api/router/stop',
+                   '/api/agent/create', '/api/harness/create', '/api/group/create',
+                   '/api/agent/delete', '/api/request/cancel', '/api/request/resend'}
+        hits = set(re.findall(r'/api/[A-Za-z0-9/_-]+', self.html))
+        self.assertTrue(hits)                     # 数得出目标：页面确实指着这些路发请求
+        self.assertEqual(hits - allowed, set())   # 每一个都在白名单内
+        for path in ('/api/agent/create', '/api/harness/create', '/api/group/create',
+                     '/api/agent/delete', '/api/request/cancel', '/api/request/resend'):
+            self.assertIn(path, self.html, msg=path)    # 六条写接口页面上都有
+        self.assertIn('POLL_MS = 2000', self.html)      # 2 秒一轮；验收"5 秒内出现"靠它
         for needle in ('sessionStorage', 'Authorization', 'document.hidden', 'token='):
             self.assertIn(needle, self.html)
+
+    def test_page_has_the_write_forms_and_double_confirm(self):
+        # 三张表单的入口文案：部门块上的"添加成员"、通讯录底部的"新建部门"、群聊页的"新建群聊"
+        for needle in ('添加成员', '新建部门', '新建群聊', '手填', '自动', '仓库代言人',
+                       '名字=说明', '这会把这些成员并成一个', '删除'):
+            self.assertIn(needle, self.html, msg=needle)
+        self.assertGreaterEqual(self.html.count('isComposing'), 2)   # 改名框与弹层表单都带 IME 守卫
+        self.assertRegex(self.html, r"confirm\('删除")               # 删除是危险动作：原生 confirm 二次确认
+
+    def test_page_requests_strip_and_ghost_rows(self):
+        # 操作横带与幽灵行都从快照 requests 派生：kind 文案、两态芯片、取消与重发
+        for needle in ('进行中的操作', '创建 agent', '建部门', '归档会话', '待值守', '已交值守',
+                       '取消', '重发', 'state.requests', 'ghost'):
+            self.assertIn(needle, self.html, msg=needle)
+
+    def test_page_op_row_actions_guard_inflight_per_row(self):
+        # 横带上每行的取消/重发带在途守卫：该行已有动作在途时忽略再点（双击不出第二条 404 提示）；
+        # 标记落在行元素上，快照重画换掉这行后自然清零
+        for needle in ("async function requestAction(path, id, row)",
+                       'row.dataset.busy', 'delete row.dataset.busy',
+                       "requestAction('/api/request/cancel', req.id, row)",
+                       "requestAction('/api/request/resend', req.id, row)"):
+            self.assertIn(needle, self.html, msg=needle)
+
+    def test_page_modal_enter_leaves_buttons_alone(self):
+        # 弹层表单的回车提交不抢按钮的活：焦点在取消/提交按钮上按 Enter 走按钮原生行为（click）
+        self.assertIn("event.target.tagName !== 'TEXTAREA'", self.html)
+        self.assertIn("event.target.tagName !== 'BUTTON'", self.html)
+
+    def test_page_copy_uses_full_width_commas(self):
+        # 中文语境用全角逗号：抽查"进行中的操作"一带——含中文的字符串字面量里不许混进半角逗号
+        bad = [literal for literal in re.findall(r"'([^'\n]*)'", self.html)
+               if re.search(r'[\u4e00-\u9fff]', literal) and ',' in literal]
+        self.assertEqual(bad, [])
 
     def test_router_status_is_a_button_that_asks_before_stopping(self):
         self.assertRegex(self.html, r'<button[^>]*id="router"')
