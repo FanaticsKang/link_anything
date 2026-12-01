@@ -204,12 +204,17 @@ def _cmd_register(args):
         return 1
     store = _store()
     if args.request is not None:
-        if args.name is not None or args.desc is not None:
-            print('错误：--request 与 --name/--desc 不能同时使用。', file=sys.stderr)
+        if args.name is not None or args.desc is not None or args.harness is not None:
+            print('错误：--request 与 --name/--desc/--harness 不能同时使用。', file=sys.stderr)
             return 1
         return _register_from_request(store, sid, args.request)
+    if args.harness is not None and not valid_key(args.harness):
+        # 部门名进 agent 记录、ui 按它分组：不合法当场拒绝，不入队（报错同 doorkeeper --harness）
+        print('错误：部门名不合法（只允许字母、数字、下划线、连字符，长度不超过 80）：%r' % args.harness,
+              file=sys.stderr)
+        return 1
     name = args.name or _auto_name(store)
-    store.enqueue_reg(name, sid, 'local', args.desc or '')
+    store.enqueue_reg(name, sid, 'local', args.desc or '', args.harness or '')
     print('注册请求已入队（名字 %s）。' % name)
     _warn_router(store)
     return 0
@@ -696,8 +701,10 @@ def main(argv):
     r.add_argument('--name', default=None)
     # desc 默认 None（不是空串）：--desc 哪怕给空值也算"给了"，与 --request 的互斥才判得出来
     r.add_argument('--desc', default=None)
+    # harness 同 --desc 的"给了才算给了"：不给就不带部门（照旧落 zcode），给了则与 --request 互斥
+    r.add_argument('--harness', default=None)
     r.add_argument('--request', default=None,
-                   help='按已交值守的创建请求注册（编号见值守注入的待办段，不能与 --name/--desc 同给）')
+                   help='按已交值守的创建请求注册（编号见值守注入的待办段，不能与 --name/--desc/--harness 同给）')
     s = sub.add_parser('send', help='盲发一条消息')
     s.add_argument('--body', default='-', help='消息内容，- 表示从 stdin 读')
     sub.add_parser('inbox', help='收取并打印发给自己的消息')
