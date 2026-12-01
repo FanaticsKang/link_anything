@@ -5,6 +5,8 @@
 也覆盖自动唤醒的验收流（TestWakeAcceptanceFlow，对照《自动唤醒设计.md》第 9 节的验收 4、5 与验收 6 的前半）：
 巡检由 router.maybe_sweep 触发，值守会话的巡检与发往目标的触发语都经 cli.hook 在进程内触发。
 第三期再覆盖一条全链路（TestUi3AcceptanceFlow）：创建（spec §5.1/§5.7）→ 删除（§5.3）→ 复活窗口（§7）。
+第四期再覆盖带项目归属的全链（TestUi4ProjectFlow）：注册表建起 → 请求带项目 → 注入项目对象 →
+注册落库 → 项目失踪后整块跳过。
 """
 import json
 import unittest
@@ -295,6 +297,86 @@ class TestUi3AcceptanceFlow(_CliTestBase):
         self.assertFalse((store.inbox_root / 'W').exists())   # 复活期间的欢迎信一并清掉
         self.assertEqual(len(list((store.spool_root / 'sid-new').glob('*.json'))), 2)
         self.assertEqual([r['kind'] for r in store.pending_requests()], ['archive', 'archive'])
+
+
+class TestUi4ProjectFlow(_CliTestBase):
+    """ui4 全链验收流（带项目的端到端链路）：
+
+    ① 操作者建项目注册表（add 进暂存、commit 换新鲜正本——gate 不注同步块）；
+    ② 界面表单带 project 写创建请求；③ 值守巡检认领，注入里的项目行是注册表受控值
+    （CreateSession project 对象字面量，projectId 原文；标题与表单值一个字不进注入）；
+    ④ 新会话照注入自注册（register --request），注册链带 project 落队、输出带改名建议行；
+    ⑤ router 落库：agent 记录带 project、欢迎信已投；
+    ⑥ 项目失踪：请求先落（注册表当时还有它——ops 在写请求时精确匹配标题），正本随后被清空
+    （手改成空、mtime 新鲜不触发同步块），认领时整块跳过——待办段不含该编号，请求留在 claimed。
+    """
+
+    PY, CLI = 'py', 'cli'
+    # 与各期用例同值的 projectId（受控值，原文进注入、断言逐字）
+    PID = '9a441417-c3f7-4639-bf6a-bb65fbc4d3f2'
+
+    def test_agent_with_project_end_to_end(self):
+        store = self.store
+
+        def session(argv, sid):
+            return self._run(argv, sid=sid)
+
+        # ---- ① 注册表：add 进暂存、commit 换正本（新鲜正本 → gate 不会注项目同步块）----
+        store.projects_add('changan=%s=local' % self.PID)
+        store.projects_commit()
+        self.assertEqual(store.projects(),
+                         [{'title': 'changan', 'project_id': self.PID,
+                           'source_server_id': 'local'}])
+        store.set_harness_doorkeeper('zcode', 'sess_dk')
+
+        # ---- ② 表单带 project 写请求：pending 一条，project 随请求落字段 ----
+        rec = ops.request_agent(store, 'zcode', 'a1', '全链验收的说明', 'auto', [],
+                                project='changan')
+        pending = store.pending_requests()
+        self.assertEqual([r['id'] for r in pending], [rec['id']])
+        self.assertEqual(pending[0]['project'], 'changan')
+
+        # ---- ③ 值守巡检认领：注入含 register --request 编号与注册表里的 project 对象字面量 ----
+        text = wake.gate(store, 'sess_dk', wake.PATROL_PROMPT, self.PY, self.CLI)
+        self.assertIsInstance(text, str)             # 放行注入（不是 Blocked，也没有同步块）
+        self.assertNotIn('先做项目清单同步', text)    # 正本新鲜：待办段前面没有同步块
+        self.assertIn('register --request %s' % rec['id'], text)
+        self.assertIn('project 参数原样传 {"kind": "app", "projectId": "%s", '
+                      '"sourceServerId": "local"}' % self.PID, text)
+        for form_value in ('changan', '全链验收的说明'):   # 标题与表单值不进注入（§5.7 防注入）
+            self.assertNotIn(form_value, text)
+        self.assertEqual(store.pending_requests(), [])          # 已认领，只认领一次
+        self.assertEqual([r['id'] for r in store.claimed_requests()], [rec['id']])
+
+        # ---- ④ 新会话照注入自注册：注册链带 project 入队，输出带改名建议行 ----
+        rc, out, _ = session(['register', '--request', rec['id']], 'sid-new')
+        self.assertEqual(rc, 0)
+        reg = read_json(store.pending('regs')[0])
+        self.assertEqual((reg['name'], reg['session_id'], reg['harness'], reg['project']),
+                         ('a1', 'sid-new', 'zcode', 'changan'))
+        self.assertIn('建议：调用 RenameSession 工具把本会话（sid-new）标题改为 a1@link。', out)
+
+        # ---- ⑤ router 裁决落库：agent 记录带 project，欢迎信已投，请求已销账 ----
+        run_once(store)
+        agent = store.agent('a1')
+        self.assertEqual((agent['name'], agent['session_id'], agent['harness'],
+                          agent['project']), ('a1', 'sid-new', 'zcode', 'changan'))
+        msgs = store.poll_inbox('a1')
+        self.assertEqual([m['kind'] for m in msgs], ['welcome'])
+        self.assertIn('你的名字：a1', msgs[0]['body'])
+        self.assertIsNone(store.request(rec['id']))
+
+        # ---- ⑥ 项目失踪：请求先落、正本后清空（新鲜，不触发同步块）→ 认领后整块跳过 ----
+        rec2 = ops.request_agent(store, 'zcode', 'a2', '第二条的说明', 'auto', [],
+                                 project='changan')
+        write_json(store.projects_path, {'synced_at': now(), 'projects': []})   # 手改：条目没了、mtime 新鲜
+        text2 = wake.gate(store, 'sess_dk', wake.PATROL_PROMPT, self.PY, self.CLI)
+        self.assertIsInstance(text2, str)           # 待办段还在（认领照常），只是没有条目
+        self.assertNotIn('先做项目清单同步', text2)  # 正本新鲜：没有同步块
+        self.assertIn('有 0 项操作待执行', text2)     # 整块跳过：这个请求不进待办段
+        self.assertNotIn(rec2['id'], text2)
+        self.assertEqual(store.pending_requests(), [])          # 已被认领
+        self.assertEqual([r['id'] for r in store.claimed_requests()], [rec2['id']])  # 留在 claimed
 
 
 if __name__ == '__main__':
