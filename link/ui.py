@@ -13,6 +13,8 @@
 建群（/api/group/create）两两双向落边＋一条 topo 事件；删 agent（/api/agent/delete）按删除面直删该 agent 的文件、
 给它的会话留注销通知、写一条归档请求；取消请求（/api/request/cancel）删 pending/claimed 里的请求文件；重发
 （/api/request/resend）把 claimed 里的请求挑回 pending。除此之外不写、不改名、不删除任何文件。
+第四期给"添加成员"的请求体加可选字段 project（值必须在项目注册表的标题里，缺席或空串当没填，
+见 _body_project 与 ops.request_agent 的 ⑥）。
 Store(data_root) 与其它 link 命令一样，在新的或空的数据根下会建出标准骨架目录。正在被写、被挪走的
 文件读不到就当它不存在，下一轮刷新再看。
 快照的字段（页面按它取值，名字固定）：
@@ -20,7 +22,8 @@ Store(data_root) 与其它 link 命令一样，在新的或空的数据根下会
   departments：每个部门（某台机器上的一个 harness）一块，按 (harness, machine) 排序，含 harness、machine、
     name（显示名：改过名是改过的名字，否则是 machine）、renamed（是否改过名）、logo（图标的地址
     '/logo/<harness>.png'，没有图标是 null）、doorkeeper（registered / last_patrol / stale）、agents；
-    每个 agent 含 name、harness、desc、session_id、enrolled_at、last_seen、channel、pending、stuck、groups。
+    每个 agent 含 name、harness、desc、session_id、enrolled_at、last_seen、channel、pending、stuck、groups、
+    project（第四期：所属项目的标题，记录里带非空字符串才有，否则 null）。
     部门从 agent 记录推导，∪ 上只有值守登记、还没有 agent 的 harness（machine 取本机、agents 空数组）——
     值守登记了哪个部门，页面就看得见哪个部门；
   groups：接着线的 agent 连成的一组，含 id（成员名用逗号连接）、members、wires（from / to）、truncated、messages；
@@ -28,6 +31,8 @@ Store(data_root) 与其它 link 命令一样，在新的或空的数据根下会
   requests：进行中的操作（界面写下的请求），pending 与 claimed 合并、按 id 排序，每项含 id、kind、
     harness（记录里没有按 ''，不推导成 zcode）、name（记录里带 name 才有，哪种 kind 都可能带）、
     state（'pending' 或 'claimed'）、ts。
+  projects：项目注册表的标题数组（第四期，注册表顺序）；注册表还没同步出来是空数组——正常状态，
+    不报 errors。
 http 服务：只监听 127.0.0.1；令牌用 secrets 生成，只存在服务进程的内存里，地址形如
 http://127.0.0.1:<端口>/#token=<令牌>。GET 只有三条路：/ 返回页面本身（不含任何数据）；/api/state 验过令牌后
 返回 snapshot 的 JSON，读数据出错回 500（原因在终端留一行，连续相同的只打一次）；/logo/<harness>.png 返回部门的
@@ -142,6 +147,14 @@ def _text(value, default):
     if value is None:
         return default
     return value if isinstance(value, str) else str(value)
+
+
+def _body_project(req):
+    """写接口请求体里的可选字段 project（第四期）：值是非空字符串就照传，缺席、空串或别的类型
+    （页面发不出、手工构造的请求体才可能有）都按 None——当没填。在不在项目清单里是
+    ops.request_agent 的事，这一层只把值钉成"非空字符串或 None"。"""
+    value = req.get('project')
+    return value if isinstance(value, str) and value else None
 
 
 def _finite_number(value):
@@ -299,7 +312,10 @@ def logo_url(harness: object) -> str | None:
 def snapshot(store, ts=None) -> dict:
     """把 data/ 组装成一份快照（只读）；ts 省略时取当前时间。
 
-    一个坏记录只报进 errors（每项一个文件），其余照常——不让一个坏文件拖垮整页。"""
+    一个坏记录只报进 errors（每项一个文件），其余照常——不让一个坏文件拖垮整页。
+    第四期加两项：顶层 projects（项目注册表的标题数组，store.projects 宽容读——注册表
+    还没同步出来是空数组，不报 errors）与每个 agent 的 project（记录里带非空字符串
+    才有，否则 None）。"""
     ts = now() if ts is None else ts
     errors = []
     try:
@@ -342,6 +358,9 @@ def snapshot(store, ts=None) -> dict:
             'pending': len(list(store.inbox_dir(name).glob('*.json'))),
             'stuck': name in stuck,
             'groups': [group_of[name]] if name in group_of else [],
+            # 第四期：agent 所属项目——记录里带的是非空字符串才有，老记录/手改坏的按 None
+            'project': rec.get('project') if isinstance(rec.get('project'), str)
+                       and rec.get('project') else None,
         })
 
     # 门部门∪值守：只有值守登记、还没有 agent 的 harness 也出一块（machine 取本机、agents 空）——
@@ -379,7 +398,11 @@ def snapshot(store, ts=None) -> dict:
             'messages': messages,
         })
     return {'now': ts, 'router_alive': router_alive, 'errors': errors,
-            'departments': departments, 'groups': groups, 'requests': requests}
+            'departments': departments, 'groups': groups, 'requests': requests,
+            # 第四期：项目注册表的标题数组（注册表顺序）。注册表还没同步出来（值守头一轮
+            # 巡检之前）是空数组——那是正常状态，不报 errors；读不出的 store.projects 同样宽容成 []
+            'projects': [p.get('title') for p in store.projects()
+                         if isinstance(p.get('title'), str)]}
 
 
 # ---- http 服务与防线 ----
@@ -744,7 +767,8 @@ class _Handler(BaseHTTPRequestHandler):
     def _agent_create(self) -> None:
         """POST /api/agent/create：把"添加成员"的表单值交给 ops.request_agent 校验后写一条创建请求进
         requests/pending/，200 回 {'ok': True, 'id': 请求编号}。请求体 {harness, name, desc, caps_mode, caps}，
-        五个字段都得在（缺了 400，与体不是对象同一句，不进 ops）；字段本身的校验是 ops 的事——
+        五个字段都得在（缺了 400，与体不是对象同一句，不进 ops）；第四期加可选字段 project（在项目
+        清单里才收得下；缺席或空串当没填，见 _body_project）；字段本身的校验是 ops 的事——
         Invalid 400 '参数不合法'，其余异常 500 固定句、原因进终端（同 _rename 的兜底）。"""
         req, problem = self._read_json_body()
         if problem is not None:
@@ -754,7 +778,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         try:
             rec = ops.request_agent(self.server.store, req['harness'], req['name'], req['desc'],
-                                    req['caps_mode'], req['caps'])
+                                    req['caps_mode'], req['caps'], _body_project(req))
         except ops.Invalid:
             self._json(400, {'error': '参数不合法'})
             return

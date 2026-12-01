@@ -251,7 +251,7 @@ def stop_router(store, wait=STOP_WAIT, step=WAIT_STEP) -> str:
 
 # ---- 界面的写请求、建群与删除（ui3：ui.py 的 POST 处理器照这些签名调）----
 
-def request_agent(store, harness, name, desc, caps_mode, caps) -> dict:
+def request_agent(store, harness, name, desc, caps_mode, caps, project=None) -> dict:
     """把"添加成员"的表单值校验后整成一条创建 agent 的请求写进 pending，返回写下的完整记录
     （编号、时间是 store.write_request 补的，只在返回值里）。
 
@@ -262,7 +262,10 @@ def request_agent(store, harness, name, desc, caps_mode, caps) -> dict:
       的 agent 请求在途；③ 说明是字符串且不超过 DESC_MAX 字；④ 能力档是 manual 或 auto；
     ⑤ manual 时 caps 是不超过 ask.MAX_CAPS 条的 [{name, desc}]、每条过 ask._cap_problem
       （校验过的原值入请求——裁决时的归一在 ask 那边，一层一层各管各的）；auto 时 caps 整个
-      忽略：不校验、也不落进请求（能力由新会话自己总结声明）。"""
+      忽略：不校验、也不落进请求（能力由新会话自己总结声明）；
+    ⑥ project（第四期，可省）：为 None 或空串不落字段；非空字符串必须与项目注册表
+      （store.projects，Task 2 的宽容读）里的某个标题精确相等——不是字符串（手工构造的
+      请求体里可能塞进数字）、或清单里没有，都抛 Invalid；过了随请求落 rec['project']。"""
     if not isinstance(harness, str) or not store.doorkeeper_of(harness):
         raise Invalid('该部门没有值守，先建立部门')
     if not valid_key(name):
@@ -282,8 +285,16 @@ def request_agent(store, harness, name, desc, caps_mode, caps) -> dict:
         raise Invalid('说明不能超过 %d 字' % DESC_MAX)
     if caps_mode not in ('manual', 'auto'):
         raise Invalid('能力档只能是 manual（手填）或 auto（自动）')
+    if project is not None and project != '':
+        # ⑥ 空串当没填；非空时必须是字符串、且在项目注册表的标题里——手工构造的请求体
+        # 可能塞进数字等非字符串，同样按不在清单里整条拒绝
+        titles = [p.get('title') for p in store.projects() if isinstance(p.get('title'), str)]
+        if not isinstance(project, str) or project not in titles:
+            raise Invalid('项目不在清单里：%s' % (project,))
     rec = {'kind': 'agent', 'harness': harness, 'name': name, 'desc': desc,
            'caps_mode': caps_mode}
+    if project:
+        rec['project'] = project            # None/空串不落字段：没填就是没填
     if caps_mode == 'manual':
         if not isinstance(caps, list):
             raise Invalid('能力项清单不是列表')
