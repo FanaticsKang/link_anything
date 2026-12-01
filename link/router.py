@@ -6,14 +6,19 @@ serve() 每轮开头认停止标记（数据根下的 router.stop），看到就
 开局按数据根的 bridge.json 挂桥线程（bridge.Bridge）与网关线程（bridgegw.Gateway），
 退出路径停止收尾（先网关后桥，各有界 join）。
 投递只发生在本模块与 ask.py 的路由处理器里，且都只由 router 调用。
+
+bridge/bridgegw/wbcdp 只在挂载点（_mount/serve 收尾）懒加载：cli 顶层 import 本模块，
+而 cli 又被 UserPromptSubmit/PostToolUse 钩子每次冷导入——顶层拉起这三个模块会连带
+http.server、wbcdp 的 urllib 重链，桥开不开都要多付 ~130ms/次（终审 F2 实测）；挪进
+用点后钩子链回落到 ask/wake 的旧重量。测试 patch 的 link.bridge.Bridge /
+link.bridgegw.Gateway 照旧拦得住——用点取的是调用时刻的模块属性。
 """
 import os
 import time
 import traceback
 from pathlib import Path
 
-from link import ask, bridge, bridgegw, wake, wbcdp
-from link.bridge import BRIDGE_JOIN_TIMEOUT
+from link import ask, wake
 from link.ported import now, read_json, replace_retry
 from link.store import Store
 
@@ -229,10 +234,12 @@ def _mount(store):
     """按数据根的 bridge.json 决定挂不挂桥与网关。宽容读法见 _bridge_on：关着就返回
     None。开着则构造 Bridge（driver_factory 一问一个新 WorkBuddyDriver 实例）与
     Gateway（端口 _bridge_port）；本函数只构造不启动，启动由 serve() 负责。
-    两个类都走模块属性访问（bridge.Bridge、bridgegw.Gateway）：测试 patch
+    bridge/bridgegw/wbcdp 在这里才 import（钩子热路径不付重链，见模块头）；两个
+    类都走模块属性访问（bridge.Bridge、bridgegw.Gateway）：测试 patch
     link.bridge.Bridge / link.bridgegw.Gateway 才拦得到。"""
     if not _bridge_on(store):
         return None
+    from link import bridge, bridgegw, wbcdp    # 懒加载（终审 F2）：只在真挂载时拉起重链
     return bridge.Bridge(store, lambda: wbcdp.WorkBuddyDriver()), \
         bridgegw.Gateway(store, port=_bridge_port(store))
 
@@ -275,6 +282,7 @@ def serve():
             pass
     finally:
         if mounted is not None:
+            from link.bridge import BRIDGE_JOIN_TIMEOUT   # 懒加载配套（终审 F2）：收尾才取桥的 join 上限
             svc_bridge, svc_gw = mounted
             svc_gw.stop()   # 网关先收：HTTP 收尾快，等待中的在途请求尽力回「桥正在停止」
             svc_gw.join(GW_JOIN_TIMEOUT)
