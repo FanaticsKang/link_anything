@@ -8,7 +8,7 @@
 
 **Tech Stack:** Python 3.12.9 纯标准库（unittest 测试）。无第三方依赖。
 
-**Spec:** `C:\Users\kang\Documents\project\link_anything\link_anything设计.md`（已批准）。执行者必须同时读 spec 与本计划。
+**Spec:** `C:\Users\kang\Documents\project\link_anything\docs\superpowers\specs\2026-11-28-link-anything-design.md`（已批准）。执行者必须同时读 spec 与本计划。
 
 **项目根：** `C:\Users\kang\Documents\project\link_anything`（下文相对路径都基于它）。
 **移植源：** `C:\Users\kang\.zcode\workspace\draft-2dc73b6f-56f6-41da-8383-9ac9af25e66f\zbridge\hub.py`（zbridge 原型，只读）。

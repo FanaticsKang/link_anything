@@ -363,7 +363,7 @@ prompt="{PATROL_PROMPT}"
 
 **Files:**
 - Test: `tests/test_e2e.py`（新增用例）
-- Modify（文档对齐）: spec §5.7/§10 补验收记录；`可视化界面设计.md` 开头的增补指引加一行指向第三期 spec
+- Modify（文档对齐）: spec §5.7/§10 补验收记录；`2026-11-29-link-anything-ui-design.md` 开头的增补指引加一行指向第三期 spec
 
 **Interfaces:**
 - Consumes: 前面全部

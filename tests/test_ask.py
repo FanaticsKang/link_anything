@@ -1,4 +1,4 @@
-"""ask.py 测试：能力项、清单、提问与回答的路由、等待与再取；对照《按需提问设计.md》第 9 节单元测试 1–10。"""
+"""ask.py 测试：能力项、清单、提问与回答的路由、等待与再取；对照《2026-11-30-link-anything-on-demand-ask-design.md》第 9 节单元测试 1–10。"""
 import json
 import os
 import subprocess
