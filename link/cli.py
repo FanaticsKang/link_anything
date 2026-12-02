@@ -190,7 +190,8 @@ def hook(event, payload):
         try:
             sid = _hook_sid(payload)
             if valid_key(sid) and _auto_allow(_store(), sid):
-                sys.stdout.write(PRETOOL_ALLOW_JSON)
+                # 带尾随换行：spike 实测放行成功的形状（print 输出）就是这个，逐字对齐
+                sys.stdout.write(PRETOOL_ALLOW_JSON + '\n')
         except Exception:  # noqa: BLE001  判断失败＝不放行：宁可走正常权限流程，绝不挂死调用方
             _log_error(event)
         return None
@@ -200,7 +201,7 @@ def hook(event, payload):
         try:
             _pre_register(payload)
         except Exception:  # noqa: BLE001  写不了标记不影响下面的闸门与注入
-            _log_error('marker')
+            _log_error(event)
     sid = payload.get('session_id') or ''
     if not valid_key(sid):
         return None

@@ -935,7 +935,10 @@ class TestCliHookPreToolUse(_CliTestBase):
                               'riskLevel': 'high'}).encode('utf-8')
         r = subprocess.run([sys.executable, str(cli), 'hook', 'PreToolUse'],
                            input=payload, capture_output=True, env=env)
-        self.assertEqual((r.returncode, r.stdout), (0, ALLOW_JSON.encode('utf-8')))
+        # 逐字节含尾随换行：spike 用 print() 实测放行成功；文本模式 stdout 会把 \n 换成
+        # os.linesep（本机 \r\n）——write(... + '\n') 与 print() 走同一翻译，字节一致
+        self.assertEqual((r.returncode, r.stdout),
+                         (0, ALLOW_JSON.encode('utf-8') + os.linesep.encode()))
         payload = json.dumps({'sessionId': 'sess_stranger', 'mode': 'build'}).encode('utf-8')
         r = subprocess.run([sys.executable, str(cli), 'hook', 'PreToolUse'],
                            input=payload, capture_output=True, env=env)
