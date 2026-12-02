@@ -365,6 +365,21 @@ class TestWait(_WakeTest):
         self.assertEqual(wake.wait(self.store, timeout=1.0, sleep=sleep, clock=clock, sid='sess_dk'), [])
         self.assertTrue(1.0 <= box[0] <= 1.0 + wake.WAIT_POLL)
 
+    def test_budget_counts_from_patrol_when_only_jobs(self):
+        # create-then-wait：只有创建待办时预算也从闸门放行那一刻起算——建 agent 花了 400 秒，
+        # 挂等只剩 140 秒；预算用完后再挂等，立刻返回
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': 'C'})
+        self.assertIsInstance(wake.gate(self.store, 'sess_dk', wake.PATROL_PROMPT, 'py', 'cli', ts=1000.0), str)
+        self.assertEqual(self.store.doorkeeper_of('zcode')['wait_started'], 1000.0)
+        box, clock, sleep = self._clock()
+        box[0] = 1400.0
+        self.assertEqual(wake.wait(self.store, sleep=sleep, clock=clock, sid='sess_dk'), [])
+        self.assertTrue(1540.0 <= box[0] <= 1540.0 + wake.WAIT_POLL)
+        box[0] = 1541.0
+        self.assertEqual(wake.wait(self.store, sleep=sleep, clock=clock, sid='sess_dk'), [])
+        self.assertEqual(box[0], 1541.0)
+
 
 class TestGate(_WakeTest):
 
@@ -438,7 +453,7 @@ class TestGate(_WakeTest):
             self.assertNotIn(form_value, text)
         self.assertEqual([r['id'] for r in self.store.pending_requests()], [])    # 已认领
         self.assertEqual([r['id'] for r in self.store.claimed_requests()], [rec['id']])
-        self.assertIsNone(self.store.doorkeeper_of('zcode')['wait_started'])    # 只有待办没有名单：不起预算
+        self.assertIsNotNone(self.store.doorkeeper_of('zcode')['wait_started'])    # 创建 agent：与有名单同样起算预算（create-then-wait）
 
     def test_gate_claims_each_request_once(self):
         # ②闸门只认领 pending：同一请求至多注入一次，第二轮拦下（请求已在 claimed 里）
@@ -570,6 +585,85 @@ class TestGate(_WakeTest):
                                   'desc': '', 'caps_mode': 'manual'})
         out = self.gate(wake.PATROL_PROMPT)
         self.assertLess(out.index('先做项目清单同步'), out.index('【link 值守】有'))
+
+    # ---- create-then-wait：建完 agent 就挂等（有会被真正建出来的创建待办＝有名单同等待遇）----
+
+    def test_gate_create_only_appends_wait_block(self):
+        # create-then-wait：只有创建待办——起算预算；注入＝待办段（尾句指向挂等说明）＋空行＋挂等段
+        rec = self.agent_request()
+        text = self.gate(wake.PATROL_PROMPT)
+        self.assertIsNotNone(self.store.doorkeeper_of('zcode')['wait_started'])
+        self.assertEqual([r['id'] for r in self.store.claimed_requests()], [rec['id']])
+        self.assertEqual(
+            text,
+            wake.render_jobs(self.store.claimed_requests(), self.PY, self.CLI, self.store,
+                             wait_follows=True) + '\n\n' + wake.render_wait(self.PY, self.CLI))
+        self.assertNotIn('没有名单就结束本轮', text)
+        for form_value in ('张三', '表单里的说明', '表单能力', '表单能力的说明'):
+            self.assertNotIn(form_value, text)
+
+    def test_gate_create_with_unregistered_project_does_not_wait(self):
+        # 创建待办的项目不在注册表里：整块跳过，没有 agent 会被建出来——不起预算、没有挂等段
+        self.agent_request(project='没有这个项目')
+        text = self.gate(wake.PATROL_PROMPT)
+        self.assertIn('有 0 项操作待执行', text)
+        self.assertIsNone(self.store.doorkeeper_of('zcode')['wait_started'])
+        self.assertNotIn('进入挂等', text)
+        self.assertTrue(text.endswith('没有名单就结束本轮。'))
+
+    def test_gate_waits_when_at_least_one_create_renders(self):
+        # 一批里两条创建待办、只有一条建得出来：建出来的那条就有要叫醒的人——照旧挂等
+        self.agent_request(project='没有这个项目')
+        ok = self.agent_request()
+        text = self.gate(wake.PATROL_PROMPT)
+        self.assertIn('有 1 项操作待执行', text)
+        self.assertIn('register --request %s' % ok['id'], text)
+        self.assertIn('进入挂等', text)
+        self.assertIsNotNone(self.store.doorkeeper_of('zcode')['wait_started'])
+
+    def test_gate_archive_only_and_harness_only_do_not_wait(self):
+        rec = self.store.write_request({'kind': 'archive', 'name': 'A', 'session_id': 'sid-A', 'harness': 'zcode'})
+        text = self.gate(wake.PATROL_PROMPT)
+        self.assertEqual(text, wake.render_jobs([rec], self.PY, self.CLI, self.store))   # 与改前逐字相同
+        self.assertIsNone(self.store.doorkeeper_of('zcode')['wait_started'])
+        self.store.write_request({'kind': 'harness', 'harness': 'wb', 'token': 'tok'})
+        text = self.gate(wake.PATROL_PROMPT)
+        self.assertIn('建立部门 wb 的值守', text)
+        self.assertTrue(text.endswith('没有名单就结束本轮。'))
+        self.assertNotIn('进入挂等', text)
+        self.assertIsNone(self.store.doorkeeper_of('zcode')['wait_started'])
+
+    def test_gate_archive_with_create_still_waits(self):
+        # 归档与创建同在一批：归档不挂等、创建挂等——有创建就挂等
+        self.store.write_request({'kind': 'archive', 'name': 'B', 'session_id': 'sid-B', 'harness': 'zcode'})
+        self.agent_request()
+        text = self.gate(wake.PATROL_PROMPT)
+        self.assertIn('（归档会话 sid-B）', text)
+        self.assertIn('进入挂等', text)
+        self.assertIsNotNone(self.store.doorkeeper_of('zcode')['wait_started'])
+
+    def test_gate_roster_and_create_injection_unchanged(self):
+        # 名单与创建待办并存：注入与改前逐字相同——先待办（原尾句）后名单，没有挂等段
+        self.request_for_a()
+        rec = self.agent_request()
+        text = self.gate(wake.PATROL_PROMPT)
+        self.assertEqual(text, wake.render_jobs([rec], self.PY, self.CLI, self.store) + '\n\n'
+                         + wake.render_wake([{'name': 'A', 'session_id': 'sid-A'}], self.PY, self.CLI))
+        self.assertIsNotNone(self.store.doorkeeper_of('zcode')['wait_started'])
+
+    def test_gate_roster_only_injection_unchanged(self):
+        self.request_for_a()
+        self.assertEqual(self.gate(wake.PATROL_PROMPT),
+                         wake.render_wake([{'name': 'A', 'session_id': 'sid-A'}], self.PY, self.CLI))
+
+    def test_gate_sync_block_then_jobs_then_wait(self):
+        # 注册表过期：同步块在最前，待办段（尾句指向挂等）居中，挂等段最后
+        self._drop_registry()
+        rec = self.agent_request()
+        text = self.gate(wake.PATROL_PROMPT)
+        self.assertEqual(text, wake.projects_sync_block(self.PY, self.CLI) + '\n\n'
+                         + wake.render_jobs([rec], self.PY, self.CLI, self.store, wait_follows=True)
+                         + '\n\n' + wake.render_wait(self.PY, self.CLI))
 
 
 class TestTemplates(unittest.TestCase):
