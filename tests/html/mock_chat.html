@@ -44,7 +44,11 @@
   ?latebody —— 帧壳先挂、整个内容块（.cr-agent__content/状态行/正文）迟到
               0.8 秒（W 真机实锤的竞态窗口：续问时新帧壳在、内容未挂，
               「最后一条正文」＝上一轮的旧答案，非空＋稳定＋不忙——稳定兜底
-              会在窗口里抢答旧正文）：钉「完成判定锚定本问的新帧」。
+              会在窗口里抢答旧正文）：钉「完成判定锚定本问的新帧」；
+  ?virtual —— 虚拟化列表（W 真机实锤：真实页 cr-message-list--virtual-anchored，
+              每条答案答完后只保留最后 3 帧、最旧的卸载——.cr-frame--left 的
+              数量与序号都会漂）：钉「按序号/计数锚定新帧会锚空（硬超时＋
+              读空＝[截断]）」，驱动必须按「本问问题帧之后的第一条左帧」锚定。
 -->
 <style>
   body { font-family: sans-serif; margin: 20px; }
@@ -74,6 +78,7 @@
   var stall = params.has('stall');
   var delayFirst = params.has('delayfirst');
   var lateBody = params.has('latebody');
+  var virtualList = params.has('virtual');
   var input = document.querySelector('[data-slate-editor="true"]');
   var send = document.querySelector('button.cr-send-button');
   var list = document.querySelector('.cr-message-list');
@@ -147,6 +152,14 @@
     if (!question) { return; }
     input.textContent = '';
     send.disabled = true;
+    // 真实页（W 真机实锤）：用户的问题渲染成一条 .cr-frame--right，紧随其后
+    // 的 .cr-frame--left 才是它的答案——驱动据此锚定「本问的答案帧」（序号/
+    // 计数在虚拟化列表里会漂，见 ?virtual）
+    var qframe = document.createElement('div');
+    qframe.className = 'cr-frame cr-frame--right';
+    qframe.innerHTML = '<div class="cr-frame__content"></div>';
+    qframe.firstChild.textContent = question;
+    list.appendChild(qframe);
     var frame = document.createElement('div');
     frame.className = 'cr-frame cr-frame--left';
     // 真实页（W2 逐拍实测）：帧从出生就带 data-status="complete"（不是流式
@@ -209,6 +222,11 @@
           var t = cur && cur.querySelector('[class*="_titleStatic"]');
           if (t && t.textContent === '新任务') {
             t.textContent = question.slice(0, 30);
+          }
+          // ?virtual：虚拟化列表——答案答完后只保留最后 3 帧（真实页
+          // cr-message-list--virtual-anchored 的实况：最旧的帧被卸载）
+          if (virtualList) {
+            while (list.children.length > 3) { list.removeChild(list.firstChild); }
           }
         }
         return;

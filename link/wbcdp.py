@@ -184,6 +184,14 @@ def _js(value):
     return json.dumps(value)
 
 
+def _q_head(question):
+    """问题开头（锚定用）：空白折叠成单空格、取前 30 字。答案帧＝「最后一条
+    文本含它的右帧」之后的第一条左帧——右帧 innerText 在 JS 侧同样折叠空白后
+    indexOf 比对（见 _frame_state）。取 30 字够唯一、又不至于被渲染层的换行/
+    折叠差异绊倒。"""
+    return ' '.join(str(question).split())[:30]
+
+
 class WorkBuddyDriver:
     """驱动 WorkBuddy 聊天页回答问题：ask 一次＝一条全新 CDP 连接。"""
 
@@ -216,10 +224,10 @@ class WorkBuddyDriver:
             if new_topic:
                 self._click_new_chat(page)
             self._type_question(page, question)
-            baseline = self._count_replies(page)
+            q_head = _q_head(question)
             self._click_send(page)
-            truncated = self._wait_completion(page, baseline)
-            return self._read_reply(page, truncated, baseline)
+            truncated = self._wait_completion(page, q_head)
+            return self._read_reply(page, truncated, q_head)
         finally:
             page.close()
 
@@ -365,43 +373,49 @@ class WorkBuddyDriver:
     # ---- 等完成与读回复 ----
 
     def _count_replies(self, page) -> int:
-        """此刻在场的回答帧数量（发送前数一次当基线：新帧＝本轮的答案，
-        续聊模式下的旧帧不算）。"""
+        """此刻在场的回答帧数量（诊断/测试用；完成判定不再靠它——见 _frame_state）。"""
         return int(page.evaluate(
             'document.querySelectorAll(%s).length' % _js(self._selectors['replies'])) or 0)
 
-    def _frame_state(self, page, index):
-        """读第 index 个回答帧（0 基）**自己**的状态：{exists, text, busy}。
+    def _frame_state(self, page, q_head):
+        """本问答案帧**自己**的状态：{exists, text, busy}。
 
-        完成判定与读回都锚定「本问新增的那一帧」（index＝发送前的帧数），
-        不在全文档里取「最后一个」——真机实锤（W 验收）：续问发送后新帧的
-        壳先挂、内容块/状态行晚挂，这个窗口里全文档最后一条正文是**上一轮
-        的旧答案**（非空＋稳定＋不忙），稳定兜底会在窗口里抢答旧正文。锚定
-        新帧后：帧不在＝等；正文空＝等（首字未到）；busy 在本帧上判。"""
+        锚定法（W 真机实锤，两轮）：**最后一条文本含本问开头（q_head）的
+        .cr-frame--right（用户的问题帧）之后的第一条 .cr-frame--left**。
+        不按计数/序号——消息列表是虚拟化的（cr-message-list--virtual-anchored），
+        旧帧卸载让 .cr-frame--left 的数量/序号都漂，按序号锚定会锚空（第三问
+        180 秒硬超时交白卷 '[截断]'）；也不在全文档取「最后一条正文」——续问
+        发送后新帧壳先挂、内容块/状态行晚挂，窗口里最后一条正文是**上一轮的
+        旧答案**（非空＋稳定＋不忙），稳定兜底会抢答（第二问 7 秒拿到第一问
+        的答案）。问题帧与新答案永远在底部、永远挂载；问题帧还没挂＝exists
+        False（不回退到上一条右帧——那又回到抢答竞态）。锚定后：帧不在＝等；
+        正文空＝等（首字未到）；busy 在本帧上判。q_head＝本问打进去的文本
+        开头（空白折叠后），ask() 给。"""
         return page.evaluate(
-            '(function(){var fs=document.querySelectorAll(%s);'
-            'if(fs.length<=%d){return {exists:false,text:"",busy:false};}'
-            'var f=fs[%d];'
-            'var b=f.querySelector(%s);'
-            'return {exists:true,text:(b?(b.innerText||""):""),'
-            'busy:!!f.querySelector(%s)};})()'
-            % (_js(self._selectors['replies']), index, index,
-               _js(self._selectors['reply_body']), _js(self._selectors['busy'])))
+            '(function(){var frames=document.querySelectorAll(".cr-frame");var anchor=-1;'
+            'for(var i=0;i<frames.length;i++){'
+            'if(frames[i].classList.contains("cr-frame--right")'
+            '&&((frames[i].innerText||"").replace(/\\s+/g," ").indexOf(%s)>=0)){anchor=i;}}'
+            'if(anchor<0){return {exists:false,text:"",busy:false};}'
+            'for(var j=anchor+1;j<frames.length;j++){'
+            'if(!frames[j].classList.contains("cr-frame--left")){continue;}'
+            'var f=frames[j];var b=f.querySelector(%s);'
+            'return {exists:true,text:(b?(b.innerText||""):""),busy:!!f.querySelector(%s)};}'
+            'return {exists:false,text:"",busy:false};})()'
+            % (_js(q_head), _js(self._selectors['reply_body']), _js(self._selectors['busy'])))
 
-    def _wait_completion(self, page, baseline):
-        """等回复写完，返回是否硬超时截断。baseline＝发送前在场的回答帧数，
-        本问的新答案＝第 baseline 帧（0 基）——一切判据都锚定它（_frame_state）。
+    def _wait_completion(self, page, q_head):
+        """等回复写完，返回是否硬超时截断。一切判据锚定本问的答案帧
+        （_frame_state：最后一条含本问开头的右帧之后的第一条左帧）。
 
-        完成信号（W2 逐拍实测于真实页）：新帧出现之后看它自己的忙碌态——
+        完成信号（W2 逐拍实测于真实页）：答案帧出现之后看它自己的忙碌态——
         busy 命中＝帧的状态行还没挂 cr-collapse--completed＝还在答（深度思考
         中／继续处理任务过程都算），此期间文本稳定兜底不得抢答；状态行挂上
         --completed＝答完。状态行不在的界面版本才允许文本稳定兜底：本帧正文
         innerText 连续 stable_seconds 不变即判完——**正文为空时两条判据都
         不生效**（帧已挂、首字未到≠答完，空正文稳定 4 秒会被当成答完而交白
-        卷——W2 实锤）。新帧还没出现（排队／首字未到）时同样一直等到
-        total_timeout 用尽＝截断。锚定本帧（而非全文档最后一个正文）堵的是
-        续问竞态：新帧壳已挂、内容未挂的窗口里旧正文非空＋稳定＋不忙，兜底
-        会抢答（W 验收真机实锤）。轮询里每步 evaluate 的超时都是构造时的
+        卷——W2 实锤）。答案帧还没出现（排队／首字未到）时同样一直等到
+        total_timeout 用尽＝截断。轮询里每步 evaluate 的超时都是构造时的
         step_timeout。
         """
         deadline = time.monotonic() + self._total_timeout
@@ -412,7 +426,7 @@ class WorkBuddyDriver:
         while True:
             if time.monotonic() >= deadline:
                 return True                 # 硬超时：截断
-            state = self._frame_state(page, baseline)
+            state = self._frame_state(page, q_head)
             if state['exists']:
                 busy = bool(state['busy'])
                 if busy:
@@ -429,18 +443,22 @@ class WorkBuddyDriver:
             remaining = deadline - time.monotonic()
             time.sleep(min(poll, remaining) if remaining > 0 else 0.0)
 
-    def _read_reply(self, page, truncated, baseline):
-        """读**本问那一帧**（第 baseline 个）正文的 innerHTML 还原成 markdown
-        （状态行与消耗页脚在正文节点之外，不会混进答案；锚定本帧的理由见
-        _frame_state——全文档取最后一个在续问竞态窗口里会读到旧答案）；strip
-        后为空抛 CDPError('没读到回复')。截断时在结尾补 '\\n\\n[截断]' 标记。"""
+    def _read_reply(self, page, truncated, q_head):
+        """读**本问答案帧**正文的 innerHTML 还原成 markdown（锚定法同
+        _frame_state：最后一条含本问开头的右帧之后的第一条左帧；状态行与
+        消耗页脚在正文节点之外，不会混进答案）；strip 后为空抛
+        CDPError('没读到回复')。截断时在结尾补 '\\n\\n[截断]' 标记。"""
         html = page.evaluate(
-            '(function(){var fs=document.querySelectorAll(%s);'
-            'if(fs.length<=%d){return "";}'
-            'var b=fs[%d].querySelector(%s);'
-            'return b?(b.innerHTML||""):"";})()'
-            % (_js(self._selectors['replies']), baseline, baseline,
-               _js(self._selectors['reply_body'])))
+            '(function(){var frames=document.querySelectorAll(".cr-frame");var anchor=-1;'
+            'for(var i=0;i<frames.length;i++){'
+            'if(frames[i].classList.contains("cr-frame--right")'
+            '&&((frames[i].innerText||"").replace(/\\s+/g," ").indexOf(%s)>=0)){anchor=i;}}'
+            'if(anchor<0){return "";}'
+            'for(var j=anchor+1;j<frames.length;j++){'
+            'if(!frames[j].classList.contains("cr-frame--left")){continue;}'
+            'var b=frames[j].querySelector(%s);return b?(b.innerHTML||""):"";}'
+            'return "";})()'
+            % (_js(q_head), _js(self._selectors['reply_body'])))
         text = wbmark.html_to_markdown(html if isinstance(html, str) else '')
         if truncated:
             text += '\n\n[截断]'
