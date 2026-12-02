@@ -1334,6 +1334,13 @@ class TestPage(unittest.TestCase):
         for needle in ('dept-toggle', 'dept-rename', 'dept-edit', 'dept-logo'):
             self.assertIn(needle, self.html)
 
+    def test_page_closes_modal_only_when_press_started_on_backdrop(self):
+        # 验收发现（2026-12-02）：在输入框里按下、拖选文字、在遮罩上松开——浏览器把 click 派发到
+        # 两者的公共祖先（遮罩），若只看 click 落点就当成"点遮罩＝取消"，表单会凭空关闭。
+        # 关闭必须同时要求按下也在遮罩上（mousedown 记下的标记）
+        self.assertIn("modalEl.addEventListener('mousedown'", self.html)
+        self.assertIn('modalDownOnBackdrop', self.html)
+
     def test_page_fetches_only_known_api_paths(self):
         # fetch 仍然只有一处（全走 request()，自动带 Authorization 头）；页面里出现的每条 /api/ 路径
         # 都对得上白名单——多写一个字母也算打错路。第三期把 GET 轮询扩成轮询＋六条写接口
