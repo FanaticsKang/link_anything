@@ -112,8 +112,10 @@ def claim(store, ts=None, harness=None):
 def wait(store, timeout=WAIT_MAX, sleep=time.sleep, clock=now, sid=None):
     """挂等：每 WAIT_POLL 秒看一眼队列，一有本部门的请求立刻认领并返回名单；超时或本轮预算
     用完返回 []。挂着的只有别部门的请求时不算「有请求」：继续等本部门的，到点才超时——
-    空名单只属于超时、预算用完、换了值守会话三种情形，多一种的话，反复调用 wait 的循环
-    （wake-wait 的用法）就会不睡地空转。
+    空名单只属于超时、预算用完、换了值守会话、本部门来了新的待办四种情形。前三种之外若把
+    「别部门的请求挂着」也算进去，反复调用 wait 的循环（wake-wait 的用法）就会不睡地空转；
+    第四种不会：值守一见 [] 就结束本轮，待办留给下一轮巡检的闸门认领（create-then-wait）。
+    待办只看不动（store.claimable_requests，判据同 claim_requests）：挂等不认领待办。
     负数超时按 0 处理；NaN 当作默认值 WAIT_MAX（±inf 不另作处理：+inf 被夹到上限，-inf 按负数立刻返回）。
     认领与记账（巡检章、本轮预算）都按部门：本会话是哪个部门的值守（经 doorkeeper_by_session
     反查）就只认领哪个部门的请求，章也只盖在那个部门的登记上。传了 sid（值守会话的 ID）时，
@@ -159,6 +161,10 @@ def wait(store, timeout=WAIT_MAX, sleep=time.sleep, clock=now, sid=None):
                 return roster
             # 认领回空：挂着的都是别部门的请求（认领按部门过滤，见 claim_wake），或刚好被
             # 别的收取者抢走——都不算「有请求」，继续等本部门的，到点才超时
+        if store.claimable_requests(harness):
+            # 本部门的闸门现在就会认领的待办来了：结束挂等让值守收工，下一轮巡检去处理它
+            stamp(harness)
+            return []
         if clock() >= deadline:
             stamp(harness)
             return []

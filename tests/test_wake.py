@@ -313,6 +313,58 @@ class TestWait(_WakeTest):
         self.assertEqual(wake.wait(self.store, timeout=1.0, sleep=sleep, clock=clock, sid='sess_wb'), [])
         self.assertTrue(1.0 <= box[0] <= 1.0 + wake.WAIT_POLL)     # 等满窗口，没有空手短路
 
+    def test_wait_ends_when_own_job_arrives(self):
+        # create-then-wait：挂等期间本部门的闸门现在就会认领的待办来了——立刻结束（返回 []），
+        # 不等到超时；盖巡检章；请求原样留在 pending（挂等不认领待办）
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        box, clock, sleep = self._clock()
+
+        def sleep_then_job(s):
+            sleep(s)
+            if box[0] >= 2 * wake.WAIT_POLL:
+                self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': 'C'})
+        self.assertEqual(wake.wait(self.store, timeout=30.0, sleep=sleep_then_job, clock=clock, sid='sess_dk'), [])
+        self.assertAlmostEqual(box[0], 2 * wake.WAIT_POLL)       # 第 3 次轮询看到待办就返回，没有等满 30 秒
+        self.assertEqual(self.store.doorkeeper_of('zcode')['last_patrol'], box[0])
+        self.assertEqual([r['name'] for r in self.store.pending_requests()], ['C'])
+        self.assertEqual(self.store.claimed_requests(), [])
+
+    def test_wait_returns_at_once_when_own_job_already_pending(self):
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': 'C'})
+        box, clock, sleep = self._clock()
+        self.assertEqual(wake.wait(self.store, sleep=sleep, clock=clock, sid='sess_dk'), [])
+        self.assertEqual(box[0], 0.0)
+        # 老用法（不传 sid，按 zcode 部门算）：同样立刻返回
+        self.assertEqual(wake.wait(self.store, sleep=sleep, clock=clock), [])
+        self.assertEqual(box[0], 0.0)
+
+    def test_wait_ignores_other_harness_jobs(self):
+        # 只有别部门的待办：不算，继续等到超时（不空手短路，同 test_wait_ignores_other_harness_pending_requests）
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        self.store.write_request({'kind': 'agent', 'harness': 'wb', 'name': 'W'})
+        box, clock, sleep = self._clock()
+        self.assertEqual(wake.wait(self.store, timeout=1.0, sleep=sleep, clock=clock, sid='sess_dk'), [])
+        self.assertTrue(1.0 <= box[0] <= 1.0 + wake.WAIT_POLL)
+        self.assertEqual([r['name'] for r in self.store.pending_requests()], ['W'])
+
+    def test_wait_ends_when_harness_job_arrives(self):
+        # kind=harness 的建部门请求没有自己的值守，哪个部门的值守先巡到谁认领——挂等里的值守也要让路
+        self.store.set_harness_doorkeeper('wb', 'sess_wb')
+        self.store.write_request({'kind': 'harness', 'harness': 'chatgpt', 'token': 't'})
+        box, clock, sleep = self._clock()
+        self.assertEqual(wake.wait(self.store, timeout=5.0, sleep=sleep, clock=clock, sid='sess_wb'), [])
+        self.assertEqual(box[0], 0.0)
+
+    def test_wait_ignores_unreadable_pending_file(self):
+        # pending 里的坏文件（不是 JSON、解不成 UTF-8）读不出：不算待办，不打断挂等——与闸门认领时原地跳过同一待遇
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        (self.store.requests_dir / 'pending' / 'bad.json').write_text('不是 JSON', encoding='utf-8')
+        (self.store.requests_dir / 'pending' / 'zz-bad.json').write_bytes(b'\xff\xfe\xfa garbage')
+        box, clock, sleep = self._clock()
+        self.assertEqual(wake.wait(self.store, timeout=1.0, sleep=sleep, clock=clock, sid='sess_dk'), [])
+        self.assertTrue(1.0 <= box[0] <= 1.0 + wake.WAIT_POLL)
+
 
 class TestGate(_WakeTest):
 
