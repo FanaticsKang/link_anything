@@ -87,6 +87,13 @@ def _check_project_entry(entry):
         raise ValueError('暂存里有非本机的项目条目：%r' % (entry,))
 
 
+def _request_claimable_by(rec: dict, harness: str) -> bool:
+    """这条待办归哪个部门的值守认领：kind=='harness'（建部门请求——还没有部门值守在，哪个部门的
+    值守先巡到哪个认领），或 harness 字段等于给定部门。claim_requests（真认领）与 claimable_requests
+    （只读判断）共用这一条判据，两种读法不会走样。"""
+    return rec.get('kind') == 'harness' or rec.get('harness') == harness
+
+
 class Store:
 
     def __init__(self, root):
@@ -795,7 +802,7 @@ class Store:
                     continue  # 读不出内容：认不出是哪个部门的，原地不动
                 if not isinstance(rec, dict):
                     continue
-                if rec.get('kind') != 'harness' and rec.get('harness') != harness:
+                if not _request_claimable_by(rec, harness):
                     continue  # 别部门的：留给它的值守
                 try:
                     replace_retry(f, self.requests_dir / 'claimed' / f.name)
@@ -803,6 +810,12 @@ class Store:
                     continue  # 已被取消或被别的认领者取走
                 got.append(rec)
         return got
+
+    def claimable_requests(self, harness: str) -> list[dict]:
+        """pending 里本部门的闸门现在就会认领的请求（只读、不搬）：判据与 claim_requests 同一条
+        （_request_claimable_by）。挂等用它发现「值守忙着的时候来了新待办」（create-then-wait）。
+        读法同 pending_requests：读不出的坏文件跳过。"""
+        return [rec for rec in self.pending_requests() if _request_claimable_by(rec, harness)]
 
     def request(self, rid: str) -> dict | None:
         """编号为 rid 的请求（只在 claimed 里找）：没有、读不出、读出来不是对象（手改过）都返回
