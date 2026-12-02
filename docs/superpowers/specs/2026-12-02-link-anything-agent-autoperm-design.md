@@ -46,4 +46,8 @@
 
 - 自动部分全过：618→629 测试＋126 子测试（任务级评审一轮＋修复轮——allow JSON 补尾随换行对齐 spike 实测形状〔Windows 文本模式实际管道字节＝`\r\n`，子进程断言钉 `os.linesep`〕＋marker 日志标签；复审零开放）。
 - 真机冒烟（2026-12-02，临时 LINK_DATA＋钩子临时指向 worktree 代码）：值守 CreateSession 建 changan 会话后，**全程零点击**——会话状态始终 running（从未 needs_attention），预登记标记按设计落 `data/preagents/`，`register --request` 无人批准入队、记录带 project=changan、欢迎信已投；auto 档探索 changan 仓库自我声明 8 条能力并落库；按建议行自改名 `ap1@link`。冒烟会话已归档、冒烟台与临时钩子指向已清。
-- 生产装载路径：合并后主检出 `hooks on`（config 三事件全部指向主检出 cli.py）即为常驻状态；冒烟期间生产值守巡检短暂被拦（钩子读 worktree 数据根）、恢复后自愈。
+- 生产装载路径：合并后主检出 `hooks on`（config 三事件全部指向主检出 cli.py）即为常驻状态。
+- 更正（2026-12-02 晚复核应用日志）：冒烟期间（钩子临时指向 worktree，17:49:14–17:58:52）**生产值守并没有被拦**——值守会话的钩子命令路径在会话创建时就绑定为主检出，日志显示窗口内 17:58:14 的巡检照常认领请求并代建了 zhuanli。受影响的是窗口期内**新建**的会话（见末条）。
+- 生产验证（2026-12-02 晚，钩子已指回主检出后）：经界面同一条 `ops.request_agent` 入队 ap2（auto 档、project=changan），**全程零点击**——请求 21:28:59 入队→值守 21:29:25 认领→21:29:42 会话建立、标记落生产 `data/preagents/`→21:30:25 注册（记录带 project=changan）→21:33:10 声明 7 条能力→21:33:22 改名 `ap2@link`；应用日志 29 次工具调用＝29 次 `hook.run.allowed`（source `config.PreToolUse.0.0`）、0 次 `tool.permission.resolved`。测完经 `ops.delete_agent` 删除，值守归档会话、请求销账。
+- 在役 router 免重启（判定依据）：serve 进程 17:16:41 启动，晚于它导入的全部模块（router/store/wake/ops/ui，10:04:53）；autoperm 只改 cli.py，serve 进程不导入它，钩子每次都是新进程。
+- 教训——冒烟窗口期的遗留：窗口内 17:58:19 建成的会话 zhuanli 按本节机制**绑定了 worktree 路径**：当次零点击成立（标记落在 worktree 数据根的 `preagents/`），但其后钩子不注入（18:02 被唤醒后靠自己跑 `inbox` 才取到信）、标记 10 分钟过期后重新要批准，只能删除重建。此后凡改 config 的冒烟，前后都按应用日志 `session_create.completed` 核对窗口期内建出的会话，link agent 一律重建。

@@ -163,6 +163,7 @@
 - **页面数据**：快照 `projects` 与 `agents[].project` 齐备（smoke4 归 changan 组、请求全销账）。
 - spike 定谳（2026-12-02）：新会话自改名可行（独立 spike 会话实测 applied，§5.6 主路径成立，备选作废）。
 - 冒烟会话与 spike 会话均归档，冒烟台与临时服务器已清。
+- 生产复核（2026-12-02 晚，autoperm 上线后，生产数据）：值守经生产注册表代建 ap2（auto 档、project=changan）——会话落在 changan 项目（projectId 与注册表一致、工作目录 `…\agent\changan`）、在役 router（17:16:41 启动）处理的注册记录带 `project: changan`、自改名 `ap2@link`，全程零点击（见 autoperm spec §6）；在役 zhuanli（专利相关）同样经值守代建并带 project。测完已删。
 
 留给操作者：①§9 观察项（CreateSession 建的会话在侧边栏归「任务」还是 changan）；②带项目的界面实操验收（上列操作者步骤，连同第三期 §10 欠的五步）。
 
