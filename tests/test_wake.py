@@ -178,6 +178,20 @@ class TestSweep(_WakeTest):
         self.assertEqual([r['name'] for r in self.store.pending_wake()], ['A', 'C'])
         self.assertEqual(bad, ['B.json'])
 
+    # ---- Task 8：服务 sid（桥与网关）不参与唤醒 ----
+
+    def test_service_sid_agents_are_not_swept(self):
+        # 桥（link-bridge-workbuddy）与网关（link-bridge-workbuddy-gw）都是 serve 宿
+        # 线程的注册身份：不是 zcode 会话、没有 hook 心跳，空闲＋有信也不叫——唤醒
+        # 请求只会白转一轮；同盘的普通会话照常被写请求
+        self.store.register('workbuddy', 'link-bridge-workbuddy', 'local', '')
+        self.store.register('workbuddy-gw', 'link-bridge-workbuddy-gw', 'local', '')
+        for n in ('workbuddy', 'workbuddy-gw', 'A'):
+            mail(self.store, n)
+            make_idle(self.store, n, 1000.0)
+        self.assertEqual(wake.sweep(self.store, ts=1000.0), 1)   # 只叫 A
+        self.assertEqual([r['name'] for r in self.store.pending_wake()], ['A'])
+
 
 class TestWait(_WakeTest):
 

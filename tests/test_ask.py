@@ -1,4 +1,4 @@
-"""ask.py 测试：能力项、清单、提问与回答的路由、等待与再取；对照《按需提问设计.md》第 9 节单元测试 1–10。"""
+"""ask.py 测试：能力项、清单、提问与回答的路由、等待与再取；对照《2026-11-30-link-anything-on-demand-ask-design.md》第 9 节单元测试 1–10。"""
 import json
 import os
 import subprocess
@@ -460,7 +460,9 @@ class TestRouting(_AskTest):
         self.assertIsNone(self.store.ask_record('s1'))
 
     def test_long_bodies_are_cut_to_max_body(self):
-        self.assertEqual(len(self.store.enqueue_answer('B', 's1', '长' * 9000, 'a1')['body']), store.MAX_BODY)
+        self.assertEqual(store.MAX_ANSWER_BODY, 32000)
+        self.assertEqual(len(self.store.enqueue_answer('B', 's1', '长' * 9000, 'a1')['body']), 9000)
+        self.assertEqual(len(self.store.enqueue_answer('B', 's1', '长' * 33000, 'a2')['body']), store.MAX_ANSWER_BODY)
         self.assertEqual(len(self.store.enqueue_ask('A', 'q1', '查合同', '题' * 9000, 's2')['body']), store.MAX_BODY)
 
     def test_ask_replayed_is_delivered_once_and_keeps_answered(self):

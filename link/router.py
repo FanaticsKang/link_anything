@@ -2,8 +2,16 @@
 
 扫中心队列 → decision()（v1 = 查出边 fan-out）→ 投递或退回；提问与回答交给 ask.py 的路由处理器；
 处理注册请求、能力变更（caps 队列）与接线变更事件；崩溃后从 processing/ 恢复。
-serve() 每轮开头认停止标记（数据根下的 router.stop），看到就删掉并退出。
+serve() 每轮开头认停止标记（数据根下的 router.stop），看到就删掉并退出；
+开局按数据根的 bridge.json 挂桥线程（bridge.Bridge）与网关线程（bridgegw.Gateway），
+退出路径停止收尾（先网关后桥，各有界 join）。
 投递只发生在本模块与 ask.py 的路由处理器里，且都只由 router 调用。
+
+bridge/bridgegw/wbcdp 只在挂载点（_mount/serve 收尾）懒加载：cli 顶层 import 本模块，
+而 cli 又被 UserPromptSubmit/PostToolUse 钩子每次冷导入——顶层拉起这三个模块会连带
+http.server、wbcdp 的 urllib 重链，桥开不开都要多付 ~130ms/次（终审 F2 实测）；挪进
+用点后钩子链回落到 ask/wake 的旧重量。测试 patch 的 link.bridge.Bridge /
+link.bridgegw.Gateway 照旧拦得住——用点取的是调用时刻的模块属性。
 """
 import os
 import time
@@ -11,7 +19,7 @@ import traceback
 from pathlib import Path
 
 from link import ask, wake
-from link.ported import now, replace_retry
+from link.ported import now, read_json, replace_retry
 from link.store import Store
 
 PY = 'C:/Users/kang/AppData/Local/Programs/Python/Python312/python.exe'
@@ -21,6 +29,12 @@ SCAN_INTERVAL = 0.3
 HEARTBEAT_INTERVAL = 1.0
 # 同一个坏 agent 记录最多隔这么久记一次日志：巡检每 5 秒一轮，每轮都记就是每 5 秒一条，而日志没有轮转
 BAD_AGENT_LOG_INTERVAL = 3600.0
+# 桥开关配置（cli 的 bridge on/off 写它，serve 开局读它）：形如 {"workbuddy": true, "port": 8765}
+BRIDGE_CONF_NAME = 'bridge.json'
+# bridge.json 不给 port（或缺字段、类型怪）时的网关端口
+BRIDGE_DEFAULT_PORT = 8765
+# serve 收尾时网关的 join 上限（秒）：HTTP 收尾快，不用像桥那样等在制问答答完
+GW_JOIN_TIMEOUT = 10.0
 
 BOUNCE_REASON = '消息无处投递：没有可用的发送通道，请让操作者为你接线'
 CHANNEL_CN = {'send': '只能发', 'recv': '只能收', 'both': '双向', 'none': '未接线'}
@@ -192,29 +206,93 @@ def maybe_sweep(store, state, ts=None):
         return 0
 
 
+def _bridge_conf(store) -> dict:
+    """bridge.json 的宽容读法：读不出（没有文件、坏 JSON、被占死）、读出来不是
+    对象——一律当作空配置；开着时形如 {"workbuddy": true, "port": 8765}。"""
+    try:
+        rec = read_json(store.root / BRIDGE_CONF_NAME)
+    except (ValueError, OSError):
+        return {}
+    return rec if isinstance(rec, dict) else {}
+
+
+def _bridge_on(store) -> bool:
+    """桥开关（v1 只认 workbuddy 项）：配置读不出或 workbuddy 不真，一律按关。"""
+    return bool(_bridge_conf(store).get('workbuddy'))
+
+
+def _bridge_port(store) -> int:
+    """网关端口：bridge.json 的 port 字段；缺了或不是 0~65535 的整数按默认
+    BRIDGE_DEFAULT_PORT。"""
+    port = _bridge_conf(store).get('port')
+    if isinstance(port, int) and not isinstance(port, bool) and 0 <= port <= 65535:
+        return port
+    return BRIDGE_DEFAULT_PORT
+
+
+def _mount(store):
+    """按数据根的 bridge.json 决定挂不挂桥与网关。宽容读法见 _bridge_on：关着就返回
+    None。开着则构造 Bridge（driver_factory 一问一个新 WorkBuddyDriver 实例）与
+    Gateway（端口 _bridge_port）；本函数只构造不启动，启动由 serve() 负责。
+    bridge/bridgegw/wbcdp 在这里才 import（钩子热路径不付重链，见模块头）；两个
+    类都走模块属性访问（bridge.Bridge、bridgegw.Gateway）：测试 patch
+    link.bridge.Bridge / link.bridgegw.Gateway 才拦得到。"""
+    if not _bridge_on(store):
+        return None
+    from link import bridge, bridgegw, wbcdp    # 懒加载（终审 F2）：只在真挂载时拉起重链
+    return bridge.Bridge(store, lambda: wbcdp.WorkBuddyDriver()), \
+        bridgegw.Gateway(store, port=_bridge_port(store))
+
+
 def serve():
-    """常驻路由循环。开局清掉残留的停止标记、恢复 processing/ 残留；
-    每轮开头看到停止标记就删掉并退出，Ctrl+C 同样干净退出；
-    循环内异常记日志继续，不退出。每轮路由之后做一次唤醒巡检（maybe_sweep 自带间隔节流）。"""
+    """常驻路由循环。开局清掉残留的停止标记、恢复 processing/ 残留、按 bridge.json
+    挂桥线程与网关线程；每轮开头看到停止标记就删掉并退出，Ctrl+C 同样干净退出——
+    两条退出路径都走 finally 收尾：先网关后桥（网关 stop 后 serve 循环 ≤0.3 秒自查
+    收尾、在途请求尽力回「桥正在停止」，HTTP 收尾快，join 上限 GW_JOIN_TIMEOUT；
+    桥不再认领新信、在制的那条问答照常答完，join 上限 BRIDGE_JOIN_TIMEOUT），join
+    到点线程还活着＝收尾超时，各记 log/router-errors.log 后照退（两个线程都是守护
+    线程，病态卡死拦不住进程退出）；循环内异常记日志继续，不退出。每轮路由之后做
+    一次唤醒巡检（maybe_sweep 自带间隔节流）。"""
     root = Path(os.environ.get('LINK_DATA') or DATA_ROOT)
     store = Store(root)
     store.clear_stop()  # 上一次没被消费的停止标记：不清掉，循环第一轮就会退出
     store.reclaim_processing()
+    mounted = _mount(store)
+    threads = (None, None)          # start 返回的线程句柄：收尾判 join 超时用
+    if mounted is not None:
+        threads = (mounted[0].start(), mounted[1].start())   # 先桥后网关，顺序照 _mount 的元组
     last_hb = 0.0
     sweep_state = {}
     try:
-        while True:
-            if store.stop_requested():  # 在内层 try 之外：查、删标记时抛的 OSError 不被单轮异常处理吞掉，原样让 serve() 退出
-                store.clear_stop()
-                break
-            try:
-                if now() - last_hb >= HEARTBEAT_INTERVAL:
-                    store.write_heartbeat()
-                    last_hb = now()
-                run_once(store)
-                maybe_sweep(store, sweep_state)
-            except Exception:  # noqa: BLE001  serve 不因单轮异常退出
-                _log_router_error(store, 'serve 循环异常（已继续）')
-            time.sleep(SCAN_INTERVAL)
-    except KeyboardInterrupt:
-        pass
+        try:
+            while True:
+                if store.stop_requested():  # 在内层 try 之外：查、删标记时抛的 OSError 不被单轮异常处理吞掉，原样让 serve() 退出
+                    store.clear_stop()
+                    break
+                try:
+                    if now() - last_hb >= HEARTBEAT_INTERVAL:
+                        store.write_heartbeat()
+                        last_hb = now()
+                    run_once(store)
+                    maybe_sweep(store, sweep_state)
+                except Exception:  # noqa: BLE001  serve 不因单轮异常退出
+                    _log_router_error(store, 'serve 循环异常（已继续）')
+                time.sleep(SCAN_INTERVAL)
+        except KeyboardInterrupt:
+            pass
+    finally:
+        if mounted is not None:
+            from link.bridge import BRIDGE_JOIN_TIMEOUT   # 懒加载配套（终审 F2）：收尾才取桥的 join 上限
+            svc_bridge, svc_gw = mounted
+            svc_gw.stop()   # 网关先收：HTTP 收尾快，等待中的在途请求尽力回「桥正在停止」
+            svc_gw.join(GW_JOIN_TIMEOUT)
+            if threads[1] is not None and threads[1].is_alive():
+                # join 到上限网关线程还活着：记日志后照退（守护线程，病态卡死拦不住进程退出）
+                _log_router_error(store, '网关收尾超时：join %.0f 秒后网关线程仍在，照常退出'
+                                  % GW_JOIN_TIMEOUT)
+            svc_bridge.stop()   # 桥后收：不再认领新信，在制的那条问答照常答完
+            svc_bridge.join(BRIDGE_JOIN_TIMEOUT)
+            if threads[0] is not None and threads[0].is_alive():
+                # join 到上限桥线程还活着：记日志后照退，当条提问按设计的边界处理
+                _log_router_error(store, '桥收尾超时：join %.0f 秒后桥线程仍在，照常退出'
+                                  % BRIDGE_JOIN_TIMEOUT)

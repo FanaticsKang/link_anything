@@ -33,6 +33,8 @@ from link.ported import (
 )
 
 MAX_BODY = 8000
+# answer 通道单独放宽（WorkBuddy 桥设计 §6.13）；send/ask 仍 MAX_BODY
+MAX_ANSWER_BODY = 32000
 RESERVED_NAME = 'link'
 QUEUE_KINDS = ('msgs', 'regs', 'topo', 'caps')
 STOP_FILE = 'router.stop'
@@ -40,6 +42,9 @@ STOP_FILE = 'router.stop'
 # 值守记录按部门存之后 store 也要用（旧 doorkeeper.json 迁给这个部门），于是搬到本模块，
 # ops 经 import 转发导出（老引用 ops.DEFAULT_HARNESS 不动）
 DEFAULT_HARNESS = 'zcode'
+# 服务身份（桥/网关线程）的会话 ID 前缀：唤醒巡检按它跳过两个服务 sid（§6.15）；
+# 桥从 link/bridge.py import 它拼自己的 sid
+SERVICE_SID_PREFIX = 'link-bridge-'
 
 # 项目注册表（projects.json）的三个时间常数与标题上限：
 # 正本过期阈（超过就该重新同步）、同步退避窗（两次尝试至少隔这么久，值守失败也不空烧）、
@@ -588,9 +593,10 @@ class Store:
         return msg
 
     def enqueue_answer(self, sender: str, reply_to: str, body: str, mid: str) -> dict:
-        """一条回答进 msgs 队列：reply_to 是它回答的那条提问的编号。正文同样截到 MAX_BODY。"""
+        """一条回答进 msgs 队列：reply_to 是它回答的那条提问的编号。正文截到 MAX_ANSWER_BODY
+        （answer 通道单独放宽；send/ask 的正文仍截到 MAX_BODY）。"""
         msg = {'id': mid, 'kind': 'answer', 'reply_to': reply_to, 'from': sender,
-               'body': str(body)[:MAX_BODY], 'ts': now()}
+               'body': str(body)[:MAX_ANSWER_BODY], 'ts': now()}
         write_json(self.queue_dir / 'msgs' / (mid + '.json'), msg)
         return msg
 

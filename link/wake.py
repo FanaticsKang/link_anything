@@ -10,7 +10,7 @@ import math
 import time
 
 from link.ported import now, read_text_retry
-from link.store import DEFAULT_HARNESS
+from link.store import DEFAULT_HARNESS, SERVICE_SID_PREFIX
 
 # 巡检间隔（秒）：router 多久扫一遍全部 agent
 SWEEP_INTERVAL = 5.0
@@ -55,6 +55,10 @@ def _readable_agents(store, on_bad=None):
 def sweep(store, ts=None, on_bad=None):
     """巡检一轮：给「收件箱有信 + 空闲 + 不在冷却期」的 agent 写唤醒请求。返回新写的请求数。
 
+    服务侧适配器（会话 ID 以 SERVICE_SID_PREFIX 开头，如桥与网关）不叫：它们不是
+    zcode 会话、没有 hook 心跳，唤醒请求只会白转一轮——放在 idle 判断之前，连活跃
+    清计数都轮不到。
+
     坏记录（文件读不出、读出来不是字典，或处理这一个 agent 时出错）只跳过它自己，
     并把它的文件名交给 on_bad（不为 None 时）；其余 agent 照常巡检。"""
     ts = now() if ts is None else ts
@@ -63,6 +67,8 @@ def sweep(store, ts=None, on_bad=None):
     for fname, rec in _readable_agents(store, on_bad):
         try:
             name = rec['name']
+            if str(rec.get('session_id', '')).startswith(SERVICE_SID_PREFIX):
+                continue  # 桥这类服务侧适配器：唤醒叫不动它，也不给它记冷却
             if ts - rec['last_seen'] <= IDLE_SECONDS:
                 store.clear_wake_state(name)  # 不空闲：一有新的活动就重新计数
                 continue

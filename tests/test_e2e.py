@@ -2,7 +2,7 @@
 
 通过 cli.main 与 router.run_once 编排（run_once 模拟 router 轮次，不起 serve 循环）。
 手动验收（真 zcode 会话、hooks 注入）在自动化之外进行。
-也覆盖自动唤醒的验收流（TestWakeAcceptanceFlow，对照《自动唤醒设计.md》第 9 节的验收 4、5 与验收 6 的前半）：
+也覆盖自动唤醒的验收流（TestWakeAcceptanceFlow，对照《2026-11-28-link-anything-auto-wake-design.md》第 9 节的验收 4、5 与验收 6 的前半）：
 巡检由 router.maybe_sweep 触发，值守会话的巡检与发往目标的触发语都经 cli.hook 在进程内触发。
 第三期再覆盖一条全链路（TestUi3AcceptanceFlow）：创建（spec §5.1/§5.7）→ 删除（§5.3）→ 复活窗口（§7）。
 第四期再覆盖带项目归属的全链（TestUi4ProjectFlow）：注册表建起 → 请求带项目 → 注入项目对象 →
