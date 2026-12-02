@@ -384,7 +384,8 @@ def _cmd_whoami(_args):
 def _cmd_wake_wait(args):
     """挂等唤醒请求：只对登记的值守会话开放，认领到的名单以 JSON 打印（空名单打印 []）。
     wait 内部自己取锁写巡检时间，这里不能包在 locked(...) 里；它抛出的异常原样冒出去。
-    会话 ID 一并交给 wait：挂等期间换了值守会话，它在每次认领之前会再验一次身份。"""
+    会话 ID 一并交给 wait：挂等期间换了值守会话，它在每次认领之前会再验一次身份。
+    本部门的闸门现在就会认领的待办来了，也打印 []（create-then-wait：挂等让路，值守收工，待办留给下一轮巡检的闸门认领）。"""
     sid = require_session()
     if not sid:
         return 1
