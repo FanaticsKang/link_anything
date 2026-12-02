@@ -243,8 +243,10 @@ def gate(store, sid, prompt, py, cli, ts=None):
     落在登记的值守会话（doorkeeper_by_session 反查它属于哪个部门）：认领并记一笔巡检时间
     （拦与放都记，供 status 判断值守还在）；认领按部门——本部门的唤醒名单（claim）加本部门的
     创建请求（claim_requests；kind=harness 的建部门请求没有自己的值守，哪个部门先巡到哪个认领）。
-    名单与请求都空才拦下；有名单照旧起算本轮预算（wait_started）。放行时注入先待办段
-    （render_jobs）后名单（render_wake），两段之间空一行；只有其一就只注入那一段。
+    名单与请求都空才拦。放行后值守要挂等的两种情形都起算本轮预算（wait_started）：有名单；
+    或待办里有一条会被真正建出来的「创建 agent」（create-then-wait——跳过的块不算，归档与
+    建部门不挂等）。注入先待办段（render_jobs）后名单（render_wake），两段之间空一行；只有
+    其一就只注入那一段。只有创建待办、没有名单时，待办段之后再接一段挂等段（render_wait）。
     ui4：should_sync_projects(ts) 为 True（注册表过期且过了退避；判定与写全局尝试标记一体）
     时同步块（projects_sync_block）是 parts[0]——先同步后待办/名单；三段全空才拦，安静系统
     也靠这一轮建起注册表。
@@ -266,14 +268,19 @@ def gate(store, sid, prompt, py, cli, ts=None):
     except (ValueError, OSError):
         jobs = []  # 这一轮的待办按空处理：巡检继续，名单不被人质，坏文件留原地
     store.update_harness_doorkeeper(harness, last_patrol=ts)
+    creates_agent = any(kind == 'agent' for kind, _block in _job_blocks(jobs, py, cli, store))
+    guard = bool(roster) or creates_agent          # 本轮放行后值守要挂等
     parts = []
     if store.should_sync_projects(ts):
         parts.append(projects_sync_block(py, cli))
     if jobs:
-        parts.append(render_jobs(jobs, py, cli, store))
-    if roster:
-        store.update_harness_doorkeeper(harness, wait_started=ts)
-        parts.append(render_wake(roster, py, cli))
+        parts.append(render_jobs(jobs, py, cli, store, wait_follows=guard and not roster))
+    if guard:
+        store.update_harness_doorkeeper(harness, wait_started=ts)   # 放行即起算：建 agent 花的时间算在内
+        if not roster:
+            parts.append(render_wait(py, cli))
+        else:
+            parts.append(render_wake(roster, py, cli))
     if not parts:
         return Blocked('[link] 值守巡检：没有待唤醒的 agent，也没有待执行的操作，本轮拦下。')
     return '\n\n'.join(parts)
