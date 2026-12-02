@@ -281,6 +281,23 @@ class TestWorkBuddyDriverSmoke(unittest.TestCase):
         self.assertIn('收到：第二问', out2)
         self.assertNotIn('收到：第一问', out2)
 
+    def test_virtualized_list_keeps_new_answer_addressable(self):
+        # ?virtual＝虚拟化列表（W 真机实锤：cr-message-list--virtual-anchored，
+        # 每条答完只保留最后 3 帧、最旧的卸载）：三问后 .cr-frame--left 的数量
+        # 与序号都漂了（问前数 2、答后还是 2，最旧那条已卸载）——按序号/计数
+        # 锚定新帧会锚空（硬超时＋读空＝'[截断]'，真机上第三问就是这样交的
+        # 白卷）。回归钉：第三问必须拿到第三问的答案，且不带 [截断]。
+        self._open('?virtual')
+        driver = wbcdp.WorkBuddyDriver(port=self.port, url_pattern='mock_chat',
+                                       stable_seconds=0.3, total_timeout=3.0)
+        out1 = driver.ask('第一问')
+        out2 = driver.ask('第二问', new_topic=False)
+        out3 = driver.ask('第三问', new_topic=False)
+        self.assertIn('收到：第一问', out1)
+        self.assertIn('收到：第二问', out2)
+        self.assertIn('收到：第三问', out3)
+        self.assertNotIn('[截断]', out3)
+
     def test_new_topic_and_switch_topic_roundtrip(self):
         # 侧栏回切全回路（W1' 勘察回填后走真实选择器默认值，mock 结构照真实
         # 侧栏）：建两个话题（各一轮，mock 在答完时起标题）→ 读当前标题 →
