@@ -15,7 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 from link import wake
-from link.cli import hook, main
+from link.cli import bridge_model_install, hook, main
 from link.ported import now, write_json
 from link.store import Store
 
@@ -450,6 +450,256 @@ class TestCliOperator(_CliTestBase):
         cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
         self.assertNotIn('hooks', cfg)   # 只剩我们的事件时，整个键消失
         self.assertEqual(cfg['other'], 'x')
+
+    # ---- bridge（操作者命令：写数据根的 bridge.json） ----
+
+    def _bridge_cfg(self):
+        return json.loads((self.tmp / 'bridge.json').read_text(encoding='utf-8'))
+
+    def test_bridge_refused_in_session(self):
+        # 操作者防线：会话内一律拒绝（rc 2），配置不落盘
+        rc, out, err = self._run(['bridge', 'on'], sid='sid-A')
+        self.assertEqual(rc, 2)
+        self.assertIn('操作者命令', err)
+        self.assertFalse((self.tmp / 'bridge.json').exists())
+
+    def test_bridge_on_writes_true_with_default_port(self):
+        rc, out, _ = self._run(['bridge', 'on'], sid=None)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self._bridge_cfg(), {'workbuddy': True, 'port': 8765})
+        self.assertNotIn('需重启', out)                      # router 不在线：不提示重启
+
+    def test_bridge_on_preserves_existing_port(self):
+        # 已有的 port 字段原样保留（换端口是手改配置的事，on/off 不动它）
+        write_json(self.tmp / 'bridge.json', {'workbuddy': False, 'port': 9999})
+        rc, _, _ = self._run(['bridge', 'on'], sid=None)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self._bridge_cfg(), {'workbuddy': True, 'port': 9999})
+
+    def test_bridge_off_writes_false(self):
+        write_json(self.tmp / 'bridge.json', {'workbuddy': True})
+        rc, _, _ = self._run(['bridge', 'off'], sid=None)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self._bridge_cfg(), {'workbuddy': False})
+
+    def test_bridge_off_preserves_port(self):
+        write_json(self.tmp / 'bridge.json', {'workbuddy': True, 'port': 9999})
+        rc, _, _ = self._run(['bridge', 'off'], sid=None)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self._bridge_cfg(), {'workbuddy': False, 'port': 9999})
+
+    def test_bridge_status_off_on_fresh_root(self):
+        # 新数据根：读不出按关
+        rc, out, _ = self._run(['bridge'], sid=None)
+        self.assertEqual(rc, 0)
+        self.assertIn('workbuddy 桥：关', out)
+
+    def test_bridge_status_on_and_off_by_config(self):
+        write_json(self.tmp / 'bridge.json', {'workbuddy': True})
+        rc, out, _ = self._run(['bridge'], sid=None)
+        self.assertEqual(rc, 0)
+        self.assertIn('workbuddy 桥：开', out)
+        write_json(self.tmp / 'bridge.json', {'workbuddy': False})
+        rc, out, _ = self._run(['bridge'], sid=None)
+        self.assertIn('workbuddy 桥：关', out)
+
+    def test_bridge_on_hints_restart_when_router_online(self):
+        self.store.write_heartbeat()
+        rc, out, _ = self._run(['bridge', 'on'], sid=None)
+        self.assertEqual(rc, 0)
+        self.assertIn('需重启 router 生效', out)
+
+    # ---- bridge model（Task 9：把供应商装进 ZCode v2/provider_config.json） ----
+
+    def _write_provider_cfg(self, tweak=None):
+        """三个原供应商的结构简化版（照真实 v2/provider_config.json 脱敏：同样的
+        三键形状，密钥换占位）。tweak 注入漂移（schemaVersion/键形状）。"""
+        cfg = {
+            'schemaVersion': 1,
+            'config': {
+                'providerOrder': ['bigmodel-standard-api', 'changan-intranet', 'new-provider'],
+                'providerConfigRules': {'providerRules': [
+                    {'providerId': 'bigmodel-standard-api', 'providerName': 'BigModel API',
+                     'templateId': 'bigmodel-standard-api',
+                     'config': {'group': 'standard-personal',
+                                'access': {'type': None, 'apiKey': ''},
+                                'api': {'type': None, 'baseUrl': None},
+                                'personalModelIds': [], 'modelOrder': []}},
+                    {'providerId': 'changan-intranet', 'providerName': '内网模型', 'templateId': None,
+                     'config': {'group': 'standard-personal',
+                                'access': {'type': 'api-key', 'apiKey': 'k-1'},
+                                'api': {'type': 'anthropic-messages',
+                                        'baseUrl': 'http://127.0.0.1:8712/api'},
+                                'personalModelIds': ['12712:glm-5.3'],
+                                'modelOrder': ['12712:glm-5.3']}},
+                    {'providerId': 'new-provider', 'providerName': 'baobao', 'templateId': None,
+                     'config': {'group': 'standard-personal',
+                                'access': {'type': 'api-key', 'apiKey': 'k-2'},
+                                'api': {'type': 'anthropic-messages',
+                                        'baseUrl': 'http://127.0.0.1:8712/api'},
+                                'personalModelIds': ['12947:glm-5.3'],
+                                'modelOrder': ['12947:glm-5.3']}},
+                ]},
+                'modelConfigRules': {'providerModelRules': [
+                    {'modelId': '12712:glm-5.3', 'providerId': 'changan-intranet',
+                     'config': {'enabled': True}},
+                    {'modelId': '12947:glm-5.3', 'providerId': 'new-provider',
+                     'config': {'enabled': True}},
+                ]},
+            },
+        }
+        if tweak:
+            tweak(cfg)
+        path = self.tmp / 'provider_config.json'
+        path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding='utf-8')
+        return path
+
+    def _installed_rule(self, cfg):
+        return [r for r in cfg['config']['providerConfigRules']['providerRules']
+                if r['providerId'] == 'workbuddy-bridge'][0]
+
+    def test_bridge_model_install_appends_three_lists(self):
+        cfg_path = self._write_provider_cfg()
+        ok, note = bridge_model_install(self.store, cfg_path)
+        self.assertTrue(ok)
+        self.assertIn('已安装', note)
+        cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
+        conf = cfg['config']
+        # 三个列表各多一项：providerOrder 尾部追加 workbuddy-bridge、供应商规则、模型规则
+        self.assertEqual(conf['providerOrder'],
+                         ['bigmodel-standard-api', 'changan-intranet', 'new-provider',
+                          'workbuddy-bridge'])
+        self.assertEqual(len(conf['providerConfigRules']['providerRules']), 4)
+        self.assertEqual(len(conf['modelConfigRules']['providerModelRules']), 3)
+        # 安装结构照 spec §11：名称、模板、分组、access、api、模型清单
+        rule = self._installed_rule(cfg)
+        self.assertEqual(rule['providerName'], 'WorkBuddy 桥')
+        self.assertIsNone(rule['templateId'])
+        rc = rule['config']
+        self.assertEqual(rc['group'], 'standard-personal')
+        self.assertEqual(rc['access']['type'], 'api-key')
+        self.assertTrue(rc['access']['apiKey'])          # 随机占位：非空即够 schema
+        self.assertEqual(rc['api'], {'type': 'anthropic-messages',
+                                     'baseUrl': 'http://127.0.0.1:8765/api'})  # 缺省端口
+        self.assertEqual(rc['personalModelIds'], ['workbuddy:chat'])
+        self.assertEqual(rc['modelOrder'], ['workbuddy:chat'])
+        mrule = [m for m in conf['modelConfigRules']['providerModelRules']
+                 if m['modelId'] == 'workbuddy:chat'][0]
+        self.assertEqual(mrule, {'modelId': 'workbuddy:chat', 'providerId': 'workbuddy-bridge',
+                                 'config': {'enabled': True}})
+        # 原有三个供应商原样保留
+        self.assertEqual(conf['providerConfigRules']['providerRules'][0]['providerId'],
+                         'bigmodel-standard-api')
+
+    def test_bridge_model_install_idempotent(self):
+        cfg_path = self._write_provider_cfg()
+        self.assertTrue(bridge_model_install(self.store, cfg_path)[0])
+        once = json.loads(cfg_path.read_text(encoding='utf-8'))
+        self.assertTrue(bridge_model_install(self.store, cfg_path)[0])
+        # 二装不重复：整块替换后逐字段一致（占位 apiKey 也是确定形状的一部分，二装换新无妨——
+        # 这里比对的是结构与数量，占位值本身不进契约）
+        twice = json.loads(cfg_path.read_text(encoding='utf-8'))
+        self.assertEqual(
+            [r['providerId'] for r in twice['config']['providerConfigRules']['providerRules']],
+            [r['providerId'] for r in once['config']['providerConfigRules']['providerRules']])
+        self.assertEqual(twice['config']['providerOrder'],
+                         once['config']['providerOrder'])
+        self.assertEqual(twice['config']['modelConfigRules']['providerModelRules'],
+                         once['config']['modelConfigRules']['providerModelRules'])
+
+    def test_bridge_model_install_uses_port_from_bridge_json(self):
+        # baseUrl 端口取 bridge.json 的 port：9999 时 url 含 9999
+        write_json(self.tmp / 'bridge.json', {'workbuddy': True, 'port': 9999})
+        cfg_path = self._write_provider_cfg()
+        self.assertTrue(bridge_model_install(self.store, cfg_path)[0])
+        cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
+        self.assertEqual(self._installed_rule(cfg)['config']['api']['baseUrl'],
+                         'http://127.0.0.1:9999/api')
+
+    def test_bridge_model_remove_extracts_and_restores_equivalent(self):
+        cfg_path = self._write_provider_cfg()
+        original = json.loads(cfg_path.read_text(encoding='utf-8'))
+        self.assertTrue(bridge_model_install(self.store, cfg_path)[0])
+        ok, note = bridge_model_install(self.store, cfg_path, remove=True)
+        self.assertTrue(ok)
+        self.assertIn('已摘除', note)
+        # 精确摘净：规则、order、模型条目全摘——与原文件逐字段等价
+        self.assertEqual(json.loads(cfg_path.read_text(encoding='utf-8')), original)
+
+    def test_bridge_model_remove_without_install_is_equivalent(self):
+        # 没装过也能摘：幂等，与原文件等价
+        cfg_path = self._write_provider_cfg()
+        original = json.loads(cfg_path.read_text(encoding='utf-8'))
+        ok, _ = bridge_model_install(self.store, cfg_path, remove=True)
+        self.assertTrue(ok)
+        self.assertEqual(json.loads(cfg_path.read_text(encoding='utf-8')), original)
+
+    def test_bridge_model_drift_schema_version(self):
+        cfg_path = self._write_provider_cfg(lambda c: c.update(schemaVersion=2))
+        before = cfg_path.read_text(encoding='utf-8')
+        ok, note = bridge_model_install(self.store, cfg_path)
+        self.assertFalse(ok)
+        # 手动三步：设置里加 anthropic-messages 供应商、baseUrl、apiKey
+        self.assertIn('手动', note)
+        self.assertIn('anthropic-messages', note)
+        self.assertIn('baseUrl', note)
+        self.assertIn('apiKey', note)
+        # 拒改：文件一字不动
+        self.assertEqual(cfg_path.read_text(encoding='utf-8'), before)
+
+    def test_bridge_model_drift_missing_model_config_rules(self):
+        cfg_path = self._write_provider_cfg(
+            lambda c: c['config'].pop('modelConfigRules'))
+        before = cfg_path.read_text(encoding='utf-8')
+        ok, note = bridge_model_install(self.store, cfg_path)
+        self.assertFalse(ok)
+        self.assertIn('手动', note)
+        self.assertEqual(cfg_path.read_text(encoding='utf-8'), before)
+
+    def test_bridge_model_readback_mismatch_not_half_written(self):
+        # Review Focus 5：写入后读回不等 → 从备份恢复原文件，不半写
+        cfg_path = self._write_provider_cfg()
+        before = cfg_path.read_text(encoding='utf-8')
+        with mock.patch('link.cli.read_text_retry',
+                        side_effect=[before, '{"zzz": 1}']):   # 第一次读原文，回读到别的
+            ok, note = bridge_model_install(self.store, cfg_path)
+        self.assertFalse(ok)
+        self.assertIn('未半写', note)
+        self.assertEqual(cfg_path.read_text(encoding='utf-8'), before)
+
+    def test_bridge_model_cmd_refused_in_session(self):
+        # 操作者防线沿用：bridge 命令整体过 require_operator_terminal
+        rc, out, err = self._run(['bridge', 'model'], sid='sid-A')
+        self.assertEqual(rc, 2)
+        self.assertIn('操作者命令', err)
+
+    def test_bridge_model_cmd_success_and_remove(self):
+        cfg_path = self._write_provider_cfg()
+        original = json.loads(cfg_path.read_text(encoding='utf-8'))
+        with mock.patch('link.cli._provider_config_path', return_value=cfg_path):
+            rc, out, err = self._run(['bridge', 'model'], sid=None)
+        self.assertEqual(rc, 0)
+        self.assertIn('已安装', out)
+        self.assertIn('workbuddy-bridge', out)
+        with mock.patch('link.cli._provider_config_path', return_value=cfg_path):
+            rc, out, err = self._run(['bridge', 'model', '--remove'], sid=None)
+        self.assertEqual(rc, 0)
+        self.assertIn('已摘除', out)
+        self.assertEqual(json.loads(cfg_path.read_text(encoding='utf-8')), original)
+
+    def test_bridge_model_cmd_drift_returns_1_with_manual_steps(self):
+        cfg_path = self._write_provider_cfg(lambda c: c.update(schemaVersion=2))
+        with mock.patch('link.cli._provider_config_path', return_value=cfg_path):
+            rc, out, err = self._run(['bridge', 'model'], sid=None)
+        self.assertEqual(rc, 1)
+        self.assertIn('手动', out)
+
+    def test_bridge_model_cmd_missing_file(self):
+        missing = self.tmp / 'nope.json'
+        with mock.patch('link.cli._provider_config_path', return_value=missing):
+            rc, out, err = self._run(['bridge', 'model'], sid=None)
+        self.assertEqual(rc, 1)
+        self.assertIn('不存在', err)
 
 
 class TestCliHookGate(_CliTestBase):
