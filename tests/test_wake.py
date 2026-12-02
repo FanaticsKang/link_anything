@@ -650,6 +650,57 @@ class TestTemplates(unittest.TestCase):
             '第 3 步：全部运行完后，用 Bash 运行 "%s" "%s" projects-commit'
         ) % (self.PY, self.CLI, self.PY, self.CLI))
 
+    def test_render_wake_golden(self):
+        # create-then-wait：名单段整段金样——真机上值守的小模型逐字照做过，抽取公共行（DELIVER_CHECKS）前后必须一字不差
+        expected = '\n'.join([
+            '【link 值守】有 1 个 agent 待唤醒：',
+            '- A（会话 ID：sid-A）',
+            '',
+            '请先对上面每个会话各调用一次 SendToSession，prompt 必须原样使用下面这一句（不要改写、不要附加内容）：',
+            '【link 值守唤醒】请处理收件箱中的新消息；若没有新消息，无需任何操作。',
+            '',
+            '然后，逐个检查 SendToSession 的返回值：只有 admission 是 accepted 才算送达。',
+            '如果某个会话的 admission 是 rejected（原因多为 sessionNotFound：该会话空闲太久，已被应用卸载），就对该会话调用一次 OpenSession。',
+            '必须等 OpenSession 的结果返回后，再单独对该会话重发一次同样的 SendToSession，不要把这两步放在同一批调用里。',
+            '重发仍被拒就跳过它，继续处理下一个。其它返回值也算未送达：不要重试，直接处理下一个。',
+            '',
+            '全部处理完后，用 Bash 运行下面这条命令，并把 Bash 的 timeout 设为 600000 毫秒：',
+            'C:/py.exe "C:/cli.py" wake-wait --timeout 540',
+            '它最多等 540 秒，本轮的总挂等预算也是 540 秒。输出非空名单：同样处理后再运行一次这条命令；',
+            '输出 []：本轮预算用完，直接结束本轮。',
+        ])
+        self.assertEqual(wake.render_wake([{'name': 'A', 'session_id': 'sid-A'}], self.PY, self.CLI), expected)
+
+    def test_render_wait_template(self):
+        # create-then-wait：挂等段逐字模板——自包含（wake-wait → 非空名单怎么投递 → 再来一次；[] 结束本轮）
+        expected = '\n'.join([
+            '【link 值守】上面的操作全部完成后，进入挂等：',
+            '用 Bash 运行下面这条命令，并把 Bash 的 timeout 设为 600000 毫秒：',
+            'C:/py.exe "C:/cli.py" wake-wait --timeout 540',
+            '它最多等 540 秒，本轮的总挂等预算也是 540 秒。输出是非空名单（JSON 数组，每项的 name 是 agent 名、'
+            'session_id 是它的会话 ID）：对名单里的每个会话各调用一次 SendToSession，'
+            'prompt 必须原样使用下面这一句（不要改写、不要附加内容）：',
+            '【link 值守唤醒】请处理收件箱中的新消息；若没有新消息，无需任何操作。',
+            '',
+            '然后，逐个检查 SendToSession 的返回值：只有 admission 是 accepted 才算送达。',
+            '如果某个会话的 admission 是 rejected（原因多为 sessionNotFound：该会话空闲太久，已被应用卸载），就对该会话调用一次 OpenSession。',
+            '必须等 OpenSession 的结果返回后，再单独对该会话重发一次同样的 SendToSession，不要把这两步放在同一批调用里。',
+            '重发仍被拒就跳过它，继续处理下一个。其它返回值也算未送达：不要重试，直接处理下一个。',
+            '',
+            '全部处理完后，再运行一次上面这条 wake-wait 命令。',
+            '输出 []：本轮挂等结束，直接结束本轮。',
+        ])
+        self.assertEqual(wake.render_wait(self.PY, self.CLI), expected)
+
+    def test_render_jobs_wait_follows_changes_only_closing_line(self):
+        jobs = [{'id': 'r4', 'kind': 'archive', 'name': 'A', 'session_id': 'sid-A',
+                 'harness': 'zcode'}]
+        before = wake.render_jobs(jobs, self.PY, self.CLI)
+        after = wake.render_jobs(jobs, self.PY, self.CLI, wait_follows=True)
+        self.assertEqual(after.split('\n')[:-1], before.split('\n')[:-1])     # 只有最后一句不同
+        self.assertTrue(after.endswith('全部处理完后：下面有唤醒名单就按名单下方的说明执行；'
+                                       '没有名单就按下面的挂等说明执行。'))
+
 
 class TestRenderJobsProjects(unittest.TestCase):
     """ui4：render_jobs 按项目渲染——请求带 project（注册表标题）时，agent 块的项目行换成
