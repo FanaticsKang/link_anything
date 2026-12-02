@@ -7,8 +7,10 @@
 第三期再覆盖一条全链路（TestUi3AcceptanceFlow）：创建（spec §5.1/§5.7）→ 删除（§5.3）→ 复活窗口（§7）。
 第四期再覆盖带项目归属的全链（TestUi4ProjectFlow）：注册表建起 → 请求带项目 → 注入项目对象 →
 注册落库 → 项目失踪后整块跳过。
+再覆盖代建后挂等的全链（TestCreateThenWaitFlow）：创建 → 挂等内认领新 agent → 挂等期间新待办让路。
 """
 import json
+import time
 import unittest
 
 from link import ops, wake
@@ -377,6 +379,50 @@ class TestUi4ProjectFlow(_CliTestBase):
         self.assertNotIn(rec2['id'], text2)
         self.assertEqual(store.pending_requests(), [])          # 已被认领
         self.assertEqual([r['id'] for r in store.claimed_requests()], [rec2['id']])  # 留在 claimed
+
+
+class TestCreateThenWaitFlow(_CliTestBase):
+    """值守代建 agent 后进入挂等的全链（《2026-12-02-link-anything-create-then-wait-design.md》§7 的 8）：
+    ① 界面写创建请求 → 闸门放行（起算预算、注入挂等段）→ 新会话自注册落库；
+    ② 新 agent 空闲且有信 → router 巡检写唤醒请求 → 值守的 wake-wait 认领到它；
+    ③ 挂等期间界面又提一条创建请求 → wake-wait 立刻结束（不等超时），请求原样留在 pending，
+    下一轮巡检的闸门认领它。"""
+
+    PY, CLI = 'py', 'cli'
+
+    def test_create_then_wait_flow(self):
+        store = self.store
+        store.set_harness_doorkeeper('zcode', 'sess_dk')
+
+        # ---- ① 创建链：闸门起算预算，注入带挂等段 ----
+        rec = ops.request_agent(store, 'zcode', 'N', '冒烟代言人', 'auto', [])
+        text = wake.gate(store, 'sess_dk', wake.PATROL_PROMPT, self.PY, self.CLI)
+        self.assertIsInstance(text, str)
+        self.assertIsNotNone(store.doorkeeper_of('zcode')['wait_started'])
+        self.assertIn('进入挂等', text)
+        rc, _, _ = self._run(['register', '--request', rec['id']], sid='sid-new')
+        self.assertEqual(rc, 0)
+        run_once(store)
+        self.assertEqual(store.agent('N')['session_id'], 'sid-new')
+
+        # ---- ② 新 agent 空闲且有信：巡检写唤醒请求，值守的 wake-wait 认领到它 ----
+        agent = store.agent('N')
+        agent['last_seen'] = now() - wake.IDLE_SECONDS - 1
+        write_json(store.agents_dir / 'N.json', agent)
+        store.deliver('N', {'id': 'm1', 'from': 'A', 'body': '你好', 'ts': 1.0})
+        self.assertEqual(maybe_sweep(store, {'last_sweep': 0.0}), 1)
+        rc, out, _ = self._run(['wake-wait', '--timeout', '3'], sid='sess_dk')
+        self.assertEqual((rc, json.loads(out)), (0, [{'name': 'N', 'session_id': 'sid-new'}]))
+
+        # ---- ③ 挂等期间又来一条创建请求：立刻结束，请求留在 pending，下一轮巡检认领 ----
+        rec2 = ops.request_agent(store, 'zcode', 'M', '第二个', 'auto', [])
+        started = time.monotonic()
+        rc, out, _ = self._run(['wake-wait', '--timeout', '3'], sid='sess_dk')
+        self.assertEqual((rc, out.strip()), (0, '[]'))
+        self.assertLess(time.monotonic() - started, 1.5)         # 没有等满 3 秒
+        self.assertEqual([r['id'] for r in store.pending_requests()], [rec2['id']])
+        text = wake.gate(store, 'sess_dk', wake.PATROL_PROMPT, self.PY, self.CLI)
+        self.assertIn('register --request %s' % rec2['id'], text)
 
 
 if __name__ == '__main__':
