@@ -73,7 +73,7 @@ from link.store import Store
 # http 服务只监听本机回环地址：别的机器连不上
 HOST = '127.0.0.1'
 # 每个群只返回最近这么多条消息。它只限制响应的条数：_messages 每一轮仍要读取并解析归档里的每一个文件，耗时随
-# 归档线性增长（约 0.14 毫秒一个文件）；读取的优化留待后续迭代（见《可视化界面设计.md》第 9 节）
+# 归档线性增长（约 0.14 毫秒一个文件）；读取的优化留待后续迭代（见《2026-11-29-link-anything-ui-design.md》第 9 节）
 MAX_MESSAGES = 200
 INDEX = Path(__file__).resolve().parent / 'static' / 'index.html'
 # 各部门的图标（每个 harness 一张，文件名是 <harness>.png）放在这里；以后接新的 harness，放一张图进去就行

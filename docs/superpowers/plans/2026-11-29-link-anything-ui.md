@@ -2,13 +2,13 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 给操作者一个像通讯软件的本地网页：一页通讯录（按 harness 分组，标题栏带值守健康），一页群聊（成员与权限、成员之间的聊天记录）——满足《可视化界面设计.md》第 8 节验收 1–9。
+**Goal:** 给操作者一个像通讯软件的本地网页：一页通讯录（按 harness 分组，标题栏带值守健康），一页群聊（成员与权限、成员之间的聊天记录）——满足《2026-11-29-link-anything-ui-design.md》第 8 节验收 1–9。
 
 **Architecture:** 新增 `link/ui.py`：`snapshot` 把 `data/` 组装成一份 JSON 快照（纯读），`make_server` 起一个只监听 127.0.0.1 的 http 服务，只提供页面本身和带令牌的 `/api/state`。新增单文件页面 `link/static/index.html`，每 2 秒轮询一次。`cli.py` 加操作者命令 `ui`。router、store、wake 不改。
 
 **Tech Stack:** Python 3.12.9 纯标准库（`http.server`、`secrets`、`webbrowser`；unittest）。页面是手写的单个 HTML 文件，无框架、无构建、无 node。
 
-**Spec:** `C:\Users\kang\Documents\project\link_anything\可视化界面设计.md`（已批准，2026-11-29）。背景约束见 `link_anything设计.md` 第 3、7 节与《自动唤醒设计.md》第 5.1、5.6 节（值守健康与防线的既有做法）。执行者必须同时读 spec 与本计划。
+**Spec:** `C:\Users\kang\Documents\project\link_anything\docs\superpowers\specs\2026-11-29-link-anything-ui-design.md`（已批准，2026-11-29）。背景约束见 `docs/superpowers/specs/2026-11-28-link-anything-design.md` 第 3、7 节与《2026-11-28-link-anything-auto-wake-design.md》第 5.1、5.6 节（值守健康与防线的既有做法）。执行者必须同时读 spec 与本计划。
 
 **项目根：** `C:\Users\kang\Documents\project\link_anything`（下文相对路径都基于它）。
 **分支：** 执行开始时从 `main` 建 `ui` 分支（用 superpowers:using-git-worktrees）。
@@ -102,7 +102,7 @@
 - [ ] **Step 1: 提交 spec 与本计划**
 
 ```bash
-git add 可视化界面设计.md docs/superpowers/plans/2026-11-29-link-anything-ui.md
+git add docs/superpowers/specs/2026-11-29-link-anything-ui-design.md docs/superpowers/plans/2026-11-29-link-anything-ui.md
 git commit -m "docs: 可视化界面设计与实施计划入库"
 ```
 
@@ -581,7 +581,7 @@ git commit -m "feat(ui): 只听 127.0.0.1、带令牌的 http 服务"
 
 **Files:**
 - Modify: `link/cli.py:1-5`（模块 docstring 的命令清单）、`link/cli.py` 的 `main`（子命令定义、`operator_cmds`、分发）
-- Modify: `link_anything设计.md` 第 2、5、7 节（spec 首页"需同步"一行要求）
+- Modify: `2026-11-28-link-anything-design.md` 第 2、5、7 节（spec 首页"需同步"一行要求）
 - Test: `tests/test_cli.py`（追加 `TestCliUi`）
 
 **Interfaces:**
@@ -646,23 +646,23 @@ Expected: 4 个失败（3 个 failure、1 个 error）。第一个在 `assertIn(
 
 Run: `<PY> -m unittest tests.test_cli -v` → 既有用例加 4 个新用例全部 PASS；再 `<PY> -m unittest discover -s tests` → 全绿。
 
-- [ ] **Step 5: 同步主设计文档 `link_anything设计.md`**
+- [ ] **Step 5: 同步主设计文档 `2026-11-28-link-anything-design.md`**
 
 逐处替换，不改动其它内容：
 
-- 第 32 行 `- 网页界面、MCP 封装；` → `- MCP 封装；网页界面里的发送与接线（只看的界面见《可视化界面设计.md》）；`
+- 第 32 行 `- 网页界面、MCP 封装；` → `- MCP 封装；网页界面里的发送与接线（只看的界面见《2026-11-29-link-anything-ui-design.md》）；`
 - 第 5 节组件表，`cli.py` 那一行的操作者命令清单里，把 `` `status` / `serve`（第二步加 `deploy`） `` 改成 `` `status` / `ui` / `serve`（第二步加 `deploy`） ``。
-- 第 5 节组件表末尾追加两行：`| \`ui.py\` | 可视化界面的快照与 http 服务（只看），见《可视化界面设计.md》 |` 与 `| \`static/index.html\` | 可视化界面的页面 |`
-- 第 7 节命令表，在 `| 操作者 | \`serve\` | …` 这一行之后插入：`| 操作者 | \`ui [--port <端口>]\` | 打开可视化界面（只看；前台，Ctrl+C 停止），见《可视化界面设计.md》 |`
+- 第 5 节组件表末尾追加两行：`| \`ui.py\` | 可视化界面的快照与 http 服务（只看），见《2026-11-29-link-anything-ui-design.md》 |` 与 `| \`static/index.html\` | 可视化界面的页面 |`
+- 第 7 节命令表，在 `| 操作者 | \`serve\` | …` 这一行之后插入：`| 操作者 | \`ui [--port <端口>]\` | 打开可视化界面（只看；前台，Ctrl+C 停止），见《2026-11-29-link-anything-ui-design.md》 |`
 
 - [ ] **Step 6: 核对主设计文档的三处改动都在**
 
-Run: `grep -n "可视化界面设计.md" link_anything设计.md` → 恰好 3 行（非目标 1 行、组件表 `ui.py` 1 行、命令表 1 行）。
+Run: `grep -n "2026-11-29-link-anything-ui-design.md" docs/superpowers/specs/2026-11-28-link-anything-design.md` → 恰好 3 行（非目标 1 行、组件表 `ui.py` 1 行、命令表 1 行）。
 
 - [ ] **Step 7: Commit**
 
 ```bash
-git add link/cli.py tests/test_cli.py link_anything设计.md
+git add link/cli.py tests/test_cli.py docs/superpowers/specs/2026-11-28-link-anything-design.md
 git commit -m "feat(ui): 操作者命令 link ui；主设计文档同步"
 ```
 
@@ -674,7 +674,7 @@ git commit -m "feat(ui): 操作者命令 link ui；主设计文档同步"
 - Rewrite: `link/static/index.html`
 - Modify: `link/ui.py`（仅"评审后追加"的两处：`_messages` 的字段规范化、`/api/state` 序列化的 `allow_nan=False`）
 - Test: `tests/test_ui.py`（追加 `TestPage`；"评审后追加"的两条测试分别进 `_SnapshotTest` 与 `_ServerTest`）
-- Modify: `可视化界面设计.md`（末尾追加"验收记录"一节）
+- Modify: `2026-11-29-link-anything-ui-design.md`（末尾追加"验收记录"一节）
 
 **Interfaces:**
 - Consumes: Task 1 的快照结构；Task 2 的 `GET /` 与 `GET /api/state`（`Authorization: Bearer <令牌>`）。
@@ -780,7 +780,7 @@ Run: `<PY> -m unittest tests.test_ui -v` → 29 个 PASS；再 `<PY> -m unittest
 - [ ] **Step 7: Commit**
 
 ```bash
-git add link/static/index.html link/ui.py tests/test_ui.py 可视化界面设计.md
+git add link/static/index.html link/ui.py tests/test_ui.py docs/superpowers/specs/2026-11-29-link-anything-ui-design.md
 git commit -m "feat(ui): 通讯录与群聊两页（只看）"
 ```
 

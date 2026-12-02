@@ -2,13 +2,13 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 让 agent 能声明能力项、看到通道那头能问什么，并在干活遇到不清楚的事时按能力项提问、等到答案再接着干——满足《按需提问设计.md》第 9 节的单元测试 1–10 与手动验收 11–20。
+**Goal:** 让 agent 能声明能力项、看到通道那头能问什么，并在干活遇到不清楚的事时按能力项提问、等到答案再接着干——满足《2026-11-30-link-anything-on-demand-ask-design.md》第 9 节的单元测试 1–10 与手动验收 11–20。
 
 **Architecture:** 新增 `link/ask.py` 承载按需提问的全部纯逻辑与文案（能力项、清单、提问与回答的路由裁决、等待与再取），文件 IO 走 `store` 的新方法与 `ported` 的原语。`store.py` 加能力项文件、提问登记、本地提问记录和 `caps` 队列；`router.py` 只加接线（`kind` 为 `ask`、`answer` 的消息与 `caps` 队列交给 `ask.py`）；`cli.py` 只加四条命令的薄壳，并在 UserPromptSubmit 钩子里把清单跟在消息后面注入。自动唤醒、盲发 `send`、界面第一期都不改。
 
 **Tech Stack:** Python 3.12.9 纯标准库（unittest）。无第三方依赖。语法保持在 Python 3.10 可用。
 
-**Spec:** `C:\Users\kang\Documents\project\link_anything\按需提问设计.md`（已批准，2026-11-30）。背景约束见 `link_anything设计.md` 第 3、6、7 节和《自动唤醒设计.md》。执行者必须同时读 spec 与本计划。
+**Spec:** `C:\Users\kang\Documents\project\link_anything\docs\superpowers\specs\2026-11-30-link-anything-on-demand-ask-design.md`（已批准，2026-11-30）。背景约束见 `docs/superpowers/specs/2026-11-28-link-anything-design.md` 第 3、6、7 节和《2026-11-28-link-anything-auto-wake-design.md》。执行者必须同时读 spec 与本计划。
 
 **项目根：** `C:\Users\kang\Documents\project\link_anything`（下文相对路径都基于它）。
 **分支：** 执行开始时从 `main` 建 `on-demand-ask` 分支，在隔离工作区里做（用 superpowers:using-git-worktrees）。主检出里的 `link/cli.py` 是所有会话的钩子按绝对路径调用的活代码，不能就地改。
@@ -65,10 +65,10 @@
 
 - [ ] **Step 1: 提交 spec 与本计划**
 
-把主检出里尚未入库的 `按需提问设计.md` 和本计划复制进工作区并提交；提交之后删掉主检出里那两份未跟踪的副本（否则以后快进合并时会撞名）。
+把主检出里尚未入库的 `2026-11-30-link-anything-on-demand-ask-design.md` 和本计划复制进工作区并提交；提交之后删掉主检出里那两份未跟踪的副本（否则以后快进合并时会撞名）。
 
 ```bash
-git add 按需提问设计.md docs/superpowers/plans/2026-11-30-link-anything-on-demand-ask.md
+git add docs/superpowers/specs/2026-11-30-link-anything-on-demand-ask-design.md docs/superpowers/plans/2026-11-30-link-anything-on-demand-ask.md
 git commit -m "docs: 按需提问设计与实施计划入库"
 ```
 
@@ -77,7 +77,7 @@ git commit -m "docs: 按需提问设计与实施计划入库"
 文件头与夹具（之后每个任务往这个文件里加用例，每个任务只加自己用到的 import）：
 
 ```python
-"""ask.py 测试：能力项、清单、提问与回答的路由、等待与再取；对照《按需提问设计.md》第 9 节单元测试 1–10。"""
+"""ask.py 测试：能力项、清单、提问与回答的路由、等待与再取；对照《2026-11-30-link-anything-on-demand-ask-design.md》第 9 节单元测试 1–10。"""
 import json
 import unittest
 from pathlib import Path
@@ -1232,36 +1232,36 @@ git commit -m "feat(ask): agents 显示能力项；真实调用形状与界面�
 ### Task 6: 文档同步
 
 **Files:**
-- Modify: `link_anything设计.md`（第 2、4、5、6、7 节）
-- Modify: `可视化界面设计.md`（第 9 节）
-- Modify: `按需提问设计.md`（第 11 节）
+- Modify: `2026-11-28-link-anything-design.md`（第 2、4、5、6、7 节）
+- Modify: `2026-11-29-link-anything-ui-design.md`（第 9 节）
+- Modify: `2026-11-30-link-anything-on-demand-ask-design.md`（第 11 节）
 
-本任务没有代码，验证方式是逐条对照《按需提问设计.md》第 11 节。
+本任务没有代码，验证方式是逐条对照《2026-11-30-link-anything-on-demand-ask-design.md》第 11 节。
 
-- [ ] **Step 1: 改 `link_anything设计.md`**
+- [ ] **Step 1: 改 `2026-11-28-link-anything-design.md`**
 
 - 第 2 节非目标：
-  - “智能路由（能力匹配、LLM 决策）——只在代码里留 `decision()` 插口，行为仍是查出边；”改为“中心替 agent 判断该问谁（用模型或关键词比对能力描述）——盲发消息的裁决仍是查出边；提问由提问方点名能力项，见《按需提问设计.md》；”
-  - “指定收件人（盲发模型下没有 `--to`；“只回其中一人”靠精确接线解决，将来需要再加 reply 语义）；”改为“盲发消息指定收件人（`send` 仍然没有 `--to`）；提问按能力项分发、答案只回给提问的人，见《按需提问设计.md》；”
+  - “智能路由（能力匹配、LLM 决策）——只在代码里留 `decision()` 插口，行为仍是查出边；”改为“中心替 agent 判断该问谁（用模型或关键词比对能力描述）——盲发消息的裁决仍是查出边；提问由提问方点名能力项，见《2026-11-30-link-anything-on-demand-ask-design.md》；”
+  - “指定收件人（盲发模型下没有 `--to`；“只回其中一人”靠精确接线解决，将来需要再加 reply 语义）；”改为“盲发消息指定收件人（`send` 仍然没有 `--to`）；提问按能力项分发、答案只回给提问的人，见《2026-11-30-link-anything-on-demand-ask-design.md》；”
 - 第 2 节反目标：“探知拓扑（自身通道方向除外）”改为“探知拓扑（自身通道方向、通道那头能问的能力项除外）”。
-- 第 4 节“发送模型”一段末尾加一句：“提问是另一种消息：提问方点名能力项，中心只投给提供方，答案由中心只回给提问的人（《按需提问设计.md》）；agent 仍然不点名 agent。”
-- 第 5 节组件表：`cli.py` 一行的 agent 命令加上 `caps` / `ask` / `answer` / `collect`；新增一行 `| ask.py | 按需提问的全部逻辑与文案（能力项、清单、提问与回答的路由、等待与再取），见《按需提问设计.md》 |`。
-- 第 6 节：“agent 对网络结构只知一件事”改为“知两件事”——通道方向，以及通道那头能问的能力项（只有名字与说明，没有是谁）；在“接收（hook 注入）”之后加一小段“**提问与回答（见《按需提问设计.md》）**”，三条：清单每次开口注入、变化不叫醒人；提问按能力项分发，只有提供方收到；答案由中心只回给提问的人。“路由决策插口”一段补一句：`kind` 为 `ask`、`answer` 的消息由 `ask.py` 按能力项与提问登记裁决。
-- 第 7 节命令表加四行 agent 命令（`caps`、`ask`、`answer`、`collect`，作用照《按需提问设计.md》第 8 节）；防线一段的“agent 命令（…）不受限”里加上这四条。`whoami`、`wake-wait`、`doorkeeper` 没同步进这张表是既有的欠账，不在本任务里顺手改。
+- 第 4 节“发送模型”一段末尾加一句：“提问是另一种消息：提问方点名能力项，中心只投给提供方，答案由中心只回给提问的人（《2026-11-30-link-anything-on-demand-ask-design.md》）；agent 仍然不点名 agent。”
+- 第 5 节组件表：`cli.py` 一行的 agent 命令加上 `caps` / `ask` / `answer` / `collect`；新增一行 `| ask.py | 按需提问的全部逻辑与文案（能力项、清单、提问与回答的路由、等待与再取），见《2026-11-30-link-anything-on-demand-ask-design.md》 |`。
+- 第 6 节：“agent 对网络结构只知一件事”改为“知两件事”——通道方向，以及通道那头能问的能力项（只有名字与说明，没有是谁）；在“接收（hook 注入）”之后加一小段“**提问与回答（见《2026-11-30-link-anything-on-demand-ask-design.md》）**”，三条：清单每次开口注入、变化不叫醒人；提问按能力项分发，只有提供方收到；答案由中心只回给提问的人。“路由决策插口”一段补一句：`kind` 为 `ask`、`answer` 的消息由 `ask.py` 按能力项与提问登记裁决。
+- 第 7 节命令表加四行 agent 命令（`caps`、`ask`、`answer`、`collect`，作用照《2026-11-30-link-anything-on-demand-ask-design.md》第 8 节）；防线一段的“agent 命令（…）不受限”里加上这四条。`whoami`、`wake-wait`、`doorkeeper` 没同步进这张表是既有的欠账，不在本任务里顺手改。
 
-- [ ] **Step 2: 改 `可视化界面设计.md` 第 9 节**
+- [ ] **Step 2: 改 `2026-11-29-link-anything-ui-design.md` 第 9 节**
 
-- 后续迭代清单加一项：“通讯录显示每个 agent 的能力项；群聊里给提问与回答着色、标出是哪一项能力（见《按需提问设计.md》）。现在它们显示成普通的两行。”
-- “操作者私线”一项末尾加一句：“《按需提问设计.md》的 `answer` 已经做出了‘由中心回给指定的人’的机制，可以复用。”
+- 后续迭代清单加一项：“通讯录显示每个 agent 的能力项；群聊里给提问与回答着色、标出是哪一项能力（见《2026-11-30-link-anything-on-demand-ask-design.md》）。现在它们显示成普通的两行。”
+- “操作者私线”一项末尾加一句：“《2026-11-30-link-anything-on-demand-ask-design.md》的 `answer` 已经做出了‘由中心回给指定的人’的机制，可以复用。”
 
-- [ ] **Step 3: 改 `按需提问设计.md` 第 11 节**
+- [ ] **Step 3: 改 `2026-11-30-link-anything-on-demand-ask-design.md` 第 11 节**
 
-把“批准后改”改成完成时：主设计文档与界面文档已随本计划同步；《自动唤醒设计.md》不改。
+把“批准后改”改成完成时：主设计文档与界面文档已随本计划同步；《2026-11-28-link-anything-auto-wake-design.md》不改。
 
 - [ ] **Step 4: 提交**
 
 ```bash
-git add link_anything设计.md 可视化界面设计.md 按需提问设计.md
+git add docs/superpowers/specs/2026-11-28-link-anything-design.md docs/superpowers/specs/2026-11-29-link-anything-ui-design.md docs/superpowers/specs/2026-11-30-link-anything-on-demand-ask-design.md
 git commit -m "docs(ask): 主设计与界面设计同步按需提问"
 ```
 
@@ -1269,7 +1269,7 @@ git commit -m "docs(ask): 主设计与界面设计同步按需提问"
 
 ### Task 7: 合并后的真机验收
 
-**Files:** 没有代码改动；证据记进 `按需提问设计.md` 第 13 节。
+**Files:** 没有代码改动；证据记进 `2026-11-30-link-anything-on-demand-ask-design.md` 第 13 节。
 
 真机验收只能在快进合并到 `main` 之后做：所有会话的钩子调用的都是主检出里的 `link/cli.py`，合并之前钩子跑的还是旧代码。合并本身由用户决定（superpowers:finishing-a-development-branch）。
 
@@ -1297,10 +1297,10 @@ git commit -m "docs(ask): 主设计与界面设计同步按需提问"
 - 19：A 空闲时让 B 改能力项，`queue/wake/` 里没有 A 的请求；A 下一次开口时的注入是新清单。
 - 20：在三方的模型输入输出记录里搜不到别的 agent 的会话 ID（`sess_` 开头的串只应出现自己的）。
 
-- [ ] **Step 3: 把结果记进 `按需提问设计.md` 第 13 节并提交**
+- [ ] **Step 3: 把结果记进 `2026-11-30-link-anything-on-demand-ask-design.md` 第 13 节并提交**
 
 ```bash
-git add 按需提问设计.md
+git add docs/superpowers/specs/2026-11-30-link-anything-on-demand-ask-design.md
 git commit -m "docs(ask): 记录真机验收结果"
 ```
 
@@ -1308,6 +1308,6 @@ git commit -m "docs(ask): 记录真机验收结果"
 
 ## 自检记录
 
-执行期间的修订与裁定：记录在《按需提问设计.md》第 13 节（执行期间的裁定）与 SDD 台账（`.superpowers/sdd/…/progress.md`）；各任务的“执行后实际”测试数以台账为准。
+执行期间的修订与裁定：记录在《2026-11-30-link-anything-on-demand-ask-design.md》第 13 节（执行期间的裁定）与 SDD 台账（`.superpowers/sdd/…/progress.md`）；各任务的“执行后实际”测试数以台账为准。
 
 写完计划后对照 spec 第 9 节过了一遍：单元测试 1–10 分别落在 Task 1（1）、Task 2（2、3）、Task 3（4、5、8）、Task 4（6、7）、Task 5（9、10）；手动验收 11–20 在 Task 7。Review Focus 的七条各有所在的任务。各任务里接口的名字、参数顺序、记录与结果的字段在任务之间核对过一致；每条测试都对着夹具推演了一遍。`cli.py` 与 `router.py` 只有接线，各自的改动远低于一半。
