@@ -22,6 +22,8 @@ from link.store import Store
 HOOK_PY = 'C:/Users/kang/AppData/Local/Programs/Python/Python312/python.exe'
 HOOK_CLI = 'C:/Users/kang/Documents/project/link_anything/link/cli.py'
 UUID1 = '9a441417-c3f7-4639-bf6a-bb65fbc4d3f2'
+# autoperm：PreToolUse 自动放行的 allow JSON（逐字——钩子运行器 schema 严格，形状漂移会被钉红）
+ALLOW_JSON = '{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}}'
 
 
 class _CliTestBase(unittest.TestCase):
@@ -436,7 +438,11 @@ class TestCliOperator(_CliTestBase):
         rc, out, _ = self._run(['hooks', 'on', '--config', str(cfg_path)], sid=None)
         self.assertEqual(rc, 0)
         cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
-        self.assertEqual(cfg['hooks']['events']['PreToolUse'], user_hook)  # 用户的保留
+        # autoperm 后我们也在 PreToolUse 注册一条：用户的保留、我们的追加在后
+        ours_pretool = {'hooks': [{'type': 'process', 'command': HOOK_PY,
+                                   'args': [HOOK_CLI, 'hook', 'PreToolUse'], 'timeoutMs': 10000}]}
+        self.assertEqual(cfg['hooks']['events']['PreToolUse'],
+                         [user_hook[0], ours_pretool])  # 用户的保留＋我们的一条
         self.assertEqual(len(cfg['hooks']['events']['UserPromptSubmit']), 1)
         self.assertEqual(len(cfg['hooks']['events']['PostToolUse']), 1)
         # 写前备份存在，且内容是改前原文
@@ -448,7 +454,8 @@ class TestCliOperator(_CliTestBase):
         self._run(['hooks', 'on', '--config', str(cfg_path)], sid=None)
         cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
         self.assertEqual(len(cfg['hooks']['events']['UserPromptSubmit']), 1)
-        self.assertEqual(cfg['hooks']['events']['PreToolUse'], user_hook)
+        self.assertEqual(cfg['hooks']['events']['PreToolUse'],
+                         [user_hook[0], ours_pretool])
 
     def test_hooks_off_removes_only_our_entries(self):
         cfg_path, user_hook = self._config_with_user_hook()
@@ -829,6 +836,142 @@ class TestCliHookGate(_CliTestBase):
             rc = main(['hook', 'UserPromptSubmit'])
         self.assertEqual(rc, 2)   # 拦下的决定不因写不出原因而变成放行
         self.assertTrue((self.tmp / 'log' / 'hook-errors.log').exists())
+
+
+class TestCliHookPreToolUse(_CliTestBase):
+    """autoperm：PreToolUse 自动放行——注册/值守/预登记标记三段判定＋开场白写标记＋hooks 注册。
+
+    payload 形状照 2026-12-02 spike 实测：sessionId/mode/riskLevel，无工具名与命令内容。
+    本类的 _hook 覆写基类：固定带 ZCODE_SESSION_ID（开场白写标记在 payload 不带会话 ID 时
+    从环境取），并捕获 stdout（PreToolUse 的放行决策只体现在 stdout，返回值恒 None）。
+    """
+
+    def _hook(self, event, payload, sid='sess_new'):
+        env = {k: v for k, v in os.environ.items() if k != 'ZCODE_SESSION_ID'}
+        env['LINK_DATA'] = str(self.tmp)
+        env['ZCODE_SESSION_ID'] = sid
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), \
+                contextlib.redirect_stdout(out):
+            hook(event, payload)
+        return out.getvalue()
+
+    def _capture_pretool_use(self, sid, with_session_id=True):
+        payload = {'mode': 'build', 'riskLevel': 'high'}
+        if with_session_id:
+            payload['sessionId'] = sid
+        return self._hook('PreToolUse', payload, sid=sid)
+
+    def _marker_files(self):
+        d = self.tmp / 'preagents'
+        return sorted(f.name for f in d.glob('*.json')) if d.is_dir() else []
+
+    def test_hook_pretool_use_allow_json_literal(self):
+        # 注册过的 agent：stdout 逐字等于 allow JSON（形状漂移会被钉红）
+        self.store.register('a1', 'sess_a1', 'local', 'd')
+        out = self._capture_pretool_use('sess_a1')
+        self.assertEqual(out.strip(), ALLOW_JSON)
+
+    def test_hook_pretool_use_allows_doorkeeper(self):
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        self.assertEqual(self._capture_pretool_use('sess_dk').strip(), ALLOW_JSON)
+
+    def test_hook_pretool_use_silent_for_strangers(self):
+        self.assertEqual(self._capture_pretool_use('sess_stranger'), '')
+
+    def test_hook_pretool_use_sid_falls_back_to_env(self):
+        # 裁定：payload 缺 sessionId 时回落 ZCODE_SESSION_ID 环境变量
+        self.store.register('a1', 'sess_env', 'local', '')
+        self.assertEqual(self._capture_pretool_use('sess_env', with_session_id=False).strip(),
+                         ALLOW_JSON)
+
+    def test_hook_pretool_use_marker_allows_when_fresh(self):
+        # UserPromptSubmit 看到固定开场白写下标记后，PreToolUse 放行
+        self._hook('UserPromptSubmit', {'prompt': '你是 link_anything 的 agent。先用 Bash 运行 xx。'})
+        self.assertEqual(self._capture_pretool_use('sess_new').strip(), ALLOW_JSON)
+
+    def test_hook_pretool_use_marker_ttl_and_prune(self):
+        # 手写一份过期标记（ts 拨回 700 秒前）→ 不放行；再触发一次开场白写标记 → 旧文件被删
+        d = self.tmp / 'preagents'
+        d.mkdir(parents=True)
+        write_json(d / 'sess_old.json', {'ts': now() - 700})
+        self.assertEqual(self._capture_pretool_use('sess_old'), '')
+        self._hook('UserPromptSubmit', {'prompt': '你是 link_anything 的 agent。用 Bash 运行 x'},
+                   sid='sess_new')
+        self.assertEqual(self._marker_files(), ['sess_new.json'])   # 过期的被懒清理
+
+    def test_hook_pretool_use_corrupt_marker_is_not_fresh(self):
+        # 手改坏掉的标记：读不出＝不放行（也不抛）
+        d = self.tmp / 'preagents'
+        d.mkdir(parents=True)
+        (d / 'sess_bad.json').write_text('不是 JSON', encoding='utf-8')
+        self.assertEqual(self._capture_pretool_use('sess_bad'), '')
+
+    def test_user_prompt_submit_marker_prefix_exact(self):
+        for prompt in ('你是 link_anything 的 agent', '帮我看看你是 link_anything 的 agent。先用 Bash 运行 x',
+                       '你是 link_anything 的值守会话', '你好'):
+            self._hook('UserPromptSubmit', {'prompt': prompt})
+            self.assertEqual(self._marker_files(), [])   # 差一个字都不算
+        for prompt in ('你是 link_anything 的 agent。用 Bash 运行 x',            # manual 版
+                       '你是 link_anything 的 agent。先用 Bash 运行 x',          # auto 版
+                       '你是 link_anything 的值守会话。你现在只做下面三步',      # 手工值守
+                       '你是 link_anything qa 部门的值守会话。你不是 agent'):    # harness 版
+            self._hook('UserPromptSubmit', {'prompt': prompt})
+            self.assertEqual(len(self._marker_files()), 1)
+
+    def test_hook_pretool_use_swallows_errors(self):
+        # store 读不了（构造抛错）：静默退出、无输出；payload 不是对象：同样静默
+        with mock.patch('link.cli._store', side_effect=RuntimeError('store 坏了')):
+            self.assertEqual(self._capture_pretool_use('sess_x'), '')
+        self.assertEqual(self._hook('PreToolUse', None, sid='sess_x'), '')
+
+    def test_hook_pretool_use_subprocess_exact_output(self):
+        # 真实调用形状（照 TestCliHookGate._run_hook_subprocess）：进程级钉死退出 0＋stdout 逐字节
+        cli = Path(__file__).resolve().parent.parent / 'link' / 'cli.py'
+        env = {k: v for k, v in os.environ.items() if k != 'ZCODE_SESSION_ID'}
+        env['LINK_DATA'] = str(self.tmp)
+        self.store.register('a1', 'sess_a1', 'local', '')
+        payload = json.dumps({'sessionId': 'sess_a1', 'mode': 'build',
+                              'riskLevel': 'high'}).encode('utf-8')
+        r = subprocess.run([sys.executable, str(cli), 'hook', 'PreToolUse'],
+                           input=payload, capture_output=True, env=env)
+        self.assertEqual((r.returncode, r.stdout), (0, ALLOW_JSON.encode('utf-8')))
+        payload = json.dumps({'sessionId': 'sess_stranger', 'mode': 'build'}).encode('utf-8')
+        r = subprocess.run([sys.executable, str(cli), 'hook', 'PreToolUse'],
+                           input=payload, capture_output=True, env=env)
+        self.assertEqual((r.returncode, r.stdout), (0, b''))
+
+    def test_hooks_on_registers_pretool_use(self):
+        # 临时 config：用户自己的 UserPromptSubmit/PostToolUse hooks 原样保留；
+        # hooks_on 后三个事件都有我们的一条（process 形态，args 带事件名）；
+        # hooks_off 后我们的 PreToolUse 条目消失、用户的两条仍在
+        cfg_path = self.tmp / 'config.json'
+        user_ups = [{'hooks': [{'type': 'process', 'command': 'other.exe',
+                                'args': ['x'], 'timeoutMs': 5000}]}]
+        user_ptu = [{'hooks': [{'type': 'process', 'command': 'another.exe',
+                                'args': ['y'], 'timeoutMs': 5000}]}]
+        cfg_path.write_text(json.dumps(
+            {'other': 'x',
+             'hooks': {'enabled': True, 'events': {'UserPromptSubmit': user_ups,
+                                                   'PostToolUse': user_ptu}}}),
+            encoding='utf-8')
+        rc, out, _ = self._run(['hooks', 'on', '--config', str(cfg_path)], sid=None)
+        self.assertEqual(rc, 0)
+        cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
+        events = cfg['hooks']['events']
+        for event in ('UserPromptSubmit', 'PostToolUse', 'PreToolUse'):
+            ours = [e for e in events[event] if e['hooks'][0]['command'] == HOOK_PY]
+            self.assertEqual(len(ours), 1, event)
+            self.assertEqual(ours[0]['hooks'][0]['args'], [HOOK_CLI, 'hook', event])
+            self.assertEqual(ours[0]['hooks'][0]['timeoutMs'], 10000)
+        self.assertEqual(events['UserPromptSubmit'][0], user_ups[0])   # 用户的保留
+        self.assertEqual(events['PostToolUse'][0], user_ptu[0])
+        rc, out, _ = self._run(['hooks', 'off', '--config', str(cfg_path)], sid=None)
+        self.assertEqual(rc, 0)
+        cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
+        self.assertEqual(cfg['hooks']['events'],
+                         {'UserPromptSubmit': user_ups, 'PostToolUse': user_ptu})
+        self.assertEqual(cfg['other'], 'x')
 
 
 class TestCliWake(_CliTestBase):

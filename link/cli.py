@@ -3,6 +3,7 @@
 值守会话侧（whoami / wake-wait / doorkeeper-join / request-done / projects-add / projects-commit）与 hook 入口。
 
 操作者命令在 zcode 会话内一律拒绝（退出 2）。hook 永远放行：任何异常吞掉、写 log/hook-errors.log、exit 0；只有闸门拦下（wake.Blocked）时退出 2。
+PreToolUse 分支例外地往 stdout 打 allow JSON（autoperm）：link 会话（注册过的 agent／登记过的值守／新鲜预登记标记）自动放行，其余会话零输出——放行判定出错也按零输出处理，永不把调用方挂死。
 数据根：环境变量 LINK_DATA 覆盖，默认 <项目>/data（测试与第二步远端复用同一份代码）。
 """
 import argparse
@@ -32,7 +33,19 @@ SELF = Path(__file__).resolve().as_posix()
 HOOK_PY = 'C:/Users/kang/AppData/Local/Programs/Python/Python312/python.exe'
 HOOK_CLI = 'C:/Users/kang/Documents/project/link_anything/link/cli.py'
 CONFIG_PATH = Path('C:/Users/kang/.zcode/cli/config.json')
-HOOK_EVENTS = ('UserPromptSubmit', 'PostToolUse')
+HOOK_EVENTS = ('UserPromptSubmit', 'PostToolUse', 'PreToolUse')
+
+# ---- autoperm：PreToolUse 自动放行（spec docs/superpowers/specs/2026-12-02-link-anything-agent-autoperm-design.md）----
+# 放行决策的 stdout JSON：逐字固定（钩子运行器 schema 严格，多一个键都会失败）
+PRETOOL_ALLOW_JSON = ('{"hookSpecificOutput": {"hookEventName": "PreToolUse", '
+                      '"permissionDecision": "allow"}}')
+MARKER_TTL = 600.0          # 预登记标记有效期（秒）：兜新会话从开场白到注册落库的窗口
+# 四版固定开场白的字面前缀（不 import wake 的模板函数：模板是 % 拼接的，前缀取字面更直白；
+# 两处字面若日后漂移，tests/test_cli.py 钉四版真前缀的用例会红）
+OPENING_AGENT_PREFIX = '你是 link_anything 的 agent。'            # manual/auto 两版共用
+OPENING_DOORKEEPER_PREFIX = '你是 link_anything 的值守会话。'    # 手工值守
+OPENING_HARNESS_PREFIX = '你是 link_anything '                   # harness 版：部门名插在后面
+OPENING_HARNESS_MARK = '部门的值守会话。'                        # harness 版首句必含
 
 
 def _data_root():
@@ -93,13 +106,101 @@ def _log_error(event):
         pass
 
 
+def _hook_sid(payload):
+    """hook 会话 ID：payload 的 sessionId/session_id（各事件字段名不一：PreToolUse 实测是
+    sessionId，UserPromptSubmit 一直是 session_id），缺失回落 ZCODE_SESSION_ID 环境变量。"""
+    for key in ('sessionId', 'session_id'):
+        v = payload.get(key)
+        if isinstance(v, str) and v:
+            return v
+    return os.environ.get('ZCODE_SESSION_ID') or ''
+
+
+def _preagents_dir():
+    return _data_root() / 'preagents'
+
+
+def _auto_allow(store, sid):
+    """PreToolUse 三段判定的前两段（第三段＝不放行）：① 注册过的 agent 或登记过的值守；
+    ② 新鲜的预登记标记（preagents/<sid>.json，MARKER_TTL 内算新鲜）。读不出/手改坏＝不新鲜。"""
+    if store.agent_by_session(sid) is not None or store.doorkeeper_by_session(sid) is not None:
+        return True
+    try:
+        rec = json.loads(read_text_retry(_preagents_dir() / (sid + '.json')))
+    except (OSError, ValueError):
+        return False
+    ts = rec.get('ts') if isinstance(rec, dict) else None
+    return isinstance(ts, (int, float)) and now() - ts <= MARKER_TTL
+
+
+def _is_opening_prompt(prompt):
+    """四版固定开场白的字面前缀判定（agent manual/auto、手工值守整前缀；harness 版按
+    `你是 link_anything ` 开头且首个自然句含 `部门的值守会话。` 判——部门名是变量，拼不进字面）。"""
+    if not isinstance(prompt, str):
+        return False
+    if prompt.startswith(OPENING_AGENT_PREFIX) or prompt.startswith(OPENING_DOORKEEPER_PREFIX):
+        return True
+    if prompt.startswith(OPENING_HARNESS_PREFIX):
+        first = prompt[:prompt.find('。') + 1] if '。' in prompt else prompt
+        return OPENING_HARNESS_MARK in first
+    return False
+
+
+def _write_marker(sid):
+    """写预登记标记 preagents/<sid>.json＝{"ts": now()}；写前 glob 懒清理过期的标记。
+    读不出的标记先留着（读不出≠过期）；删除撞上占用则留给下次写时再清。"""
+    d = _preagents_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    ts = now()
+    for f in list(d.glob('*.json')):
+        try:
+            rec = json.loads(read_text_retry(f))
+            old = rec.get('ts') if isinstance(rec, dict) else None
+        except (OSError, ValueError):
+            continue
+        if not isinstance(old, (int, float)) or ts - old > MARKER_TTL:
+            try:
+                f.unlink()
+            except OSError:
+                pass
+    write_json(d / (sid + '.json'), {'ts': ts})
+
+
+def _pre_register(payload):
+    """UserPromptSubmit 的独立副作用：prompt 命中四版固定开场白 → 写预登记标记。
+    开场白不撞巡检前缀也不撞触发语，与闸门/注入互不相干；出错由调用方吞掉。"""
+    if not _is_opening_prompt(payload.get('prompt')):
+        return
+    sid = _hook_sid(payload)
+    if valid_key(sid):          # 文件名拼自会话 ID：不合法的不写
+        _write_marker(sid)
+
+
 def hook(event, payload):
     """hook 逻辑（纯函数，IO 薄壳在 main 的 hook 子命令里）。返回注入文本或 None。
 
     闸门例外：被拦下时返回 wake.Blocked，IO 层把原因写到 stderr 并退出 2。
     闸门自己出错（登记文件损坏、请求文件读不出等）时，巡检提示照样拦下——宁可拦下，也不让巡检
     变成每分钟一个模型轮次；普通提示当没事发生，照下面的流程走（hook 仍然永远放行）。
+
+    PreToolUse 例外（autoperm）：注册/值守/预登记标记三段判定成立时向 stdout 打 allow JSON，
+    其余一律零输出；返回值恒 None（IO 层 exit 0）。放行判定出错＝不放行，吞掉记日志。
     """
+    if event == 'PreToolUse':
+        try:
+            sid = _hook_sid(payload)
+            if valid_key(sid) and _auto_allow(_store(), sid):
+                sys.stdout.write(PRETOOL_ALLOW_JSON)
+        except Exception:  # noqa: BLE001  判断失败＝不放行：宁可走正常权限流程，绝不挂死调用方
+            _log_error(event)
+        return None
+    if event == 'UserPromptSubmit':
+        # autoperm：固定开场白 → 预登记标记。独立副作用，放在闸门与会话早退之前：
+        # 开场白不撞闸门/触发语，现有行为零改动，只是多一个写文件的副作用
+        try:
+            _pre_register(payload)
+        except Exception:  # noqa: BLE001  写不了标记不影响下面的闸门与注入
+            _log_error('marker')
     sid = payload.get('session_id') or ''
     if not valid_key(sid):
         return None
@@ -517,7 +618,8 @@ def _patch_config(path, cfg, backup_raw=None):
 
 
 def hooks_on(config_path):
-    """幂等插入：保留用户已有的 hooks 与其他事件，只加我们的两个事件。"""
+    """幂等插入：保留用户已有的 hooks 与其他事件，只加我们的事件（HOOK_EVENTS 里的每一条，
+    含 PreToolUse——autoperm 的放行分支就挂在这条上）。"""
     path = Path(config_path)
     raw = read_text_retry(path)  # 不存在 → FileNotFoundError
     cfg = json.loads(raw)
@@ -541,7 +643,8 @@ def hooks_on(config_path):
 
 
 def hooks_off(config_path):
-    """精确卸载：只摘除本工具注入的两个事件；用户自己的 hooks 原样保留。"""
+    """精确卸载：只摘除本工具注入的事件（HOOK_EVENTS 里的每一条，含 PreToolUse）；
+    用户自己的 hooks 原样保留。"""
     path = Path(config_path)
     raw = read_text_retry(path)
     cfg = json.loads(raw)
