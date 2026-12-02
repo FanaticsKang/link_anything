@@ -39,5 +39,11 @@
 
 ## 6. 验收
 
-- 自动：hook 三分支（注册 agent/值守放行、新鲜标记放行、其余静默）、标记 TTL 与懒清理、开场白前缀匹配（manual/auto/值守两版）、异常吞掉按 ③、hooks_on/off 增删条目。
+- 自动：hook 三分支（注册 agent/值守放行、新鲜标记放行、其余静默）、标记 TTL 与懒清理、开场白前缀匹配（manual/auto/值守两版）、异常吞掉按静默、hooks_on/off 增删条目。
 - 真机：带项目建一个 agent，全程无人点批准（注册→探索→caps→改名一条龙）。
+
+### 验收记录（2026-12-02，实施会话执行）
+
+- 自动部分全过：618→629 测试＋126 子测试（任务级评审一轮＋修复轮——allow JSON 补尾随换行对齐 spike 实测形状〔Windows 文本模式实际管道字节＝`\r\n`，子进程断言钉 `os.linesep`〕＋marker 日志标签；复审零开放）。
+- 真机冒烟（2026-12-02，临时 LINK_DATA＋钩子临时指向 worktree 代码）：值守 CreateSession 建 changan 会话后，**全程零点击**——会话状态始终 running（从未 needs_attention），预登记标记按设计落 `data/preagents/`，`register --request` 无人批准入队、记录带 project=changan、欢迎信已投；auto 档探索 changan 仓库自我声明 8 条能力并落库；按建议行自改名 `ap1@link`。冒烟会话已归档、冒烟台与临时钩子指向已清。
+- 生产装载路径：合并后主检出 `hooks on`（config 三事件全部指向主检出 cli.py）即为常驻状态；冒烟期间生产值守巡检短暂被拦（钩子读 worktree 数据根）、恢复后自愈。
