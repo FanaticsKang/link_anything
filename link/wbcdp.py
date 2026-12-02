@@ -150,12 +150,16 @@ SELECTORS = {
     'new_chat': 'button.workspace-new-task-button',   # 侧边栏「新建任务」按钮；找不到＝降级续聊
     'input': '[data-slate-editor="true"]',            # 聊天输入框（Slate 编辑器＝页面唯一 contenteditable）
     'send': 'button.cr-send-button',                  # 发送按钮（aria-label「发送」）
-    'replies': '.cr-frame--left',                     # 回答帧（左列气泡）；最后一条＝NodeList 最后一个
-    'reply_body': '.cr-frame--left .cr-agent__content > :last-child',
-    # ↑ 帧内正文块：.cr-agent__content 的最后一个子节点是 markdown 正文；它前一个
-    #   子节点是状态行、它的兄弟节点是消耗页脚——都在正文之外，不混进答案（W2 实锤）
-    'busy': '.cr-frame--left .cr-collapse:not(.cr-collapse--completed)',
-    # ↑ 忙碌态＝最后回答帧的状态行还没挂 cr-collapse--completed（W2 逐拍实测：
+    'replies': '.cr-frame--left',                     # 回答帧（左列气泡）；第 0..N-1 个＝按出现序
+    'reply_body': '.cr-agent__content > :last-child',
+    # ↑ 回答帧内的正文块（**相对单帧**）：.cr-agent__content 的最后一个子节点是
+    #   markdown 正文；它前一个子节点是状态行、它的兄弟节点是消耗页脚——都在
+    #   正文之外，不混进答案（W2 实锤）。相对单帧取是刻意的：完成判定与读回都
+    #   锚定「本问的第 baseline 帧」（_frame_state）——全文档取「最后一个」在
+    #   续问的新帧壳已挂、内容未挂的窗口里会落到上一轮旧正文（真机实锤：第二问
+    #   7 秒拿到第一问的答案）
+    'busy': '.cr-collapse:not(.cr-collapse--completed)',
+    # ↑ 忙碌态（相对单帧）＝该帧状态行还没挂 cr-collapse--completed（W2 逐拍实测：
     #   帧的 data-status 从出生就是 "complete"，不是流式信号；真实信号在
     #   .cr-collapse 状态行——生成中挂 --streaming（深度思考中）、过程态无
     #   completed 类（继续处理任务过程）、完成才挂 --completed。状态行整个
@@ -208,7 +212,7 @@ class WorkBuddyDriver:
             baseline = self._count_replies(page)
             self._click_send(page)
             truncated = self._wait_completion(page, baseline)
-            return self._read_reply(page, truncated)
+            return self._read_reply(page, truncated, baseline)
         finally:
             page.close()
 
@@ -347,38 +351,45 @@ class WorkBuddyDriver:
 
     # ---- 等完成与读回复 ----
 
-    def _is_busy(self, page):
-        """忙碌态还在不在：busy 选择器命中＝在场的回答帧还没完成＝还在答。"""
-        return bool(page.evaluate(
-            '!!document.querySelector(%s)' % _js(self._selectors['busy'])))
-
     def _count_replies(self, page) -> int:
         """此刻在场的回答帧数量（发送前数一次当基线：新帧＝本轮的答案，
         续聊模式下的旧帧不算）。"""
         return int(page.evaluate(
             'document.querySelectorAll(%s).length' % _js(self._selectors['replies'])) or 0)
 
-    def _last_body(self, page, prop):
-        """读最后一条回复的正文（reply_body 的 NodeList 取最后一个）的属性值，
-        prop 取 'innerText' 或 'innerHTML'；正文不在返回 ''。"""
+    def _frame_state(self, page, index):
+        """读第 index 个回答帧（0 基）**自己**的状态：{exists, text, busy}。
+
+        完成判定与读回都锚定「本问新增的那一帧」（index＝发送前的帧数），
+        不在全文档里取「最后一个」——真机实锤（W 验收）：续问发送后新帧的
+        壳先挂、内容块/状态行晚挂，这个窗口里全文档最后一条正文是**上一轮
+        的旧答案**（非空＋稳定＋不忙），稳定兜底会在窗口里抢答旧正文。锚定
+        新帧后：帧不在＝等；正文空＝等（首字未到）；busy 在本帧上判。"""
         return page.evaluate(
-            '(function(){var a=document.querySelectorAll(%s);'
-            "if(!a.length){return '';}"
-            'return a[a.length-1].%s||"";})()'
-            % (_js(self._selectors['reply_body']), prop))
+            '(function(){var fs=document.querySelectorAll(%s);'
+            'if(fs.length<=%d){return {exists:false,text:"",busy:false};}'
+            'var f=fs[%d];'
+            'var b=f.querySelector(%s);'
+            'return {exists:true,text:(b?(b.innerText||""):""),'
+            'busy:!!f.querySelector(%s)};})()'
+            % (_js(self._selectors['replies']), index, index,
+               _js(self._selectors['reply_body']), _js(self._selectors['busy'])))
 
     def _wait_completion(self, page, baseline):
-        """等回复写完，返回是否硬超时截断。baseline＝发送前在场的回答帧数。
+        """等回复写完，返回是否硬超时截断。baseline＝发送前在场的回答帧数，
+        本问的新答案＝第 baseline 帧（0 基）——一切判据都锚定它（_frame_state）。
 
-        完成信号（W2 逐拍实测于真实页）：新回答帧出现（帧数超过基线）之后看
-        忙碌态——busy 命中＝帧的状态行还没挂 cr-collapse--completed＝还在答
-        （深度思考中／继续处理任务过程都算），此期间文本稳定兜底不得抢答；
-        状态行挂上 --completed＝答完。状态行不在的界面版本才允许文本稳定
-        兜底：正文 innerText 连续 stable_seconds 不变即判完——**正文为空时
-        两条判据都不生效**（帧已挂、首字未到≠答完，空正文稳定 4 秒会被当
-        成答完而交白卷——W2 实锤）。新帧还没出现（排队／首字未到）时同样
-        一直等到 total_timeout 用尽＝截断。轮询里每步 evaluate 的超时都是
-        构造时的 step_timeout。
+        完成信号（W2 逐拍实测于真实页）：新帧出现之后看它自己的忙碌态——
+        busy 命中＝帧的状态行还没挂 cr-collapse--completed＝还在答（深度思考
+        中／继续处理任务过程都算），此期间文本稳定兜底不得抢答；状态行挂上
+        --completed＝答完。状态行不在的界面版本才允许文本稳定兜底：本帧正文
+        innerText 连续 stable_seconds 不变即判完——**正文为空时两条判据都
+        不生效**（帧已挂、首字未到≠答完，空正文稳定 4 秒会被当成答完而交白
+        卷——W2 实锤）。新帧还没出现（排队／首字未到）时同样一直等到
+        total_timeout 用尽＝截断。锚定本帧（而非全文档最后一个正文）堵的是
+        续问竞态：新帧壳已挂、内容未挂的窗口里旧正文非空＋稳定＋不忙，兜底
+        会抢答（W 验收真机实锤）。轮询里每步 evaluate 的超时都是构造时的
+        step_timeout。
         """
         deadline = time.monotonic() + self._total_timeout
         poll = max(0.02, min(0.25, self._stable_seconds / 5.0))
@@ -388,11 +399,12 @@ class WorkBuddyDriver:
         while True:
             if time.monotonic() >= deadline:
                 return True                 # 硬超时：截断
-            if self._count_replies(page) > baseline:
-                busy = self._is_busy(page)
+            state = self._frame_state(page, baseline)
+            if state['exists']:
+                busy = bool(state['busy'])
                 if busy:
                     seen_busy = True
-                text = self._last_body(page, 'innerText')
+                text = state['text']
                 if text.strip():            # 空正文＝首字未到：不判完，继续等
                     if not busy and seen_busy:
                         return False        # busy 见过命中后转空：答完
@@ -404,11 +416,18 @@ class WorkBuddyDriver:
             remaining = deadline - time.monotonic()
             time.sleep(min(poll, remaining) if remaining > 0 else 0.0)
 
-    def _read_reply(self, page, truncated):
-        """读最后一条回复正文的 innerHTML 还原成 markdown（状态行与消耗页脚
-        在正文节点之外，不会混进答案）；strip 后为空抛
-        CDPError('没读到回复')。截断时在结尾补 '\\n\\n[截断]' 标记。"""
-        html = self._last_body(page, 'innerHTML')
+    def _read_reply(self, page, truncated, baseline):
+        """读**本问那一帧**（第 baseline 个）正文的 innerHTML 还原成 markdown
+        （状态行与消耗页脚在正文节点之外，不会混进答案；锚定本帧的理由见
+        _frame_state——全文档取最后一个在续问竞态窗口里会读到旧答案）；strip
+        后为空抛 CDPError('没读到回复')。截断时在结尾补 '\\n\\n[截断]' 标记。"""
+        html = page.evaluate(
+            '(function(){var fs=document.querySelectorAll(%s);'
+            'if(fs.length<=%d){return "";}'
+            'var b=fs[%d].querySelector(%s);'
+            'return b?(b.innerHTML||""):"";})()'
+            % (_js(self._selectors['replies']), baseline, baseline,
+               _js(self._selectors['reply_body'])))
         text = wbmark.html_to_markdown(html if isinstance(html, str) else '')
         if truncated:
             text += '\n\n[截断]'

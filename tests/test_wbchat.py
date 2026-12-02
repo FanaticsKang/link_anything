@@ -266,6 +266,21 @@ class TestWorkBuddyDriverSmoke(unittest.TestCase):
             page.close()
         self.assertEqual(frames, 2)    # 第一轮的帧还在＝第二轮没点新建
 
+    def test_continue_late_body_waits_for_new_frame(self):
+        # ?latebody＝帧壳先挂、内容块迟到 0.8 秒（W 真机实锤的竞态窗口）：
+        # 续问时新帧计数已增、新帧的 reply_body 还不存在——完成判定若读
+        # 「文档里最后一条正文」（＝上一轮旧答案，非空＋稳定＋不忙），稳定
+        # 兜底会在窗口里抢答旧正文（真机上 7 秒就把第一问的答案交了差）。
+        # 回归钉：两问的答案必须各归各，第二问拿到的不得是第一问的正文。
+        self._open('?latebody')
+        driver = wbcdp.WorkBuddyDriver(port=self.port, url_pattern='mock_chat',
+                                       stable_seconds=0.3)
+        out1 = driver.ask('第一问')
+        out2 = driver.ask('第二问', new_topic=False)
+        self.assertIn('收到：第一问', out1)
+        self.assertIn('收到：第二问', out2)
+        self.assertNotIn('收到：第一问', out2)
+
     def test_new_topic_and_switch_topic_roundtrip(self):
         # 侧栏回切全回路：建两个话题（各一轮，mock 在答完时起标题）→ 读当前
         # 标题 → 点旧条目切回（mock 清空消息区模拟换话题）→ 条目不在＝False
