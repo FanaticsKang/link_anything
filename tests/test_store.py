@@ -462,6 +462,33 @@ class TestRequests(unittest.TestCase):
         self.assertEqual(self.store.claimed_requests(), [rec])
         self.assertTrue((self.store.requests_dir / 'pending' / 'zz-bad.json').exists())
 
+    def test_claimable_requests_mirrors_claim_requests(self):
+        # create-then-wait：「闸门现在会认领的请求」是只读判据，必须与 claim_requests 同一条——
+        # 同一批 pending，两种读法结论相同；读不改名、不搬走
+        def seed():
+            for folder in ('pending', 'claimed'):      # 上一轮真认领搬进 claimed 的也要清
+                for f in (self.store.requests_dir / folder).glob('*.json'):
+                    f.unlink()
+            self.store.write_request({'kind': 'harness', 'harness': 'wb', 'token': 't1'})
+            self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': 'A'})
+            self.store.write_request({'kind': 'agent', 'harness': 'wb', 'name': 'B'})
+            self.store.write_request({'kind': 'weird', 'harness': 'zcode'})
+            (self.store.requests_dir / 'pending' / 'bad.json').write_text('不是 JSON', encoding='utf-8')
+            (self.store.requests_dir / 'pending' / 'zz-bad.json').write_bytes(b'\xff\xfe\xfa garbage')
+
+        def label(rec):
+            return rec['name'] if 'name' in rec else rec['kind']    # 建部门、认不出的 kind 没有 name：用 kind 当标签
+        for harness, expected in (('zcode', ['A', 'harness', 'weird']), ('wb', ['B', 'harness']),
+                                  ('chatgpt', ['harness'])):
+            seed()
+            self.assertEqual(sorted(map(label, self.store.claimable_requests(harness))), expected, harness)
+            self.assertEqual(len(list((self.store.requests_dir / 'pending').glob('*.json'))), 6, harness)   # 只读：一个都没搬走
+            self.assertEqual(self.store.claimed_requests(), [], harness)
+            self.assertEqual(sorted(map(label, self.store.claim_requests(harness))), expected, harness)   # 与真认领结论相同
+        self.store.claim_requests('zcode')
+        self.store.claim_requests('wb')                         # 四条都搬走之后：空（坏文件不算）
+        self.assertEqual(self.store.claimable_requests('zcode'), [])
+
 
 class TestDoorkeepers(unittest.TestCase):
     """doorkeepers/<harness>.json：每个部门一份值守登记；旧的单份 doorkeeper.json 构造时迁移。"""
