@@ -38,7 +38,11 @@
   ?remount —— 新建对话点击后 200ms 换装编辑器（旧元素连已打的字一起卸载）：
               钉驱动「点完歇半秒＋落字验证重试」——换装窗口里丢的字要补回；
   ?delayfirst —— 帧挂上后首段文字迟到 0.8 秒（配 ?nobusy＝无状态属性）：
-              钉「空正文不判完」——空着的正文稳定再久也不算答完。
+              钉「空正文不判完」——空着的正文稳定再久也不算答完；
+  ?latebody —— 帧壳先挂、整个内容块（.cr-agent__content/状态行/正文）迟到
+              0.8 秒（W 真机实锤的竞态窗口：续问时新帧壳在、内容未挂，
+              「最后一条正文」＝上一轮的旧答案，非空＋稳定＋不忙——稳定兜底
+              会在窗口里抢答旧正文）：钉「完成判定锚定本问的新帧」。
 -->
 <style>
   body { font-family: sans-serif; margin: 20px; }
@@ -67,6 +71,7 @@
   var forever = params.has('forever');
   var stall = params.has('stall');
   var delayFirst = params.has('delayfirst');
+  var lateBody = params.has('latebody');
   var input = document.querySelector('[data-slate-editor="true"]');
   var send = document.querySelector('button.cr-send-button');
   var list = document.querySelector('.cr-message-list');
@@ -139,6 +144,10 @@
     // --streaming、完成才挂 --completed。?nobusy＝状态行整个不在：驱动落
     // 文本稳定兜底
     frame.setAttribute('data-status', 'complete');
+    // 壳先挂、内容后装：?latebody＝内容块迟到 0.8 秒（真机竞态窗口——帧壳
+    // 计数已增而 reply_body 在新帧内还不存在，见文件头参数说明）
+    list.appendChild(frame);
+    var mount = function () {
     frame.innerHTML = '<div class="cr-frame__content"><div class="cr-agent">'
       + '<div class="cr-agent__header"><span class="cr-agent__name">WorkBuddy</span></div>'
       + '<div class="cr-agent__body-row"><div class="cr-agent__body">'
@@ -147,7 +156,6 @@
       + '<div class="cr-text-block"><div class="cr-markdown"></div></div></div>'
       + '<div class="conversation-finished-footer">共消耗 0.49 GLM-5.3-Flash</div>'
       + '</div></div></div></div>';
-    list.appendChild(frame);
     var md = frame.querySelector('.cr-markdown');
     var p = document.createElement('p');
     var pre = document.createElement('pre');
@@ -197,6 +205,8 @@
       code.textContent += '\n继续输出' + done;   // forever：永不收尾
       done += 1;
     }, 100);
+    };                                  // mount() 到此收尾
+    if (lateBody) { setTimeout(mount, 800); } else { mount(); }
   });
 })();
 </script>
