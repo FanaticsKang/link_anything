@@ -196,6 +196,13 @@ PATROL_MARKER = '【link 值守巡检】'
 PATROL_PROMPT = PATROL_MARKER + '检查有没有需要唤醒的 agent；上下文里没有「【link 值守】」的名单时，只回复 OK，不要调用任何工具。'
 # 触发语：值守会话原样发给待唤醒的会话，不含任何消息内容
 TRIGGER = '【link 值守唤醒】请处理收件箱中的新消息；若没有新消息，无需任何操作。'
+# 投递检查四行（R9）：名单段（render_wake）与挂等段（render_wait）共用，逐字相同
+DELIVER_CHECKS = [
+    '然后，逐个检查 SendToSession 的返回值：只有 admission 是 accepted 才算送达。',
+    '如果某个会话的 admission 是 rejected（原因多为 sessionNotFound：该会话空闲太久，已被应用卸载），就对该会话调用一次 OpenSession。',
+    '必须等 OpenSession 的结果返回后，再单独对该会话重发一次同样的 SendToSession，不要把这两步放在同一批调用里。',
+    '重发仍被拒就跳过它，继续处理下一个。其它返回值也算未送达：不要重试，直接处理下一个。',
+]
 # 失联阈值（秒）：超过这么久没有巡检，就认为值守不在了
 PATROL_STALE_SECONDS = 600.0
 
@@ -288,15 +295,37 @@ def render_wake(names, py, cli):
         '请先对上面每个会话各调用一次 SendToSession，prompt 必须原样使用下面这一句（不要改写、不要附加内容）：',
         TRIGGER,
         '',
-        '然后，逐个检查 SendToSession 的返回值：只有 admission 是 accepted 才算送达。',
-        '如果某个会话的 admission 是 rejected（原因多为 sessionNotFound：该会话空闲太久，已被应用卸载），就对该会话调用一次 OpenSession。',
-        '必须等 OpenSession 的结果返回后，再单独对该会话重发一次同样的 SendToSession，不要把这两步放在同一批调用里。',
-        '重发仍被拒就跳过它，继续处理下一个。其它返回值也算未送达：不要重试，直接处理下一个。',
+    ]
+    lines += DELIVER_CHECKS
+    lines += [
         '',
         '全部处理完后，用 Bash 运行下面这条命令，并把 Bash 的 timeout 设为 600000 毫秒：',
         '%s "%s" wake-wait --timeout 540' % (py, cli),
         '它最多等 540 秒，本轮的总挂等预算也是 540 秒。输出非空名单：同样处理后再运行一次这条命令；',
         '输出 []：本轮预算用完，直接结束本轮。',
+    ]
+    return '\n'.join(lines)
+
+
+def render_wait(py, cli):
+    """create-then-wait 的挂等段：闸门放行了会被真正建出来的「创建 agent」待办、又没有名单时，
+    接在待办段之后。自包含——值守建完 agent 后照它运行 wake-wait；输出名单就按名单段同一种
+    投递步骤（TRIGGER＋DELIVER_CHECKS）处理，再运行一次，[] 结束本轮。不含任何消息内容。"""
+    lines = [
+        '【link 值守】上面的操作全部完成后，进入挂等：',
+        '用 Bash 运行下面这条命令，并把 Bash 的 timeout 设为 600000 毫秒：',
+        '%s "%s" wake-wait --timeout 540' % (py, cli),
+        '它最多等 540 秒，本轮的总挂等预算也是 540 秒。输出是非空名单（JSON 数组，每项的 name 是 agent 名、'
+        'session_id 是它的会话 ID）：对名单里的每个会话各调用一次 SendToSession，'
+        'prompt 必须原样使用下面这一句（不要改写、不要附加内容）：',
+        TRIGGER,
+        '',
+    ]
+    lines += DELIVER_CHECKS
+    lines += [
+        '',
+        '全部处理完后，再运行一次上面这条 wake-wait 命令。',
+        '输出 []：本轮挂等结束，直接结束本轮。',
     ]
     return '\n'.join(lines)
 
@@ -328,7 +357,7 @@ def _agent_prompt(rid, py, cli, caps_mode):
             '然后结束本轮，不要做别的。' % (py, cli, rid))
 
 
-def render_jobs(jobs, py, cli, store=None):
+def render_jobs(jobs, py, cli, store=None, wait_follows=False):
     """注入值守会话的待办段（brief 逐字模板＋终审裁定）：已认领的创建请求按编号排序
     逐条一段，末尾一句交代与唤醒名单的衔接。注入只含受控值——编号、部门名、令牌、
     会话 ID——表单值（名字/说明/能力）一个字不进（设计 §5.7 防注入）：agent 行的
@@ -339,7 +368,22 @@ def render_jobs(jobs, py, cli, store=None):
     注册表里的 CreateSession project 对象字面量——内容全是注册表受控值（projectId/
     sourceServerId），标题本身不进注入。标题查不到时整块跳过且不进条数，与认不出的
     kind 同待遇；没有 project、非字符串、store 为 None（当没有注册表，一切按默认档）
-    时项目行仍是现行那句默认文案。"""
+    时项目行仍是现行那句默认文案。
+    wait_follows 为 True（后面跟着挂等段）时尾句改成指向挂等说明；默认 False，输出与从前逐字相同。"""
+    blocks = _job_blocks(jobs, py, cli, store)
+    lines = ['【link 值守】有 %d 项操作待执行：' % len(blocks)]
+    lines += [block for _kind, block in blocks]
+    lines.append(
+        '全部处理完后：下面有唤醒名单就按名单下方的说明执行；没有名单就按下面的挂等说明执行。'
+        if wait_follows else
+        '全部处理完后：下面有唤醒名单就按名单下方的说明执行；没有名单就结束本轮。')
+    return '\n'.join(lines)
+
+
+def _job_blocks(jobs, py, cli, store=None):
+    """render_jobs 的逐条渲染：按编号排序，每条渲染成 (kind, 块文本)。认不出的 kind、项目在
+    注册表里查不到的创建请求整块跳过，不在返回值里——跳过规则只写在这一处：render_jobs 的
+    条数与闸门判断「有没有会被真正建出来的创建 agent」（create-then-wait）都从这份结果来。"""
     blocks = []
     for rec in sorted(jobs, key=lambda r: _plain(r, 'id')):
         rid = _plain(rec, 'id')
@@ -355,29 +399,26 @@ def render_jobs(jobs, py, cli, store=None):
                                 % (entry['project_id'], entry['source_server_id']))
             else:
                 project_line = 'project 参数传你所在的项目（可用 ListProjects 查到），'
-            blocks.append('\n'.join([
+            blocks.append((kind, '\n'.join([
                 '- 请求编号 %s（创建 agent）：调用 CreateSession，' % rid
                 + project_line
                 + 'prompt 必须原样使用下面这一段（别的参数都不要传）：',
                 _agent_prompt(rid, py, cli, rec.get('caps_mode')),
-            ]))
+            ])))
         elif kind == 'harness':
             harness = _plain(rec, 'harness')
-            blocks.append('\n'.join([
+            blocks.append((kind, '\n'.join([
                 '- 请求编号 %s（建立部门 %s 的值守）：调用 CreateSession，'
                 'project 参数传你所在的项目（可用 ListProjects 查到），'
                 'prompt 必须原样使用下面这一段（别的参数都不要传）：' % (rid, harness),
                 opening_prompt_harness(harness, _plain(rec, 'token'), py, cli),
-            ]))
+            ])))
         elif kind == 'archive':
             sid = _plain(rec, 'session_id')
-            blocks.append('- 请求编号 %s（归档会话 %s）：对会话 %s 调用 SetSessionArchived'
-                          '（archived 填 true），完成后用 Bash 运行 "%s" "%s" request-done %s。'
-                          % (rid, sid, sid, py, cli, rid))
-    lines = ['【link 值守】有 %d 项操作待执行：' % len(blocks)]
-    lines += blocks
-    lines.append('全部处理完后：下面有唤醒名单就按名单下方的说明执行；没有名单就结束本轮。')
-    return '\n'.join(lines)
+            blocks.append((kind, '- 请求编号 %s（归档会话 %s）：对会话 %s 调用 SetSessionArchived'
+                                 '（archived 填 true），完成后用 Bash 运行 "%s" "%s" request-done %s。'
+                                 % (rid, sid, sid, py, cli, rid)))
+    return blocks
 
 
 def projects_sync_block(py, cli):
