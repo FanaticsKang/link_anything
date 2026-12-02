@@ -95,7 +95,7 @@
 
 - 新 agent 的注入模板（manual 与 auto 两版）各加一步：注册完成后，「按 register 输出最后一行的建议，调用 RenameSession 工具把本会话标题改为建议值，然后结束本轮」。模板本身仍不含表单值；名字经 CLI 输出进新会话**自己的**上下文——与现状同级别（register 本来就打印名字）。
 - `register` 输出末尾加一行：「建议：调用 RenameSession 工具把本会话（sess_xxx）标题改为 <name>@link。」（会话 ID 取 ZCODE_SESSION_ID 环境变量；手工注册路径同样打印——存量 agent 也能照做）。
-- 主路径＝新会话自改（spike 待定谳，§9）；备选 A＝值守建完会话后代改（名字经 CLI 输出进值守上下文，仍不进模板）；备选 B＝不做自动改名、值守建立步骤文档写明手工改名。实施第一步收 spike 结果后定。
+- 主路径＝新会话自改（**2026-12-02 实测定谳：spike 会话自己调 RenameSession 把标题改成 `spike@link`，返回 applied**——主路径成立，备选不再需要）；备选 A＝值守建完会话后代改（名字经 CLI 输出进值守上下文，仍不进模板）；备选 B＝不做自动改名、值守建立步骤文档写明手工改名。实施第一步收 spike 结果后定。
 - 改名失败是纯外观降级：注册已完成、功能无损，标题保持自动名。
 - 存量已改：main@link、timer@link（2026-12-01）。
 
@@ -142,7 +142,7 @@
 ## 9. spike 与观察项（实施第一步收口）
 
 - 已完成（2026-12-01）：跨项目 CreateSession（changan，成功，工作目录正确）；跨会话 RenameSession（main@link/timer@link，成功）。
-- 挂起：**新会话自改名**——spike 会话已建在 changan，停在 build 模式的隐形批准上，等操作者开一次会话点允许；其结果决定 5.6 走主路径还是备选。
+- **已完成（2026-12-02）：新会话自改名**——spike 会话（changan 项目、build 模式）经操作者批准后，自己调 RenameSession 把标题改为 `spike@link`，返回 applied。5.6 主路径定谳，备选作废。
 - 观察项（只能用户看）：spike 会话在侧边栏归「任务」还是 changan 项目——只影响「你在哪找到它」，不影响任何机制，不改设计。
 
 ## 10. 验收
@@ -150,6 +150,21 @@
 - 自动测试（计划逐任务 TDD）：store 的注册表读写/暂存/原子换/过期判定/projects-add 校验与远端跳过；wake 的注入渲染（带对象/默认/项目失踪跳过/同步块出现条件）；ops 的请求校验（精确匹配/不存在拒绝）；cli 的 register 写 project＋改名建议输出、projects-add/commit；ui 的快照增项与表单校验；e2e 的带项目请求→注入含对象→register 落 project。
 - 真机冒烟（temp LINK_DATA）：带项目建 agent 全链——会话真落在选定项目、auto 总结选定仓库、自改名成功、通讯录按项目分组。
 - 操作者步骤（连同第三期欠的五步一起走）：带项目建一个真 agent、看它在侧边栏的归属；不选项目建一个、确认走默认。
+
+### 验收记录（2026-12-02，实施会话执行）
+
+自动部分全过：388→431 测试＋126 子测试（八个派发任务各过任务级评审，整分支终审「With fixes」→修复波→范围复审零开放项）。
+
+真机冒烟（2026-12-02，临时 LINK_DATA＋真值守，全链通过）：
+
+- **同步链**：真值守按注入模板跑真实 ListProjects→逐项 `projects-add`→`projects-commit`；冒烟根的注册表落 5 个本地项目（aspice、link_anything、changan、model_surgery、专利相关），两个远端项目按设计跳过，中文标题全程无恙。
+- **创建链**：curl 经 UI 服务器提交「添加成员」（smoke4、auto 档、project=changan，注册表精确匹配通过）→ 认领 → 注入渲染含 changan 真 projectId 的对象字面量 → 真值守 CreateSession 一次成功，**新会话真落在 changan 项目、工作目录＝changan 仓库**。
+- **注册链**：新会话（build 模式，首 Bash 经操作者批准一次）自跑 `register --request`——agent 记录带 `project: changan`、欢迎信已投；探索 changan 仓库自我声明 **7 条能力**（落在模板建议的 3~8 区间）并经 run_once 落 caps＋回执；按 register 输出的建议行自调 RenameSession 改名 **`smoke4@link`** 成功。
+- **页面数据**：快照 `projects` 与 `agents[].project` 齐备（smoke4 归 changan 组、请求全销账）。
+- spike 定谳（2026-12-02）：新会话自改名可行（独立 spike 会话实测 applied，§5.6 主路径成立，备选作废）。
+- 冒烟会话与 spike 会话均归档，冒烟台与临时服务器已清。
+
+留给操作者：①§9 观察项（CreateSession 建的会话在侧边栏归「任务」还是 changan）；②带项目的界面实操验收（上列操作者步骤，连同第三期 §10 欠的五步）。
 
 ## 11. 裁定清单（我的决定，可推翻）
 
