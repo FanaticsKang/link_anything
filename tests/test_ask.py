@@ -460,7 +460,9 @@ class TestRouting(_AskTest):
         self.assertIsNone(self.store.ask_record('s1'))
 
     def test_long_bodies_are_cut_to_max_body(self):
-        self.assertEqual(len(self.store.enqueue_answer('B', 's1', '长' * 9000, 'a1')['body']), store.MAX_BODY)
+        self.assertEqual(store.MAX_ANSWER_BODY, 32000)
+        self.assertEqual(len(self.store.enqueue_answer('B', 's1', '长' * 9000, 'a1')['body']), 9000)
+        self.assertEqual(len(self.store.enqueue_answer('B', 's1', '长' * 33000, 'a2')['body']), store.MAX_ANSWER_BODY)
         self.assertEqual(len(self.store.enqueue_ask('A', 'q1', '查合同', '题' * 9000, 's2')['body']), store.MAX_BODY)
 
     def test_ask_replayed_is_delivered_once_and_keeps_answered(self):
