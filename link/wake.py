@@ -1,4 +1,4 @@
-"""唤醒域的纯逻辑：巡检（sweep）、认领（claim）、挂等（wait）、闸门（gate），以及给 status 用的查询。
+"""唤醒域的纯逻辑：巡检（sweep）、认领（claim）、挂等（wait）、闸门（gate）、建完 agent 就挂等与挂等见新待办让路（create-then-wait），以及给 status 用的查询。
 
 IO 全部从 store 的目录出发，文件原语取自 link.ported；本模块不取锁（认领与值守登记在 store 里各自持锁）。
 agent 记录是逐个文件读的，坏文件跳过——不让一个坏文件拖垮整轮（见 _readable_agents）。
