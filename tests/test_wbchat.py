@@ -282,12 +282,12 @@ class TestWorkBuddyDriverSmoke(unittest.TestCase):
         self.assertNotIn('收到：第一问', out2)
 
     def test_new_topic_and_switch_topic_roundtrip(self):
-        # 侧栏回切全回路：建两个话题（各一轮，mock 在答完时起标题）→ 读当前
-        # 标题 → 点旧条目切回（mock 清空消息区模拟换话题）→ 条目不在＝False
+        # 侧栏回切全回路（W1' 勘察回填后走真实选择器默认值，mock 结构照真实
+        # 侧栏）：建两个话题（各一轮，mock 在答完时起标题）→ 读当前标题 →
+        # 点旧条目切回（mock 清空消息区模拟换话题）→ 条目不在＝False
         self._open()
         driver = wbcdp.WorkBuddyDriver(port=self.port, url_pattern='mock_chat',
-                                       stable_seconds=0.3,
-                                       selectors={'sidebar_item': 'li.workspace-task-item'})
+                                       stable_seconds=0.3)
         self.assertEqual(driver.current_topic_title(), '')       # 还没建话题：读不到
         driver.ask('第一个问题')
         self.assertEqual(driver.current_topic_title(), '第一个问题')  # 答完起了标题
@@ -301,15 +301,20 @@ class TestWorkBuddyDriverSmoke(unittest.TestCase):
 
 
 class TestSidebarDefaults(unittest.TestCase):
-    """sidebar_item 未勘察（SELECTORS 值空串）时的形状：两个侧栏读法在开连接
-    之前就返回「读不到」——W1' 勘察回填前，回切一律走降级、标题一律走兜底。"""
+    """侧栏选择器守卫（W1' 已勘察回填——默认值非空；空串留给「选择器失效被
+    清空/显式覆盖」的情形）：两个侧栏读法在开连接之前就返回「读不到」——
+    回切走降级、标题走兜底。"""
 
-    def test_sidebar_item_selector_defaults_to_empty(self):
-        self.assertEqual(wbcdp.SELECTORS['sidebar_item'], '')
+    def test_sidebar_selectors_are_backfilled(self):
+        # W1' 真机勘察定谳值——改这里＝选择器回填被覆盖，先醒一下
+        self.assertEqual(wbcdp.SELECTORS['sidebar_item'], '.conversation-item')
+        self.assertEqual(wbcdp.SELECTORS['sidebar_title'], '[class*="_titleStatic"]')
+        self.assertEqual(wbcdp.SELECTORS['sidebar_active'], '[class*="_selected_"]')
 
     def test_empty_selector_short_circuits_without_connecting(self):
         # port=1 没人听：短路发生在 find_page 之前，去连了就会 ConnectError 红
-        driver = wbcdp.WorkBuddyDriver(port=1, url_pattern='mock_chat')
+        driver = wbcdp.WorkBuddyDriver(port=1, url_pattern='mock_chat',
+                                       selectors={'sidebar_item': ''})
         self.assertEqual(driver.current_topic_title(), '')
         self.assertFalse(driver.switch_topic('任意话题'))
 

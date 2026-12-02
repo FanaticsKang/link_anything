@@ -164,10 +164,17 @@ SELECTORS = {
     #   .cr-collapse 状态行——生成中挂 --streaming（深度思考中）、过程态无
     #   completed 类（继续处理任务过程）、完成才挂 --completed。状态行整个
     #   不在的界面版本不误报忙碌，落文本稳定兜底）
-    'sidebar_item': '',
-    # ↑ 侧栏话题条目（对话同步三层的回切/读标题靠它）。W1' 勘察未做：值先空串
-    #   ＝未勘察，switch_topic/current_topic_title 不开连接直接报「读不到」，
-    #   桥侧回切一律走降级、标题一律走 q 前 30 字兜底；勘察后回填
+    'sidebar_item': '.conversation-item',
+    # ↑ 侧栏话题条目（对话同步三层的回切/读标题靠它；W1' 真机勘察定谳）。
+    #   值被清空/显式置空时 switch_topic/current_topic_title 不开连接直接报
+    #   「读不到」，桥侧回切走降级、标题走 q 前 30 字兜底
+    'sidebar_title': '[class*="_titleStatic"]',
+    # ↑ 条目里的标题节点（W1' 勘察：CSS-module 散列类 _titleStatic_xxx，属性
+    #   包含选择器抗散列后缀变化）。条目全文混着相对时间戳（「12分钟前」，会
+    #   随时间变）——标题匹配/读取必须用这个纯标题节点，不能用条目全文
+    'sidebar_active': '[class*="_selected_"]',
+    # ↑ 当前话题条目的标记（W1' 勘察：当前条目的卡片挂 CSS-module 散列类
+    #   _selected_xxx；属性包含选择器抗散列后缀变化）
 }
 
 
@@ -220,14 +227,15 @@ class WorkBuddyDriver:
 
     def switch_topic(self, title) -> bool:
         """点侧栏里标题文本匹配的话题条目，切回旧话题；条目不在返回 False（不抛
-        ——调用侧据此降级：新建话题＋压缩历史）。sidebar_item 选择器还是空串
-        （W1' 未勘察）时同样 False：不开连接、不碰页面。一问一连的同款纪律：
+        ——调用侧据此降级：新建话题＋压缩历史）。sidebar_item 或 sidebar_title
+        选择器为空串时同样 False：不开连接、不碰页面。一问一连的同款纪律：
         本趟无论成败都关连接。
 
-        匹配＝条目文本 trim 后与标题全等（精确优先，逻辑不随选择器值变）。
+        匹配＝条目的标题节点（sidebar_title）文本 trim 后与标题全等——W1'
+        真机实锤：条目全文混着相对时间戳（会随时间变），全文匹配永远对不上
+        （精确优先，逻辑不随选择器值变）。
         """
-        selector = self._selectors['sidebar_item']
-        if not selector:
+        if not self._selectors['sidebar_item'] or not self._selectors['sidebar_title']:
             return False
         ws_url = find_page(self._port, self._url_pattern, timeout=self._step_timeout)
         page = CDPPage(ws_url, timeout=self._step_timeout)
@@ -235,33 +243,38 @@ class WorkBuddyDriver:
             found = page.evaluate(
                 '(function(){var items=document.querySelectorAll(%s);'
                 'for(var i=0;i<items.length;i++){'
-                'var t=(items[i].textContent||"").trim();'
-                'if(t===%s){items[i].click();return true;}}'
-                'return false;})()' % (_js(selector), _js(title)))
+                'var t=items[i].querySelector(%s);'
+                'if(t&&(t.textContent||"").trim()===%s){items[i].click();return true;}}'
+                'return false;})()'
+                % (_js(self._selectors['sidebar_item']),
+                   _js(self._selectors['sidebar_title']), _js(title)))
             return bool(found)
         finally:
             page.close()
 
     def current_topic_title(self) -> str:
         """读侧栏当前话题条目的标题文本；读不到返回 ''（调用侧用问题前 30 字
-        兜底）。读不到＝侧栏不在、没有当前条目、或 sidebar_item 选择器还是
-        空串（W1' 未勘察，不开连接直接 ''）。当前条目＝带 aria-current/
-        aria-selected 属性、或类名含 active/current/selected 的那个条目
-        （W1' 勘察后按真实形态收紧）。一问一连的同款纪律：读完就关连接。
+        兜底）。当前条目＝带 sidebar_active 标记（W1' 勘察：卡片挂 CSS-module
+        散列 _selected 类）的那个；标题取它的 sidebar_title 节点（条目全文混
+        时间戳，不可用）。读不到＝侧栏不在/没有当前条目/标题节点不在，或两个
+        侧栏选择器任一为空串（不开连接直接 ''）。一问一连的同款纪律：读完就
+        关连接。
         """
-        selector = self._selectors['sidebar_item']
-        if not selector:
+        if not self._selectors['sidebar_item'] or not self._selectors['sidebar_title']:
             return ''
         ws_url = find_page(self._port, self._url_pattern, timeout=self._step_timeout)
         page = CDPPage(ws_url, timeout=self._step_timeout)
         try:
             title = page.evaluate(
                 '(function(){var items=document.querySelectorAll(%s);'
-                'for(var i=0;i<items.length;i++){var el=items[i];'
-                'if(el.getAttribute("aria-current")||el.getAttribute("aria-selected")'
-                '||/active|current|selected/i.test(el.className)){'
-                'return (el.textContent||"").trim();}}'
-                'return "";})()' % _js(selector))
+                'for(var i=0;i<items.length;i++){'
+                'if(items[i].querySelector(%s)){'
+                'var t=items[i].querySelector(%s);'
+                'return t?(t.textContent||"").trim():"";}}'
+                'return "";})()'
+                % (_js(self._selectors['sidebar_item']),
+                   _js(self._selectors['sidebar_active']),
+                   _js(self._selectors['sidebar_title'])))
             return title if isinstance(title, str) else ''
         finally:
             page.close()
