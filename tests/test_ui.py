@@ -914,11 +914,12 @@ class _ServerTest(unittest.TestCase):
 
     def test_post_routes_and_methods(self):
         auth = {'Authorization': 'Bearer tok123'}
-        # POST 只认列出的九条，一条不多、一条不少（写接口加进来以后白名单照旧收紧）
+        # POST 只认列出的十条，一条不多、一条不少（写接口加进来以后白名单照旧收紧）
         self.assertEqual(ui.POST_ROUTES,
                          ('/api/department/name', '/api/router/start', '/api/router/stop',
                           '/api/agent/create', '/api/harness/create', '/api/group/create',
-                          '/api/agent/delete', '/api/request/cancel', '/api/request/resend'))
+                          '/api/agent/delete', '/api/request/cancel', '/api/request/resend',
+                          '/api/bridge/toggle'))
         self.assertEqual(self._post('/api/state', b'', auth)[0], 404)             # POST 只认列出的路径
         self.assertEqual(self._post('/', b'', auth)[0], 404)
         self.assertEqual(self._post('/api/nope', b'', auth)[0], 404)
@@ -1116,6 +1117,66 @@ class _ServerTest(unittest.TestCase):
         """POST 一个 JSON 对象到写接口，返回 (状态码, 解析后的 JSON)。"""
         status, _h, raw = self._post(path, json.dumps(body).encode('utf-8'), self._json_headers())
         return status, json.loads(raw.decode('utf-8'))
+
+    def test_bridge_toggle_route_saves_config_without_a_running_router(self):
+        self.assertEqual(self._write('/api/bridge/toggle', {'on': True}), (200, {'outcome': 'saved'}))
+        self.assertEqual(read_json(self.server.store.root / 'bridge.json'), {'workbuddy': True, 'port': 8765})
+        self.assertEqual(self._write('/api/bridge/toggle', {'on': False}), (200, {'outcome': 'saved'}))
+        self.assertEqual(read_json(self.server.store.root / 'bridge.json'), {'workbuddy': False, 'port': 8765})
+
+    def test_bridge_toggle_restarts_a_running_router(self):
+        write_json(self.server.store.root / 'router.heartbeat', {'pid': 1, 'ts': now()})
+        with mock.patch('link.ops.stop_router', return_value='stopped') as stop, \
+                mock.patch('link.ops.start_router', return_value='started') as start:
+            self.assertEqual(self._write('/api/bridge/toggle', {'on': True}), (200, {'outcome': 'restarted'}))
+        stop.assert_called_once_with(self.server.store)
+        start.assert_called_once_with(self.server.store)
+        self.assertEqual(read_json(self.server.store.root / 'bridge.json')['workbuddy'], True)
+
+    def test_bridge_toggle_outcomes_and_failures(self):
+        for outcome in ('still_running', 'no_heartbeat', 'saved'):
+            with self.subTest(outcome=outcome), \
+                    mock.patch('link.ops.set_bridge', return_value={'outcome': outcome}):
+                self.assertEqual(self._write('/api/bridge/toggle', {'on': True}),
+                                 (200, {'outcome': outcome}))
+        for outcome in ('write_failed', 'stop_failed', 'spawn_failed'):
+            why = '原因-' + outcome                      # 每轮换一句：同一个错终端只打一次
+            with self.subTest(outcome=outcome), \
+                    mock.patch('link.ops.set_bridge',
+                               side_effect=ops.BridgeControlFailed(outcome, OSError(why))) as set_bridge, \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(self._write('/api/bridge/toggle', {'on': True}), (500, {'error': outcome}))
+            set_bridge.assert_called_once_with(self.server.store, True)
+            self.assertIn(why, err.getvalue())            # 原始的错因在终端留了一行
+        with mock.patch('link.ops.set_bridge', side_effect=ValueError('心跳坏了')), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self._write('/api/bridge/toggle', {'on': True}),
+                             (500, {'error': '处理失败，稍后重试'}))
+        self.assertIn('心跳坏了', err.getvalue())
+
+    def test_bridge_toggle_refuses_bad_bodies_and_a_second_caller(self):
+        raw = json.dumps({'on': True}).encode('utf-8')
+        self.assertEqual(self._post('/api/bridge/toggle', raw)[0], 403)                          # 没有令牌
+        self.assertEqual(self._post('/api/bridge/toggle', raw,
+                                    {**self._json_headers(), 'Host': 'evil.example'})[0], 403)   # Host 不对
+        for body, error in (({}, '参数不合法'), ({'on': 1}, '参数不合法'), ({'on': 'true'}, '参数不合法'),
+                            ([True], '请求体不是 JSON 对象')):
+            with self.subTest(body=body):
+                self.assertEqual(self._write('/api/bridge/toggle', body), (400, {'error': error}))
+        self.assertFalse((self.server.store.root / 'bridge.json').exists())     # 一次都没写
+        self.assertTrue(self.server.start_lock.acquire(blocking=False))        # 别的窗口正占着启停锁
+        try:
+            with mock.patch('link.ops.set_bridge') as set_bridge:
+                self.assertEqual(self._write('/api/bridge/toggle', {'on': True}), (409, {'error': 'starting'}))
+            set_bridge.assert_not_called()
+        finally:
+            self.server.start_lock.release()
+        with mock.patch('link.ops.set_bridge',
+                        side_effect=ops.BridgeControlFailed('write_failed', OSError('x'))), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self._write('/api/bridge/toggle', {'on': True}), (500, {'error': 'write_failed'}))
+        self.assertTrue(self.server.start_lock.acquire(blocking=False))        # 失败之后锁是放开的
+        self.server.start_lock.release()
 
     def test_agent_create_writes_a_pending_request(self):
         self.store.set_harness_doorkeeper('wb', 'sess-wb')
