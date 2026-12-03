@@ -62,6 +62,8 @@ class TestWorkflowView(UiChromeCase):
         self.assertEqual(self.js("document.querySelector('#flows .row .row-line:last-child .row-sub').textContent"), '退回：没接线')
         self.click('#tab-contacts')
         self.wait("document.getElementById('flows').hidden && document.getElementById('new-flow').hidden")   # 回通讯录：列表与按钮收起
+        # “话题”小标题是桥接页专属的：回到通讯录要跟着收起
+        self.assertTrue(self.js("document.getElementById('topics-title').hidden"))
 
 
 class TestDiagram(UiChromeCase):
@@ -191,6 +193,8 @@ class TestBridgeView(UiChromeCase):
         self.open_bridge()
         self.assertNotIn('workbuddy', self.js("document.getElementById('contacts').textContent"))   # 桥身份不进通讯录
         self.assertEqual(self.texts('#topics .row .row-name'), ['你好（没起标题）', 'Python 冒泡排序'])   # 最近有问话的在前
+        self.assertEqual(self.js("document.getElementById('topics-title').textContent"), '话题')
+        self.assertFalse(self.js("document.getElementById('topics-title').hidden"))
         self.js("document.querySelectorAll('#topics .row')[0].click()")
         self.wait("document.getElementById('bridge-title').textContent === '你好'")
         self.assertEqual(self.js("document.getElementById('bridge-sub').textContent"), 'ZCode 会话 c2　⇄　WorkBuddy 话题')
@@ -231,9 +235,12 @@ class TestBridgeView(UiChromeCase):
 
     def test_toggle_releases_the_button_without_waiting_for_a_snapshot(self):
         # 标签页在后台时 poll 不发：请求回来后必须自己重画一次，两个按钮不能一直灰着。
-        # 把 poll 换成空函数来模拟"没有下一轮快照"；先等在途的那一轮落地，免得它替页面把按钮放开
+        # 让 GET /api/state 永不返回来模拟"没有下一轮快照"：页面用 setInterval(poll) 抓住了原函数，换 window.poll 没用，
+        # 换 window.request 才管用——在途的那一轮挂住，之后的轮询见 inFlight 直接返回；POST 照常走原函数。
+        # 先等 2.6 秒，让上一轮快照落地之后的下一轮真的挂上去，免得它替页面把按钮放开
         self.open_bridge()
-        self.js("window.poll = () => {}; 0")
+        self.js("(() => { const real = window.request; window.request = (path, options) => "
+                "path === '/api/state' ? new Promise(() => {}) : real(path, options); return 0; })()")
         time.sleep(2.6)
         self.click('#bridge-toggle')
         self.wait("!document.getElementById('modal').hidden")
