@@ -1616,6 +1616,16 @@ class TestPage(unittest.TestCase):
         for gone in ('群聊', 'tab-groups', 'pane-group', 'new-group', 'group-messages'):
             self.assertNotIn(gone, self.html, msg=gone)       # 改名要改干净：页面上不再有"群聊"
 
+    def test_page_draws_the_diagram_with_three_arrow_states(self):
+        # 第五期：排布图是页面里现画的 SVG（createElementNS，不拼 HTML）；箭头三种样子由 class 切换；
+        # 亮 3 秒、只给 10 秒内的新消息——两个常数钉在这里，验收的"3 秒后暗成留痕"对着它
+        for needle in ('createElementNS(SVG_NS, tag)', 'dg-arrow', 'dg-box', 'dg-packet', '.dg-arrow.lit', '.dg-arrow.trail',
+                       'LIT_MS = 3000', 'FRESH_S = 10', 'function diagramLayout(', 'function arrowEnds(',
+                       'function buildDiagram(', 'function wireShift(', 'function trailKeys(', 'function lightArrow(',
+                       'function applyArrowStates(',
+                       "m.from === 'link' || state.now - m.ts >= FRESH_S"):
+            self.assertIn(needle, self.html, msg=needle)
+
     def test_page_modal_enter_leaves_buttons_alone(self):
         # 弹层表单的回车提交不抢按钮的活：焦点在取消/提交按钮上按 Enter 走按钮原生行为（click）
         self.assertIn("event.target.tagName !== 'TEXTAREA'", self.html)

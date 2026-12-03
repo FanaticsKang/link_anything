@@ -62,3 +62,95 @@ class TestWorkflowView(UiChromeCase):
         self.assertEqual(self.js("document.querySelector('#flows .row .row-line:last-child .row-sub').textContent"), '退回：没接线')
         self.click('#tab-contacts')
         self.wait("document.getElementById('flows').hidden && document.getElementById('new-flow').hidden")   # 回通讯录：列表与按钮收起
+
+
+class TestDiagram(UiChromeCase):
+    """排布图：框与箭头，新消息点亮它经过的箭头，3 秒后暗成留痕。"""
+
+    def setUp(self):
+        self.start_ui()
+        self.store.register('A', 'sid-A', 'local', '', project='aspice')
+        self.store.register('C', 'sid-C', 'local', '')
+        self.store.add_edge('A', 'C')
+        self.open_ui()
+        self.click('#tab-workflow')
+        self.js("document.querySelector('#flows .row').click()")
+        self.wait("document.querySelectorAll('#flow-canvas .dg-arrow').length === 2")
+
+    def arrow(self, a, b):
+        return self.js('document.querySelector(\'#flow-canvas .dg-arrow[data-from="%s"][data-to="%s"]\').getAttribute(\'class\')'
+                       % (a, b))
+
+    def end(self, a, b, key):
+        """一根箭头记在自己身上的端点坐标（dataset 里的 x1／y1／x2／y2）。"""
+        return self.js('document.querySelector(\'#flow-canvas .dg-arrow[data-from="%s"][data-to="%s"]\').dataset.%s'
+                       % (a, b, key))
+
+    def box_corner(self, name):
+        """一个框左上角的坐标（取整）：摆法对着它验。"""
+        return (self.js('Math.round(+document.querySelector(\'#flow-canvas .dg-box[data-name="%s"] rect\').getAttribute(\'x\'))' % name),
+                self.js('Math.round(+document.querySelector(\'#flow-canvas .dg-box[data-name="%s"] rect\').getAttribute(\'y\'))' % name))
+
+    def test_boxes_carry_name_and_project_and_each_direction_is_an_arrow(self):
+        self.assertEqual(self.texts('#flow-canvas .dg-box .dg-name'), ['A', 'C'])
+        self.assertEqual(self.js("document.querySelector('#flow-canvas .dg-box[data-name=\"A\"] .dg-sub').textContent"), 'aspice')
+        self.assertEqual(self.js("document.querySelector('#flow-canvas .dg-box[data-name=\"C\"] .dg-sub')"), None)   # 没有项目就不写
+        self.assertEqual(self.js("document.querySelector('#flow-canvas .dg-box[data-name=\"A\"] title').textContent"), 'A')
+        self.assertEqual((self.arrow('A', 'C'), self.arrow('C', 'A')), ('dg-arrow', 'dg-arrow'))   # 还没有消息：都没用过
+
+    def test_two_members_stand_left_and_right_with_two_parallel_arrows(self):
+        # 两个框左右各一（名字小的在左，框心相距 200）；两个方向并行的两根让开 9 像素，名字小的那根在上；
+        # 箭头从框边出发、到对面框边前停（给箭头尖留地方）
+        self.assertEqual((self.box_corner('A'), self.box_corner('C')), ((45, 103), (245, 103)))
+        self.assertEqual((self.end('A', 'C', 'y1'), self.end('C', 'A', 'y1')), ('125.5', '134.5'))
+        self.assertEqual((self.end('A', 'C', 'sx'), self.end('A', 'C', 'sy'), self.end('C', 'A', 'sy')), ('0', '-4.5', '4.5'))
+        self.assertEqual((self.end('A', 'C', 'x1'), self.end('A', 'C', 'x2')), ('161', '231'))
+
+    def test_a_lone_agent_is_one_box_in_the_middle(self):
+        self.store.register('L', 'sid-L', 'local', '')
+        self.wait("document.querySelectorAll('#flows .row').length === 2")
+        self.js("document.querySelectorAll('#flows .row')[1].click()")
+        self.wait("document.querySelectorAll('#flow-canvas .dg-box').length === 1")
+        self.assertEqual(self.box_corner('L'), (145, 103))                  # 画布 400×260 的正中
+        self.assertEqual(self.js("document.querySelectorAll('#flow-canvas .dg-arrow').length"), 0)
+
+    def test_three_members_stand_on_a_circle_from_the_top(self):
+        self.store.register('B', 'sid-B', 'local', '')
+        self.store.add_edge('A', 'B')
+        self.store.add_edge('B', 'C')                                      # A、B、C 两两互接：一个三人工作流
+        self.wait("document.querySelector('#flows .row .row-name').textContent === 'A、B、C'")
+        self.js("document.querySelector('#flows .row').click()")
+        self.wait("document.querySelectorAll('#flow-canvas .dg-arrow').length === 6")
+        # 按名字排序，从正上方起顺时针围一圈（半径 100）：A 在顶上，B 在右下，C 在左下
+        self.assertEqual({n: self.box_corner(n) for n in 'ABC'}, {'A': (145, 3), 'B': (232, 153), 'C': (58, 153)})
+        # A、C 这一对竖着排（名字小的在上）：名字小的那根让到左边，另一根让到右边
+        self.assertEqual((self.end('A', 'C', 'sx'), self.end('C', 'A', 'sx'), self.end('A', 'C', 'sy')), ('-4.5', '4.5', '0'))
+
+    def test_a_new_message_lights_its_arrow_then_leaves_a_trail(self):
+        self.store.deliver('C', msg('m1', 'A', '现在几点？', now()))
+        self.wait("document.querySelector('#flow-canvas .dg-arrow[data-from=\"A\"][data-to=\"C\"]').getAttribute('class').includes('lit')")
+        self.assertEqual(self.arrow('C', 'A'), 'dg-arrow')                  # 反方向没亮、也没留痕
+        self.wait("document.querySelector('#flow-canvas .dg-arrow[data-from=\"A\"][data-to=\"C\"]').getAttribute('class') === 'dg-arrow trail'",
+                  timeout=8)
+        self.store.deliver('A', msg('a1', 'C', '10 点', now()))
+        self.wait("document.querySelector('#flow-canvas .dg-arrow[data-from=\"C\"][data-to=\"A\"]').getAttribute('class').includes('lit')")
+        self.assertEqual(self.arrow('A', 'C'), 'dg-arrow trail')           # 第一根已经暗成留痕，不受第二根影响
+
+    def test_stale_and_link_messages_light_nothing(self):
+        self.store.deliver('C', msg('old', 'A', '很久以前的话', now() - 60))        # 10 秒前的：只留痕，不闪
+        self.wait("document.getElementById('flow-messages').textContent.includes('很久以前')")
+        self.assertEqual(self.arrow('A', 'C'), 'dg-arrow trail')
+        self.store.deliver('A', msg('n2', 'link', '能力已更新', now(), kind='notice'))   # link 的通知：不点亮任何箭头
+        self.store.deliver('A', msg('b2', 'link', '退回：没接线', now(), kind='bounce'))
+        self.wait("document.getElementById('flow-messages').textContent.includes('退回')")
+        self.assertEqual((self.arrow('A', 'C'), self.arrow('C', 'A')), ('dg-arrow trail', 'dg-arrow'))
+
+    def test_a_one_way_wire_draws_one_arrow(self):
+        self.store.register('B', 'sid-B', 'local', '')
+        self.store.add_edge('A', 'B', one_way=True)                        # A → B，单向；B 并进了 A、C 的工作流
+        self.wait("document.querySelector('#flows .row .row-name').textContent === 'A、B、C'")
+        self.wait("document.getElementById('pane-workflow').hidden")       # 原来选中的编号没了：右栏回到提示，不替人选别的
+        self.js("document.querySelector('#flows .row').click()")           # 重新选中并出来的这个
+        self.wait("document.querySelectorAll('#flow-canvas .dg-arrow').length === 3")
+        self.assertEqual(self.js("document.querySelector('#flow-canvas .dg-arrow[data-from=\"B\"][data-to=\"A\"]')"), None)
+        self.assertEqual(self.js("document.querySelectorAll('#flow-canvas .dg-box').length"), 3)
