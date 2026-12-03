@@ -1581,8 +1581,8 @@ class TestPage(unittest.TestCase):
             self.assertIn(needle, self.html)
 
     def test_page_has_the_write_forms_and_double_confirm(self):
-        # 三张表单的入口文案：部门块上的"添加成员"、通讯录底部的"新建部门"、群聊页的"新建群聊"
-        for needle in ('添加成员', '新建部门', '新建群聊', '手填', '自动', '仓库代言人',
+        # 三张表单的入口文案：部门块上的"添加成员"、通讯录底部的"新建部门"、工作流页的"新建工作流"
+        for needle in ('添加成员', '新建部门', '新建工作流', '手填', '自动', '仓库代言人',
                        '名字=说明', '这会把这些成员并成一个', '删除'):
             self.assertIn(needle, self.html, msg=needle)
         self.assertGreaterEqual(self.html.count('isComposing'), 2)   # 改名框与弹层表单都带 IME 守卫
@@ -1602,6 +1602,19 @@ class TestPage(unittest.TestCase):
                        "requestAction('/api/request/cancel', req.id, row)",
                        "requestAction('/api/request/resend', req.id, row)"):
             self.assertIn(needle, self.html, msg=needle)
+
+    def test_page_has_three_tabs_and_a_workflow_view(self):
+        # 第五期：页签三个（通讯录｜工作流｜桥接）；群聊那一节改名工作流——列表 #flows、右栏 #pane-workflow；
+        # 会话记录只滤掉 link 的欢迎信与通知（bounce／rejection／代答照旧显示）
+        for needle in ('id="tab-contacts"', 'id="tab-workflow"', 'id="tab-bridge"', '>工作流</button>', '>桥接</button>',
+                       'id="flows"', 'id="pane-workflow"', 'id="flow-messages"', 'id="flow-canvas"',
+                       "HIDDEN_KINDS = new Set(['welcome', 'notice'])", 'function visibleMessages(',
+                       'function flowEntries(', 'function renderFlows(', 'function renderFlowDetail(',
+                       '两两互接成一个工作流；已在工作流里的成员会一起并进来', '建工作流至少要两名成员',
+                       ' 人工作流：', '所在的工作流：', '更早的消息没有显示'):
+            self.assertIn(needle, self.html, msg=needle)
+        for gone in ('群聊', 'tab-groups', 'pane-group', 'new-group', 'group-messages'):
+            self.assertNotIn(gone, self.html, msg=gone)       # 改名要改干净：页面上不再有"群聊"
 
     def test_page_modal_enter_leaves_buttons_alone(self):
         # 弹层表单的回车提交不抢按钮的活：焦点在取消/提交按钮上按 Enter 走按钮原生行为（click）
