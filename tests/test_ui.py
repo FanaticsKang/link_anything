@@ -3,7 +3,9 @@ import contextlib
 import http.client
 import io
 import json
+import os
 import re
+import socket
 import struct
 import tempfile
 import threading
@@ -455,6 +457,149 @@ class _SnapshotTest(unittest.TestCase):
         snap = ui.snapshot(self.store, ts=1000.0)
         self.assertEqual([(d['harness'], d['logo']) for d in snap['departments']],
                          [('a b', None), ('chatgpt', None), ('zcode', '/logo/zcode.png')])
+
+
+class TestBridgeSection(unittest.TestCase):
+    """快照的 bridge 段：读桥的配置、两个服务身份的问答与日志（第五期）。
+    不继承 _SnapshotTest：那是个带测试方法的基类，继承会把它的用例原样再跑一遍。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.store = Store(Path(self._tmp.name))
+        patcher = mock.patch('link.ops.this_machine', return_value='ZHUANZ')   # 快照里的机器名不随机器变
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _identities(self, names=('workbuddy', 'workbuddy-gw')):
+        for name in names:
+            self.store.register(name, 'link-bridge-' + name, 'local', '桥', harness='workbuddy')
+
+    def _bridge(self):
+        return ui.snapshot(self.store, ts=1000.0)['bridge']
+
+    def _ask(self, mid, conv, q, ts):
+        """往 workbuddy 的归档里放一条提问。conv 是 None 表示旧语义的普通提问（正文不是 JSON）。"""
+        body = q if conv is None else json.dumps({'conv': conv, 'q': q, 'ctx': ''})
+        self.store.deliver('workbuddy', msg(mid, 'workbuddy-gw', body, ts, kind='ask', ask='ask-' + mid))
+        self.store.poll_inbox('workbuddy')
+
+    def _answer(self, mid, reply_to, body, ts, sender='workbuddy'):
+        self.store.deliver('workbuddy-gw', msg(mid, sender, body, ts, kind='answer', ask='ask-' + reply_to,
+                                               reply_to=reply_to))
+        self.store.poll_inbox('workbuddy-gw')
+
+    def test_defaults_when_the_bridge_was_never_used(self):
+        snap = ui.snapshot(self.store, ts=1000.0)
+        self.assertEqual(snap['errors'], [])            # bridge.json、bridge-conv.json 都还没有：不算读不出
+        b = dict(snap['bridge'])
+        del b['listening']                              # 默认端口上有没有人听看机器（开发机上可能真有网关在听）：不钉
+        self.assertEqual(b, {'configured': False, 'port': 8765, 'registered': False, 'topics': [], 'qa': [], 'events': []})
+
+    def test_listening_follows_the_port_and_registered_needs_both_identities(self):
+        self._identities(('workbuddy',))                 # 只注册了一个：不算
+        closed = socket.socket()
+        closed.bind(('127.0.0.1', 0))
+        closed_port = closed.getsockname()[1]
+        closed.close()                                   # 拿了号就关：此刻没人听的端口
+        write_json(self.store.root / 'bridge.json', {'workbuddy': True, 'port': closed_port})
+        b = self._bridge()
+        self.assertEqual((b['configured'], b['port'], b['listening'], b['registered']),
+                         (True, closed_port, False, False))
+        self._identities(('workbuddy-gw',))              # 另一个也来了：两个都在了
+        listener = socket.socket()
+        self.addCleanup(listener.close)
+        listener.bind(('127.0.0.1', 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        write_json(self.store.root / 'bridge.json', {'workbuddy': True, 'port': port})
+        b = self._bridge()
+        self.assertEqual((b['port'], b['listening'], b['registered']), (port, True, True))
+        write_json(self.store.root / 'bridge.json', {'workbuddy': True, 'port': 'abc'})   # 端口不合法：按默认
+        self.assertEqual(self._bridge()['port'], 8765)
+
+    def test_topics_group_by_conversation_with_titles_counts_and_failures(self):
+        self._identities()
+        write_json(self.store.root / 'bridge-conv.json', {'c1': {'title': 'Python 冒泡排序', 'ts': 1.0}})
+        self._ask('q1', 'c1', '你好，请简单介绍一下你自己', 1000.0)
+        self._answer('a1', 'q1', '你好！我是 WorkBuddy', 1005.0)
+        self._ask('q2', 'c1', '再来一次', 2000.0)
+        self._answer('a2', 'q2', '桥选择器失效，需维护', 2001.0)        # ERR_SELECTORS：答失败
+        self._ask('q3', 'c2', '甲' * 35 + '乙', 3000.0)                  # c2 没有标题：用第一句问话的前 30 个字
+        self._answer('a3', 'q3', '「workbuddy问答」现在问不到', 3001.0, sender='link')   # 没人能答的代答：答失败
+        self._ask('q4', 'c2', '还在等', 4000.0)                         # 没人回答
+        self._ask('q5', None, '旧式的普通提问', 5000.0)                 # conv 为空：并进旧式提问
+        self._answer('a5', 'q5', '答好了', 5001.0)
+        b = self._bridge()
+        self.assertEqual(b['topics'], [
+            {'id': '(旧式提问)', 'title': '旧式提问', 'titled': True, 'ts': 5000.0,
+             'asks': 1, 'answered': 1, 'failed': 0, 'waiting': 0, 'legacy': True},
+            {'id': 'c2', 'title': '甲' * 30, 'titled': False, 'ts': 4000.0,
+             'asks': 2, 'answered': 0, 'failed': 1, 'waiting': 1},
+            {'id': 'c1', 'title': 'Python 冒泡排序', 'titled': True, 'ts': 2000.0,
+             'asks': 2, 'answered': 1, 'failed': 1, 'waiting': 0}])
+        self.assertEqual(b['qa'], [
+            {'id': 'q1', 'conv': 'c1', 'q': '你好，请简单介绍一下你自己', 'qts': 1000.0,
+             'a': '你好！我是 WorkBuddy', 'ats': 1005.0, 'failed': False, 'qcut': False, 'acut': False},
+            {'id': 'q2', 'conv': 'c1', 'q': '再来一次', 'qts': 2000.0,
+             'a': '桥选择器失效，需维护', 'ats': 2001.0, 'failed': True, 'qcut': False, 'acut': False},
+            {'id': 'q3', 'conv': 'c2', 'q': '甲' * 35 + '乙', 'qts': 3000.0,
+             'a': '「workbuddy问答」现在问不到', 'ats': 3001.0, 'failed': True, 'qcut': False, 'acut': False},
+            {'id': 'q4', 'conv': 'c2', 'q': '还在等', 'qts': 4000.0,
+             'a': None, 'ats': None, 'failed': False, 'qcut': False, 'acut': False},
+            {'id': 'q5', 'conv': '', 'q': '旧式的普通提问', 'qts': 5000.0,
+             'a': '答好了', 'ats': 5001.0, 'failed': False, 'qcut': False, 'acut': False}])
+
+    def test_bodies_are_cut_and_flagged(self):
+        self._identities()
+        self._ask('q1', 'c1', '问' * (ui.BRIDGE_Q_MAX + 5), 1000.0)
+        self._answer('a1', 'q1', '答' * (ui.BRIDGE_A_MAX + 5), 1005.0)
+        q = self._bridge()['qa'][0]
+        self.assertEqual((len(q['q']), q['qcut'], len(q['a']), q['acut']), (2000, True, 4000, True))
+
+    def test_only_the_newest_files_in_each_folder_are_read(self):
+        self._identities()
+        for i in range(ui.BRIDGE_QA_FILES + 5):
+            mid = 'q%03d' % i
+            self._ask(mid, 'c1', '第 %d 问' % i, 1000.0 + i)
+            self._answer('a%03d' % i, mid, '第 %d 答' % i, 1000.5 + i)
+            for f in (self.store.archive_dir('workbuddy') / (mid + '.json'),             # 修改时间由测试定：
+                      self.store.archive_dir('workbuddy-gw') / ('a%03d.json' % i)):      # 写得太快时分不出先后
+                os.utime(f, (2000.0 + i, 2000.0 + i))
+        b = self._bridge()
+        self.assertEqual(len(b['qa']), ui.BRIDGE_QA_MAX)
+        self.assertEqual([item['id'] for item in b['qa']][:2], ['q005', 'q006'])         # 最旧的 5 条不在了
+        self.assertEqual(b['topics'], [{'id': 'c1', 'title': '第 5 问', 'titled': False, 'ts': 1204.0,
+                                        'asks': ui.BRIDGE_QA_MAX, 'answered': ui.BRIDGE_QA_MAX,
+                                        'failed': 0, 'waiting': 0}])
+
+    def test_unreadable_config_and_map_are_reported_not_fatal(self):
+        (self.store.root / 'bridge.json').write_text('坏', encoding='utf-8')
+        (self.store.root / 'bridge-conv.json').write_text('[1]', encoding='utf-8')
+        snap = ui.snapshot(self.store, ts=1000.0)
+        self.assertIn('bridge.json', snap['errors'])
+        self.assertIn('bridge-conv.json', snap['errors'])
+        self.assertEqual((snap['bridge']['configured'], snap['bridge']['port']), (False, 8765))
+
+    def test_events_are_the_last_lines_with_a_cut_first_line_dropped(self):
+        # 每行 420 字节上下、共 15 行：最后 4KB 里只装得下 9 行整的，开头是第 6 行的半截——
+        # 不丢它，它会挤进"最后 10 行"
+        lines = ['2026-12-02 10:%02d:00 %s' % (i, 'x' * 400) for i in range(15)]
+        (self.store.log_dir / 'bridge.log').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        self.assertEqual(self._bridge()['events'], lines[6:])
+
+    def test_odd_message_files_are_skipped_or_normalised(self):
+        self._identities()
+        self._ask('q1', 'c1', '正常的一问', 1000.0)
+        (self.store.archive_dir('workbuddy') / 'junk.json').write_text('[1, 2]', encoding='utf-8')   # 不是对象：跳过
+        write_json(self.store.archive_dir('workbuddy') / 'q2.json',                     # 时间缺、正文不是字符串
+                   {'id': 'q2', 'kind': 'ask', 'from': 'workbuddy-gw', 'body': 12345})
+        write_json(self.store.archive_dir('workbuddy-gw') / 'a2.json',                  # 正文缺、时间不是数字
+                   {'id': 'a2', 'kind': 'answer', 'reply_to': 'q2', 'body': None, 'ts': 'bad'})
+        self.assertEqual([(item['id'], item['conv'], item['q'], item['qts'], item['a'], item['ats'], item['failed'])
+                          for item in self._bridge()['qa']],
+                         [('q2', '', '12345', 0.0, '', 0.0, False),      # 缺时间的排最前
+                          ('q1', 'c1', '正常的一问', 1000.0, None, None, False)])
 
 
 class _ServerTest(unittest.TestCase):
