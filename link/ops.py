@@ -34,6 +34,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from link import ask
+from link.router import BRIDGE_CONF_NAME, BRIDGE_DEFAULT_PORT, _bridge_conf
 from link.ported import locked, read_json, read_text_retry, valid_key, write_json
 # agent 记录里没有 harness 字段（或它不是非空字符串）时算 DEFAULT_HARNESS。它原定义在本模块，
 # 值守记录按部门存之后 store 也要用（迁移与旧三件委托），定义搬到 store.py、这里经 import 转发
@@ -69,6 +70,17 @@ class NotFound(Exception):
 
 class Corrupt(Exception):
     """departments.json 已存在但读不出是合法的形状（不是 JSON、形状不对）。接口回 500，文件原样留着。"""
+
+
+class BridgeControlFailed(Exception):
+    """set_bridge 中途失败。outcome 是回给接口的固定一句：'write_failed'（配置没写出去，别的没动）、
+    'stop_failed'（配置写了，停止标记写不出去，router 还在跑）、'spawn_failed'（配置写了、router 停了，
+    没拉起来）；exc 是原始的 OSError。"""
+
+    def __init__(self, outcome: str, exc: OSError):
+        super().__init__('%s: %s' % (outcome, exc))
+        self.outcome = outcome
+        self.exc = exc
 
 
 def this_machine() -> str:
@@ -247,6 +259,42 @@ def stop_router(store, wait=STOP_WAIT, step=WAIT_STEP) -> str:
         return 'not_running'
     write_json(store.root / STOP_FILE, {})
     return 'stopped' if _wait_alive(store, False, wait, step) else 'still_running'
+
+
+# ---- 桥的开关（ui5：界面 POST /api/bridge/toggle 的处理函数照这个签名调）----
+
+def set_bridge(store, on: bool) -> dict:
+    """改 workbuddy 桥的开关，router 在线就停了再拉起，让新配置生效。返回 {'outcome': …}：
+      'saved'：配置写了，router 本来就不在线（或判完在线之后恰好退了——多半是别的窗口刚停了它，
+               不替操作者重新拉起）——下次启动时生效；
+      'still_running'：配置写了，router 没停下来（停止标记留着，给它下一轮）；
+      'no_heartbeat'：停了，没重新起来（原因看 STDERR_LOG）；
+      'restarted'：停了又起来了（期间别的窗口把它拉起来了也算——配置先写，谁起的都读到新开关）。
+    配置的写法与 link bridge on|off 一致：开的时候没有 port 就补默认端口，已有的 port 与别的键不动。
+    中途失败抛 BridgeControlFailed（outcome 说出在哪一步），不吞。"""
+    conf = _bridge_conf(store)
+    conf['workbuddy'] = bool(on)
+    if on:
+        conf.setdefault('port', BRIDGE_DEFAULT_PORT)
+    try:
+        write_json(store.root / BRIDGE_CONF_NAME, conf)
+    except OSError as exc:
+        raise BridgeControlFailed('write_failed', exc) from exc
+    if not store.router_alive():
+        return {'outcome': 'saved'}
+    try:
+        stopped = stop_router(store)
+    except OSError as exc:
+        raise BridgeControlFailed('stop_failed', exc) from exc
+    if stopped == 'still_running':
+        return {'outcome': 'still_running'}
+    if stopped == 'not_running':
+        return {'outcome': 'saved'}
+    try:
+        started = start_router(store)
+    except OSError as exc:
+        raise BridgeControlFailed('spawn_failed', exc) from exc
+    return {'outcome': 'no_heartbeat' if started == 'no_heartbeat' else 'restarted'}
 
 
 # ---- 界面的写请求、建群与删除（ui3：ui.py 的 POST 处理器照这些签名调）----

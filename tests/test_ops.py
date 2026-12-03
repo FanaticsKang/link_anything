@@ -267,6 +267,81 @@ class TestRouterControl(_NamesFileTest):
             self.assertTrue(os.path.isabs(popen.call_args.kwargs['env']['LINK_DATA']))
 
 
+class TestSetBridge(_NamesFileTest):
+
+    def _conf(self):
+        return read_json(self.store.root / 'bridge.json')
+
+    def test_on_adds_default_port_and_keeps_existing_keys(self):
+        self.assertEqual(ops.set_bridge(self.store, True), {'outcome': 'saved'})
+        self.assertEqual(self._conf(), {'workbuddy': True, 'port': 8765})
+        write_json(self.store.root / 'bridge.json', {'workbuddy': False, 'port': 9000, 'extra': 1})
+        ops.set_bridge(self.store, True)
+        self.assertEqual(self._conf(), {'workbuddy': True, 'port': 9000, 'extra': 1})   # 已有的端口、别的键都不动
+
+    def test_off_keeps_port(self):
+        write_json(self.store.root / 'bridge.json', {'workbuddy': True, 'port': 9000})
+        self.assertEqual(ops.set_bridge(self.store, False), {'outcome': 'saved'})
+        self.assertEqual(self._conf(), {'workbuddy': False, 'port': 9000})
+
+    def test_router_down_writes_config_and_does_not_restart(self):
+        with mock.patch.object(self.store, 'router_alive', return_value=False), \
+                mock.patch('link.ops.stop_router') as stop, mock.patch('link.ops.start_router') as start:
+            self.assertEqual(ops.set_bridge(self.store, True), {'outcome': 'saved'})
+        stop.assert_not_called()
+        start.assert_not_called()
+        self.assertEqual(self._conf()['workbuddy'], True)
+
+    def test_router_up_stops_then_starts_with_config_already_written(self):
+        seen = {}
+
+        def fake_start(store):
+            seen['conf'] = self._conf()        # 拉起那一刻盘上的配置
+            return 'started'
+        with mock.patch.object(self.store, 'router_alive', return_value=True), \
+                mock.patch('link.ops.stop_router', return_value='stopped') as stop, \
+                mock.patch('link.ops.start_router', side_effect=fake_start) as start:
+            self.assertEqual(ops.set_bridge(self.store, False), {'outcome': 'restarted'})
+        stop.assert_called_once_with(self.store)
+        start.assert_called_once_with(self.store)
+        self.assertEqual(seen['conf']['workbuddy'], False)   # 先写配置再拉起：新 router 读到的是新开关
+
+    def test_outcomes_without_a_full_restart(self):
+        cases = (('still_running', None, 'still_running'),
+                 ('not_running', None, 'saved'),
+                 ('stopped', 'no_heartbeat', 'no_heartbeat'),
+                 ('stopped', 'already_running', 'restarted'))
+        for stopped, started, expected in cases:
+            with self.subTest(stopped=stopped, started=started), \
+                    mock.patch.object(self.store, 'router_alive', return_value=True), \
+                    mock.patch('link.ops.stop_router', return_value=stopped), \
+                    mock.patch('link.ops.start_router', return_value=started) as start:
+                self.assertEqual(ops.set_bridge(self.store, True), {'outcome': expected})
+            if started is None:
+                start.assert_not_called()      # 停不下来、或恰好退了：都不重新拉起
+
+    def test_failures_name_the_step(self):
+        with mock.patch('link.ops.write_json', side_effect=OSError('写不了')), \
+                mock.patch.object(self.store, 'router_alive') as alive:
+            with self.assertRaises(ops.BridgeControlFailed) as raised:
+                ops.set_bridge(self.store, False)
+        self.assertEqual(raised.exception.outcome, 'write_failed')
+        alive.assert_not_called()              # 配置都没写出去：不去动 router
+        with mock.patch.object(self.store, 'router_alive', return_value=True), \
+                mock.patch('link.ops.stop_router', side_effect=OSError('写不了标记')):
+            with self.assertRaises(ops.BridgeControlFailed) as raised:
+                ops.set_bridge(self.store, True)
+        self.assertEqual(raised.exception.outcome, 'stop_failed')
+        self.assertEqual(self._conf(), {'workbuddy': True, 'port': 8765})   # 配置已经写了
+        with mock.patch.object(self.store, 'router_alive', return_value=True), \
+                mock.patch('link.ops.stop_router', return_value='stopped'), \
+                mock.patch('link.ops.start_router', side_effect=OSError('起不来')):
+            with self.assertRaises(ops.BridgeControlFailed) as raised:
+                ops.set_bridge(self.store, False)
+        self.assertEqual(raised.exception.outcome, 'spawn_failed')
+        self.assertEqual(self._conf()['workbuddy'], False)   # 停下来了、没拉起来：配置也已写
+
+
 # ---- ui3：界面的写请求、建群与删除 ----
 
 UUID1 = '9a441417-c3f7-4639-bf6a-bb65fbc4d3f2'   # 项目注册表测试项的 projectId（与 test_store.py 同一值）
