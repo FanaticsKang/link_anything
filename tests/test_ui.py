@@ -1639,9 +1639,10 @@ class TestPage(unittest.TestCase):
     def test_page_has_a_bridge_view_with_a_toggle(self):
         # 第五期：桥接页——状态条、开关（先弹页面自己的确认框，三句话各占一行）、话题、问答、最近事件；
         # 开关是一条新增的写接口，白名单在 test_page_fetches_only_known_api_paths 里钉着
-        for needle in ('id="pane-bridge"', 'id="topics"', 'id="bridge-pill"', 'id="bridge-net"', 'id="bridge-reg"',
+        for needle in ('id="pane-bridge"', 'id="topics"', 'id="topics-title"', 'id="bridge-pill"', 'id="bridge-net"', 'id="bridge-reg"',
                        'id="bridge-toggle"', 'id="bridge-qa"', 'id="bridge-event-lines"', 'function renderBridge(',
                        'function toggleNotice(', 'function bridgeToggleClick(', "post('/api/bridge/toggle'", 'bridgeBusy',
+                       "(q.conv || '(旧式提问)')",
                        '① 开关改了配置，要重启 router 才生效；', '② 重启的那几秒里，正在用 workbuddy 模型的会话会断一下；',
                        '③ 消息投递暂停几秒，重启后接着投。', '并重启 router',
                        '开关改过，router 还没重启，现在的状态不算数。'):

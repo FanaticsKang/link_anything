@@ -308,6 +308,7 @@ span.dept-logo.fallback {
 .events { flex: none; max-height: 30%; overflow-y: auto; padding: 8px 24px 12px; border-top: 1px solid var(--line); background: #fafafa; font-size: 12px; color: var(--muted); }
 .events-title { margin-bottom: 2px; color: var(--text); font-weight: 600; }
 .events .line { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.list-title { padding: 12px 14px 6px; font-size: 12px; color: var(--muted); }
 
 /* ---- 弹层表单 ---- */
 .backdrop {
@@ -402,6 +403,7 @@ span.dept-logo.fallback {
       <p id="list-note" class="note" hidden></p>
       <div id="contacts"></div>
       <div id="flows" hidden></div>
+      <div id="topics-title" class="list-title" hidden>话题</div>
       <div id="topics" hidden></div>
     </div>
     <div id="foot" class="foot">
@@ -507,7 +509,7 @@ let bridgeBusy = false;     // 桥的开关请求在途：开关与顶栏的 rou
 let noticeTimer = 0;        // 底部提示行的自动收起计时
 
 const $ = (id) => document.getElementById(id);
-const listEl = $('list'), noteEl = $('list-note'), contactsEl = $('contacts'), flowsEl = $('flows'), topicsEl = $('topics');
+const listEl = $('list'), noteEl = $('list-note'), contactsEl = $('contacts'), flowsEl = $('flows'), topicsEl = $('topics'), topicsTitleEl = $('topics-title');
 const emptyEl = $('pane-empty'), agentPaneEl = $('pane-agent'), workflowPaneEl = $('pane-workflow'), bridgePaneEl = $('pane-bridge');
 const flowTitleEl = $('flow-title'), flowAreaEl = $('flow-area'), truncatedEl = $('flow-truncated'), flowMsgsEl = $('flow-messages');
 const flowCanvasEl = $('flow-canvas');
@@ -1133,6 +1135,7 @@ function buildDepartmentHead(d, isFolded) {
 function renderContacts() {
   flowsEl.hidden = true;
   topicsEl.hidden = true;
+  topicsTitleEl.hidden = true;
   newFlowEl.hidden = true;
   newDeptEl.hidden = false;   // 常驻：还没有部门也建得出
   renderOps();
@@ -1259,6 +1262,7 @@ function buildMessage(m) {
 function renderFlows() {
   contactsEl.hidden = true;
   topicsEl.hidden = true;
+  topicsTitleEl.hidden = true;
   newDeptEl.hidden = true;
   newFlowEl.hidden = false;
   opsEl.hidden = true;   // “进行中的操作”横带挂在通讯录底部：工作流页不显示
@@ -1509,6 +1513,7 @@ function convLabel(conv) {
 function renderBridge() {
   contactsEl.hidden = true;
   flowsEl.hidden = true;
+  topicsTitleEl.hidden = false;
   newDeptEl.hidden = true;
   newFlowEl.hidden = true;
   opsEl.hidden = true;   // “进行中的操作”横带挂在通讯录底部：桥接页不显示
