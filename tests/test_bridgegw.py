@@ -507,15 +507,17 @@ class _RouterThread(threading.Thread):
     def __init__(self, store):
         super().__init__(daemon=True)
         self.store = store
-        self._stop = threading.Event()
+        # 名字避开 Thread._stop()：Python 3.12.9 的 join→_wait_for_tstate_lock
+        # 会调它，被 Event 遮住就 TypeError——17 个测试曾全在收尾 join 处炸
+        self._stop_evt = threading.Event()
 
     def run(self):
-        while not self._stop.is_set():
+        while not self._stop_evt.is_set():
             run_once(self.store)
             time.sleep(0.02)
 
     def stop(self):
-        self._stop.set()
+        self._stop_evt.set()
         self.join(2.0)
 
 
