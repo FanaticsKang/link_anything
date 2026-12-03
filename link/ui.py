@@ -68,7 +68,7 @@ from pathlib import Path
 
 from link import ops, wake
 from link.ported import now, read_text_retry, valid_key
-from link.store import Store
+from link.store import SERVICE_SID_PREFIX, Store
 
 # http 服务只监听本机回环地址：别的机器连不上
 HOST = '127.0.0.1'
@@ -309,6 +309,13 @@ def logo_url(harness: object) -> str | None:
     return url if found else None
 
 
+def _is_service(rec) -> bool:
+    """桥的服务身份（workbuddy、workbuddy-gw）：session_id 以 SERVICE_SID_PREFIX 开头。
+    它们不进通讯录和工作流；桥接页另读它们的问答（见 _bridge_section）。"""
+    sid = rec.get('session_id')
+    return isinstance(sid, str) and sid.startswith(SERVICE_SID_PREFIX)
+
+
 def snapshot(store, ts=None) -> dict:
     """把 data/ 组装成一份快照（只读）；ts 省略时取当前时间。
 
@@ -325,7 +332,8 @@ def snapshot(store, ts=None) -> dict:
         router_alive = False
         errors.append('router.heartbeat')
 
-    records = _agent_records(store, errors)
+    # 桥的服务身份不进通讯录与工作流（第五期）：滤掉之后再推导部门与群
+    records = [pair for pair in _agent_records(store, errors) if not _is_service(pair[1])]
     names = {name for name, _rec in records}
     # 两端都在注册表里的线才进群：对端已不在的边文件不算群里的线
     wires = [w for w in _wires(store) if w[0] in names and w[1] in names]
