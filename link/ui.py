@@ -57,8 +57,10 @@ PUT、DELETE、PATCH、HEAD 回 405，其余方法（含 OPTIONS）由标准库�
 """
 import json
 import math
+import os
 import re
 import secrets
+import socket
 import sys
 import threading
 import time
@@ -66,8 +68,8 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from link import ops, wake
-from link.ported import now, read_text_retry, valid_key
+from link import bridge, ops, router, wake
+from link.ported import now, read_json, read_text_retry, valid_key
 from link.store import SERVICE_SID_PREFIX, Store
 
 # http 服务只监听本机回环地址：别的机器连不上
@@ -78,6 +80,16 @@ MAX_MESSAGES = 200
 INDEX = Path(__file__).resolve().parent / 'static' / 'index.html'
 # 各部门的图标（每个 harness 一张，文件名是 <harness>.png）放在这里；以后接新的 harness，放一张图进去就行
 LOGO_DIR = Path(__file__).resolve().parent / 'static' / 'logos'
+
+# ---- 常量 ----
+BRIDGE_QA_FILES = 200      # 桥的问答：四个目录（两个身份的收件箱与归档）每个只读修改时间最新的这么多文件
+BRIDGE_QA_MAX = 200        # qa 最多带这么多条问答
+BRIDGE_Q_MAX = 2000        # 问话正文最多带这么多字，超出截断（qcut 记 True）
+BRIDGE_A_MAX = 4000        # 回答正文同理（acut 记 True）
+BRIDGE_EVENTS = 10         # events 最多带这么多行
+BRIDGE_LOG_BYTES = 4096    # 读日志时从文件尾读这么多字节
+BRIDGE_PROBE_TIMEOUT = 0.3  # 探测网关端口连不连得上的超时秒数（实测：没人听时本机回环要等满它）
+BRIDGE_LEGACY_ID = '(旧式提问)'   # 旧语义普通提问（conv 为空）并成的那一个话题的编号
 
 
 def _agent_records(store, errors) -> list[tuple[str, dict]]:
@@ -316,6 +328,201 @@ def _is_service(rec) -> bool:
     return isinstance(sid, str) and sid.startswith(SERVICE_SID_PREFIX)
 
 
+# ---- 第五期：桥的一段（开关、网关、话题与问答、最近事件）----
+
+_MISSING = object()   # read_json 的 default：文件不存在时它返回这个、不抛异常
+
+
+def _read_mapping(path, name, errors) -> dict:
+    """数据根下一个映射文件（bridge.json、bridge-conv.json）的宽容读法。read_json 对不存在的文件
+    不抛异常、返回 default——所以"缺失"与"读不出"要靠 default 分开：文件不存在当空映射、不报错；
+    文件在却读不出（坏 JSON、被占死）或读出来不是对象——当空映射，并把文件名报进 errors。"""
+    try:
+        rec = read_json(path, default=_MISSING)
+    except (ValueError, OSError):
+        errors.append(name)
+        return {}
+    if rec is _MISSING:
+        return {}
+    if not isinstance(rec, dict):
+        errors.append(name)
+        return {}
+    return rec
+
+
+def _bridge_config(store, errors) -> dict:
+    """bridge.json 的宽容读法（同 router._bridge_conf：缺了、读不出、不是对象都当空配置），只多一件事：
+    文件在却读不出、或读出来不是对象时，把文件名报进 errors（顶栏的"读不出的记录"会显示）。"""
+    return _read_mapping(store.root / router.BRIDGE_CONF_NAME, router.BRIDGE_CONF_NAME, errors)
+
+
+def _bridge_conv_map(store, errors) -> dict:
+    """bridge-conv.json（{conv: {title, ts}}）的宽容读法：缺失当空；在却读不出、不是对象——当空并报进 errors。"""
+    return _read_mapping(store.root / bridge.CONV_MAP_NAME, bridge.CONV_MAP_NAME, errors)
+
+
+def _bridge_registered(store) -> bool:
+    """桥的两个服务身份（workbuddy、workbuddy-gw）都在注册表里、且都是读得出的对象记录。"""
+    for name in (bridge.BRIDGE_HARNESS, bridge.GW_HARNESS):
+        try:
+            rec = store.agent(name)
+        except (OSError, ValueError):
+            return False
+        if not isinstance(rec, dict) or not rec:
+            return False
+    return True
+
+
+def _port_open(port) -> bool:
+    """此刻 127.0.0.1:port 连不连得上：连上立刻关，不发数据（对网关是一条空请求，静默关掉）。
+    连不上、超时、任何 OSError 都算没在听。"""
+    try:
+        with socket.create_connection(('127.0.0.1', port), timeout=BRIDGE_PROBE_TIMEOUT):
+            pass
+    except OSError:
+        return False
+    return True
+
+
+def _latest_files(folder, limit) -> list:
+    """folder 里修改时间最新的 limit 个 *.json（并列时按文件名倒序）；mtime 拿不到的跳过，
+    目录不存在、读不了都当空。"""
+    dated = []
+    for f in folder.glob('*.json'):
+        try:
+            dated.append((f.stat().st_mtime, f.name, f))
+        except OSError:
+            continue
+    dated.sort(reverse=True)
+    return [f for _mtime, _name, f in dated[:limit]]
+
+
+def _read_msg(f):
+    """读一个消息文件：读不出（被占、刚被移走）、不是 JSON、不是对象——None。"""
+    try:
+        rec = json.loads(read_text_retry(f))
+    except (OSError, ValueError):
+        return None
+    return rec if isinstance(rec, dict) else None
+
+
+def _tail_lines(path, nbytes, limit) -> list:
+    """path 的最后 limit 行：从文件尾读最后 nbytes 字节（解码不了的字节替换掉）；不是从文件开头
+    读起时，落在截断处的不完整第一行丢掉；空行不算。文件不存在、读不出都当空。"""
+    try:
+        with open(path, 'rb') as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - nbytes))
+            data = fh.read()
+    except OSError:
+        return []
+    lines = data.decode('utf-8', errors='replace').splitlines()
+    if size > nbytes and lines:
+        lines = lines[1:]
+    return [line for line in lines if line.strip()][-limit:]
+
+
+def _cut(text: str, limit: int) -> tuple:
+    """正文截到 limit 个字：返回 (正文, 是否截过)。"""
+    return (text, False) if len(text) <= limit else (text[:limit], True)
+
+
+def _bridge_qa(store, errors) -> tuple:
+    """桥的问答。ask 取 workbuddy 收件箱与归档里 kind=='ask' 的消息（正文照 bridge.parse_ask_body 解：
+    协议问取 conv、q；旧语义的普通提问 conv 记空串）；answer 取 workbuddy-gw 收件箱与归档里
+    kind=='answer' 的消息，按 reply_to 对到 ask 上（一条 ask 对多条时取时间最晚的）。四个目录每个只读
+    修改时间最新的 BRIDGE_QA_FILES 个文件。返回 (topics, qa)：
+      qa 每项 {id, conv, q, qts, a, ats, failed, qcut, acut}，按 (qts, id) 升序，只留最新的 BRIDGE_QA_MAX 条；
+        没对上回答的 a、ats 是 None（等回答）；failed＝回答是 link 的"没人能答"代答，或正文等于两种失败短句；
+      topics 每项 {id, title, titled, ts, asks, answered, failed, waiting}，按 (ts 倒序, id) 排；旧语义的
+        提问并成一个话题（id＝BRIDGE_LEGACY_ID、title＝'旧式提问'、titled＝True、另带 legacy: True）；
+        没有标题的 conv 用第一句问话的前 30 个字当标题（titled＝False）。
+    文字与时间字段照 _messages 的规矩钉类型（_text、_time_or_none），整份快照永远发得出去。"""
+    asks = {}       # ask 编号 → {conv, q, qts}
+    for folder in (store.inbox_dir(bridge.BRIDGE_HARNESS), store.archive_dir(bridge.BRIDGE_HARNESS)):
+        for f in _latest_files(folder, BRIDGE_QA_FILES):
+            rec = _read_msg(f)
+            if not rec or _text(rec.get('kind'), '') != 'ask':
+                continue
+            mid = rec.get('id')
+            if not isinstance(mid, str) or not mid:
+                continue
+            body = rec.get('body')
+            parsed = bridge.parse_ask_body(body)
+            ts = _time_or_none(rec.get('ts'))
+            asks[mid] = {'conv': parsed['conv'] if parsed else '',
+                         'q': parsed['q'] if parsed else _text(body, ''),
+                         'qts': 0.0 if ts is None else ts}
+    answers = {}    # reply_to → {body, ts, from_link}
+    for folder in (store.inbox_dir(bridge.GW_HARNESS), store.archive_dir(bridge.GW_HARNESS)):
+        for f in _latest_files(folder, BRIDGE_QA_FILES):
+            rec = _read_msg(f)
+            if not rec or _text(rec.get('kind'), '') != 'answer':
+                continue
+            to = rec.get('reply_to')
+            if not isinstance(to, str) or not to:
+                continue
+            ts = _time_or_none(rec.get('ts'))
+            ts = 0.0 if ts is None else ts
+            if to not in answers or ts >= answers[to]['ts']:
+                answers[to] = {'body': _text(rec.get('body'), ''), 'ts': ts,
+                               'from_link': _text(rec.get('from'), '') == 'link'}
+    qa = []
+    for mid, a in asks.items():
+        q, qcut = _cut(a['q'], BRIDGE_Q_MAX)
+        hit = answers.get(mid)
+        if hit is None:
+            qa.append({'id': mid, 'conv': a['conv'], 'q': q, 'qts': a['qts'], 'a': None, 'ats': None,
+                       'failed': False, 'qcut': qcut, 'acut': False})
+            continue
+        text, acut = _cut(hit['body'], BRIDGE_A_MAX)
+        failed = hit['from_link'] or hit['body'] in (bridge.ERR_CONNECT, bridge.ERR_SELECTORS)
+        qa.append({'id': mid, 'conv': a['conv'], 'q': q, 'qts': a['qts'], 'a': text, 'ats': hit['ts'],
+                   'failed': failed, 'qcut': qcut, 'acut': acut})
+    qa.sort(key=lambda item: (item['qts'], item['id']))
+    qa = qa[-BRIDGE_QA_MAX:]
+    topics = {}
+    for item in qa:
+        tid = item['conv'] or BRIDGE_LEGACY_ID
+        t = topics.setdefault(tid, {'id': tid, 'title': '', 'titled': False, 'ts': item['qts'],
+                                    'asks': 0, 'answered': 0, 'failed': 0, 'waiting': 0})
+        t['asks'] += 1
+        t['ts'] = max(t['ts'], item['qts'])
+        if item['a'] is None:
+            t['waiting'] += 1
+        elif item['failed']:
+            t['failed'] += 1
+        else:
+            t['answered'] += 1
+    mapping = _bridge_conv_map(store, errors)
+    for tid, t in topics.items():
+        if tid == BRIDGE_LEGACY_ID:
+            t.update(title='旧式提问', titled=True, legacy=True)
+            continue
+        rec = mapping.get(tid)
+        title = rec.get('title') if isinstance(rec, dict) else None
+        if isinstance(title, str) and title:
+            t.update(title=title, titled=True)
+        else:
+            first = min((item for item in qa if item['conv'] == tid),
+                        key=lambda item: (item['qts'], item['id']))
+            t.update(title=first['q'][:30], titled=False)
+    topics = sorted(topics.values(), key=lambda t: (-t['ts'], t['id']))
+    return topics, qa
+
+
+def _bridge_section(store, errors) -> dict:
+    """快照的 bridge 段（只读）：{configured, port, listening, registered, topics, qa, events}。
+    port 的判法同 router._bridge_port（缺了、不合法按默认端口）。"""
+    conf = _bridge_config(store, errors)
+    port = router._bridge_port(store)
+    topics, qa = _bridge_qa(store, errors)
+    return {'configured': bool(conf.get('workbuddy')), 'port': port, 'listening': _port_open(port),
+            'registered': _bridge_registered(store), 'topics': topics, 'qa': qa,
+            'events': _tail_lines(store.log_dir / 'bridge.log', BRIDGE_LOG_BYTES, BRIDGE_EVENTS)}
+
+
 def snapshot(store, ts=None) -> dict:
     """把 data/ 组装成一份快照（只读）；ts 省略时取当前时间。
 
@@ -410,7 +617,8 @@ def snapshot(store, ts=None) -> dict:
             # 第四期：项目注册表的标题数组（注册表顺序）。注册表还没同步出来（值守头一轮
             # 巡检之前）是空数组——那是正常状态，不报 errors；读不出的 store.projects 同样宽容成 []
             'projects': [p.get('title') for p in store.projects()
-                         if isinstance(p.get('title'), str)]}
+                         if isinstance(p.get('title'), str)],
+            'bridge': _bridge_section(store, errors)}
 
 
 # ---- http 服务与防线 ----
