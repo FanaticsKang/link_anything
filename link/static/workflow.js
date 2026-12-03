@@ -1,0 +1,307 @@
+'use strict';
+
+// ================= 工作流：左列表、中会话记录、右排布 =================
+
+// 工作流列表里的预览：最后一条会显示的消息正文的前 20 个字（换行、连续空白压成一个空格），更长的话后面加省略号。
+// body 先 String(...)：一条类型不对的消息不能让工作流这一页失效
+function previewOf(body) {
+  const flat = String(body).replace(/\s+/g, ' ').trim();
+  const chars = Array.from(flat);   // 按字符数，不按 UTF-16 码元：不把一个字切成两半
+  return chars.length > 20 ? chars.slice(0, 20).join('') + '…' : flat;
+}
+
+// 最后一条消息是几天前：不到一天算今天
+function daysAgo(seconds) {
+  const days = Math.floor(Math.max(0, seconds) / 86400);
+  return days ? days + ' 天前' : '今天';
+}
+
+// 会话记录里显示的消息：link 的欢迎信、通道与能力通知（welcome、notice）不显示——它们是接线时的客套，
+// 不是谁跟谁说的话。退回、拒绝和“没人能答”的代答照旧显示（灰色的系统消息）：消息没送到、没答上的线索不能丢
+function visibleMessages(messages) {
+  return messages.filter((m) => !(m.from === 'link' && HIDDEN_KINDS.has(m.kind)));
+}
+
+// 左栏的工作流：先是接着线的每一组（顺序照快照），再是没接线的 agent（按名字排序）——后者是“一个人的工作流”
+function flowEntries() {
+  const entries = state.groups.map((g) => ({ id: g.id, members: g.members, wires: g.wires, messages: g.messages,
+                                              truncated: g.truncated, lone: false }));
+  const lone = allAgents().filter((a) => a.groups.length === 0).sort((a, b) => a.name < b.name ? -1 : 1);
+  for (const a of lone) entries.push({ id: a.name, members: [a.name], wires: [], messages: [], truncated: false, lone: true });
+  return entries;
+}
+
+// 一行工作流：第一行是成员名（用“、”连接），右端是最后一条消息几天前；第二行是那条消息的前 20 个字
+function buildFlowRow(entry, preview, when) {
+  const row = el('button', 'row');
+  row.type = 'button';
+  row.dataset.pick = entry.id;
+  const top = el('span', 'row-line split');
+  top.append(el('span', 'row-name', entry.members.join('、')), el('span', 'row-sub', when));
+  const bottom = el('span', 'row-line');
+  bottom.append(el('span', 'row-sub', preview));
+  row.append(top, bottom);
+  return row;
+}
+
+// 一条消息：发送者、时间（MM-DD HH:MM）、正文；还在收件箱里的标“待收”。
+// link 发来的（退回、拒绝、没人能答的代答）是灰色的系统消息：一行“系统消息（发给 C）：正文”，时间跟在后面。
+// from、body 先 String(...)：一条类型不对的消息不能让工作流这一页失效
+function buildMessage(m) {
+  const from = String(m.from);
+  const body = String(m.body);
+  const system = from === 'link';
+  const row = el('div', system ? 'msg system' : 'msg');
+  const unread = m.unread.length > 0 ? chip('pending', '待收') : null;
+  if (system) {
+    const to = m.to.length ? '（发给 ' + m.to.join('、') + '）' : '';
+    row.append(el('span', 'msg-from', '系统消息' + to + '：'), el('span', 'msg-body', body),
+               el('span', 'msg-time', '（' + clock(m.ts) + '）'));
+    if (unread) row.append(unread);
+  } else {
+    const head = el('div', 'msg-head');
+    head.append(el('span', 'msg-from', from), el('span', 'msg-time', clock(m.ts)));
+    if (unread) head.append(unread);
+    row.append(head, el('div', 'msg-body', body));
+  }
+  return row;
+}
+
+// 左栏：每个工作流一行。预览与“几天前”取最后一条会显示的消息——被藏起来的欢迎信不算数
+function renderFlows() {
+  contactsEl.hidden = true;
+  topicsEl.hidden = true;
+  topicsTitleEl.hidden = true;
+  newDeptEl.hidden = true;
+  newFlowEl.hidden = false;
+  opsEl.hidden = true;   // “进行中的操作”横带挂在通讯录底部：工作流页不显示
+  const rows = flowEntries().map((entry) => {
+    const shown = visibleMessages(entry.messages);
+    const last = shown[shown.length - 1];
+    const preview = last ? previewOf(last.body) : (entry.lone ? '未接线' : '还没有消息');
+    const when = last ? daysAgo(state.now - last.ts) : '';
+    return [entry.id, JSON.stringify([entry.members, preview, when]), () => buildFlowRow(entry, preview, when)];
+  });
+  showList(flowsEl, rows, '还没有工作流');
+  markPicked(flowsEl, picked.workflow);
+  renderFlowDetail();
+}
+
+// 右栏的工作流：标题、会话记录，右边是排布图；选中的工作流不在了就回到提示
+function renderFlowDetail() {
+  const entry = flowEntries().find((e) => e.id === picked.workflow);
+  if (!entry) { forgetDiagram(); showEmpty('点左边的一个工作流，看会话记录和排布'); return; }
+  showPane('workflow');
+  flowTitleEl.textContent = '';
+  flowTitleEl.append(entry.members.join('、'));
+  if (entry.lone) flowTitleEl.append(' ', el('span', 'muted-tag', '未接线'));
+  // 换了一个工作流：消息区清空重画，直接滚到底（最新的消息在最后）
+  const switched = workflowPaneEl.dataset.flow !== entry.id;
+  if (switched) {
+    clearList(flowMsgsEl);
+    workflowPaneEl.dataset.flow = entry.id;
+  }
+  truncatedEl.hidden = !entry.truncated;
+  const shown = visibleMessages(entry.messages);
+  // 原本贴着底的，画完还贴着底。翻上去看旧消息的不碰 scrollTop：重画后把它设回旧值，最旧一条被移走时视口里的内容
+  // 会整体挪一条，还盖掉了浏览器自己的滚动锚定——靠它，视口顶端的那条原样不动
+  const area = flowAreaEl;
+  const stick = switched || area.scrollHeight - area.scrollTop - area.clientHeight < 16;
+  syncList(flowMsgsEl, shown.map((m) => [m.id, JSON.stringify(m), () => buildMessage(m)]));
+  if (stick) area.scrollTop = area.scrollHeight;
+  renderDiagram(entry, shown);
+}
+
+// ---- 排布图：一个成员一个框，一根接线一根箭头。只看，不响应点击 ----
+
+let diagram = null;          // 画着的那张图 {sig, arrows, boxes, svg, entry, shown}
+let seenIds = null;          // 上一份快照里这个工作流会显示的消息编号；刚换到一个工作流时是 null（不闪）
+const litUntil = new Map();  // 箭头编号 → 亮到什么时候（浏览器时钟，毫秒）
+
+// 框心：一个居中；两个左右各一（名字小的在左）；三个及以上按名字排序、从正上方起顺时针围一圈
+function diagramLayout(members) {
+  const cx = DG.W / 2, cy = DG.H / 2;
+  if (members.length === 1) return [{ name: members[0], x: cx, y: cy }];
+  if (members.length === 2) return [{ name: members[0], x: cx - 100, y: cy }, { name: members[1], x: cx + 100, y: cy }];
+  return members.map((name, i) => {
+    const angle = -Math.PI / 2 + i * 2 * Math.PI / members.length;
+    return { name: name, x: cx + DG.RADIUS * Math.cos(angle), y: cy + DG.RADIUS * Math.sin(angle) };
+  });
+}
+
+const arrowKey = (from, to) => from + '>' + to;
+
+// 一根箭头的两个端点：从 from 的框边出发，到 to 的框边前停（给箭头尖留地方）；shift 是并行时让开的位移
+function arrowEnds(boxes, from, to, shift) {
+  const a = boxes.get(from), b = boxes.get(to);
+  let dx = b.x - a.x, dy = b.y - a.y;
+  const len = Math.hypot(dx, dy) || 1;
+  dx /= len;
+  dy /= len;
+  const edge = () => Math.min(DG.BW / 2 / Math.abs(dx || 1e-9), DG.BH / 2 / Math.abs(dy || 1e-9));   // 框心到框边
+  const start = edge() + 6, stop = edge() + 14;
+  return { x1: a.x + dx * start + shift.x, y1: a.y + dy * start + shift.y,
+           x2: b.x - dx * stop + shift.x, y2: b.y - dy * stop + shift.y };
+}
+
+// 这根箭头要让开多少：对面没有反向的接线就不让。有的话两根各让开半个间距（合起来正好 DG.GAP）——
+// 这一对横着排（名字小的在左）时名字小的那根在上，竖着排（名字小的在上）时名字小的那根在左。
+// 位移按这一对的摆法定、不按每根箭头自己的方向定：反向那根的法线也是反的，照法线让会把两根推到同一条线上
+function wireShift(entry, boxes, from, to) {
+  if (!entry.wires.some((w) => w.from === to && w.to === from)) return { x: 0, y: 0 };
+  const a = boxes.get(from), b = boxes.get(to);
+  const half = from < to ? -DG.GAP / 2 : DG.GAP / 2;
+  return Math.abs(b.x - a.x) >= Math.abs(b.y - a.y) ? { x: 0, y: half } : { x: half, y: 0 };
+}
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+function svgEl(tag, className) {
+  const node = document.createElementNS(SVG_NS, tag);
+  if (className) node.setAttribute('class', className);
+  return node;
+}
+
+// 框里的名字最多 12 个字：更长的留 11 个加省略号（鼠标悬停有 title，是全名）
+function shortName(name) {
+  const chars = Array.from(name);
+  return chars.length > 12 ? chars.slice(0, 11).join('') + '…' : name;
+}
+
+// 画一张图：箭头在下、框在上。返回箭头与框各按名字查的表
+function buildDiagram(entry) {
+  flowCanvasEl.textContent = '';
+  const svg = svgEl('svg');
+  svg.setAttribute('viewBox', '0 0 ' + DG.W + ' ' + DG.H);
+  const positions = diagramLayout(entry.members);
+  const boxes = new Map(positions.map((p) => [p.name, p]));
+  const arrows = new Map(), boxNodes = new Map();
+  for (const w of entry.wires) {
+    const g = svgEl('g', 'dg-arrow');
+    g.dataset.from = w.from;
+    g.dataset.to = w.to;
+    const shift = wireShift(entry, boxes, w.from, w.to);
+    const e = arrowEnds(boxes, w.from, w.to, shift);
+    for (const k of ['x1', 'y1', 'x2', 'y2']) g.dataset[k] = e[k];
+    g.dataset.sx = shift.x;
+    g.dataset.sy = shift.y;       // 让开了多少：测试对着它验
+    const dx = e.x2 - e.x1, dy = e.y2 - e.y1, len = Math.hypot(dx, dy) || 1;
+    const ux = dx / len, uy = dy / len, nx = -uy, ny = ux;
+    const line = svgEl('path', 'dg-line');
+    line.setAttribute('d', 'M' + e.x1 + ' ' + e.y1 + ' L' + e.x2 + ' ' + e.y2);
+    const head = svgEl('path', 'dg-head');
+    head.setAttribute('d', 'M' + (e.x2 - ux * 10 + nx * 5) + ' ' + (e.y2 - uy * 10 + ny * 5) +
+                             ' L' + e.x2 + ' ' + e.y2 +
+                             ' L' + (e.x2 - ux * 10 - nx * 5) + ' ' + (e.y2 - uy * 10 - ny * 5) + ' Z');
+    g.append(line, head);
+    arrows.set(arrowKey(w.from, w.to), g);
+  }
+  for (const p of positions) {
+    const box = svgEl('g', 'dg-box');
+    box.dataset.name = p.name;
+    const rect = svgEl('rect');
+    for (const [k, v] of [['x', p.x - DG.BW / 2], ['y', p.y - DG.BH / 2], ['width', DG.BW], ['height', DG.BH], ['rx', 8]]) {
+      rect.setAttribute(k, v);
+    }
+    const full = svgEl('title');
+    full.textContent = p.name;
+    const project = allAgents().find((a) => a.name === p.name).project;   // 框里第二行：所属项目（没有就不写）
+    const name = svgEl('text', 'dg-name');
+    name.setAttribute('x', p.x);
+    name.setAttribute('y', p.y + (project ? -3 : 5));
+    name.textContent = shortName(p.name);
+    box.append(rect, full, name);
+    if (project) {
+      const sub = svgEl('text', 'dg-sub');
+      sub.setAttribute('x', p.x);
+      sub.setAttribute('y', p.y + 15);
+      sub.textContent = shortName(project);
+      box.append(sub);
+    }
+    boxNodes.set(p.name, box);
+  }
+  for (const g of arrows.values()) svg.append(g);
+  for (const box of boxNodes.values()) svg.append(box);
+  flowCanvasEl.append(svg);
+  return { arrows: arrows, boxes: boxNodes, svg: svg };
+}
+
+// 画图并让新到的消息点亮它经过的箭头。同一个工作流、接线没变时图不重画，只换箭头的状态——
+// 亮着的箭头、跑着的圆点才不会被每 2 秒一次的重画打断
+function renderDiagram(entry, shown) {
+  const sig = JSON.stringify([entry.id, entry.members, entry.wires]);
+  if (!diagram || diagram.sig !== sig) {
+    diagram = Object.assign({ sig: sig }, buildDiagram(entry));
+    seenIds = null;          // 刚换到这个工作流：只按已有的会话记录摆留痕，不闪
+  }
+  diagram.entry = entry;
+  diagram.shown = shown;
+  if (seenIds !== null) {
+    for (const m of shown) {
+      if (seenIds.has(m.id) || m.from === 'link' || state.now - m.ts >= FRESH_S) continue;
+      for (const to of m.to) lightArrow(m.from, to);
+    }
+  }
+  seenIds = new Set(shown.map((m) => m.id));
+  applyArrowStates();
+}
+
+// 会话记录里沿这根箭头送过消息：留痕
+function trailKeys(entry, shown) {
+  const wired = new Set(entry.wires.map((w) => arrowKey(w.from, w.to)));
+  const keys = new Set();
+  for (const m of shown) {
+    if (m.from === 'link') continue;
+    for (const to of m.to) {
+      if (to !== m.from && wired.has(arrowKey(m.from, to))) keys.add(arrowKey(m.from, to));
+    }
+  }
+  return keys;
+}
+
+// 每根箭头按此刻该有的样子摆：亮着的亮，其余送过消息的留痕
+function applyArrowStates() {
+  const now = Date.now();
+  for (const [key, until] of litUntil) if (until <= now) litUntil.delete(key);
+  const trail = trailKeys(diagram.entry, diagram.shown);
+  for (const [key, g] of diagram.arrows) {
+    g.classList.toggle('lit', litUntil.has(key));
+    g.classList.toggle('trail', !litUntil.has(key) && trail.has(key));
+  }
+}
+
+// 一根箭头亮起来：一个圆点顺着它滑过去，收件方的框绿一下，LIT_MS 后暗成留痕
+function lightArrow(from, to) {
+  const key = arrowKey(from, to);
+  const g = diagram.arrows.get(key);
+  if (!g) return;
+  const sig = diagram.sig;
+  litUntil.set(key, Date.now() + LIT_MS);
+  const box = diagram.boxes.get(to);
+  if (box) { box.classList.add('on'); setTimeout(() => box.classList.remove('on'), 700); }
+  const dot = svgEl('circle', 'dg-packet');
+  dot.setAttribute('r', 4);
+  diagram.svg.append(dot);
+  let t0 = null;
+  const step = (t) => {
+    if (t0 === null) t0 = t;                       // 以第一帧的时刻起算：与本页别处一样不拿 performance.now() 对表
+    const k = Math.max(0, Math.min(1, (t - t0) / 600));
+    dot.setAttribute('cx', +g.dataset.x1 + (+g.dataset.x2 - +g.dataset.x1) * k);
+    dot.setAttribute('cy', +g.dataset.y1 + (+g.dataset.y2 - +g.dataset.y1) * k);
+    if (k < 1) requestAnimationFrame(step); else dot.remove();
+  };
+  requestAnimationFrame(step);
+  setTimeout(() => dot.remove(), 1200);           // 兜底：标签页在后台时动画不走，圆点也要消失
+  setTimeout(() => {                               // 到点暗下来；其间换过图的话，那张图自己管自己
+    if (diagram && diagram.sig === sig) applyArrowStates();
+  }, LIT_MS + 50);
+}
+
+// 不看这张图了：连亮的计时一起清
+function forgetDiagram() {
+  flowCanvasEl.textContent = '';
+  diagram = null;
+  seenIds = null;
+  litUntil.clear();
+}
+

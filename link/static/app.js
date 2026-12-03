@@ -1,0 +1,323 @@
+'use strict';
+
+// ================= 常量与状态 =================
+
+const POLL_MS = 2000;               // 轮询间隔：每 2 秒要一次快照
+const TOKEN_KEY = 'link_token';     // 令牌在 sessionStorage 里的键名
+const COLLAPSED_KEY = 'link_collapsed';   // 折叠着的部门在 localStorage 里的键名（值是键的数组）
+const CHANNEL = new Map([['send', '只能发'], ['recv', '只能收'], ['both', '双向'], ['none', '未接线']]);
+// 在途请求的 kind 文案与两态芯片：创建 agent / 建部门 / 归档会话；待值守 / 已交值守
+const REQ_KIND = new Map([['agent', '创建 agent'], ['harness', '建部门'], ['archive', '归档会话']]);
+const REQ_STATE = new Map([['pending', '待值守'], ['claimed', '已交值守']]);
+const HIDDEN_KINDS = new Set(['welcome', 'notice']);   // link 的欢迎信、通道与能力通知：会话记录里不显示
+const LIT_MS = 3000;         // 排布图上一根箭头亮多久
+const FRESH_S = 10;          // 发出不到这么多秒的新消息才让箭头亮（标签页在后台时积下的不闪）
+const DG = { W: 400, H: 260, BW: 110, BH: 54, GAP: 9, RADIUS: 100 };   // 排布图：画布、框、两根并行箭头的间距、三个以上成员围成的圈的半径
+
+let token = '';         // 令牌：每次请求放进 Authorization 头
+let state = null;       // 最近一次取到的快照；还没取到过是 null
+let failure = '';       // ''：上一轮正常；否则是顶栏要显示的那句（连接断开 / 读取失败）
+let lastOkAt = 0;       // 最近一次取到快照的时刻（浏览器时钟，毫秒）
+let inFlight = false;   // 上一轮的请求还没回来：不叠着发
+let routerBusy = '';    // '' | 'starting' | 'stopping'：一条启停请求在途；期间按钮 disabled，文案不被轮询冲掉
+let routerNote = '';    // 启动或停止失败时的半句（'启动失败' / '停止失败' / '另一个窗口正在启动'）；下一次点击清掉
+let view = 'contacts';                                        // 当前页签：通讯录 / 工作流 / 桥接
+const picked = { contacts: null, workflow: null, bridge: null };  // 三个页签各自选中的项：agent 名 / 工作流编号 / 话题编号
+let collapsed = new Set();   // 折叠着的部门的键（deptKey 的文本）
+let editingKey = null;      // 正在改名的部门的键；没在改时是 null
+let submitting = false;     // 改名的请求在途：输入框随后的失焦不再当取消
+let saveFailedKey = null;   // 最近一次改名没保存成功的部门；再保存成功前留着那句提示
+let modalBusy = false;      // 弹层表单的一次提交在途：Esc 与取消不当关——响应回来之前表单不能凭空消失
+let deleteBusy = false;     // 删除的请求在途：按钮灰着，连点不出第二条
+let bridgeBusy = false;     // 桥的开关请求在途：开关与顶栏的 router 按钮都灰着
+let noticeTimer = 0;        // 底部提示行的自动收起计时
+
+const $ = (id) => document.getElementById(id);
+const listEl = $('list'), noteEl = $('list-note'), contactsEl = $('contacts'), flowsEl = $('flows'), topicsEl = $('topics'), topicsTitleEl = $('topics-title');
+const emptyEl = $('pane-empty'), agentPaneEl = $('pane-agent'), workflowPaneEl = $('pane-workflow'), bridgePaneEl = $('pane-bridge');
+const flowTitleEl = $('flow-title'), flowAreaEl = $('flow-area'), truncatedEl = $('flow-truncated'), flowMsgsEl = $('flow-messages');
+const flowCanvasEl = $('flow-canvas');
+const bridgePillEl = $('bridge-pill'), bridgeNetEl = $('bridge-net'), bridgeLastEl = $('bridge-last'), bridgeRegEl = $('bridge-reg');
+const bridgeHintEl = $('bridge-hint'), bridgeTitleEl = $('bridge-title'), bridgeSubEl = $('bridge-sub'), bridgeQaEl = $('bridge-qa');
+const bridgeAreaEl = $('bridge-area'), bridgeEventLinesEl = $('bridge-event-lines');
+const failureEl = $('failure'), routerEl = $('router'), routerTextEl = $('router-text'), refreshEl = $('refresh');
+const errorsEl = $('errors');
+const newDeptEl = $('new-dept'), newFlowEl = $('new-flow'), opsEl = $('ops'), opsRowsEl = $('ops-rows');
+const modalEl = $('modal'), noticeEl = $('notice'), deleteEl = $('agent-delete'), bridgeToggleEl = $('bridge-toggle');
+
+// ================= 小工具 =================
+
+// 建一个元素，可以带 class 和文字。文字只经 textContent 进页面：快照里的任何内容都不当 HTML 解析
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+// 改一个元素的文字：变了才动它。没变的节点原样留着，操作者选中的文字不会每 2 秒被刷掉一次
+function setText(node, text) {
+  if (node.textContent !== text) node.textContent = text;
+}
+
+// 快照里可为空的字段（最近活动、注册时间、巡检时间）：是数字才当时间用
+const isTime = (value) => typeof value === 'number' && Number.isFinite(value);
+
+const pad = (n) => String(n).padStart(2, '0');
+
+// 相对时间：N 秒前 / N 分钟前 / N 小时前 / N 天前（差值按服务端的时钟算）
+function ago(seconds) {
+  seconds = Math.max(0, seconds);
+  if (seconds < 60) return Math.floor(seconds) + ' 秒前';
+  if (seconds < 3600) return Math.floor(seconds / 60) + ' 分钟前';
+  if (seconds < 86400) return Math.floor(seconds / 3600) + ' 小时前';
+  return Math.floor(seconds / 86400) + ' 天前';
+}
+
+// 绝对时间，按浏览器本地时区：消息是 MM-DD HH:MM，注册时间前面再加年份
+function clock(ts, withYear) {
+  const d = new Date(ts * 1000);
+  return (withYear ? d.getFullYear() + '-' : '') + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) +
+         ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+}
+
+// 一个相对时间的元素：data-ago 记下时间戳，文字等每次取到快照后由 updateAgo 填
+function agoLabel(ts, className) {
+  const node = el('span', className);
+  node.dataset.ago = ts;
+  return node;
+}
+
+// 右栏里固定位置的一个相对时间：是时间就登记下来等重算，不是就显示 fallback
+function setAgo(node, ts, fallback) {
+  if (isTime(ts)) node.dataset.ago = ts;
+  else { delete node.dataset.ago; node.textContent = fallback; }
+}
+
+// 页面上所有登记过的相对时间重算一遍（基准是快照里的 now）
+function updateAgo() {
+  for (const node of document.querySelectorAll('[data-ago]')) {
+    setText(node, ago(state.now - Number(node.dataset.ago)));
+  }
+}
+
+// 留下没重画的行（syncList 的 refresh）：行里登记的时间戳换成新快照里的，文字由 updateAgo 统一重算。
+// 只动了心跳的行不重画，焦点和悬停都留着；行里没有登记过时间的（显示的是“未知”之类的固定文字）不动
+function retime(node, ts) {
+  const label = node.querySelector('[data-ago]');
+  if (label) label.dataset.ago = ts;
+}
+
+const chip = (kind, text) => el('span', 'chip ' + kind, text);
+
+// ================= 名单的复用 =================
+
+// 每个名单容器记住自己的行：key → { node, sig }
+const lists = new WeakMap();
+
+// 按给定的顺序摆一份名单。rows 是 [[key, sig, build, refresh]，…]：build 建出这一行的元素，sig 是这一行要显示内容的摘要，
+// refresh 可以省，行留下没重画时被调用，把随时间走的字段按新快照刷新（见 retime）。
+// 页面每 2 秒重画一次，所以 key 还在、sig 没变的行一个字都不碰——鼠标悬停、键盘焦点、选中的文字都留在原处；
+// sig 变了或 key 是新的才重画；不在 rows 里的删掉；顺序变了的挪到位。
+function syncList(container, rows) {
+  let entries = lists.get(container);
+  if (!entries) lists.set(container, entries = new Map());
+  const alive = new Set(rows.map(([key]) => key));
+  // 不在 rows 里的行先删掉：留到最后再删，摆第一行时它还占着最前面，后面的行会被挨个挪到它前面——每一行都被移走再放回，
+  // 浏览器自己的滚动锚定就失效了（翻上去看的位置会挪一条），选中的文字也被清掉
+  for (const [key, entry] of entries) {
+    if (!alive.has(key)) { entry.node.remove(); entries.delete(key); }
+  }
+  let anchor = null;   // 已经摆好的上一行
+  for (const [key, sig, build, refresh] of rows) {
+    let entry = entries.get(key);
+    if (entry && entry.sig !== sig) { entry.node.remove(); entry = null; }   // 内容变了：重画
+    if (!entry) {
+      entry = { node: build(), sig };
+      entries.set(key, entry);
+    } else if (refresh) {
+      refresh(entry.node);   // 留下的行：随时间走的字段按新快照刷新
+    }
+    const slot = anchor ? anchor.nextSibling : container.firstChild;   // 这一行该在的位置
+    if (slot !== entry.node) container.insertBefore(entry.node, slot);
+    anchor = entry.node;
+  }
+}
+
+function clearList(container) {
+  container.textContent = '';
+  lists.delete(container);
+}
+
+// 名单里标出选中的一行（行的 data-pick 是 agent 名、工作流编号或话题编号）
+function markPicked(container, key) {
+  for (const row of container.querySelectorAll('.row')) row.classList.toggle('selected', row.dataset.pick === key);
+}
+
+// ================= 令牌 =================
+
+// 令牌的两个来处：地址栏 #token=…（刚从终端里打开；服务可能换了新令牌，所以它优先），其次 sessionStorage。
+// 从地址栏读到后存进 sessionStorage，并把 #… 从地址栏去掉——之后的请求都从 sessionStorage 取。
+function readToken() {
+  const m = /(?:^|[#&])token=([^&]*)/.exec(location.hash);
+  if (m && m[1]) {
+    token = m[1];
+    sessionStorage.setItem(TOKEN_KEY, token);
+    history.replaceState(null, '', location.pathname + location.search);
+  } else {
+    token = sessionStorage.getItem(TOKEN_KEY) || '';
+  }
+}
+
+// ================= 请求 =================
+
+// 整个页面唯一的 fetch 调用：headers 里自动带 Authorization: Bearer <令牌>。
+// 轮询与各条 POST（改名、router 启停、建 agent／部门／工作流、删除、取消与重发请求、桥的开关）都走它
+async function request(path, options = {}) {
+  const headers = Object.assign({}, options.headers);
+  headers.Authorization = 'Bearer ' + token;
+  return fetch(path, Object.assign({}, options, { headers }));
+}
+
+// POST 一个 JSON 对象。网络错误不抛：返回 {ok: false, status: 0, data: null}；
+// 回应的正文按 JSON 解析（不是 JSON 时 data 为 null）
+async function post(path, body) {
+  let res;
+  try {
+    res = await request(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  } catch (e) {
+    return { ok: false, status: 0, data: null };   // 网络错误：服务停了、连接被拒
+  }
+  let data = null;
+  try {
+    data = await res.json();
+  } catch (e) { /* 回应不是 JSON：按没有正文算 */ }
+  return { ok: res.ok, status: res.status, data };
+}
+
+// ================= 轮询 =================
+
+// 每轮要一次快照（GET /api/state）。没有令牌（页面只提示、不轮询）、标签页不在前台、
+// 上一轮还没回来：都不发。
+async function poll() {
+  if (!token || document.hidden || inFlight) return;
+  inFlight = true;
+  let got = null;
+  let problem = '';
+  try {
+    const res = await request('/api/state');
+    if (res.ok) got = await res.json();
+    else problem = res.status === 500 ? '读取失败' : '连接断开';   // 403 与别的状态码都算连接断开
+  } catch (e) {
+    problem = '连接断开';   // 网络错误：服务停了、连接被拒
+  } finally {
+    inFlight = false;
+  }
+  if (got) { state = got; failure = ''; lastOkAt = Date.now(); forgetGoneDepartments(); }   // 成功一次，顶栏的提示就自动消失
+  else failure = problem;
+  render();   // 画页面放在 try 的外面：画错了是页面的 bug，要原样报在控制台里，不能混成“连接断开”
+}
+
+// ================= 顶栏与错误行 =================
+
+function renderStatus() {
+  failureEl.hidden = failure === '';
+  setText(failureEl, failure);
+  renderRouter();
+  renderRefresh();
+}
+
+// 顶栏的 router：圆点的颜色、状态文字、可点与否。文字按 spec 5.4 的八行来：没取到快照（router 未知）与
+// 启停请求在途（正在启动 / 正在停止 router…）不可点；在线、不在线都可点，上一次的失败提示接在文字后面。
+// 提示与快照状态相反时清掉（比如提示“另一个窗口正在启动”之后 router 上线了）；下一次点击也清掉（见 routerClick）
+function renderRouter() {
+  const on = state ? state.router_alive : null;
+  if (routerNote && on !== null && on !== (routerNote === '停止失败')) routerNote = '';   // '停止失败'说的是在线，其余说的是不在线
+  let text;
+  if (on === null) text = 'router 未知';
+  else if (routerBusy === 'starting') text = '正在启动 router…';
+  else if (routerBusy === 'stopping') text = '正在停止 router…';
+  else if (!routerNote) text = on ? 'router 在线' : 'router 不在线 · 点击启动';
+  else text = on ? 'router 在线 · ' + routerNote : 'router 不在线 · ' + routerNote;
+  routerEl.className = 'router ' + (on === null ? '' : on ? 'on' : 'off');
+  setText(routerTextEl, text);
+  routerEl.disabled = on === null || routerBusy !== '' || bridgeBusy;
+}
+
+// 点顶栏的 router：不在线就拉起来；在线先 confirm，确认了才停。请求在途时按钮 disabled，连点不出第二条；
+// 结束后按结果留一句失败提示（409 是别的窗口正在启动，网络错误不设——连接断开由 #failure 说），再取一次快照
+async function routerClick() {
+  routerNote = '';   // 下一次点击：上一次的提示先清掉
+  if (routerBusy || bridgeBusy || !state) return;
+  const on = state.router_alive;
+  if (on && !confirm('停止 router？')) return;
+  routerBusy = on ? 'stopping' : 'starting';
+  renderRouter();
+  const res = await post(on ? '/api/router/stop' : '/api/router/start');
+  routerBusy = '';
+  if (!res.ok) {
+    if (res.status === 409) routerNote = '另一个窗口正在启动';
+    else if (res.status !== 0) routerNote = on ? '停止失败' : '启动失败';
+  }
+  renderRouter();   // 先把“正在…”撤下来：标签页在后台时 poll 不发，按钮也不能一直灰着
+  poll();           // 取一次快照：router 的新状态随这份快照上屏
+}
+
+// “刷新：N 秒前”：离最近一次取到快照多久了。它每秒走一次，不用等下一轮请求
+function renderRefresh() {
+  if (document.hidden) return;
+  setText(refreshEl, lastOkAt ? '刷新：' + ago((Date.now() - lastOkAt) / 1000) : '刷新：—');
+}
+
+// 页面底部：读不出的记录，每个文件一行
+function renderErrors() {
+  const files = state ? state.errors : [];
+  errorsEl.hidden = files.length === 0;
+  syncList(errorsEl, files.map((f) => [f, f, () => el('div', '', '读不出的记录：' + f)]));
+}
+
+// ================= 总览：一次重画 =================
+
+// 右栏四种内容只显示一种：一句提示、agent 详情、工作流、桥接
+function showPane(which) {
+  emptyEl.hidden = which !== 'empty';
+  agentPaneEl.hidden = which !== 'agent';
+  workflowPaneEl.hidden = which !== 'workflow';
+  bridgePaneEl.hidden = which !== 'bridge';
+}
+
+function showEmpty(text) {
+  showPane('empty');
+  setText(emptyEl, text);
+}
+
+function render() {
+  renderStatus();
+  renderErrors();
+  if (!token) {   // 没有令牌：不轮询，左栏空着，右栏只有一句提示
+    listEl.hidden = true;
+    showPane('empty');
+    emptyEl.textContent = '';
+    emptyEl.append('缺少令牌：请从终端里 ', el('code', '', 'link ui'), ' 打印的地址进入');
+    return;
+  }
+  listEl.hidden = !state;
+  if (!state) { showEmpty('还没取到数据'); return; }
+  if (view === 'contacts') renderContacts();
+  else if (view === 'workflow') renderFlows();
+  else renderBridge();
+  updateAgo();
+}
+
+// 左栏的名单：有行就摆名单，一行都没有就只留一句说明
+function showList(container, rows, emptyText) {
+  container.hidden = rows.length === 0;
+  noteEl.hidden = rows.length > 0;
+  setText(noteEl, emptyText);
+  syncList(container, rows);
+}
+

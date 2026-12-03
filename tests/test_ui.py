@@ -635,6 +635,10 @@ class _ServerTest(unittest.TestCase):
         self.assertIn("default-src 'none'", headers['Content-Security-Policy'])
         self.assertNotIn('Access-Control-Allow-Origin', headers)
         self.assertIn("img-src 'self'", headers['Content-Security-Policy'])
+        # 拆分后脚本与样式走本服务的 /static/ 外部文件：CSP 相应收紧，不再有 'unsafe-inline'
+        self.assertIn("script-src 'self'", headers['Content-Security-Policy'])
+        self.assertIn("style-src 'self'", headers['Content-Security-Policy'])
+        self.assertNotIn('unsafe-inline', headers['Content-Security-Policy'])
 
     def test_logo_route(self):
         status, headers, body = self._get('/logo/zcode.png')
@@ -651,6 +655,25 @@ class _ServerTest(unittest.TestCase):
         # 判过"是文件"之后、读之前文件刚好被删了，或者被占用读不出：拿不准一律拒绝，回 404
         with mock.patch.object(Path, 'read_bytes', side_effect=OSError('读不出')):
             self.assertEqual(self._get('/logo/zcode.png')[0], 404)
+
+    def test_static_route(self):
+        # 拆分后壳引用的样式与脚本：名字只在 STATIC_TYPES 名单里精确匹配（大小写也算错）才 200，
+        # 正文与盘上字节相等；越界名一律 404；Host 照旧先验
+        for name, ctype in ui.STATIC_TYPES.items():
+            status, headers, body = self._get('/static/' + name)
+            self.assertEqual((status, headers['Content-Type'], headers['Cache-Control']),
+                             (200, ctype, 'no-store'), msg=name)
+            self.assertEqual(body, (ui.STATIC_DIR / name).read_bytes())
+        for bad in ('/static/index.html', '/static/nope.js', '/static/ui.css/x', '/static/',
+                    '/static/..%2Fui.py', '/static/a%20b.js', '/static/' + 'a' * 65 + '.js',
+                    '/static/.js', '/static/Ui.CSS', '/static/App.js'):
+            self.assertEqual(self._get(bad)[0], 404, msg=bad)
+        self.assertEqual(self._get('/static/ui.css', {'Host': 'evil.example'})[0], 403)   # Host 照旧先验
+
+    def test_static_unreadable_is_404(self):
+        # 判过"在名单里"之后、读之前文件刚好被删了，或者被占用读不出：拿不准一律拒绝，回 404
+        with mock.patch.object(Path, 'read_bytes', side_effect=OSError('读不出')):
+            self.assertEqual(self._get('/static/app.js')[0], 404)
 
     def test_state_requires_token(self):
         self.assertEqual(self._get('/api/state')[0], 403)
@@ -1540,14 +1563,31 @@ class TestDrainLeft(unittest.TestCase):
 
 
 class TestPage(unittest.TestCase):
+    # 页面拆分后（2026-12-03）：壳＋样式＋六个脚本拼起来当"页面全文"钉字符串——钉子语义与单文件时代一致
+    JS_FILES = ('app.js', 'contacts.js', 'workflow.js', 'bridge.js', 'forms.js', 'boot.js')
 
     def setUp(self):
-        self.html = ui.INDEX.read_text(encoding='utf-8')
+        parts = [ui.INDEX.read_text(encoding='utf-8'),
+                 (ui.STATIC_DIR / 'ui.css').read_text(encoding='utf-8')]
+        parts += [(ui.STATIC_DIR / name).read_text(encoding='utf-8') for name in self.JS_FILES]
+        self.html = '\n'.join(parts)
 
-    def test_page_uses_no_external_resources(self):
-        self.assertEqual(re.findall(r'\b(?:src|href)\s*=\s*["\'](?:https?:)?//', self.html), [])
+    def test_page_refs_only_local_static_files(self):
+        # 拆分后页面引用自己的样式与脚本：src/href 恰好是 /static/ 名单里的文件、文件真实存在、服务端名单
+        # 与壳对得上（壳里多写一个、名单里少一个都是坏引用）；外部 URL、@import、cdn 照旧一律禁止
+        refs = re.findall(r'(?:src|href)\s*=\s*["\']([^"\']+)["\']', self.html)
+        allowed = {'/static/ui.css'} | {'/static/' + n for n in self.JS_FILES}
+        self.assertEqual(set(refs), allowed)   # 引用的恰好是名单里的文件：不多一个、不少一个
+        self.assertEqual(set(ui.STATIC_TYPES), {'ui.css'} | set(self.JS_FILES))   # 服务端名单与壳对得上
+        for ref in refs:
+            self.assertTrue((ui.STATIC_DIR / ref[len('/static/'):]).is_file(), msg=ref)
         for needle in ('@import', 'url(http', 'cdn.'):
             self.assertNotIn(needle, self.html.lower())
+
+    def test_page_files_stay_under_800_lines(self):
+        # 用户给拆分定的硬约束（2026-12-03）：每个静态文件不超过 799 行
+        for path in [ui.INDEX, ui.STATIC_DIR / 'ui.css'] + [ui.STATIC_DIR / n for n in self.JS_FILES]:
+            self.assertLess(len(path.read_text(encoding='utf-8').splitlines()), 800, msg=str(path))
 
     def test_page_keeps_data_as_text(self):
         for needle in ('innerHTML', 'outerHTML', 'insertAdjacentHTML', 'document.write', 'eval('):

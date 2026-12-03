@@ -17,7 +17,10 @@ from link.store import Store
 from tests.wbchrome import CHROME, free_port, http_get
 
 TOKEN = 'tok-page'
-READY = "!document.getElementById('list').hidden"   # 取到第一份快照后左栏才显示
+# 页面拆分（2026-12-03）后脚本走 /static/ 外部文件异步加载：导航返回时脚本可能还没执行，原来的
+# "!#list.hidden" 会在脚本执行前瞬间为真（标记本来不带 hidden，首渲染才藏）。真等两件事：脚本执行完
+# （poll 已定义）、第一份快照到手（state 非空——取到后左栏才显示）
+READY = "typeof poll === 'function' && state !== null"
 
 
 @unittest.skipUnless(CHROME, '本机找不到 Chrome，跳过页面行为测试')

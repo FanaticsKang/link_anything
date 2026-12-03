@@ -41,9 +41,10 @@ Store(data_root) 与其它 link 命令一样，在新的或空的数据根下会
     asks、answered、failed、waiting，旧式提问另带 legacy）、qa（问答：id、conv、q、qts、a、ats、failed、qcut、acut）、
     events（log/bridge.log 的最后几行）；bridge.json、bridge-conv.json 读不出时把文件名报进 errors，不存在不报。
 http 服务：只监听 127.0.0.1；令牌用 secrets 生成，只存在服务进程的内存里，地址形如
-http://127.0.0.1:<端口>/#token=<令牌>。GET 只有三条路：/ 返回页面本身（不含任何数据）；/api/state 验过令牌后
-返回 snapshot 的 JSON，读数据出错回 500（原因在终端留一行，连续相同的只打一次）；/logo/<harness>.png 返回部门的
-图标，不需要令牌（图里没有任何数据）。POST 有十条：/api/department/name、六个写接口（建 agent、建部门、建群、
+http://127.0.0.1:<端口>/#token=<令牌>。GET 只有四条路：/ 返回页面壳（标记＋对样式与脚本的引用，不含任何数据）；
+/api/state 验过令牌后返回 snapshot 的 JSON，读数据出错回 500（原因在终端留一行，连续相同的只打一次）；
+/logo/<harness>.png 返回部门的图标，不需要令牌（图里没有任何数据）；/static/<名字> 返回壳引用的样式或脚本
+文件（静态资产，同样不带任何数据）。POST 有十条：/api/department/name、六个写接口（建 agent、建部门、建群、
 删 agent、取消与重发请求）与桥的开关 /api/bridge/toggle 都收一个 JSON 请求体——Host、路径、令牌依次验过之后才读
 （最多 MAX_BODY 字节）与解析（_read_json_body，改名、写接口与桥的开关共用）；/api/router/start 与
 /api/router/stop——同样验过之后启停 router，都不接收请求体（带了就 400）。十条都回 200，或出错时固定的一句
@@ -60,7 +61,8 @@ DRAIN_MAX 时声明的还没读完）就把 close_connection 置真——这句�
 'Bearer <令牌>' 不是整串相等的 403；POST 只认 POST_ROUTES 里的路径，检查顺序与 GET 一致（Host、路径、令牌）；
 PUT、DELETE、PATCH、HEAD 回 405，其余方法（含 OPTIONS）由标准库回 501，同样是拒绝；其余路径 404；不返回 CORS 头；
 /logo/<harness>.png：路径只认 LOGO_PATH_RE（不做百分号解码），且文件存在才 200，否则 404；
-响应带 Cache-Control: no-store，页面响应另带 CSP（原有的几项之外放开 img-src 'self'：图标也是本服务给的）。
+/static/<名字>：名字只认 STATIC_TYPES 名单（不做百分号解码），读得出才 200，否则 404；
+响应带 Cache-Control: no-store，页面响应另带 CSP（脚本与样式都收紧为 'self'：壳引用的文件与图标也是本服务给的）。
 """
 import json
 import math
@@ -87,6 +89,18 @@ MAX_MESSAGES = 200
 INDEX = Path(__file__).resolve().parent / 'static' / 'index.html'
 # 各部门的图标（每个 harness 一张，文件名是 <harness>.png）放在这里；以后接新的 harness，放一张图进去就行
 LOGO_DIR = Path(__file__).resolve().parent / 'static' / 'logos'
+# 页面拆分后（2026-12-03）：壳 index.html 引用的样式与脚本也在 static/ 下；GET /static/<名字> 只认这张表里
+# 的名字（页面按功能拆成多个文件，每个不超过 800 行——这条约束有测试钉着）
+STATIC_DIR = Path(__file__).resolve().parent / 'static'
+STATIC_TYPES = {
+    'ui.css': 'text/css; charset=utf-8',
+    'app.js': 'text/javascript; charset=utf-8',
+    'contacts.js': 'text/javascript; charset=utf-8',
+    'workflow.js': 'text/javascript; charset=utf-8',
+    'bridge.js': 'text/javascript; charset=utf-8',
+    'forms.js': 'text/javascript; charset=utf-8',
+    'boot.js': 'text/javascript; charset=utf-8',
+}
 
 # ---- 常量 ----
 BRIDGE_QA_FILES = 200      # 桥的问答：四个目录（两个身份的收件箱与归档）每个只读修改时间最新的这么多文件
@@ -630,9 +644,9 @@ def snapshot(store, ts=None) -> dict:
 
 # ---- http 服务与防线 ----
 
-# 页面响应的内容安全策略：页面是单个文件，脚本与样式都内联，数据请求与图标（/logo/）都只来自本服务，所以只放开
-# 这四样；其余来源一概不许
-CSP = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+# 页面响应的内容安全策略：壳引用的脚本与样式文件、数据请求与图标（/logo/）都只来自本服务——脚本与样式从
+# 拆分起走外部文件，收紧掉 'unsafe-inline'；其余来源一概不许
+CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; "
        "connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'")
 # 拒绝时的正文：各一句中文说明（text/plain），不带请求里的任何内容
 _DENIED = '拒绝访问\n'.encode('utf-8')         # 403：Host 不对或令牌不对，正文不区分是哪一个
@@ -663,8 +677,9 @@ LOGO_PATH_RE = re.compile(r'\A/logo/([A-Za-z0-9_-]{1,64})\.png\Z')
 
 
 class _Handler(BaseHTTPRequestHandler):
-    """只处理十三个请求：GET /（页面本身，不含任何数据）、GET /api/state（验过令牌后的快照 JSON）、
-    GET /logo/<harness>.png（部门的图标，不需要令牌）；十条 POST——/api/department/name（验过令牌后给
+    """只处理十四个请求：GET /（页面壳，不含任何数据）、GET /api/state（验过令牌后的快照 JSON）、
+    GET /logo/<harness>.png（部门的图标，不需要令牌）、GET /static/<名字>（壳引用的样式与脚本文件，
+    不需要令牌）；十条 POST——/api/department/name（验过令牌后给
     部门改名）、/api/router/start 与 /api/router/stop（验过令牌后启动、停止 router），与七个收 JSON 请求体的
     写接口（验过令牌后才读：建 agent、建部门、建群、删 agent、取消与重发请求、桥的开关 /api/bridge/toggle）。
     其余一律拒绝；拿不准的请求（头缺失、畸形、对不上）也一律拒绝。
@@ -689,6 +704,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._state()
         elif logo:
             self._logo(logo.group(1))
+        elif path.startswith('/static/'):
+            self._static(path[len('/static/'):])
         else:
             self._reply(404, _NOT_FOUND)
 
@@ -790,6 +807,21 @@ class _Handler(BaseHTTPRequestHandler):
             self._reply(404, _NOT_FOUND)
             return
         self._reply(200, body, 'image/png')
+
+    def _static(self, name: str) -> None:
+        """GET /static/<名字>（名字已按字面取自路径，不做百分号解码）：发壳引用的样式或脚本文件，不需要令牌——
+        静态资产，不带任何数据。名字不在 STATIC_TYPES 里（多写一个字母、大小写不同、想越界拿别的文件）一律 404；
+        在名单里但读不出（刚好被删了、被占用）也 404：拿不准一律拒绝。"""
+        ctype = STATIC_TYPES.get(name)
+        if ctype is None:
+            self._reply(404, _NOT_FOUND)
+            return
+        try:
+            body = (STATIC_DIR / name).read_bytes()
+        except OSError:
+            self._reply(404, _NOT_FOUND)
+            return
+        self._reply(200, body, ctype)
 
     def _declared(self):
         """请求怎么声明请求体，返回 (长度, 长度是否靠得住)；_read_body 与 _drain_left 都拿它判，两处不会走样。
