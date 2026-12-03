@@ -1134,7 +1134,7 @@ class _ServerTest(unittest.TestCase):
         self.assertEqual(read_json(self.server.store.root / 'bridge.json')['workbuddy'], True)
 
     def test_bridge_toggle_outcomes_and_failures(self):
-        for outcome in ('still_running', 'no_heartbeat', 'saved'):
+        for outcome in ('still_running', 'saved'):    # no_heartbeat 会往终端留一行，有它自己的测试
             with self.subTest(outcome=outcome), \
                     mock.patch('link.ops.set_bridge', return_value={'outcome': outcome}):
                 self.assertEqual(self._write('/api/bridge/toggle', {'on': True}),
@@ -1153,6 +1153,15 @@ class _ServerTest(unittest.TestCase):
             self.assertEqual(self._write('/api/bridge/toggle', {'on': True}),
                              (500, {'error': '处理失败，稍后重试'}))
         self.assertIn('心跳坏了', err.getvalue())
+
+    def test_bridge_toggle_without_a_heartbeat_leaves_a_line(self):
+        # 停下来了、没重新起来：回应照旧是 200 no_heartbeat，终端留一行、指到 log/router-stderr.log（照 /api/router/start 的先例）
+        err = io.StringIO()
+        with mock.patch('link.ops.set_bridge', return_value={'outcome': 'no_heartbeat'}), \
+                contextlib.redirect_stderr(err):
+            self.assertEqual(self._write('/api/bridge/toggle', {'on': True}), (200, {'outcome': 'no_heartbeat'}))
+        self.assertEqual(err.getvalue().count('\n'), 1)
+        self.assertIn('router-stderr.log', err.getvalue())
 
     def test_bridge_toggle_refuses_bad_bodies_and_a_second_caller(self):
         raw = json.dumps({'on': True}).encode('utf-8')

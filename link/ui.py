@@ -908,6 +908,7 @@ class _Handler(BaseHTTPRequestHandler):
         400 '参数不合法'；已有一次启停在途（start_lock 被占着）409，不再动 router；200 {'outcome': …}；
         中途失败 500 {'error': 'write_failed' | 'stop_failed' | 'spawn_failed'}（ops.BridgeControlFailed 说出
         在哪一步，原始的 OSError 经 report_state_error 在终端留一行）；其余任何异常 500 固定句，同其它写接口。
+        no_heartbeat 也回应 200，但照 _router_start 的先例经 report_state_error 在终端留一行。
         start_lock 在 try/finally 里释放：失败也不留着。"""
         req, problem = self._read_json_body()
         if problem is not None:
@@ -931,6 +932,12 @@ class _Handler(BaseHTTPRequestHandler):
             return
         finally:
             self.server.start_lock.release()
+        if result['outcome'] == 'no_heartbeat':
+            # 照 _router_start 的先例：router 没重新起来也得让人在终端看见原因，且不重置 last_state_error
+            self.server.report_state_error(
+                RuntimeError('router 拉起后 %s 秒内没有写出心跳，原因看 log/router-stderr.log' % ops.START_WAIT))
+            self._json(200, {'outcome': result['outcome']})
+            return
         self.server.last_state_error = None   # 成功：同一个错下次再出现要重新打
         self._json(200, {'outcome': result['outcome']})
 
