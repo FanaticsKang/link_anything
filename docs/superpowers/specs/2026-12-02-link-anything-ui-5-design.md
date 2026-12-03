@@ -205,7 +205,7 @@ bridge: {
 
 **验收记录（2026-12-03，分支 `ui-5`）**：
 
-- 自动化：全量 `python -m unittest discover -s tests -t .` → `Ran 682 tests`，`FAILED (errors=17)`，17 个全是 `tests/test_bridgegw.py` 的既有错（`_RouterThread.__init__` 在 Python 3.12.9 上盖掉了 `Thread._stop()`，本期不修），此外没有失败。本期新增 34 个测试（`TestSetBridge` 6、快照与接口 13、`TestPage` 3、无头 Chrome 的页面行为测试 12）全绿。
+- 自动化：全量 `python -m unittest discover -s tests -t .` → `Ran 683 tests`，`FAILED (errors=17)`，17 个全是 `tests/test_bridgegw.py` 的既有错（`_RouterThread.__init__` 在 Python 3.12.9 上盖掉了 `Thread._stop()`，本期不修），此外没有失败。本期新增 35 个测试（`TestSetBridge` 6、快照与接口 14、`TestPage` 3、无头 Chrome 的页面行为测试 12）全绿。
 - 真实数据的冒烟（生产 `data/` 只读拷到 `%TEMP%/link-ui5-smoke/data`，用 `ui.make_server` 起界面，无头 Chrome 查 DOM、截图；脚本在仓库外）：20 项结构性断言全过。
   - 通讯录里没有 workbuddy；快照的 `departments`、`groups` 里也没有两个服务身份。
   - 工作流页：选中 main、timer 的工作流，会话记录里只有两个 agent 说过的话（欢迎信、通道与能力通知不再出现）；刚打开没有亮着的箭头，两个方向都送过消息、都是留痕。往拷贝里放一条新消息（main → timer），下一轮快照里对应的箭头亮起、约 3 秒后暗成留痕，会话记录里多出这一条。
@@ -214,6 +214,7 @@ bridge: {
 - 冒烟里看到、留给用户定的两点：
   - 排布图里的名字与项目名超过 12 个字会截成"前 11 个字＋…"（§5.3）；真实数据里 main、timer 的项目名 `link_anything` 是 13 个字，显示成 `link_anythi…`。框宽 110 像素装得下 16 个字上下，要不要放宽由用户定；本期按 §5.3 不动。
   - 拷贝里的心跳是生产 router 的，拷出来几秒后就旧了，所以冒烟截图的顶栏写着"router 不在线"——那是拷贝的现象，不是生产的现象。
+- 终审修复波（2026-12-03，提交 `bb7610f`、`c2bcd49`、文档同步提交）：① 开关后 router 没重新起来时（200 `no_heartbeat`）终端照 `/api/router/start` 的先例留一行原因——本文 §5.6 第 4 步有、计划漏了；② "后台标签页"那条页面测试的桩改成换 `window.request`（原来的换 `window.poll` 不起作用）；③ 桥接页列表上方补"话题"小标题——本文 §5.1 与确认的草图都有、计划漏了；④ `TestPage` 钉住旧式提问的归并字面量。修完全量 683 个测试、17 个既有错。
 - 上面"留给用户"的两步仍待用户在真界面上做；回报后把结果补在这里。
 
 ## 10. 裁定清单（我的决定，可推翻）

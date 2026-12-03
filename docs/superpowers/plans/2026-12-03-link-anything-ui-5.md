@@ -3,7 +3,7 @@
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 > **Task 8（真实数据冒烟）必须由主会话亲自执行**（读生产数据的只读拷贝、无头浏览器截图、往 spec 补验收记录）；派发执行时跳过它，留给主会话跑。其余任务可派发。
 > 用户全局规则：往一个文件里**新增**函数不触发"修改超 50% 重写"规则——本计划对 `ops.py`、`ui.py` 全是增量；`index.html` 既有代码只做定点替换（约一成半）＋新增两节，同样不整体重写。
-> **本计划里的每一段测试代码都在仓库外的副本上实跑过**（2026-12-03）：按本计划做完后的全量是 `Ran 682 tests … FAILED (errors=17)`，17 个全是 `tests/test_bridgegw.py` 的既有错（见下）。各任务"Expected"行写的就是实跑看到的数字。
+> **本计划里的每一段测试代码都在仓库外的副本上实跑过**（2026-12-03）：按本计划做完后的全量是 `Ran 683 tests … FAILED (errors=17)`，17 个全是 `tests/test_bridgegw.py` 的既有错（见下）。各任务"Expected"行写的就是实跑看到的数字。
 
 **Goal:** 界面从两页签（通讯录｜群聊）改成三页签（通讯录｜工作流｜桥接）：工作流页＝左列表、中会话记录（不再显示 link 的欢迎信与通知）、右排布图（成员是框、接线是箭头，新消息点亮箭头、3 秒后暗成留痕）；桥接页＝状态条与开关、左话题、右问答记录、最近事件；桥的两个服务身份不再出现在通讯录与工作流里。
 
@@ -716,7 +716,7 @@ git commit -m "feat(ui5): 快照多一段 bridge——配置、端口探测、�
         self.assertEqual(read_json(self.server.store.root / 'bridge.json')['workbuddy'], True)
 
     def test_bridge_toggle_outcomes_and_failures(self):
-        for outcome in ('still_running', 'no_heartbeat', 'saved'):
+        for outcome in ('still_running', 'saved'):    # no_heartbeat 会往终端留一行，有它自己的测试
             with self.subTest(outcome=outcome), \
                     mock.patch('link.ops.set_bridge', return_value={'outcome': outcome}):
                 self.assertEqual(self._write('/api/bridge/toggle', {'on': True}),
@@ -759,6 +759,15 @@ git commit -m "feat(ui5): 快照多一段 bridge——配置、端口探测、�
             self.assertEqual(self._write('/api/bridge/toggle', {'on': True}), (500, {'error': 'write_failed'}))
         self.assertTrue(self.server.start_lock.acquire(blocking=False))        # 失败之后锁是放开的
         self.server.start_lock.release()
+
+    def test_bridge_toggle_without_a_heartbeat_leaves_a_line(self):
+        # 停下来了、没重新起来：回应照旧是 200 no_heartbeat，终端留一行、指到 log/router-stderr.log（照 /api/router/start 的先例）
+        err = io.StringIO()
+        with mock.patch('link.ops.set_bridge', return_value={'outcome': 'no_heartbeat'}), \
+                contextlib.redirect_stderr(err):
+            self.assertEqual(self._write('/api/bridge/toggle', {'on': True}), (200, {'outcome': 'no_heartbeat'}))
+        self.assertEqual(err.getvalue().count('\n'), 1)
+        self.assertIn('router-stderr.log', err.getvalue())
 ```
 
 - [ ] **Step 2: Run test to verify it fails**
@@ -781,6 +790,7 @@ Expected: `Ran 4 tests … FAILED (failures=2, errors=6)`——分派表里没�
         400 '参数不合法'；已有一次启停在途（start_lock 被占着）409，不再动 router；200 {'outcome': …}；
         中途失败 500 {'error': 'write_failed' | 'stop_failed' | 'spawn_failed'}（ops.BridgeControlFailed 说出
         在哪一步，原始的 OSError 经 report_state_error 在终端留一行）；其余任何异常 500 固定句，同其它写接口。
+        no_heartbeat 也回应 200，但照 _router_start 的先例经 report_state_error 在终端留一行。
         start_lock 在 try/finally 里释放：失败也不留着。"""
         req, problem = self._read_json_body()
         if problem is not None:
@@ -804,6 +814,12 @@ Expected: `Ran 4 tests … FAILED (failures=2, errors=6)`——分派表里没�
             return
         finally:
             self.server.start_lock.release()
+        if result['outcome'] == 'no_heartbeat':
+            # 照 _router_start 的先例：router 没重新起来也得让人在终端看见原因，且不重置 last_state_error
+            self.server.report_state_error(
+                RuntimeError('router 拉起后 %s 秒内没有写出心跳，原因看 log/router-stderr.log' % ops.START_WAIT))
+            self._json(200, {'outcome': result['outcome']})
+            return
         self.server.last_state_error = None   # 成功：同一个错下次再出现要重新打
         self._json(200, {'outcome': result['outcome']})
 ```
@@ -813,7 +829,7 @@ Expected: `Ran 4 tests … FAILED (failures=2, errors=6)`——分派表里没�
 - [ ] **Step 4: Run test to verify it passes**
 
 Run: `python -m unittest tests.test_ui._ServerTest`
-Expected: `Ran 52 tests … OK`
+Expected: `Ran 53 tests … OK`
 
 - [ ] **Step 5: Commit**
 
@@ -1007,6 +1023,8 @@ class TestWorkflowView(UiChromeCase):
         self.assertEqual(self.js("document.querySelector('#flows .row .row-line:last-child .row-sub').textContent"), '退回：没接线')
         self.click('#tab-contacts')
         self.wait("document.getElementById('flows').hidden && document.getElementById('new-flow').hidden")   # 回通讯录：列表与按钮收起
+        # “话题”小标题是桥接页专属的：回到通讯录要跟着收起
+        self.assertTrue(self.js("document.getElementById('topics-title').hidden"))
 ```
 
 `tests/test_ui.py` 的 `TestPage`：`test_page_has_the_write_forms_and_double_confirm` 开头两行换成
@@ -1409,6 +1427,8 @@ class TestBridgeView(UiChromeCase):
         self.open_bridge()
         self.assertNotIn('workbuddy', self.js("document.getElementById('contacts').textContent"))   # 桥身份不进通讯录
         self.assertEqual(self.texts('#topics .row .row-name'), ['你好（没起标题）', 'Python 冒泡排序'])   # 最近有问话的在前
+        self.assertEqual(self.js("document.getElementById('topics-title').textContent"), '话题')
+        self.assertFalse(self.js("document.getElementById('topics-title').hidden"))
         self.js("document.querySelectorAll('#topics .row')[0].click()")
         self.wait("document.getElementById('bridge-title').textContent === '你好'")
         self.assertEqual(self.js("document.getElementById('bridge-sub').textContent"), 'ZCode 会话 c2　⇄　WorkBuddy 话题')
@@ -1449,9 +1469,12 @@ class TestBridgeView(UiChromeCase):
 
     def test_toggle_releases_the_button_without_waiting_for_a_snapshot(self):
         # 标签页在后台时 poll 不发：请求回来后必须自己重画一次，两个按钮不能一直灰着。
-        # 把 poll 换成空函数来模拟"没有下一轮快照"；先等在途的那一轮落地，免得它替页面把按钮放开
+        # 让 GET /api/state 永不返回来模拟"没有下一轮快照"：页面用 setInterval(poll) 抓住了原函数，换 window.poll 没用，
+        # 换 window.request 才管用——在途的那一轮挂住，之后的轮询见 inFlight 直接返回；POST 照常走原函数。
+        # 先等 2.6 秒，让上一轮快照落地之后的下一轮真的挂上去，免得它替页面把按钮放开
         self.open_bridge()
-        self.js("window.poll = () => {}; 0")
+        self.js("(() => { const real = window.request; window.request = (path, options) => "
+                "path === '/api/state' ? new Promise(() => {}) : real(path, options); return 0; })()")
         time.sleep(2.6)
         self.click('#bridge-toggle')
         self.wait("!document.getElementById('modal').hidden")
@@ -1476,9 +1499,10 @@ class TestBridgeView(UiChromeCase):
     def test_page_has_a_bridge_view_with_a_toggle(self):
         # 第五期：桥接页——状态条、开关（先弹页面自己的确认框，三句话各占一行）、话题、问答、最近事件；
         # 开关是一条新增的写接口，白名单在 test_page_fetches_only_known_api_paths 里钉着
-        for needle in ('id="pane-bridge"', 'id="topics"', 'id="bridge-pill"', 'id="bridge-net"', 'id="bridge-reg"',
+        for needle in ('id="pane-bridge"', 'id="topics"', 'id="topics-title"', 'id="bridge-pill"', 'id="bridge-net"', 'id="bridge-reg"',
                        'id="bridge-toggle"', 'id="bridge-qa"', 'id="bridge-event-lines"', 'function renderBridge(',
                        'function toggleNotice(', 'function bridgeToggleClick(', "post('/api/bridge/toggle'", 'bridgeBusy',
+                       "(q.conv || '(旧式提问)')",
                        '① 开关改了配置，要重启 router 才生效；', '② 重启的那几秒里，正在用 workbuddy 模型的会话会断一下；',
                        '③ 消息投递暂停几秒，重启后接着投。', '并重启 router',
                        '开关改过，router 还没重启，现在的状态不算数。'):
@@ -1495,7 +1519,7 @@ Expected: `Ran 18 tests … FAILED (failures=4)`——页面三条 FAIL（点了
 
 `link/static/index.html`：
 
-1. 骨架：`<div id="flows" hidden></div>` 之后加 `<div id="topics" hidden></div>`；`#pane-workflow` 那块之后加：
+1. 骨架：`<div id="flows" hidden></div>` 之后加 `<div id="topics-title" class="list-title" hidden>话题</div>`、`<div id="topics" hidden></div>`（小标题在列表上方，照 spec §5.1 与草图）；`#pane-workflow` 那块之后加：
 
 ```html
     <div id="pane-bridge" class="bridge" hidden>
@@ -1550,11 +1574,12 @@ Expected: `Ran 18 tests … FAILED (failures=4)`——页面三条 FAIL（点了
 .events { flex: none; max-height: 30%; overflow-y: auto; padding: 8px 24px 12px; border-top: 1px solid var(--line); background: #fafafa; font-size: 12px; color: var(--muted); }
 .events-title { margin-bottom: 2px; color: var(--text); font-weight: 600; }
 .events .line { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.list-title { padding: 12px 14px 6px; font-size: 12px; color: var(--muted); }
 ```
 
-3. 状态与引用：`let deleteBusy = false; …` 之后加 `let bridgeBusy = false;`（桥的开关请求在途：开关与顶栏的 router 按钮都灰着）；元素引用加 `topicsEl = $('topics')`、`bridgePaneEl = $('pane-bridge')`、`bridgePillEl`／`bridgeNetEl`／`bridgeLastEl`／`bridgeRegEl`／`bridgeHintEl`／`bridgeTitleEl`／`bridgeSubEl`／`bridgeQaEl`／`bridgeAreaEl`／`bridgeEventLinesEl`（各对应同名 id）、`bridgeToggleEl = $('bridge-toggle')`。
+3. 状态与引用：`let deleteBusy = false; …` 之后加 `let bridgeBusy = false;`（桥的开关请求在途：开关与顶栏的 router 按钮都灰着）；元素引用加 `topicsEl = $('topics')`、`topicsTitleEl = $('topics-title')`（"话题"小标题）、`bridgePaneEl = $('pane-bridge')`、`bridgePillEl`／`bridgeNetEl`／`bridgeLastEl`／`bridgeRegEl`／`bridgeHintEl`／`bridgeTitleEl`／`bridgeSubEl`／`bridgeQaEl`／`bridgeAreaEl`／`bridgeEventLinesEl`（各对应同名 id）、`bridgeToggleEl = $('bridge-toggle')`。
 4. 顶栏 router：`renderRouter()` 里 `routerEl.disabled = on === null || routerBusy !== '' || bridgeBusy;`；`routerClick()` 开头 `if (routerBusy || bridgeBusy || !state) return;`。
-5. `showPane` 加 `bridgePaneEl.hidden = which !== 'bridge';`；`render()` 补 `else renderBridge();`；`renderContacts()`、`renderFlows()` 各加一行 `topicsEl.hidden = true;`；`switchView` 里 `tab-bridge` 的 `aria-pressed` 已有，加监听器 `$('tab-bridge').addEventListener('click', () => switchView('bridge'));` 与 `bridgeToggleEl.addEventListener('click', bridgeToggleClick);`；列表点击映射加 `[topicsEl, 'bridge']`。
+5. `showPane` 加 `bridgePaneEl.hidden = which !== 'bridge';`；`render()` 补 `else renderBridge();`；`renderContacts()`、`renderFlows()` 各加一行 `topicsEl.hidden = true;` 与一行 `topicsTitleEl.hidden = true;`，`renderBridge()` 加一行 `topicsTitleEl.hidden = false;`（"话题"小标题只在桥接页显示）；`switchView` 里 `tab-bridge` 的 `aria-pressed` 已有，加监听器 `$('tab-bridge').addEventListener('click', () => switchView('bridge'));` 与 `bridgeToggleEl.addEventListener('click', bridgeToggleClick);`；列表点击映射加 `[topicsEl, 'bridge']`。
 6. 工作流一节之后加"桥接"一节：
 
 | 函数 | 决定 |
@@ -1646,12 +1671,13 @@ git commit -m "docs(ui5): spec §9 补真实数据冒烟的验收记录"
 | 1 | `0213965` | `tests.test_ops` 56 OK |
 | 2 | `e3f7760` | `_SnapshotTest` 35 OK |
 | 3 | `f243242` | `TestBridgeSection`＋`_SnapshotTest` 43 OK |
-| 4 | `2b8a15a` | `_ServerTest` 52 OK |
+| 4 | `2b8a15a` | `_ServerTest` 53 OK |
 | 5 | `719d973` | 页面 2＋`TestPage` 13 ＝ 15 OK |
 | 6 | `6e2604f` | 页面 7＋`TestPage` 14 ＝ 21 OK |
-| 7 | `6650837` | 页面 3＋`TestPage` 15 ＝ 18 OK；全量 682、17 个既有错 |
+| 7 | `6650837` | 页面 3＋`TestPage` 15 ＝ 18 OK；全量 683、17 个既有错 |
 | 8 | 本记录所在的提交 | 冒烟 20 项全过 |
 
 - 与计划不同的两处（执行中发现，已记进 spec 题头）：Task 4 多同步了 `link/ui.py` 里逐条数路由、列快照字段的说明（见其 Step 3 第 4 条）；Task 6 排布图的 CSS 放在 `.muted-tag` 之后——计划本来就这么写，是排计划时副本上的参考实现放错了位置，执行以计划为准。
 - "Expected"行勘正（计数的出入，都是 unittest 的记法：subTest 各算一个、`setUp` 里 `wait` 超时是 FAIL 不是 ERROR、404 的纯文本正文让 `json.loads` 抛）：Task 1 的 RED 是 errors=9；Task 2 是 35 不是 36；Task 3 的 RED 是 failures=1、errors=7，GREEN 是 43 不是 44；Task 4 的 RED 是 failures=2、errors=6；Task 6 的 RED 是 failures=8；Task 7 的 RED 是 failures=4。
 - Task 8：冒烟脚本在仓库外（`%TEMP%`），20 项结构性断言全过，截图与草图形状一致；记录在 spec §9。项目名 13 个字被截成 `link_anythi…` 一事留给用户定。
+- 终审（2026-12-03）判 "With fixes"，修复波三个提交 `bb7610f`／`c2bcd49`／文档同步提交：① 开关后 router 没重新起来时（200 `no_heartbeat`）终端留一行原因（spec §5.6 第 4 步有、计划的参考代码漏了）；② "后台标签页"那条页面测试的桩改成换 `window.request`（`setInterval(poll)` 抓住了原函数，换 `window.poll` 不起作用）；③ 桥接页列表上方的"话题"小标题（spec §5.1 与用户确认的草图都有、计划的 Task 7 骨架漏了）；④ `TestPage` 钉住旧式提问的归并字面量。修完全量 683 个测试、17 个既有错。
