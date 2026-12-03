@@ -187,6 +187,22 @@ class _SnapshotTest(unittest.TestCase):
         self.assertEqual((lone['name'], lone['channel'], lone['groups']),
                          ('L', self.store.channel('L'), []))
 
+    def test_bridge_service_identities_stay_out_of_departments_and_groups(self):
+        self.store.register('workbuddy', 'link-bridge-workbuddy', 'local', '桥', harness='workbuddy')
+        self.store.register('workbuddy-gw', 'link-bridge-workbuddy-gw', 'local', '网关', harness='workbuddy')
+        self.store.add_edge('workbuddy-gw', 'workbuddy')
+        snap = ui.snapshot(self.store, ts=1000.0)
+        # workbuddy 部门整个不出现；它们之间那条边也不再成一个群；A、C 照旧
+        self.assertEqual([(d['harness'], [a['name'] for a in d['agents']]) for d in snap['departments']],
+                         [('zcode', ['A', 'C'])])
+        self.assertEqual([(g['members'], g['wires']) for g in snap['groups']],
+                         [(['A', 'C'], [{'from': 'A', 'to': 'C'}, {'from': 'C', 'to': 'A'}])])
+        self.assertEqual(snap['errors'], [])
+        # 页面上看不到它们，名字却还占着：建 agent 的查重对着的是整份注册表
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        with self.assertRaises(ops.Invalid):
+            ops.request_agent(self.store, 'zcode', 'workbuddy', '说明', 'manual', None)
+
     def test_messages_merged_from_both_sides_deduped_and_sorted(self):
         self.store.deliver('C', msg('m1', 'A', '现在几点？', 100.0))
         self.store.poll_inbox('C')                        # C 收走了 → 归档
