@@ -1569,7 +1569,8 @@ class TestPage(unittest.TestCase):
         self.assertEqual(self.html.count('fetch('), 1)
         allowed = {'/api/state', '/api/department/name', '/api/router/start', '/api/router/stop',
                    '/api/agent/create', '/api/harness/create', '/api/group/create',
-                   '/api/agent/delete', '/api/request/cancel', '/api/request/resend'}
+                   '/api/agent/delete', '/api/request/cancel', '/api/request/resend',
+                   '/api/bridge/toggle'}
         hits = set(re.findall(r'/api/[A-Za-z0-9/_-]+', self.html))
         self.assertTrue(hits)                     # 数得出目标：页面确实指着这些路发请求
         self.assertEqual(hits - allowed, set())   # 每一个都在白名单内
@@ -1625,6 +1626,18 @@ class TestPage(unittest.TestCase):
                        'function applyArrowStates(',
                        "m.from === 'link' || state.now - m.ts >= FRESH_S"):
             self.assertIn(needle, self.html, msg=needle)
+
+    def test_page_has_a_bridge_view_with_a_toggle(self):
+        # 第五期：桥接页——状态条、开关（先弹页面自己的确认框，三句话各占一行）、话题、问答、最近事件；
+        # 开关是一条新增的写接口，白名单在 test_page_fetches_only_known_api_paths 里钉着
+        for needle in ('id="pane-bridge"', 'id="topics"', 'id="bridge-pill"', 'id="bridge-net"', 'id="bridge-reg"',
+                       'id="bridge-toggle"', 'id="bridge-qa"', 'id="bridge-event-lines"', 'function renderBridge(',
+                       'function toggleNotice(', 'function bridgeToggleClick(', "post('/api/bridge/toggle'", 'bridgeBusy',
+                       '① 开关改了配置，要重启 router 才生效；', '② 重启的那几秒里，正在用 workbuddy 模型的会话会断一下；',
+                       '③ 消息投递暂停几秒，重启后接着投。', '并重启 router',
+                       '开关改过，router 还没重启，现在的状态不算数。'):
+            self.assertIn(needle, self.html, msg=needle)
+        self.assertNotIn("confirm('停用", self.html)     # 开关的确认框是页面自己的：原生 confirm 的按钮写不了"并重启 router"
 
     def test_page_modal_enter_leaves_buttons_alone(self):
         # 弹层表单的回车提交不抢按钮的活：焦点在取消/提交按钮上按 Enter 走按钮原生行为（click）
