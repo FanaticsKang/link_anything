@@ -111,15 +111,15 @@ class TestSweep(_WakeTest):
             mail(self.store, n)
             make_idle(self.store, n, 1000.0)
         self.assertEqual(wake.sweep(self.store, ts=1000.0), 2)          # 两个部门都有请求
-        self.assertEqual(wake.claim(self.store, ts=1001.0, harness='wb'),
+        self.assertEqual(wake.claim(self.store, ts=1001.0, dept='wb'),
                          [{'name': 'W', 'session_id': 'sid-W'}])        # 名单只含 W
         self.assertEqual([r['name'] for r in self.store.pending_wake()], ['A'])
         # store 级同一条规则：剩下的是别部门的请求与孤儿（agent 已删），wb 再认领还是空
         self.store.request_wake('Gone', 'sid-Gone')
         self.assertEqual([(r['name'], r['session_id']) for r in self.store.claim_wake('wb')], [])
         self.assertEqual(sorted(r['name'] for r in self.store.pending_wake()), ['A', 'Gone'])
-        # zcode 的值守认领走自己部门的；孤儿留给不传 harness 的整箱认领（gate 迁移前的过渡兜底）
-        self.assertEqual(wake.claim(self.store, ts=1002.0, harness='zcode'),
+        # zcode 的值守认领走自己部门的；孤儿留给不传 dept 的整箱认领（gate 迁移前的过渡兜底）
+        self.assertEqual(wake.claim(self.store, ts=1002.0, dept='zcode'),
                          [{'name': 'A', 'session_id': 'sid-A'}])
         self.assertEqual([r['name'] for r in self.store.pending_wake()], ['Gone'])
         self.assertEqual(wake.claim(self.store, ts=1003.0),
@@ -348,13 +348,15 @@ class TestWait(_WakeTest):
         self.assertTrue(1.0 <= box[0] <= 1.0 + wake.WAIT_POLL)
         self.assertEqual([r['name'] for r in self.store.pending_requests()], ['W'])
 
-    def test_wait_ends_when_harness_job_arrives(self):
-        # kind=harness 的建部门请求没有自己的值守，哪个部门的值守先巡到谁认领——挂等里的值守也要让路
+    def test_wait_ignores_harness_requests(self):
+        # Task 10 起建 harness 请求不是闸门的待办（谁都不认领，登记走 doorkeeper-join）：
+        # 挂等不为它让路，等满窗口；请求原地不动
         self.store.set_harness_doorkeeper('wb', 'sess_wb')
         self.store.write_request({'kind': 'harness', 'harness': 'chatgpt', 'token': 't'})
         box, clock, sleep = self._clock()
-        self.assertEqual(wake.wait(self.store, timeout=5.0, sleep=sleep, clock=clock, sid='sess_wb'), [])
-        self.assertEqual(box[0], 0.0)
+        self.assertEqual(wake.wait(self.store, timeout=1.0, sleep=sleep, clock=clock, sid='sess_wb'), [])
+        self.assertTrue(1.0 <= box[0] <= 1.0 + wake.WAIT_POLL)
+        self.assertEqual(len(self.store.pending_requests()), 1)
 
     def test_wait_ignores_unreadable_pending_file(self):
         # pending 里的坏文件（不是 JSON、解不成 UTF-8）读不出：不算待办，不打断挂等——与闸门认领时原地跳过同一待遇
@@ -539,6 +541,29 @@ class TestGate(_WakeTest):
         self.assertFalse(wake.patrol_stale(self.store, 'wb', ts=ts))
         self.assertFalse(wake.patrol_stale(self.store, 'chatgpt', ts=ts))
 
+    def test_patrol_stale_corrects_for_clock_offset(self):
+        # R38：登记是对面写的正本，巡检章按对面时钟盖——clock_offset（中心 − 对面）补上再比。
+        # 两个方向都要补：慢钟的活值守不误判失联，快钟的死值守不漏判
+        self.store.set_harness_doorkeeper('zcode', 'sess_z')
+        # ①对面时钟慢 700 秒：其实 30 秒前刚巡检（原值看着像 730 秒前，不补差会误判失联）
+        self.store.update_harness_doorkeeper('zcode', last_patrol=1000.0 - 730)
+        self.assertTrue(wake.patrol_stale(self.store, 'zcode', ts=1000.0))    # 不补差：误判
+        self.assertFalse(wake.patrol_stale(self.store, 'zcode', ts=1000.0, clock_offset=700.0))
+        # ②对面时钟快 1200 秒：其实半小时前（原值看着像 500 秒前，不补差会漏判）
+        self.store.update_harness_doorkeeper('zcode', last_patrol=1000.0 - 500)
+        self.assertFalse(wake.patrol_stale(self.store, 'zcode', ts=1000.0))   # 不补差：漏判
+        self.assertTrue(wake.patrol_stale(self.store, 'zcode', ts=1000.0, clock_offset=-1200.0))
+        # ③缺省 0.0：不传 offset 与传 0.0 同判（本机部门的调用点不传）
+        self.store.update_harness_doorkeeper('zcode', last_patrol=1000.0 - 700)
+        self.assertTrue(wake.patrol_stale(self.store, 'zcode', ts=1000.0))
+        self.assertTrue(wake.patrol_stale(self.store, 'zcode', ts=1000.0, clock_offset=0.0))
+        # ④从没巡检过：从登记时间算起，同样补差
+        self.store.set_harness_doorkeeper('w2', 'sess_w2')
+        self.store.update_harness_doorkeeper('w2', ts=1000.0)
+        self.assertTrue(wake.patrol_stale(self.store, 'w2', ts=1000.0 + wake.PATROL_STALE_SECONDS + 1))
+        self.assertFalse(wake.patrol_stale(self.store, 'w2', ts=1000.0 + wake.PATROL_STALE_SECONDS + 1,
+                                           clock_offset=700.0))
+
     def test_is_trigger_tolerates_trailing_rewording(self):
         # M3：值守模型在固定触发语后面润色一两句仍然算数；标记不在开头的不算
         self.assertTrue(wake.is_trigger(wake.TRIGGER))
@@ -626,12 +651,9 @@ class TestGate(_WakeTest):
         text = self.gate(wake.PATROL_PROMPT)
         self.assertEqual(text, wake.render_jobs([rec], self.PY, self.CLI, self.store))   # 与改前逐字相同
         self.assertIsNone(self.store.doorkeeper_of('zcode')['wait_started'])
+        # Task 10 起 harness 请求不是闸门的待办（不认领、不注入）：只有它挂着的一轮照旧拦下
         self.store.write_request({'kind': 'harness', 'harness': 'wb', 'token': 'tok'})
-        text = self.gate(wake.PATROL_PROMPT)
-        self.assertIn('建立部门 wb 的值守', text)
-        self.assertTrue(text.endswith('没有名单就结束本轮。'))
-        self.assertNotIn('进入挂等', text)
-        self.assertIsNone(self.store.doorkeeper_of('zcode')['wait_started'])
+        self.assertIsInstance(self.gate(wake.PATROL_PROMPT), wake.Blocked)
 
     def test_gate_archive_with_create_still_waits(self):
         # 归档与创建同在一批：归档不挂等、创建挂等——有创建就挂等
@@ -723,15 +745,20 @@ class TestTemplates(unittest.TestCase):
         self.assertTrue(p.startswith('你是 link_anything 的 agent。先用 Bash 运行 '))
 
     def test_render_jobs_harness_block_and_opening_prompt_harness_template(self):
+        # Task 10 起 harness 请求不再进值守注入：render_jobs 整块跳过（0 项）；
+        # 开场白换成贴话版（新机器上的 ZCode 会话自己跑 doorkeeper-join 凭令牌登记）
         jobs = [{'id': 'r3', 'kind': 'harness', 'harness': 'wb', 'token': 'tok-1'}]
-        opening = wake.opening_prompt_harness('wb', 'tok-1', self.PY, self.CLI)
+        self.assertTrue(wake.render_jobs(jobs, self.PY, self.CLI).startswith(
+            '【link 值守】有 0 项操作待执行：'))
+        opening = wake.opening_prompt_harness('OFFICE-PC', 'OFFICE-PC', 'zcode', 'tok-1',
+                                              self.PY, self.CLI)
         expected_opening = '\n'.join([
-            '你是 link_anything wb 部门的值守会话。你不是 agent：不要注册、不要发消息、'
+            '你是 link_anything OFFICE-PC 机器上 zcode 部门的守护会话。你不是 agent：不要注册、不要发消息、'
             '不要参与任何拓扑。',
             '现在只做下面三步，不做任何别的事。',
             '',
             '第 1 步：用 Bash 运行下面这条命令：',
-            '"C:/py.exe" "C:/cli.py" doorkeeper-join --harness wb --token tok-1',
+            '"C:/py.exe" "C:/cli.py" doorkeeper-join --machine OFFICE-PC --harness zcode --token tok-1',
             '',
             '第 2 步：调用 CronCreate 新建定时任务，只用下面四个参数，必须原样使用：',
             'title="link 值守巡检 每分钟"',
@@ -746,14 +773,14 @@ class TestTemplates(unittest.TestCase):
             % wake.PATROL_MARKER,
         ])
         self.assertEqual(opening, expected_opening)
-        expected_jobs = '\n'.join([
-            '【link 值守】有 1 项操作待执行：',
-            '- 请求编号 r3（建立部门 wb 的值守）：调用 CreateSession，project 参数传你所在的项目'
-            '（可用 ListProjects 查到），prompt 必须原样使用下面这一段（别的参数都不要传）：',
-            opening,
-            '全部处理完后：下面有唤醒名单就按名单下方的说明执行；没有名单就结束本轮。',
-        ])
-        self.assertEqual(wake.render_jobs(jobs, self.PY, self.CLI), expected_jobs)
+
+    def test_render_jobs_ignores_harness_delete_requests(self):
+        # Task 11：删 harness 的请求同样不进值守注入（认领只搬 agent／archive，登记走
+        # doorkeeper-leave 销账）——整块跳过、0 项
+        jobs = [{'id': '1-d', 'kind': 'harness-delete', 'machine': 'local', 'harness': 'zcode',
+                 'token': 'tok', 'sessions': [], 'doorkeeper_sid': 'sess-dk'}]
+        self.assertTrue(wake.render_jobs(jobs, self.PY, self.CLI).startswith(
+            '【link 值守】有 0 项操作待执行：'))
 
     def test_render_jobs_archive_block_template(self):
         jobs = [{'id': 'r4', 'kind': 'archive', 'name': 'A', 'session_id': 'sid-A',
@@ -775,17 +802,18 @@ class TestTemplates(unittest.TestCase):
 
     def test_render_jobs_never_raises_on_hand_edited_records(self):
         # 手改过的记录：缺字段、类型不对、认不出的 kind——渲染不抛；字段按「?」兜底，
-        # 认不出的 kind 整块跳过且不进条数，缺 caps_mode 按 manual 档（保守的一档）
+        # 认不出的 kind 整块跳过且不进条数，缺 caps_mode 按 manual 档（保守的一档）；
+        # Task 10 起建 harness 的请求也不再注入（与认不出的 kind 同待遇：整块跳过）
         jobs = [{'kind': 'archive'},                                   # 缺 id 与 session_id
                 {'id': 'r8', 'kind': 'weird', 'harness': 'zcode'},     # 认不出的 kind：跳过
                 {'id': 'r9', 'kind': 'agent', 'harness': 'zcode'},     # 缺 caps_mode：manual
-                {'id': 42, 'kind': 'harness', 'harness': 'wb', 'token': 'tok'}]  # id 不是字符串
+                {'id': 42, 'kind': 'harness', 'harness': 'wb', 'token': 'tok'}]  # harness：跳过
         text = wake.render_jobs(jobs, self.PY, self.CLI)
-        self.assertIn('有 3 项操作待执行', text)
+        self.assertIn('有 2 项操作待执行', text)
         self.assertIn('（归档会话 ?）：对会话 ? 调用', text)
         self.assertIn('（创建 agent）：', text)
         self.assertIn('register --request r9，注册完成后', text)   # 缺 caps_mode：manual 档
-        self.assertIn('doorkeeper-join --harness wb --token tok', text)
+        self.assertNotIn('doorkeeper-join', text)
 
     def test_projects_sync_block_text(self):
         self.assertEqual(wake.projects_sync_block(self.PY, self.CLI), (

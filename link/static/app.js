@@ -6,9 +6,13 @@ const POLL_MS = 2000;               // 轮询间隔：每 2 秒要一次快照
 const TOKEN_KEY = 'link_token';     // 令牌在 sessionStorage 里的键名
 const COLLAPSED_KEY = 'link_collapsed';   // 折叠着的部门在 localStorage 里的键名（值是键的数组）
 const CHANNEL = new Map([['send', '只能发'], ['recv', '只能收'], ['both', '双向'], ['none', '未接线']]);
-// 在途请求的 kind 文案与两态芯片：创建 agent / 建部门 / 归档会话；待值守 / 已交值守
-const REQ_KIND = new Map([['agent', '创建 agent'], ['harness', '建部门'], ['archive', '归档会话']]);
+// 在途请求的 kind 文案与两态芯片：创建 agent / 建 harness / 归档会话 / 删 harness；待值守 / 已交值守
+const REQ_KIND = new Map([['agent', '创建 agent'], ['harness', '建 harness'], ['archive', '归档会话'],
+                         ['harness-delete', '删 harness']]);
 const REQ_STATE = new Map([['pending', '待值守'], ['claimed', '已交值守']]);
+// 建／删 harness 流程的步骤名（flows.CREATE_STEPS／DELETE_STEPS 的界面文案）：进度对话框与横带行用
+const FLOW_STEP = new Map([['key', '连接'], ['deploy', '部署'], ['sync', '同步'], ['paste', '贴话'], ['join', '就位'],
+                          ['leave', '贴话'], ['uninstall', '卸钩子'], ['stop', '停同步']]);
 const HIDDEN_KINDS = new Set(['welcome', 'notice']);   // link 的欢迎信、通道与能力通知：会话记录里不显示
 const LIT_MS = 3000;         // 排布图上一根箭头亮多久
 const FRESH_S = 10;          // 发出不到这么多秒的新消息才让箭头亮（标签页在后台时积下的不闪）
@@ -152,6 +156,42 @@ function clearList(container) {
 // 名单里标出选中的一行（行的 data-pick 是 agent 名、工作流编号或话题编号）
 function markPicked(container, key) {
   for (const row of container.querySelectorAll('.row')) row.classList.toggle('selected', row.dataset.pick === key);
+}
+
+// ================= harness 流程（跨机器那期） =================
+
+// 快照里在途的 harness 流程与连过的机器（还没取到快照时是空数组）：页面其余部分都从这两个取用器拿，
+// 不直接摸 state.harness_flows／state.machines
+const harnessFlows = () => (state && state.harness_flows) || [];
+const knownMachines = () => (state && state.machines) || [];
+
+// 本机自己的机器名（页面上任一本机部门的 machine）：一个部门都没有的新装机器上是 null
+function localMachineName() {
+  const d = state && state.departments.find((d) => d.machine_id === 'local');
+  return d ? d.machine : null;
+}
+
+// 一条在途流程正在走的那一步：state 是 now 或 failed 的那步；没有（理论到不了）按最后一步
+function currentStep(f) {
+  return f.steps.find((s) => s.state === 'now' || s.state === 'failed') || f.steps[f.steps.length - 1];
+}
+
+// 一条在途流程的名字：本机给本机机器名、对面给机器名；新电脑还没探到名字（machine 是 null，
+// R37）显示 ssh 目标加「连接中」
+function flowName(f) {
+  if (f.machine === 'local') return localMachineName() || '本机';
+  if (f.machine) return f.machine;
+  return (f.host || '另一台电脑') + ' · 连接中';
+}
+
+// 横带行与对话框标题共用的两段：kind 文案，与「名字 － 当前步」（新建）或
+// 「名字 · harness － 等守护会话收尾」（删除）
+function flowParts(f) {
+  if (f.kind === 'harness-delete') {
+    return { kind: REQ_KIND.get(f.kind) || f.kind, name: flowName(f) + ' · ' + f.harness + ' － 等守护会话收尾' };
+  }
+  const step = currentStep(f);
+  return { kind: REQ_KIND.get(f.kind) || f.kind, name: flowName(f) + ' － ' + (FLOW_STEP.get(step.key) || step.key) };
 }
 
 // ================= 令牌 =================
@@ -310,6 +350,7 @@ function render() {
   if (view === 'contacts') renderContacts();
   else if (view === 'workflow') renderFlows();
   else renderBridge();
+  watchFlows();   // 在途删除的对话框自动开关与进度对话框的重画：跟着每一份快照走
   updateAgo();
 }
 

@@ -47,6 +47,16 @@ class TestPorted(unittest.TestCase):
         self.assertFalse(valid_key(None))
         self.assertFalse(valid_key(123))
 
+    def test_valid_key_rejects_windows_reserved_device_names(self):
+        # F3：名叫 con／aux／nul 的 agent 会让 inbox/con/ 在 Win32 上建不出目录（OSError），
+        # 同步整轮崩。不分大小写、按第一个点之前的词干比（con.json 也算）；console、
+        # con-1 这类只共享前缀的照旧放行
+        for bad in ('con', 'NUL', 'com1', 'LPT9', 'con.json', 'AUX.txt', 'nul'):
+            with self.subTest(bad=bad):
+                self.assertFalse(valid_key(bad), bad)
+        for ok in ('console', 'con-1', 'control', 'null-safe', 'com1x'):
+            self.assertTrue(valid_key(ok), ok)
+
     def test_locked_mutual_exclusion(self):
         folder = self.tmp / 'box'
         events = []

@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from link import bridge, bridgegw, cli, router, wake
+from link import bridge, bridgegw, cli, machines, router, sync, wake
 from link.bridge import BRIDGE_JOIN_TIMEOUT, BRIDGE_SID, GW_SID
 from link.router import (
     decision,
@@ -24,6 +24,12 @@ from link.ported import write_json
 from link.store import STOP_FILE, Store
 from link.wbcdp import WorkBuddyDriver
 from tests.test_bridge import _Echo
+
+# 本文件顶部 import link.sync：serve 的用例会在 time.sleep 被 patch 的窗口里触发
+# link.sync 的首次 import——类定义捕获的缺省睡函数就会是假 sleep，总管线程拿它连
+# 调三次就炸（PytestUnhandledThreadExceptionWarning）。收集期先 import，缺省绑定
+# 的就是真 time.sleep
+_ = sync.Supervisor   # 显式用一下：标明这行 import 不是手滑
 
 
 def make_msg(sender, body='x', mid='m1'):
@@ -110,6 +116,85 @@ class TestRouter(unittest.TestCase):
         self.assertIn('send --body', got[0]['body'])
         self.assertIn('未接线', got[0]['body'])
         self.assertIn('B', got[0]['body'])
+
+    # ---- R14：欢迎信的钩子命令读安装记录 ----
+
+    def test_welcome_body_uses_installed_hook_paths(self):
+        # 有安装记录：欢迎信指到装好的那份，不再把 agent 指回仓库
+        with mock.patch('link.remote.hook_paths',
+                        return_value=('C:/py/python.exe', 'C:/l/cli.py')):
+            body = router._welcome_body('B')
+        self.assertIn('C:/py/python.exe "C:/l/cli.py" send --body "<内容>"', body)
+
+    def test_welcome_body_without_record_matches_constants(self):
+        # 没有安装记录：正文与改前逐字相同（常量拼出来对）；install_root 指到空目录
+        # 保证测试不读真机器的 install.json
+        with mock.patch('link.remote.install_root',
+                        return_value=Path(self._tmp.name) / 'no-install' / '.link_anything'):
+            body = router._welcome_body('B')
+        expected = '\n'.join([
+            '[link] 欢迎加入 link_anything。你的名字：B。',
+            '当前通道状态：未接线，发送会被退回。请操作者为你接线后才能发送。',
+            '发消息（盲发，不带收件人，由中心按接线分发）：',
+            '%s "%s" send --body "<内容>"' % (router.PY, router.CLI),
+            '收取并查看：%s "%s" inbox' % (router.PY, router.CLI),
+            '声明能力项（接着你的 agent 才能问你；说明里不要写路径、会话 ID 之类）：',
+            '%s "%s" caps --add "查合同=能查合同台账"' % (router.PY, router.CLI),
+            '看你能问什么（接线之后，每次你开口都会自动带上清单）：%s "%s" caps' % (router.PY, router.CLI),
+            '查询自己的名字与通道方向：%s "%s" me' % (router.PY, router.CLI),
+            '其他 agent 发来的消息会以 [link 消息] 开头出现在你的上下文。',
+        ])
+        self.assertEqual(body, expected)
+
+    def test_welcome_body_uses_the_remote_machine_record(self):
+        # R42（真机预演抓到的缺陷）：对面机器上的 agent——欢迎信的五条命令按那台机器
+        # 记录里部署时探到的 python 与 cli（原来拼的是中心这边的路径，对面那台机器上
+        # 都不存在）。install_root 指到空目录：不读这台机器真实的 install.json
+        machines.new_machine_record(self.store, 'OFFICE-PC', 'kang@office-pc')
+        machines.update_machine(self.store, 'OFFICE-PC',
+                                python='C:/r/py/python.exe', cli='C:/r/l/cli.py')
+        with mock.patch('link.remote.install_root',
+                        return_value=Path(self._tmp.name) / 'no-install' / '.link_anything'):
+            body = router._welcome_body('R', machine='OFFICE-PC', store=self.store)
+        self.assertIn('C:/r/py/python.exe "C:/r/l/cli.py" send --body "<内容>"', body)
+        self.assertIn('C:/r/py/python.exe "C:/r/l/cli.py" inbox', body)
+        self.assertIn('C:/r/py/python.exe "C:/r/l/cli.py" caps --add', body)
+        self.assertIn('C:/r/py/python.exe "C:/r/l/cli.py" caps', body)
+        self.assertIn('C:/r/py/python.exe "C:/r/l/cli.py" me', body)
+        self.assertNotIn(router.PY, body)
+
+    def test_welcome_body_keeps_the_center_pair_for_a_local_agent(self):
+        # 本机 agent 的欢迎信逐字不变：机器记录在也不看它（install_root 指到空目录＝
+        # 本机没装过 link，退回仓库常量那对）
+        machines.new_machine_record(self.store, 'OFFICE-PC', 'kang@office-pc')
+        machines.update_machine(self.store, 'OFFICE-PC',
+                                python='C:/r/py/python.exe', cli='C:/r/l/cli.py')
+        with mock.patch('link.remote.install_root',
+                        return_value=Path(self._tmp.name) / 'no-install' / '.link_anything'):
+            body = router._welcome_body('B', machine='local', store=self.store)
+        self.assertIn('%s "%s" me' % (router.PY, router.CLI), body)
+        self.assertNotIn('C:/r/py/python.exe', body)
+
+    def test_welcome_body_falls_back_to_center_pair_without_a_record(self):
+        # 对面机器的记录不在、或缺 python／cli 任一字段：退回中心这一对
+        machines.new_machine_record(self.store, 'HOME-PC', 'kang@home')   # 有记录、没装过：字段全空
+        with mock.patch('link.remote.install_root',
+                        return_value=Path(self._tmp.name) / 'no-install' / '.link_anything'):
+            nowhere = router._welcome_body('R', machine='NOWHERE', store=self.store)
+            unfilled = router._welcome_body('R', machine='HOME-PC', store=self.store)
+        self.assertIn('%s "%s" me' % (router.PY, router.CLI), nowhere)
+        self.assertIn('%s "%s" me' % (router.PY, router.CLI), unfilled)
+
+    def test_process_reg_passes_the_request_machine_to_the_welcome(self):
+        # process_reg 在注册之后把请求里的 machine 传进去：对面的注册请求落到那台机器的一对
+        machines.new_machine_record(self.store, 'OFFICE-PC', 'kang@office-pc')
+        machines.update_machine(self.store, 'OFFICE-PC',
+                                python='C:/r/py/python.exe', cli='C:/r/l/cli.py')
+        with mock.patch('link.remote.install_root',
+                        return_value=Path(self._tmp.name) / 'no-install' / '.link_anything'):
+            process_reg(dict(make_reg('R', 'sid-R'), machine='OFFICE-PC'), self.store)
+        body = self.store.poll_inbox('R')[0]['body']
+        self.assertIn('C:/r/py/python.exe "C:/r/l/cli.py" send --body "<内容>"', body)
 
     def test_process_reg_duplicate_spools(self):
         # 名字被别的会话占用 → 拒绝进 spool
@@ -256,6 +341,22 @@ class TestRouter(unittest.TestCase):
         log = (self.store.log_dir / 'router-errors.log').read_text(encoding='utf-8')
         self.assertIn('bad.json', log)
 
+    def test_run_once_notes_deleted_queue_items(self):
+        # 同步接线（Task 8）：msgs/regs/caps 的正本在对面上，中心消费掉就记待删，
+        # 下一轮同步删对面的那份；topo/ 不镜像，不记
+        self.store.add_edge('A', 'B', one_way=True)
+        msg = self.store.enqueue_msg('A', 'x')
+        machines.set_sync_state(self.store, 'OFFICE-PC',
+                                {'listing': {'queue/msgs/%s.json' % msg['id']: 'h'}})
+        self.assertEqual(run_once(self.store), 1)
+        self.assertEqual(machines.sync_state(self.store, 'OFFICE-PC')['pending_del'],
+                         ['queue/msgs/%s.json' % msg['id']])
+        evt = self.store.enqueue_topo(['A'])
+        machines.set_sync_state(self.store, 'OFFICE-PC',
+                                {'listing': {'queue/topo/%s.json' % evt['id']: 'h'}})
+        self.assertEqual(run_once(self.store), 1)
+        self.assertEqual(machines.sync_state(self.store, 'OFFICE-PC')['pending_del'], [])
+
     # ---- 唤醒巡检 ----
 
     def test_maybe_sweep_throttles_to_interval(self):
@@ -340,11 +441,14 @@ class TestRouter(unittest.TestCase):
 
     def test_serve_stop_flag_oserror_propagates_unlogged(self):
         # 查、删停止标记的 OSError 在内层 try 之外：不被单轮异常处理吞掉、不进日志，原样让 serve() 退出。
-        # 正确的实现碰不到 sleep；吞掉这个异常的退化会让循环转个不停——第三次睡就打断，测试失败而不是挂死
+        # 正确的实现碰不到 sleep；吞掉这个异常的退化会让循环转个不停——第三次睡就打断，测试失败而不是挂死。
+        # 总管换成假件（照上一条用例的手法）：Mock store 上的扫描会抛、而总管现在把自己的
+        # 异常记进同一份日志（B 组④a）——那不是这条用例要断言的东西
         store = mock.Mock()
         store.stop_requested.side_effect = PermissionError('看不了目录')
         store.root = Path(self._tmp.name)   # serve 开局读 root/bridge.json 决定挂不挂桥
         with mock.patch.object(router, 'Store', return_value=store), \
+                mock.patch('link.sync.Supervisor', mock.Mock()), \
                 mock.patch.object(router, 'run_once'), \
                 mock.patch.object(router, 'maybe_sweep'), \
                 mock.patch.object(router, '_log_router_error') as log, \
@@ -352,6 +456,34 @@ class TestRouter(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 router.serve()
         log.assert_not_called()
+
+    def test_serve_starts_and_stops_sync_supervisor(self):
+        # Task 9：serve 在 _mount 之后挂同步总管（store 收对、start 各一次），退出
+        # 收尾时最先 stop（停止标记路径的退出也必须走到）。serve 里 from link import
+        # sync 再点取 sync.Supervisor——patch link.sync.Supervisor 才拦得住
+        calls = []
+
+        class _FakeSupervisor:
+            def __init__(self, store):
+                calls.append(('init', store))
+
+            def start(self):
+                calls.append('start')
+                return mock.Mock()
+
+            def stop(self):
+                calls.append('stop')
+
+        store = mock.Mock()
+        store.stop_requested.side_effect = [False, True]
+        store.root = Path(self._tmp.name)   # serve 开局读 root/bridge.json 决定挂不挂桥
+        with mock.patch.object(router, 'Store', return_value=store), \
+                mock.patch('link.sync.Supervisor', _FakeSupervisor), \
+                mock.patch.object(router, 'run_once'), \
+                mock.patch.object(router, 'maybe_sweep'), \
+                mock.patch.object(router.time, 'sleep', side_effect=[None, KeyboardInterrupt]):
+            router.serve()
+        self.assertEqual(calls, [('init', store), 'start', 'stop'])
 
     # ---- serve 挂载（Task 8：bridge.json 宽容读＋挂桥与网关＋退出收尾） ----
 

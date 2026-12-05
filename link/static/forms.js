@@ -44,6 +44,7 @@ async function deleteAgentClick() {
 
 function closeModal() {
   if (modalBusy) return;
+  openFlowId = null;   // 流程对话框跟着关（开着的若是别的表单，这个置空没有影响）
   modalEl.textContent = '';
   modalEl.hidden = true;
   document.removeEventListener('keydown', onModalKey);
@@ -55,6 +56,7 @@ function onModalKey(event) {
 }
 
 function openModal(form) {
+  openFlowId = null;   // 开别的东西先把流程对话框的记账放掉：watchFlows 不再替它重画或自关
   modalEl.textContent = '';
   modalEl.append(form);
   modalEl.hidden = false;
@@ -189,13 +191,15 @@ function openAgentForm(key) {
   descInput.maxLength = 500;
   const descBox = el('div', 'field');
   descBox.append(el('div', 'field-label', '说明'), descInput);
-  // 项目（第四期）：注册表里的标题一项一个；第一项「默认（不选）」的值是空串——服务端把空串
-  // 归默认档。下拉不需要校验：值不是空串就是注册表里的标题
+  // 项目（第四期）：跨机器那期起按部门的机器取（快照 departments[].projects）——这个部门能挂
+  // 的项目一项一个；第一项「默认（不选）」的值是空串——服务端把空串归默认档。下拉不需要校验：
+  // 值不是空串就是注册表里的标题
   const projectInput = el('select');
   const noProject = el('option', '', '默认（不选）');
   noProject.value = '';
   projectInput.append(noProject);
-  for (const title of projectTitles()) {
+  for (const title of (Array.isArray(d.projects) ? d.projects : [])) {
+    if (typeof title !== 'string' || !title) continue;
     const option = el('option', '', title);
     option.value = title;
     projectInput.append(option);
@@ -251,10 +255,11 @@ function openAgentForm(key) {
       caps = parsed.caps;
     }
     // auto 时 caps 忽略（服务端不校验也不落盘）：字段仍要带上，接口按缺字段算 400。
-    // project 空串＝默认档，服务端把空串归 None
+    // project 空串＝默认档，服务端把空串归 None；machine 是部门的机器（跨机器那期起带上：
+    // 对面部门的成员建到对面去，缺席按本机）
     sendForm('/api/agent/create',
-             { harness: d.harness, name: name, desc: descInput.value, project: projectInput.value,
-               caps_mode: capsMode, caps: caps },
+             { harness: d.harness, machine: d.machine_id, name: name, desc: descInput.value,
+               project: projectInput.value, caps_mode: capsMode, caps: caps },
              parts);
   }
   const sync = () => {
@@ -268,59 +273,362 @@ function openAgentForm(key) {
   openModal(parts.form);
 }
 
-// ---- 新建部门：通讯录底部常驻的 ＋ 新建部门 ----
+// ---- 新建 harness：通讯录底部常驻的 ＋ 新建 harness（Task 13）----
 
-// 现有部门的 harness（重名检查的口径：快照里的部门∪在途的建部门请求）
-function harnesses() {
-  return new Set((state ? state.departments : []).map((d) => d.harness));
-}
-
-function pendingHarnesses() {
-  return new Set(((state && state.requests) || [])
-    .filter((r) => r.kind === 'harness' && r.harness).map((r) => r.harness));
-}
-
-// 部门名的客户端预检（镜像服务端的规则：字符集与 64 字上限、保留名、分隔符、不与现有部门重名）
-function harnessProblem(harness) {
-  if (!harness) return null;
-  if (harness.length > 64) return '部门名太长：最多 64 个字';
-  if (!/^[A-Za-z0-9_-]+$/.test(harness)) return '部门名只含字母、数字、下划线、连字符';
-  if (harness === 'link') return '部门名不能叫 link';
-  if (harness.indexOf('__') >= 0) return '部门名里不能含 "__"';
-  if (harnesses().has(harness)) return '部门已存在：' + harness;
-  if (pendingHarnesses().has(harness)) return '部门已有创建请求在途：' + harness;
-  return null;
+// 本机已有 zcode（提交的预检，服务端仍是权威）：现有部门 ∪ 在途的建 harness 请求。删除在途
+// 的时候部门块还挂着（值守登记没注销），天然挡住——那时也建不出第二个
+function localZcodeTaken() {
+  const depts = state ? state.departments : [];
+  if (depts.some((d) => d.machine_id === 'local' && d.harness === 'zcode')) return true;
+  return harnessFlows().some((f) => f.kind === 'harness' && f.machine === 'local' && f.harness === 'zcode');
 }
 
 function openHarnessForm() {
   if (modalBusy || !state) return;
-  const input = el('input');
-  input.type = 'text';
-  input.maxLength = 64;
-  input.autocomplete = 'off';
-  input.spellcheck = false;
-  const inputError = el('div', 'field-error');
-  inputError.hidden = true;
-  const box = el('div', 'field');
-  box.append(el('div', 'field-label', '部门名（harness）'), input, inputError);
-  const parts = buildForm('新建部门', '写一条请求，由这个机器上的值守执行', [box], '提交', doSubmit);
+  // 机器：本机／连过的机器里 phase 是 idle 的（各带 ssh 目标）／另一台电脑。正在建、就绪、
+  // 等密码的机器不在重新建的下拉里
+  const machineInput = el('select');
+  const localName = localMachineName();
+  const localOpt = el('option', '', '本机' + (localName ? '（' + localName + '）' : ''));
+  localOpt.value = 'local';
+  machineInput.append(localOpt);
+  for (const m of knownMachines()) {
+    if (m.phase !== 'idle') continue;
+    const opt = el('option', '', m.machine + '（' + (m.host || 'ssh 目标未知') + '）');
+    opt.value = m.machine;
+    machineInput.append(opt);
+  }
+  const newOpt = el('option', '', '另一台电脑');
+  newOpt.value = 'new';
+  machineInput.append(newOpt);
+  const machineError = el('div', 'field-error');
+  machineError.hidden = true;
+  const machineBox = el('div', 'field');
+  machineBox.append(el('div', 'field-label', '机器'), machineInput, machineError);
+  // ssh 目标／端口／密钥：只选「另一台电脑」时出现——连过的机器这三样从机器记录里带，不用再填
+  const hostInput = el('input');
+  hostInput.type = 'text';
+  hostInput.placeholder = '用户@主机（或 ~/.ssh/config 里的别名）';
+  hostInput.autocomplete = 'off';
+  hostInput.spellcheck = false;
+  const hostBox = el('div', 'field new-machine-only');
+  hostBox.append(el('div', 'field-label', 'ssh 目标'), hostInput);
+  const portInput = el('input');
+  portInput.type = 'text';
+  portInput.placeholder = '默认 22';
+  portInput.autocomplete = 'off';
+  const portBox = el('div', 'field new-machine-only');
+  portBox.append(el('div', 'field-label', '端口'), portInput);
+  const keyInput = el('select');
+  const autoKey = el('option', '', '自动（link 挑第一把）');
+  autoKey.value = '';
+  keyInput.append(autoKey);
+  for (const name of (state.pubkeys || [])) {   // R36：快照带来的只是公钥的名字，没有密钥内容
+    const opt = el('option', '', name);
+    opt.value = name;
+    keyInput.append(opt);
+  }
+  const newKey = el('option', '', '新建一把');
+  newKey.value = 'new';
+  keyInput.append(newKey);
+  const keyBox = el('div', 'field new-machine-only');
+  keyBox.append(el('div', 'field-label', '密钥'), keyInput);
+  // harness 类型：现在只有 zcode
+  const typeInput = el('input');
+  typeInput.type = 'radio';
+  typeInput.checked = true;
+  const typeLabel = el('label', 'radio');
+  typeLabel.append(typeInput, 'zcode');
+  const typeBox = el('div', 'field');
+  typeBox.append(el('div', 'field-label', 'harness 类型'), typeLabel);
+  const parts = buildForm('新建 harness',
+                          '建好后在对话框里给你一段话，贴进那台机器的 ZCode 新会话，守护会话就有了。',
+                          [machineBox, hostBox, portBox, keyBox, typeBox], '提交', doSubmit);
   function doSubmit() {
     if (modalBusy) return;
-    const harness = input.value;
-    if (!harness) { formError(parts, '部门名还没填'); return; }
-    const problem = harnessProblem(harness);
-    if (problem) { formError(parts, problem); return; }
-    sendForm('/api/harness/create', { harness: harness }, parts);
+    const which = machineInput.value;
+    if (which === 'local' && localZcodeTaken()) { formError(parts, '本机已有 zcode，要先删除才能新建'); return; }
+    // machine 与 harness 两个键永远都发（接口的必备键）；连过的机器另带 machine_id，服务端
+    // 按它对回机器记录、host／port 从记录里取
+    const body = { harness: 'zcode', machine: which === 'local' ? 'local' : 'new' };
+    if (which === 'new') {
+      const host = hostInput.value.trim();
+      if (!host) { formError(parts, '请填 ssh 目标'); return; }
+      body.host = host;
+      const port = portInput.value.trim();
+      if (port && (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535)) {
+        formError(parts, '端口要是 1 到 65535 的数字');
+        return;
+      }
+      if (port) body.port = Number(port);
+      if (keyInput.value) body.key = keyInput.value;   // 空＝不传（ssh 默认那把）；'new'＝现建一把
+    } else if (which !== 'local') {
+      body.machine_id = which;
+    }
+    sendForm('/api/harness/create', body, parts);
   }
   const sync = () => {
-    const problem = harnessProblem(input.value);
-    setText(inputError, problem || '');
-    inputError.hidden = !problem;
-    parts.submit.disabled = !input.value || problem !== null;
+    const only = machineInput.value === 'new';
+    for (const box of [hostBox, portBox, keyBox]) box.hidden = !only;
+    const taken = machineInput.value === 'local' && localZcodeTaken();
+    setText(machineError, taken ? '本机已有 zcode，要先删除才能新建' : '');
+    machineError.hidden = !taken;
+    parts.submit.disabled = taken || (only && !hostInput.value.trim());
   };
-  input.addEventListener('input', sync);
+  machineInput.addEventListener('change', sync);
+  hostInput.addEventListener('input', sync);
   sync();
   openModal(parts.form);
+}
+
+// ---- harness 流程的对话框：新建的进度与删除的收尾（Task 13）----
+
+let openFlowId = null;        // 开着的流程对话框对应的那条流程；那条流程没了对话框自关，关掉置 null
+let flowSig = '';             // 开着的那条上次画时的摘要：步骤推进了才重画，不每 2 秒闪一次
+const autoOpened = new Set(); // 自动开过对话框的删除流程（页面加载时已有在途删除：各自动开一次）
+
+function flowSigOf(f) {
+  return JSON.stringify([f.kind, f.steps, f.text]);
+}
+
+function openFlowDialog(f) {
+  if (modalBusy) return;
+  openModal(buildFlowDialog(f));   // openModal 会清 openFlowId：下面两句要在它后面
+  openFlowId = f.id;
+  flowSig = flowSigOf(f);
+}
+
+// 每轮快照后调（render）：开着的对话框按最新状态重画；那条流程没了（贴话完成、兜底删掉）自关；
+// 页面加载时已有在途的删除，自动打开一次——界面重启后的删除就是从这里续上的
+function watchFlows() {
+  const flows = harnessFlows();
+  const open = openFlowId ? flows.find((f) => f.id === openFlowId) : null;
+  if (openFlowId && !open) {
+    openFlowId = null;
+    if (!modalBusy) closeModal();
+  }
+  for (const f of flows) {
+    if (f.kind !== 'harness-delete' || autoOpened.has(f.id)) continue;
+    if (openFlowId || modalBusy) continue;   // 别的对话框开着：下一轮快照再试
+    autoOpened.add(f.id);
+    openFlowDialog(f);
+  }
+  if (open && flowSigOf(open) !== flowSig) {   // 步骤推进了（或那段话出来了）：按新状态重画
+    modalEl.textContent = '';
+    modalEl.append(buildFlowDialog(open));
+    flowSig = flowSigOf(open);
+  }
+}
+
+// 那段话进剪贴板：clipboard 在无头或旧环境可能没有、也可能被拒。成功后按钮短暂变
+// 「已复制」（约 1.5 秒后复原）——点了没回音像没生效；失败在那段话下面留一行提示，
+// 操作者手动选中一样能复制
+async function copyText(text, copy, hint) {
+  let copied = false;
+  if (navigator.clipboard) {
+    try {
+      await navigator.clipboard.writeText(text);
+      copied = true;
+    } catch (e) { copied = false; }   // 被拒（权限、焦点）：走下面的失败提示
+  }
+  if (copied) {
+    copy.textContent = '已复制';
+    setTimeout(() => { copy.textContent = '复制这段话'; }, 1500);
+    if (hint) hint.hidden = true;
+  } else if (hint) {
+    setText(hint, '复制失败：请手动选中这段话复制');
+    hint.hidden = false;
+  }
+}
+
+// 进度／删除对话框的骨架：标题、步骤（失败那步带原因），新建失败时的重试与取消，删除的那段话、
+// 复制与兜底，最后是关闭。它不是表单：回车、遮罩与 Esc 的关闭都走弹层骨架的公共做法
+function buildFlowDialog(f) {
+  const form = el('form', 'modal');
+  form.addEventListener('submit', (event) => event.preventDefault());
+  form.append(el('h2', '', (f.kind === 'harness-delete' ? '删 harness：' : '建 harness：') + flowName(f)));
+  const stepsBox = el('div', 'flow-steps');
+  for (const s of f.steps) {
+    const line = el('div', 'flow-step ' + s.state);
+    const mark = s.state === 'done' ? '✓' : s.state === 'failed' ? '×' : s.state === 'now' ? '●' : '○';
+    line.append(el('span', 'flow-mark', mark), el('span', 'flow-step-name', FLOW_STEP.get(s.key) || s.key));
+    if (s.note) line.append(el('span', 'flow-note', s.note));   // 失败的原因、等同步时的「router 不在线」
+    stepsBox.append(line);
+  }
+  form.append(stepsBox);
+  const parts = { form: form, error: el('div', 'form-error'), hint: el('div', 'flow-note') };
+  parts.error.hidden = true;
+  parts.hint.hidden = true;   // 「正在取消…」这类过程中的提示行：取消的 POST 在途时才亮
+  if (f.text) {
+    // 那段话（opening_text／leave_text）：白纸黑字摆出来，复制按钮整段进剪贴板
+    form.append(el('div', 'form-sub', f.kind === 'harness-delete'
+                   ? '把下面这段话贴给守护会话：在它那个会话里原样粘贴、发送。'
+                   : '把下面这段话贴进那台机器的 ZCode 新会话：新建一个会话，原样粘贴、发送。'));
+    form.append(el('div', 'flow-text', f.text));
+    const copy = el('button', 'btn', '复制这段话');
+    copy.type = 'button';
+    const copyHint = el('div', 'flow-note');   // 复制失败的提示行：失败才亮（不用 form-error——
+    copyHint.hidden = true;                     // 对话框的表单错误行另有其用，选择器别撞上）
+    copy.addEventListener('click', () => copyText(f.text, copy, copyHint));
+    form.append(copy, copyHint);
+  }
+  const actions = el('div', 'form-actions');
+  const step = currentStep(f);
+  if (f.kind !== 'harness-delete' && step.state === 'failed') {
+    const retry = el('button', 'btn', '重试');
+    retry.type = 'button';
+    retry.addEventListener('click', () => retryFlow(f, parts, retry));
+    const cancel = el('button', 'btn', '取消');
+    cancel.type = 'button';
+    cancel.addEventListener('click', () => cancelFlow(f, parts, cancel));
+    actions.append(retry, cancel);
+  }
+  if (f.kind === 'harness-delete') {
+    const force = el('button', 'btn danger', '守护会话不在了，直接删记录');
+    force.type = 'button';
+    force.addEventListener('click', () => forceDelete(f, parts, force));
+    actions.append(force);
+  }
+  const close = el('button', 'btn', '关闭');
+  close.type = 'button';
+  close.addEventListener('click', closeModal);
+  actions.append(close);
+  form.append(parts.error, parts.hint, actions);
+  return form;
+}
+
+// 流程对话框的三个动作（重试／取消／兜底）共用一个在途标记：快速双击会对同一条请求
+// 起两个流程线程对着跑（取消的第二下得 404、闪一句「没有这个请求」）。标记放在模块级
+// 而不是按钮上——watchFlows 在快照推进时会整幅重画对话框，按钮上的标记跟着丢了
+let flowBusy = false;
+
+// 失败那步的重试：清掉失败与原因，流程线程从断点接上——新状态随下一份快照上屏，对话框跟着重画
+async function retryFlow(f, parts, btn) {
+  if (flowBusy) return;
+  flowBusy = true;
+  btn.disabled = true;
+  parts.error.hidden = true;
+  try {
+    const res = await post('/api/harness/retry', { id: f.id });
+    if (!res.ok) formError(parts, res.data && res.data.error ? res.data.error : '没重试成，稍后再试');
+    poll();
+  } finally {
+    flowBusy = false;
+    btn.disabled = false;
+  }
+}
+
+// 失败那步的取消：删掉这条请求——流程从快照里消失，对话框自关（登记没动过：本来的样子还在）。
+// 取消的 POST 失败（网络断、status 0）时对话框停在失败态，照 retryFlow 补一行失败反馈，
+// 不能一声不吭地把按钮留在一动不动的对话框里。远端机器的取消会在 HTTP 线程里同步跑真 ssh
+// （对面不在线时 ConnectTimeout 10 秒起步）：点了先在下面显示一行「正在取消…」，返回后再按结果更新
+async function cancelFlow(f, parts, btn) {
+  if (flowBusy) return;
+  flowBusy = true;
+  btn.disabled = true;
+  parts.error.hidden = true;
+  setText(parts.hint, '正在取消…');
+  parts.hint.hidden = false;
+  try {
+    const res = await post('/api/harness/cancel', { id: f.id });
+    parts.hint.hidden = true;
+    if (!res.ok) formError(parts, res.data && res.data.error ? res.data.error : '没取消成，稍后再试');
+    poll();
+  } finally {
+    flowBusy = false;
+    btn.disabled = false;
+  }
+}
+
+// 兜底：守护会话不在了，直接删记录。点了再确认一次（那几个 ZCode 会话要你自己归档）。
+// 409 是登记没删成（文件被占用）——错误留在对话框里、对话框不关；404 是请求已经不在了——对话框关；
+// 成功时流程从快照里消失，对话框自关
+async function forceDelete(f, parts, btn) {
+  if (flowBusy) return;
+  if (!confirm('那几个 ZCode 会话要你自己归档。确定直接删记录？')) return;
+  flowBusy = true;
+  btn.disabled = true;
+  parts.error.hidden = true;
+  try {
+    const res = await post('/api/harness/delete/force', { id: f.id });
+    if (res.ok) { poll(); return; }
+    if (res.status === 404) { closeModal(); poll(); return; }
+    formError(parts, res.data && res.data.error ? res.data.error : '没删掉，稍后再试');
+  } finally {
+    flowBusy = false;
+    btn.disabled = false;
+  }
+}
+
+// ⋯ → 删除 harness：先原生 confirm（列出一并删掉的 agent 名，写明三件事），确认了才 POST。
+// 400／404（删除已在途、没有登记）不弹第二次确认、也不开对话框：把原因放进底部提示行；成功的
+// 删除不用自己开对话框——那条 harness-delete 流程一出现在快照里，watchFlows 就把它打开了。
+// 在途的删除再点这个菜单：直接回到删除对话框（后端对第二条删除回 400，不发）
+function menuDelete(d) {
+  if (modalBusy) return;
+  const inflight = harnessFlows().find((f) => f.kind === 'harness-delete'
+                                         && f.harness === d.harness
+                                         && f.machine === d.machine_id);
+  if (inflight) { openFlowDialog(inflight); return; }
+  const names = d.agents.map((a) => a.name).join('、');
+  if (!confirm('删除 ' + d.name + '？会一并删除它的 ' + d.agents.length + ' 个 agent' +
+               (names ? '（' + names + '）' : '') +
+               '：会话归档、记录清掉；对面电脑上的代码和数据留着，钩子配置会卸掉。')) return;
+  post('/api/harness/delete', { machine: d.machine_id, harness: d.harness }).then((res) => {
+    if (!res.ok) setNotice(res.data && res.data.error ? res.data.error : '没删成，稍后再试');
+    poll();
+  });
+}
+
+// ---- 状态对话框：⋯ → 状态…（机器、守护会话、成员、同步健康）----
+
+function openStatusDialog(key) {
+  const d = deptOf(key);
+  if (!d || modalBusy) return;
+  const form = el('form', 'modal');
+  form.addEventListener('submit', (event) => event.preventDefault());
+  form.append(el('h2', '', '状态 · ' + d.name));
+  const rows = el('div', 'status-rows');
+  const row = (label, value, bad) => {
+    const line = el('div', 'status-row');
+    line.append(el('span', 'status-label', label), el('span', 'status-value' + (bad ? ' bad' : ''), value));
+    return line;
+  };
+  // 机器：本机给计算机名，对面给机器名与 ssh 目标
+  const m = d.machine_id === 'local' ? null : knownMachines().find((m) => m.machine === d.machine_id);
+  rows.append(row('机器', d.machine_id === 'local' ? '本机（' + d.machine + '）'
+                                        : d.machine + ' · ' + (m && m.host ? m.host : '—')));
+  // 守护会话：在线／失联按快照的 stale；「最近巡检 N 秒前」对面的 last_patrol 要补上时钟差再换算
+  const dk = d.doorkeeper;
+  const offset = d.sync && typeof d.sync.clock_offset === 'number' ? d.sync.clock_offset : 0;
+  let dkText;
+  if (!dk.registered) dkText = '未登记';
+  else if (!isTime(dk.last_patrol)) dkText = (dk.stale ? '失联 · ' : '在线 · ') + '还没巡检过';
+  else dkText = (dk.stale ? '失联 · 最近巡检 ' : '在线 · 最近巡检 ') + ago(state.now - (dk.last_patrol + offset));
+  rows.append(row('守护会话', dkText, dk.stale));
+  rows.append(row('成员', d.agents.length + ' 个 agent'));
+  // 同步：本机「—」；对面按机器记录里 router 那组健康——「正常 · N 秒前」或红字「断开 · 原因」
+  const s = d.sync;
+  let syncText = '—';
+  let syncBad = false;
+  if (s) {
+    if (s.state === 'online' && isTime(s.last_sync)) syncText = '正常 · ' + ago(state.now - s.last_sync);
+    else if (s.state === 'offline') { syncText = '断开 · ' + (s.reason || '原因不明'); syncBad = true; }
+    else syncText = '还没同步过';
+  }
+  rows.append(row('同步', syncText, syncBad));
+  // 对面时钟差超过阈值（clock_warn 从快照来，页面不抄常数）：多一行「请校时」
+  if (s && isTime(s.clock_offset) && Math.abs(s.clock_offset) > state.clock_warn) {
+    rows.append(el('div', 'status-clock', '对面时钟差 ' + Math.round(Math.abs(s.clock_offset)) + ' 秒，请校时'));
+  }
+  form.append(rows);
+  const actions = el('div', 'form-actions');
+  const close = el('button', 'btn', '关闭');
+  close.type = 'button';
+  close.addEventListener('click', closeModal);
+  actions.append(close);
+  form.append(actions);
+  openModal(form);
 }
 
 // ---- 新建工作流：工作流页的 ＋ 新建工作流（提交前本地算合并预告） ----
@@ -379,4 +687,3 @@ function openFlowForm() {
   sync();
   openModal(parts.form);
 }
-

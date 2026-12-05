@@ -11,16 +11,15 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
-from link import wake
+from link import cli, ops, wake
 from link.cli import bridge_model_install, hook, main
-from link.ported import now, write_json
+from link.ported import now, replace_retry, write_json
 from link.store import Store
 
-HOOK_PY = 'C:/Users/kang/AppData/Local/Programs/Python/Python312/python.exe'
-HOOK_CLI = 'C:/Users/kang/Documents/project/link_anything/link/cli.py'
 UUID1 = '9a441417-c3f7-4639-bf6a-bb65fbc4d3f2'
 # autoperm：PreToolUse 自动放行的 allow JSON（逐字——钩子运行器 schema 严格，形状漂移会被钉红）
 ALLOW_JSON = '{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}}'
@@ -107,6 +106,16 @@ class TestCliAgent(_CliTestBase):
         self.assertEqual(rc, 0)
         self.assertIn('建议：调用 RenameSession 工具把本会话（sess_y）标题改为 a1@link。', out)
 
+    def test_register_on_remote_stamps_machine_name(self):
+        write_json(self.store.root / 'machine.json', {'machine': 'OFFICE-PC'})
+        rc, out, _err = self._run(['register', '--name', 'bob'], sid='sess-bob')
+        # 对面注册只把机器名盖进注册请求，agent 记录归中心管——cli 不直接落记录；
+        # 这里照 router 的裁决把队列里的请求落成记录，再验记录上的机器名
+        from link.router import process_reg
+        for p in self.store.pending('regs'):
+            process_reg(json.loads(p.read_text(encoding='utf-8')), self.store)
+        self.assertEqual((rc, self.store.agent('bob')['machine']), (0, 'OFFICE-PC'))
+
     # ---- register --request（ui3：按已交值守的创建请求自注册，表单值只进请求文件）----
 
     def agent_request(self, **over):
@@ -181,9 +190,11 @@ class TestCliAgent(_CliTestBase):
         self.assertIn('没有这个待创建请求', err)
 
     def test_register_request_wrong_kind(self):
-        # 已交值守的建部门请求不是 agent 创建请求：同一句报错
+        # 已交值守的建 harness 请求不是 agent 创建请求：同一句报错（harness 请求不再被
+        # 闸门认领，这里直接把请求文件搬进 claimed 模拟已交值守）
         rec = self.store.write_request({'kind': 'harness', 'harness': 'wb', 'token': 't1'})
-        self.store.claim_requests('wb')
+        replace_retry(self.store.requests_dir / 'pending' / (rec['id'] + '.json'),
+                      self.store.requests_dir / 'claimed' / (rec['id'] + '.json'))
         rc, out, err = self._run(['register', '--request', rec['id']], sid='sid-new')
         self.assertEqual(rc, 1)
         self.assertEqual(self.store.pending('regs'), [])
@@ -310,6 +321,11 @@ class TestCliOperator(_CliTestBase):
         self.assertEqual(self._edges(), [])
         self.assertEqual(self.store.pending('topo'), [])
 
+    def test_install_is_an_operator_command(self):
+        rc, _out, err = self._run(['install'], sid='sess-in-session')
+        self.assertEqual(rc, 2)
+        self.assertIn('操作者命令', err)
+
     # ---- agents ----
 
     def test_agents_lists_caps(self):
@@ -392,17 +408,16 @@ class TestCliOperator(_CliTestBase):
     def test_hooks_on_writes_structure(self):
         cfg_path = self.tmp / 'config.json'
         cfg_path.write_text(json.dumps({'other': 'x', 'mcpServers': {'a': {}}}), encoding='utf-8')
-        rc, out, _ = self._run(['hooks', 'on', '--config', str(cfg_path)], sid=None)
-        self.assertEqual(rc, 0)
-        cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
-        self.assertEqual(cfg['other'], 'x')  # 其他键保留
-        hooks = cfg['hooks']
-        self.assertTrue(hooks['enabled'])
-        for event in ('UserPromptSubmit', 'PostToolUse'):
-            entry = hooks['events'][event][0]['hooks'][0]
-            self.assertEqual(entry['command'], HOOK_PY)
-            self.assertEqual(entry['args'], [HOOK_CLI, 'hook', event])
-            self.assertEqual(entry['timeoutMs'], 10000)
+        with mock.patch('link.remote.hook_paths', return_value=('py', 'C:/x/cli.py')):
+            rc, out, _ = self._run(['hooks', 'on', '--config', str(cfg_path)], sid=None)
+            self.assertEqual(rc, 0)
+            cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
+            self.assertEqual(cfg['other'], 'x')  # 其他键保留
+            hooks = cfg['hooks']
+            self.assertTrue(hooks['enabled'])
+            for event in ('UserPromptSubmit', 'PostToolUse'):
+                entry = hooks['events'][event][0]['hooks'][0]
+                self.assertEqual(entry, cli.hook_cmd(event))
 
     def test_hooks_off_leaves_foreign_hooks(self):
         # I3 后语义：非本工具写入的 hooks 结构不动——只摘我们自己的事件
@@ -435,31 +450,32 @@ class TestCliOperator(_CliTestBase):
 
     def test_hooks_on_preserves_user_hooks_and_idempotent(self):
         cfg_path, user_hook = self._config_with_user_hook()
-        rc, out, _ = self._run(['hooks', 'on', '--config', str(cfg_path)], sid=None)
-        self.assertEqual(rc, 0)
-        cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
-        # autoperm 后我们也在 PreToolUse 注册一条：用户的保留、我们的追加在后
-        ours_pretool = {'hooks': [{'type': 'process', 'command': HOOK_PY,
-                                   'args': [HOOK_CLI, 'hook', 'PreToolUse'], 'timeoutMs': 10000}]}
-        self.assertEqual(cfg['hooks']['events']['PreToolUse'],
-                         [user_hook[0], ours_pretool])  # 用户的保留＋我们的一条
-        self.assertEqual(len(cfg['hooks']['events']['UserPromptSubmit']), 1)
-        self.assertEqual(len(cfg['hooks']['events']['PostToolUse']), 1)
-        # 写前备份存在，且内容是改前原文
-        bak = self.tmp / 'config.json.link-bak'
-        self.assertTrue(bak.exists())
-        bak_cfg = json.loads(bak.read_text(encoding='utf-8'))
-        self.assertEqual(bak_cfg['hooks']['events'], {'PreToolUse': user_hook})
-        # 重复 on 幂等：不重复插入
-        self._run(['hooks', 'on', '--config', str(cfg_path)], sid=None)
-        cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
-        self.assertEqual(len(cfg['hooks']['events']['UserPromptSubmit']), 1)
-        self.assertEqual(cfg['hooks']['events']['PreToolUse'],
-                         [user_hook[0], ours_pretool])
+        with mock.patch('link.remote.hook_paths', return_value=('py', 'C:/x/cli.py')):
+            rc, out, _ = self._run(['hooks', 'on', '--config', str(cfg_path)], sid=None)
+            self.assertEqual(rc, 0)
+            cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
+            # autoperm 后我们也在 PreToolUse 注册一条：用户的保留、我们的追加在后
+            ours_pretool = {'hooks': [cli.hook_cmd('PreToolUse')]}
+            self.assertEqual(cfg['hooks']['events']['PreToolUse'],
+                             [user_hook[0], ours_pretool])  # 用户的保留＋我们的一条
+            self.assertEqual(len(cfg['hooks']['events']['UserPromptSubmit']), 1)
+            self.assertEqual(len(cfg['hooks']['events']['PostToolUse']), 1)
+            # 写前备份存在，且内容是改前原文
+            bak = self.tmp / 'config.json.link-bak'
+            self.assertTrue(bak.exists())
+            bak_cfg = json.loads(bak.read_text(encoding='utf-8'))
+            self.assertEqual(bak_cfg['hooks']['events'], {'PreToolUse': user_hook})
+            # 重复 on 幂等：不重复插入
+            self._run(['hooks', 'on', '--config', str(cfg_path)], sid=None)
+            cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
+            self.assertEqual(len(cfg['hooks']['events']['UserPromptSubmit']), 1)
+            self.assertEqual(cfg['hooks']['events']['PreToolUse'],
+                             [user_hook[0], ours_pretool])
 
     def test_hooks_off_removes_only_our_entries(self):
         cfg_path, user_hook = self._config_with_user_hook()
-        self._run(['hooks', 'on', '--config', str(cfg_path)], sid=None)
+        with mock.patch('link.remote.hook_paths', return_value=('py', 'C:/x/cli.py')):
+            self._run(['hooks', 'on', '--config', str(cfg_path)], sid=None)
         rc, out, _ = self._run(['hooks', 'off', '--config', str(cfg_path)], sid=None)
         self.assertEqual(rc, 0)
         cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
@@ -471,7 +487,8 @@ class TestCliOperator(_CliTestBase):
     def test_hooks_off_all_ours_removes_key(self):
         cfg_path = self.tmp / 'config.json'
         cfg_path.write_text(json.dumps({'other': 'x'}), encoding='utf-8')
-        self._run(['hooks', 'on', '--config', str(cfg_path)], sid=None)
+        with mock.patch('link.remote.hook_paths', return_value=('py', 'C:/x/cli.py')):
+            self._run(['hooks', 'on', '--config', str(cfg_path)], sid=None)
         rc, out, _ = self._run(['hooks', 'off', '--config', str(cfg_path)], sid=None)
         self.assertEqual(rc, 0)
         cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
@@ -909,13 +926,14 @@ class TestCliHookPreToolUse(_CliTestBase):
 
     def test_user_prompt_submit_marker_prefix_exact(self):
         for prompt in ('你是 link_anything 的 agent', '帮我看看你是 link_anything 的 agent。先用 Bash 运行 x',
-                       '你是 link_anything 的值守会话', '你好'):
+                       '你是 link_anything 的值守会话', '你好',
+                       '你是 link_anything qa 部门的值守会话。你不是 agent'):    # 旧 harness 版：模板已换，不再认
             self._hook('UserPromptSubmit', {'prompt': prompt})
             self.assertEqual(self._marker_files(), [])   # 差一个字都不算
         for prompt in ('你是 link_anything 的 agent。用 Bash 运行 x',            # manual 版
                        '你是 link_anything 的 agent。先用 Bash 运行 x',          # auto 版
                        '你是 link_anything 的值守会话。你现在只做下面三步',      # 手工值守
-                       '你是 link_anything qa 部门的值守会话。你不是 agent'):    # harness 版
+                       '你是 link_anything qa 机器上 zcode 部门的守护会话。你不是 agent'):  # harness 版（贴话）
             self._hook('UserPromptSubmit', {'prompt': prompt})
             self.assertEqual(len(self._marker_files()), 1)
 
@@ -958,23 +976,24 @@ class TestCliHookPreToolUse(_CliTestBase):
              'hooks': {'enabled': True, 'events': {'UserPromptSubmit': user_ups,
                                                    'PostToolUse': user_ptu}}}),
             encoding='utf-8')
-        rc, out, _ = self._run(['hooks', 'on', '--config', str(cfg_path)], sid=None)
-        self.assertEqual(rc, 0)
-        cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
-        events = cfg['hooks']['events']
-        for event in ('UserPromptSubmit', 'PostToolUse', 'PreToolUse'):
-            ours = [e for e in events[event] if e['hooks'][0]['command'] == HOOK_PY]
-            self.assertEqual(len(ours), 1, event)
-            self.assertEqual(ours[0]['hooks'][0]['args'], [HOOK_CLI, 'hook', event])
-            self.assertEqual(ours[0]['hooks'][0]['timeoutMs'], 10000)
-        self.assertEqual(events['UserPromptSubmit'][0], user_ups[0])   # 用户的保留
-        self.assertEqual(events['PostToolUse'][0], user_ptu[0])
-        rc, out, _ = self._run(['hooks', 'off', '--config', str(cfg_path)], sid=None)
-        self.assertEqual(rc, 0)
-        cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
-        self.assertEqual(cfg['hooks']['events'],
-                         {'UserPromptSubmit': user_ups, 'PostToolUse': user_ptu})
-        self.assertEqual(cfg['other'], 'x')
+        with mock.patch('link.remote.hook_paths', return_value=('py', 'C:/x/cli.py')):
+            rc, out, _ = self._run(['hooks', 'on', '--config', str(cfg_path)], sid=None)
+            self.assertEqual(rc, 0)
+            cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
+            events = cfg['hooks']['events']
+            for event in ('UserPromptSubmit', 'PostToolUse', 'PreToolUse'):
+                ours = [g for g in events[event]
+                        if any(cli.is_ours(h, event) for h in g['hooks'])]
+                self.assertEqual(len(ours), 1, event)
+                self.assertEqual(ours[0], {'hooks': [cli.hook_cmd(event)]})
+            self.assertEqual(events['UserPromptSubmit'][0], user_ups[0])   # 用户的保留
+            self.assertEqual(events['PostToolUse'][0], user_ptu[0])
+            rc, out, _ = self._run(['hooks', 'off', '--config', str(cfg_path)], sid=None)
+            self.assertEqual(rc, 0)
+            cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
+            self.assertEqual(cfg['hooks']['events'],
+                             {'UserPromptSubmit': user_ups, 'PostToolUse': user_ptu})
+            self.assertEqual(cfg['other'], 'x')
 
 
 class TestCliWake(_CliTestBase):
@@ -1045,43 +1064,121 @@ class TestCliWake(_CliTestBase):
         self.assertEqual(rc, 1)
         self.assertEqual(self.store.doorkeeper_of('zcode')['session_id'], 'sess_dk')
 
+    def test_dash_led_token_is_what_argparse_chokes_on(self):
+        # R43 钉住隐患本身：贴话模板是空格写法 `--token <值>`——值以 `-` 开头时被
+        # argparse 当成选项、报「expected one argument」（真实机器上照贴话跑的
+        # doorkeeper-join 就会这样失败）；new_token 生成的令牌首字符必是字母数字，
+        # 空格写法解析得动
+        rc, _out, err = self._run(['doorkeeper-join', '--machine', 'local', '--harness', 'zcode',
+                                   '--token', '-abc'], sid='sess-x')
+        self.assertEqual(rc, 2)
+        self.assertIn('expected one argument', err)
+        rc, _out, err = self._run(['doorkeeper-join', '--machine', 'local', '--harness', 'zcode',
+                                   '--token', ops.new_token()], sid='sess-x')
+        self.assertEqual(rc, 1)                       # 参数解析过了：败在「部门或令牌对不上」
+        self.assertIn('部门或令牌对不上', err)
+
     # ---- doorkeeper-join / request-done / doorkeeper --harness（ui3：部门值守自登记与销账）----
 
     def harness_request(self, **over):
-        """造一条界面会写的建部门请求（kind=harness，带令牌），并交到值守手里（认领进 claimed）。"""
+        """造一条已交值守的建 harness 请求（kind=harness，带令牌）。Task 10 起 harness 请求
+        不再被闸门认领，这里把请求文件直接搬进 claimed 模拟「已交到值守手里」。"""
         rec = {'kind': 'harness', 'harness': 'wb', 'token': 'tok1'}
         rec.update(over)
         rec = self.store.write_request(rec)
-        self.store.claim_requests('wb')
+        replace_retry(self.store.requests_dir / 'pending' / (rec['id'] + '.json'),
+                      self.store.requests_dir / 'claimed' / (rec['id'] + '.json'))
         return rec
 
-    def test_doorkeeper_join_happy_path(self):
-        rec = self.harness_request()
-        rc, out, err = self._run(['doorkeeper-join', '--harness', 'wb', '--token', 'tok1'],
-                                 sid='sid-dk')
-        self.assertEqual(rc, 0)
-        self.assertEqual(self.store.doorkeeper_of('wb')['session_id'], 'sid-dk')
-        self.assertIsNone(self.store.request(rec['id']))         # 请求销账
-        self.assertIn('已登记值守会话（部门 wb）。', out)
+    def test_doorkeeper_join_consumes_pending_request_for_its_machine(self):
+        # F4 起先比机器（照 _cmd_sync 的做法）：这条用例的数据根带着 machine.json、
+        # 自己就是 OFFICE-PC——给自己的贴话照旧登记
+        write_json(self.store.root / 'machine.json', {'machine': 'OFFICE-PC'})
+        self.store.write_request({'kind': 'harness', 'machine': 'OFFICE-PC', 'harness': 'zcode',
+                                  'token': 'tok', 'host': 'kang@office-pc'})
+        rc, out, _err = self._run(['doorkeeper-join', '--machine', 'OFFICE-PC', '--harness', 'zcode',
+                                   '--token', 'tok'], sid='sess-dk')
+        self.assertEqual((rc, self.store.pending_requests()), (0, []))
+        self.assertIn('已登记守护会话（部门 OFFICE-PC__zcode）。', out)
+        self.assertEqual(self.store.doorkeeper_of('OFFICE-PC__zcode')['session_id'], 'sess-dk')
+        self.assertIsNone(self.store.doorkeeper_of('zcode'))
 
-    def test_doorkeeper_join_wrong_token(self):
-        # 部门对、令牌错：对不上——登记不写、请求留在 claimed 原地等
-        rec = self.harness_request()
-        rc, out, err = self._run(['doorkeeper-join', '--harness', 'wb', '--token', 'wrong'],
-                                 sid='sid-dk')
+    def test_doorkeeper_join_refuses_when_this_is_not_that_machine(self):
+        # F4：给对面的贴话误贴进中心的一个会话——两台机器的 ZCode 会话长一个样，会在
+        # 中心写一条幻影登记（这份 doorkeepers/ 没有正本、不会被同步清掉，重建被
+        # 「那台电脑上已经有 zcode 了」拦住）。中心数据根（没有 machine.json）不是
+        # OFFICE-PC：拒绝、什么都不写
+        self.store.write_request({'kind': 'harness', 'machine': 'OFFICE-PC', 'harness': 'zcode',
+                                  'token': 'tok', 'host': 'kang@office-pc'})
+        rc, _out, err = self._run(['doorkeeper-join', '--machine', 'OFFICE-PC', '--harness', 'zcode',
+                                   '--token', 'tok'], sid='sess-dk')
         self.assertEqual(rc, 1)
-        self.assertIsNone(self.store.doorkeeper_of('wb'))
-        self.assertIsNotNone(self.store.request(rec['id']))
-        self.assertIn('部门或令牌对不上', err)
+        self.assertIn('本机不是那台机器', err)
+        self.assertEqual(self.store.list_doorkeepers(), [])
+        self.assertEqual(len(self.store.pending_requests()), 1)
 
-    def test_doorkeeper_join_requires_session_env(self):
-        # 会话 ID 取环境变量：不在 zcode 会话内执行时拒绝
-        self.harness_request()
-        rc, out, err = self._run(['doorkeeper-join', '--harness', 'wb', '--token', 'tok1'],
-                                 sid=None)
+    def test_doorkeeper_leave_refuses_local_text_on_a_remote(self):
+        # F4：反方向——给中心（local）的收尾话误贴进对面的守护会话，会销掉中心的
+        # 删除请求。带 machine.json 的数据根不是 local：同样拒绝
+        self.store.write_request({'kind': 'harness-delete', 'machine': 'local', 'harness': 'zcode',
+                                  'token': 'tok', 'sessions': [], 'doorkeeper_sid': 'sess-dk'})
+        self.store.set_harness_doorkeeper('zcode', 'sess-dk')
+        write_json(self.store.root / 'machine.json', {'machine': 'OFFICE-PC'})
+        rc, _out, err = self._run(['doorkeeper-leave', '--machine', 'local', '--harness', 'zcode',
+                                   '--token', 'tok'], sid='sess-dk')
         self.assertEqual(rc, 1)
-        self.assertIsNone(self.store.doorkeeper_of('wb'))
-        self.assertIn('ZCODE_SESSION_ID', err)
+        self.assertIn('本机不是那台机器', err)
+        self.assertEqual(self.store.doorkeeper_of('zcode')['session_id'], 'sess-dk')
+        self.assertEqual(len(self.store.pending_requests()), 1)
+
+    def test_doorkeeper_join_wrong_token_or_machine_writes_nothing(self):
+        self.store.write_request({'kind': 'harness', 'machine': 'OFFICE-PC', 'harness': 'zcode',
+                                  'token': 'tok', 'host': 'kang@office-pc'})
+        for machine, token in (('OFFICE-PC', 'nope'), ('local', 'tok')):
+            rc, _out, _err = self._run(['doorkeeper-join', '--machine', machine, '--harness', 'zcode',
+                                        '--token', token], sid='sess-dk')
+            self.assertEqual(rc, 1)
+        self.assertEqual(self.store.list_doorkeepers(), [])
+        self.assertEqual(len(self.store.pending_requests()), 1)
+
+    # ---- doorkeeper-leave（Task 11：删 harness 的贴话在守护会话里跑——注销登记并销账）----
+
+    def test_doorkeeper_leave_unregisters_consumes_and_marks(self):
+        self.store.write_request({'kind': 'harness-delete', 'machine': 'local', 'harness': 'zcode',
+                                  'token': 'tok', 'sessions': ['sess-a'], 'doorkeeper_sid': 'sess-dk'})
+        self.store.set_harness_doorkeeper('zcode', 'sess-dk')
+        rc, out, _err = self._run(['doorkeeper-leave', '--machine', 'local', '--harness', 'zcode',
+                                   '--token', 'tok'], sid='sess-dk')
+        self.assertEqual((rc, self.store.doorkeeper_of('zcode'), self.store.pending_requests()), (0, None, []))
+        self.assertIn('已注销守护会话（部门 zcode）。', out)
+        self.assertTrue((self.store.root / 'preagents' / 'sess-dk.json').is_file())
+
+    def test_doorkeeper_leave_wrong_token_writes_nothing(self):
+        self.store.write_request({'kind': 'harness-delete', 'machine': 'local', 'harness': 'zcode',
+                                  'token': 'tok', 'sessions': [], 'doorkeeper_sid': 'sess-dk'})
+        self.store.set_harness_doorkeeper('zcode', 'sess-dk')
+        for machine, token in (('local', 'nope'), ('OFFICE-PC', 'tok')):
+            rc, _out, _err = self._run(['doorkeeper-leave', '--machine', machine, '--harness', 'zcode',
+                                        '--token', token], sid='sess-dk')
+            self.assertEqual(rc, 1)
+        self.assertEqual(self.store.doorkeeper_of('zcode')['session_id'], 'sess-dk')
+        self.assertFalse((self.store.root / 'preagents' / 'sess-dk.json').exists())
+        self.assertEqual(len(self.store.pending_requests()), 1)      # 请求留在原地
+
+    def test_doorkeeper_leave_clear_failure_keeps_everything(self):
+        # R34：登记被并发读句柄占着没删掉时不能销账——登记在、请求先销，删除的两条恢复
+        # 路径（贴话、兜底）会同时失效；退出 1、请求留在原地，等下一次贴话
+        self.store.write_request({'kind': 'harness-delete', 'machine': 'local', 'harness': 'zcode',
+                                  'token': 'tok', 'sessions': [], 'doorkeeper_sid': 'sess-dk'})
+        self.store.set_harness_doorkeeper('zcode', 'sess-dk')
+        with mock.patch.object(Store, 'clear_harness_doorkeeper', return_value=False):
+            rc, _out, err = self._run(['doorkeeper-leave', '--machine', 'local', '--harness', 'zcode',
+                                       '--token', 'tok'], sid='sess-dk')
+        self.assertEqual(rc, 1)
+        self.assertIn('值守登记没删掉', err)
+        self.assertEqual(self.store.doorkeeper_of('zcode')['session_id'], 'sess-dk')   # 登记没动
+        self.assertEqual(len(self.store.pending_requests()), 1)                        # 请求没销
+        self.assertFalse((self.store.root / 'preagents' / 'sess-dk.json').exists())    # 没写标记
 
     def test_request_done_consumes_and_is_idempotent(self):
         # 销账一次成功；再跑一次（已销账）也成功，换一句提示——给手动归档兜底用
@@ -1130,6 +1227,55 @@ class TestCliWake(_CliTestBase):
         wb_line = [l for l in out.splitlines() if l.startswith('值守 wb：')][0]
         self.assertTrue(zcode_line.endswith('；失联（超过 10 分钟没有巡检）'))   # 失联按部门算
         self.assertFalse(wb_line.endswith('；失联（超过 10 分钟没有巡检）'))     # wb 还新鲜
+
+    def test_status_remote_row_carries_the_machine(self):
+        # G：同一个 harness 的本机与对面两行标签原来相同，人读分不出哪行是哪台——
+        # 对面那行带 @ 机器；本机那行一字不变（「以下几行格式固定，测试与手动验收按它核对」）
+        self.store.set_harness_doorkeeper('zcode', 'sess-local')
+        self.store.set_harness_doorkeeper('OFFICE-PC__zcode', 'sess-remote')
+        rc, out, _ = self._run(['status'], sid=None)
+        self.assertEqual(rc, 0)
+        self.assertIn('值守 zcode：已登记（会话 sess-local）', out)
+        self.assertIn('值守 zcode @ OFFICE-PC：已登记（会话 sess-remote）', out)
+        # 两行按各自的前缀各能挑出一行：本机的前缀不再把对面那行也匹配进来
+        self.assertEqual(len([l for l in out.splitlines() if l.startswith('值守 zcode：')]), 1)
+        self.assertEqual(len([l for l in out.splitlines() if l.startswith('值守 zcode @ OFFICE-PC：')]), 1)
+
+    def test_status_marks_only_the_stale_remote_department(self):
+        # R39：部门 ID 用 machine＋harness 拼——修之前把 harness 当部门 ID，对面部门的行
+        # 查到的一直是本机的登记（本机新鲜就永不失联）。本机与对面各有登记、只有对面过期：
+        # 只有对面那一行带失联（两行的 harness 同名，按会话 ID 分行）
+        self.store.set_harness_doorkeeper('zcode', 'sess-local')
+        self.store.update_harness_doorkeeper('zcode', last_patrol=now())
+        self.store.set_harness_doorkeeper('OFFICE-PC__zcode', 'sess-remote')
+        self.store.update_harness_doorkeeper('OFFICE-PC__zcode', last_patrol=now() - 601)
+        rc, out, _ = self._run(['status'], sid=None)
+        local_line = [l for l in out.splitlines() if '（会话 sess-local）' in l][0]
+        remote_line = [l for l in out.splitlines() if '（会话 sess-remote）' in l][0]
+        self.assertFalse(local_line.endswith('；失联（超过 10 分钟没有巡检）'))
+        self.assertTrue(remote_line.endswith('；失联（超过 10 分钟没有巡检）'))
+        self.assertEqual(out.count('失联'), 1)
+
+    def test_status_remote_row_corrects_for_clock_offset(self):
+        # R39/R38：登记是对面写的正本，巡检章按对面时钟盖——对面时钟慢 700 秒、其实刚巡检过
+        # 的部门不失联（修之前查到的是本机那份过期登记，对面那行被误标失联）；那一行的
+        # 「最近巡检」也显示补差后的时间（时间戳从登记记录现算，不掺测试自己的时钟）
+        from link import machines
+        machines.new_machine_record(self.store, 'OFFICE-PC', 'kang@office-pc')
+        machines.update_sync(self.store, 'OFFICE-PC', clock_offset=700.0)
+        self.store.set_harness_doorkeeper('zcode', 'sess-local')
+        self.store.update_harness_doorkeeper('zcode', last_patrol=now() - wake.PATROL_STALE_SECONDS - 1)
+        self.store.set_harness_doorkeeper('OFFICE-PC__zcode', 'sess-remote')
+        self.store.update_harness_doorkeeper('OFFICE-PC__zcode', last_patrol=now() - 730)
+        rc, out, _ = self._run(['status'], sid=None)
+        local_line = [l for l in out.splitlines() if '（会话 sess-local）' in l][0]
+        remote_line = [l for l in out.splitlines() if '（会话 sess-remote）' in l][0]
+        self.assertTrue(local_line.endswith('；失联（超过 10 分钟没有巡检）'))    # 本机那份是真过期
+        self.assertFalse(remote_line.endswith('；失联（超过 10 分钟没有巡检）'))  # 对面补差后其实新鲜
+        patrol = self.store.doorkeeper_of('OFFICE-PC__zcode')['last_patrol']
+        self.assertIn('最近巡检 %s' % cli._stamp(patrol + 700.0), remote_line)        # 补差后的时间
+        self.assertNotIn(cli._stamp(patrol), remote_line)                             # 原值（慢 700 秒）不上屏
+        self.assertNotIn('；失联', remote_line)
 
 
 class TestCliUi(_CliTestBase):
@@ -1202,6 +1348,102 @@ class TestCliProjects(_CliTestBase):
         rc, _out, err = self._run(['projects-commit'])
         self.assertEqual(rc, 1)                       # 暂存空：同样退出 1，正本不换
         self.assertIn('错误', err)
+
+
+class TestCliSync(_CliTestBase):
+    """sync／sync-probe：对面侧命令（ssh 侧跑，不进 operator_cmds）。sync 按修订走
+    --url 经反向隧道用 HTTP 取请求，必须用禁系统代理的 opener（ProxyHandler({})）——
+    对面的代理不放 127.* 例外（spec §9），两根钉子钉住这一条。"""
+
+    REQ = {'v': 1, 'machine': 'OFFICE-PC', 'now': 1.0, 'push': [], 'del': [],
+           'purge': [], 'ack': {}, 'need': []}
+    URL = 'http://127.0.0.1:20001/t/req.json'
+
+    def _opener(self, payload):
+        """假 opener：open() 回一个 read() 给 payload 字节的假应答（不碰网络）。"""
+        opener = mock.Mock()
+        opener.open = mock.mock_open(read_data=payload)
+        return opener
+
+    def test_sync_subcommand_answers_one_line(self):
+        write_json(self.store.root / 'machine.json', {'machine': 'OFFICE-PC'})
+        opener = self._opener(json.dumps(self.REQ).encode('ascii'))
+        with mock.patch('urllib.request.build_opener', return_value=opener) as bo, \
+                mock.patch('urllib.request.urlopen') as direct:
+            rc, out, _err = self._run(['sync', '--machine', 'OFFICE-PC', '--url', self.URL])
+        self.assertEqual(rc, 0)
+        resp = json.loads(out)
+        self.assertEqual((resp['ok'], resp['machine']), (True, 'OFFICE-PC'))
+        # 一行、纯 ASCII：对面的输出按系统代码页（GBK）回中心也不怕解坏
+        self.assertNotIn('\n', out.rstrip('\n'))
+        self.assertTrue(out.isascii())
+        # 钉子：请求经禁代理的 opener 取，URL 原样到达；裸 urlopen 绝不许用
+        bo.assert_called_once()
+        direct.assert_not_called()
+        self.assertEqual(opener.open.call_args.args[0], self.URL)
+
+    def test_sync_fetch_source_pins_no_proxy_opener(self):
+        # 第二根钉子（源码级）：取请求的代码里必须出现 build_opener(ProxyHandler({}))
+        import inspect
+        source = inspect.getsource(cli._cmd_sync)
+        self.assertIn('build_opener', source)
+        self.assertIn('ProxyHandler({})', source)
+
+    def test_sync_refused_on_center_or_other_machine(self):
+        rc, _out, err = self._run(['sync', '--machine', 'OFFICE-PC', '--url', self.URL])
+        self.assertEqual((rc, err.strip()), (2, '只有那台机器能跑 sync'))   # 中心（没有 machine.json）
+        write_json(self.store.root / 'machine.json', {'machine': 'OFFICE-PC'})
+        rc, _out, _err = self._run(['sync', '--machine', 'HOME-PC', '--url', self.URL])
+        self.assertEqual(rc, 2)                                             # 别的机器名
+
+    def test_sync_without_url_or_unreachable_fails(self):
+        # --url 必填（argparse）：缺了退出 2
+        rc, _out, _err = self._run(['sync', '--machine', 'OFFICE-PC'])
+        self.assertEqual(rc, 2)
+        write_json(self.store.root / 'machine.json', {'machine': 'OFFICE-PC'})
+        # 取不到请求（URLError／OSError 同路）：退出 1、stderr 带原因
+        opener = mock.Mock()
+        opener.open.side_effect = urllib.error.URLError('Connection refused')
+        with mock.patch('urllib.request.build_opener', return_value=opener):
+            rc, _out, err = self._run(['sync', '--machine', 'OFFICE-PC', '--url', self.URL])
+        self.assertEqual(rc, 1)
+        self.assertIn('取不到同步请求', err)
+        self.assertIn('Connection refused', err)
+
+    def test_sync_bad_json_body_fails(self):
+        write_json(self.store.root / 'machine.json', {'machine': 'OFFICE-PC'})
+        with mock.patch('urllib.request.build_opener',
+                        return_value=self._opener(b'not json')):
+            rc, _out, err = self._run(['sync', '--machine', 'OFFICE-PC', '--url', self.URL])
+        self.assertEqual((rc, err.strip()), (1, '同步请求不是合法的 JSON'))
+
+    def test_sync_invalid_request_answers_ok_false_and_exits_zero(self):
+        # 协议校验不过：对面正确地应答「拒收」——一行 ok=False 的 JSON、退出 0
+        write_json(self.store.root / 'machine.json', {'machine': 'OFFICE-PC'})
+        with mock.patch('urllib.request.build_opener',
+                        return_value=self._opener(json.dumps({'v': 2}).encode('ascii'))):
+            rc, out, _err = self._run(['sync', '--machine', 'OFFICE-PC', '--url', self.URL])
+        self.assertEqual(rc, 0)
+        resp = json.loads(out)
+        self.assertFalse(resp['ok'])
+        self.assertEqual(resp['machine'], 'OFFICE-PC')
+        self.assertTrue(resp['error'])
+        self.assertTrue(out.isascii())
+
+    def test_sync_probe_prints_marker_line(self):
+        rc, out, err = self._run(['sync-probe'])
+        self.assertEqual((rc, err), (0, ''))
+        self.assertTrue(out.startswith('LINK_SYNC_PROBE machine=local python='))
+        self.assertEqual(out.count('\n'), 1)              # 只一行（install_remote 取首行核对）
+
+    def test_sync_probe_reports_failing_module(self):
+        with mock.patch('importlib.import_module',
+                        side_effect=ImportError('没有这个模块')):
+            rc, out, err = self._run(['sync-probe'])
+        self.assertEqual(rc, 1)
+        self.assertEqual(out, '')
+        self.assertIn('link.ported', err)                 # 报出是哪个模块
+        self.assertIn('没有这个模块', err)                 # 报出是什么错
 
 
 if __name__ == '__main__':

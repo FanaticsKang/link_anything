@@ -12,8 +12,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from link import ops
-from link.ported import read_json, valid_key, write_json
+from link import machines, ops
+from link.ported import read_json, replace_retry, valid_key, write_json
 from link.store import STOP_FILE, Store
 
 
@@ -466,45 +466,110 @@ class TestRequestAgent(_NamesFileTest):
 
 
 class TestRequestHarness(_NamesFileTest):
-    """request_harness：部门名校验＋不与现有部门重名，令牌随请求下发。"""
+    """request_harness：machine（local／new／已有机器）与 harness 的校验，令牌随请求下发。"""
 
-    def test_happy_path(self):
-        rec = ops.request_harness(self.store, 'wb')
-        pending = self.store.pending_requests()
-        self.assertEqual(len(pending), 1)
-        self.assertEqual(pending[0], rec)
-        self.assertEqual(rec['kind'], 'harness')
-        self.assertEqual(rec['harness'], 'wb')
-        self.assertGreaterEqual(len(rec['token']), 24)          # token_urlsafe(24) 有 32 个字符
-        self.assertEqual(pending[0]['token'], rec['token'])
-        self.assertTrue(all(c.isalnum() or c in '_-' for c in rec['token']))
+    def test_request_harness_rules(self):
+        bad = ops.Invalid
+        with self.assertRaisesRegex(bad, '请选择机器'):
+            ops.request_harness(self.store, 5, 'zcode')       # machine 不是字符串：第一道就拦下
+        with self.assertRaisesRegex(bad, '暂不支持这种 harness'):
+            ops.request_harness(self.store, 'local', 'chatgpt')
+        self.store.set_harness_doorkeeper('zcode', 'sess-dk')
+        with self.assertRaisesRegex(bad, '本机已有 zcode，要先删除才能新建'):
+            ops.request_harness(self.store, 'local', 'zcode')
+        with self.assertRaisesRegex(bad, '请填 ssh 目标'):
+            ops.request_harness(self.store, 'new', 'zcode')
+        first = ops.request_harness(self.store, 'new', 'zcode', host='kang@office-pc')
+        self.assertEqual((first['machine'], first['step'], first['host']), (None, 'key', 'kang@office-pc'))
+        with self.assertRaisesRegex(bad, '已有一台新电脑在连接'):
+            ops.request_harness(self.store, 'new', 'zcode', host='kang@b')
+        with self.assertRaisesRegex(bad, '没有这台机器的记录'):
+            ops.request_harness(self.store, 'OFFICE-PC', 'zcode')
+        machines.new_machine_record(self.store, 'OFFICE-PC', 'kang@office-pc')
+        self.store.set_harness_doorkeeper('OFFICE-PC__zcode', 'sess-dk-2')
+        with self.assertRaisesRegex(bad, '那台电脑上已经有 zcode 了'):
+            ops.request_harness(self.store, 'OFFICE-PC', 'zcode')
+        self.assertEqual(len(self.store.pending_requests()), 1)   # 校验不过的什么都没写：只有 new 那条
 
-    def test_bad_names_are_invalid(self):
-        for bad in ('link', 'a__b', 'a b', '部门', '', 5, None, 'x' * 65):
-            with self.subTest(bad=bad), self.assertRaises(ops.Invalid):
-                ops.request_harness(self.store, bad)
+    def test_ssh_target_whitelist(self):
+        # F1：host 随后裸放进 ssh 的 argv 末位（以 - 开头会被 ssh 当选项）、还进过部署公钥
+        # 弹窗的 cmd 命令行（& | ^ % 会把命令行撕开）——写请求处先过白名单。真机在用的
+        # 域账户写法（含反斜杠）、~/.ssh/config 的别名、IPv6 字面量都要放行
+        for host in ('kang@office-pc', 'example\\user@10.0.0.8', 'office-pc',
+                     'my_alias.local', '[::1]'):
+            with self.subTest(host=host):
+                rec = ops.request_harness(self.store, 'new', 'zcode', host=host)
+                self.store.cancel_request(rec['id'])     # 新电脑同一时刻只许一个在途
+        for host in ('-oProxyCommand=calc.exe', 'a&b@host', 'a|b', 'a;b', 'kang host\n-x',
+                     5, ['kang@h']):
+            with self.subTest(host=host), self.assertRaisesRegex(
+                    ops.Invalid, 'ssh 目标只能写 用户@主机、主机名或 ~/.ssh/config 里的别名'):
+                ops.request_harness(self.store, 'new', 'zcode', host=host)
+        for host in ('', None):   # 空与非字符串是「没填」：更早的那道先拦
+            with self.subTest(host=host), self.assertRaisesRegex(ops.Invalid, '请填 ssh 目标'):
+                ops.request_harness(self.store, 'new', 'zcode', host=host)
+        self.assertEqual(self.store.pending_requests(), [])   # 拒绝的一条都没写
+
+    def test_port_and_key_whitelist(self):
+        # 端口要是 1–65535 的整数（bool 不算、字符串不算）；密钥名不以 - 开头、不含空白
+        # 与引号（它要进 ssh 的 -i）
+        rec = ops.request_harness(self.store, 'new', 'zcode', host='kang@h', port=2222)
+        self.assertEqual(rec['port'], 2222)
+        self.store.cancel_request(rec['id'])
+        for port in ('22', True, 0, 65536, 22.5, [22]):
+            with self.subTest(port=port), self.assertRaisesRegex(
+                    ops.Invalid, '端口要是 1 到 65535 的整数'):
+                ops.request_harness(self.store, 'new', 'zcode', host='kang@h', port=port)
+        for key in ('-x', 'a b', "o'brien", 'a"b', 'a%b', 'a&b', 'a|b', 'a^b', 'a;b', 5):
+            with self.subTest(key=key), self.assertRaisesRegex(ops.Invalid, '密钥的名字不对'):
+                ops.request_harness(self.store, 'new', 'zcode', host='kang@h', key=key)
         self.assertEqual(self.store.pending_requests(), [])
-        ops.request_harness(self.store, 'x' * 64)               # 64 字正好可以
-        self.assertEqual(len(self.store.pending_requests()), 1)
 
-    def test_duplicate_with_existing_department_is_invalid(self):
-        self.store.set_harness_doorkeeper('wb', 'sid-wb')       # 登记过值守的部门
-        self.store.register('A', 'sid-A', 'local', '', 'dev')   # agents 记录里的部门
-        self.store.register('B', 'sid-B', 'local', '')          # 没写 harness：推导成 zcode
-        for h in ('wb', 'dev', 'zcode'):
-            with self.subTest(h=h), self.assertRaises(ops.Invalid):
-                ops.request_harness(self.store, h)
-        self.assertEqual(self.store.pending_requests(), [])
+    def test_known_machine_record_values_are_validated_too(self):
+        # 已知机器那支：host／port／key 缺了取机器记录，记录里的值同样要过校验——
+        # 手改坏的记录不得把怪值写进请求、走到 ssh
+        machines.new_machine_record(self.store, 'OFFICE-PC', 'kang@office-pc')
+        for field, value, reason in (('host', '-evil', 'ssh 目标只能写'),
+                                     ('host', 5, 'ssh 目标只能写'),
+                                     ('port', '22', '端口要是 1 到 65535 的整数'),
+                                     ('key', '-x', '密钥的名字不对')):
+            with self.subTest(field=field):
+                machines.new_machine_record(self.store, 'OFFICE-PC', 'kang@office-pc')   # 每轮换新记录
+                rec = self.store.root / 'machines' / 'OFFICE-PC.json'
+                poisoned = machines.get_machine(self.store, 'OFFICE-PC')
+                poisoned[field] = value
+                write_json(rec, poisoned)
+                with self.assertRaisesRegex(ops.Invalid, reason):
+                    ops.request_harness(self.store, 'OFFICE-PC', 'zcode')
+        self.assertEqual(self.store.pending_requests(), [])   # 一条都没写
 
-    def test_duplicate_with_inflight_harness_request_is_invalid(self):
-        self.store.write_request({'kind': 'harness', 'harness': 'wb', 'token': 't1'})
-        with self.assertRaises(ops.Invalid):
-            ops.request_harness(self.store, 'wb')               # pending 里挂着
-        self.store.claim_requests('any')                        # kind=harness 哪个部门都认领
-        with self.assertRaises(ops.Invalid):
-            ops.request_harness(self.store, 'wb')               # claimed 里挂着同样算
-        ops.request_harness(self.store, 'dev')                  # 别的部门不受牵连
-        self.assertEqual(len(self.store.pending_requests()), 1)
+    def test_new_in_flight_takes_no_machine(self):
+        # 新电脑的请求机器名还没探到（machine=None）：它不占本机、也不占任何已知机器——
+        # 在途期间本机与已有机器都照常发起新建（两个部门 ID 本就不冲突）
+        first = ops.request_harness(self.store, 'new', 'zcode', host='kang@x')
+        self.assertIsNone(first['machine'])
+        ops.request_harness(self.store, 'local', 'zcode')
+        machines.new_machine_record(self.store, 'OFFICE-PC', 'kang@office-pc')
+        ops.request_harness(self.store, 'OFFICE-PC', 'zcode')
+        self.assertEqual(len(self.store.pending_requests()), 3)
+
+    def test_new_token_starts_with_a_letter_or_digit(self):
+        # R43：登记令牌 32 个字符、字母表同 token_urlsafe，首字符保证是字母或数字——
+        # 贴话模板里是空格写法 `--token <值>`，值以 `-` 开头会被命令行参数解析当成选项
+        # （首字符是 - 的概率 1/64：真实机器上照贴话跑的 doorkeeper-join／leave 会失败）
+        for _ in range(500):
+            token = ops.new_token()
+            self.assertRegex(token, r'\A[A-Za-z0-9][A-Za-z0-9_-]{31}\Z')
+            self.assertFalse(token.startswith(('-', '_')), token)
+        rec = ops.request_harness(self.store, 'local', 'zcode')
+        self.assertRegex(rec['token'], r'\A[A-Za-z0-9][A-Za-z0-9_-]{31}\Z')
+
+    def test_delete_request_token_also_starts_with_a_letter_or_digit(self):
+        # harness_delete 的注销令牌走同一个帮手：两处调用点都不能漏
+        self.store.register('a1', 'sid-a1')
+        self.store.set_harness_doorkeeper('zcode', 'sess-dk')
+        rec = ops.harness_delete(self.store, 'local', 'zcode')
+        self.assertRegex(rec['token'], r'\A[A-Za-z0-9][A-Za-z0-9_-]{31}\Z')
 
 
 class TestCreateGroup(_NamesFileTest):
@@ -684,6 +749,187 @@ class TestDeleteAgent(_NamesFileTest):
         self.assertEqual(len(pending), 1)
         self.assertEqual(pending[0]['kind'], 'archive')
         self.assertEqual(pending[0]['name'], 'A')
+
+    def test_archive_mode_also_purges_remote_outbox_and_wakestate(self):
+        # T8-M4：agent 在对面机器上时归档也排待删——outbox 与 wakestate 对面不留，
+        # archive/ 留着（归档里的内容对面上还要用，与本机删除的语义一致）；归档请求照写
+        self.store.register('r1', 'sid-r1', 'OFFICE-PC', '', harness='zcode')
+        result = ops.delete_agent(self.store, 'r1')
+        self.assertEqual(result['name'], 'r1')
+        self.assertEqual([r['kind'] for r in self.store.pending_requests()], ['archive'])
+        self.assertEqual(machines.sync_state(self.store, 'OFFICE-PC')['pending_purge'],
+                         ['outbox/r1/', 'wakestate/r1/'])
+
+
+class TestHarnessDelete(_NamesFileTest):
+    """ops.harness_delete／harness_delete_force：确认即删身份、写删 harness 请求、兜底删登记
+    （test_flows 的 TestHarnessDelete 走流程与贴话侧，这里补 ops 直调的校验与边角）。"""
+
+    def test_no_registration_is_not_found(self):
+        for machine, harness in (('local', 'zcode'), ('OFFICE-PC', 'zcode')):
+            with self.subTest(machine=machine):
+                with self.assertRaises(ops.NotFound) as cm:
+                    ops.harness_delete(self.store, machine, harness)
+                self.assertEqual(str(cm.exception), '这个 harness 没有守护会话登记')
+        self.assertEqual(self.store.pending_requests(), [])      # 一条请求都不写
+
+    def test_delete_gates_the_target(self):
+        # F1：machine／harness 未过字符集不进 dept_id（machine=5 会被归一成本机、
+        # '../..' 类值能拼出数据根之外的路径）——先过目标校验再找登记
+        self.store.register('a1', 'sid-a1')
+        self.store.set_harness_doorkeeper('zcode', 'sess-dk')
+        for machine, harness, reason in (('../..', 'zcode', '机器名不合法'),
+                                         ('a__b', 'zcode', '机器名不合法'),
+                                         (5, 'zcode', '机器名不合法'),
+                                         ('NEW', 'zcode', 'new'),
+                                         ('local', 'wb', '暂不支持这种 harness'),
+                                         ('local', ['zcode'], '暂不支持这种 harness')):
+            with self.subTest(machine=machine, harness=harness), \
+                    self.assertRaisesRegex(ops.Invalid, reason):
+                ops.harness_delete(self.store, machine, harness)
+        self.assertEqual([r['name'] for r in self.store.list_agents()], ['a1'])   # 什么都没删
+        self.assertEqual(self.store.doorkeeper_of('zcode')['session_id'], 'sess-dk')
+
+    def test_force_returns_false_on_a_poisoned_request(self):
+        # 兜底从请求记录取值：手改坏的记录（机器名越界、harness 不在枚举）按
+        # 「不是删 harness 请求」处理——返回 False，登记与请求都不动
+        self.store.register('a1', 'sid-a1')
+        self.store.set_harness_doorkeeper('zcode', 'sess-dk')
+        rec = ops.harness_delete(self.store, 'local', 'zcode')
+        path = self.store.requests_dir / 'pending' / (rec['id'] + '.json')
+        poisoned = read_json(path)
+        poisoned['machine'] = '../..'
+        write_json(path, poisoned)
+        self.assertFalse(ops.harness_delete_force(self.store, rec['id']))
+        self.assertEqual(self.store.doorkeeper_of('zcode')['session_id'], 'sess-dk')
+        poisoned['harness'] = 'wb'
+        poisoned['machine'] = 'local'
+        write_json(path, poisoned)
+        self.assertFalse(ops.harness_delete_force(self.store, rec['id']))
+        self.assertEqual(self.store.doorkeeper_of('zcode')['session_id'], 'sess-dk')
+
+    def test_sessions_sorted_valid_only_and_bad_doorkeeper_sid_none(self):
+        self.store.register('b', 'sid-b')
+        self.store.register('a', 'sid-a')
+        rec = self.store.agent('a')
+        rec['session_id'] = '坏 会话'                            # 不合法的会话 ID：不进 sessions
+        write_json(self.store.agents_dir / 'a.json', rec)
+        self.store.register('c', 'sid-c', machine='OFFICE-PC')   # 别的部门的成员不动
+        self.store.set_harness_doorkeeper('zcode', 'not a key')  # 登记的会话 ID 不合法
+        out = ops.harness_delete(self.store, 'local', 'zcode')
+        self.assertEqual(out['sessions'], ['sid-b'])             # 排序、只留合法的
+        self.assertIsNone(out['doorkeeper_sid'])
+        self.assertEqual([r['name'] for r in self.store.list_agents()], ['c'])
+        self.assertEqual(machines.sync_state(self.store, 'OFFICE-PC')['pending_purge'], [])
+
+    def test_remote_dept_delete_purges_that_machine(self):
+        self.store.register('r1', 'sid-r1', 'OFFICE-PC', '', harness='zcode')
+        self.store.set_harness_doorkeeper('OFFICE-PC__zcode', 'sess-dk')
+        out = ops.harness_delete(self.store, 'OFFICE-PC', 'zcode')
+        self.assertEqual((out['machine'], out['harness'], out['sessions'], out['doorkeeper_sid']),
+                         ('OFFICE-PC', 'zcode', ['sid-r1'], 'sess-dk'))
+        self.assertEqual(self.store.list_agents(), [])
+        self.assertEqual(machines.sync_state(self.store, 'OFFICE-PC')['pending_purge'],
+                         ['archive/r1/', 'outbox/r1/', 'wakestate/r1/'])
+        self.assertEqual(self.store.doorkeeper_of('OFFICE-PC__zcode')['session_id'], 'sess-dk')
+
+    def test_force_gates_on_kind(self):
+        self.store.set_harness_doorkeeper('zcode', 'sess-dk')
+        agent = self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': 'A'})
+        create = self.store.write_request({'kind': 'harness', 'machine': 'local', 'harness': 'zcode',
+                                           'token': 'tok'})                              # kind=harness 不算
+        for rid in (agent['id'], 'no-such-rid', create['id']):
+            with self.subTest(rid=rid):
+                self.assertFalse(ops.harness_delete_force(self.store, rid))
+        self.assertEqual(self.store.doorkeeper_of('zcode')['session_id'], 'sess-dk')   # 没误删
+        self.assertEqual(len(self.store.pending_requests()), 2)                        # 一条都没动
+
+    def test_force_gates_on_clear_failure_and_missing_registration(self):
+        # R34：登记没删掉（被并发读句柄占着）时不动任何东西——返回 False，请求留在原地
+        self.store.set_harness_doorkeeper('zcode', 'sess-dk')
+        out = ops.harness_delete(self.store, 'local', 'zcode')
+        with mock.patch.object(Store, 'clear_harness_doorkeeper', return_value=False):
+            self.assertFalse(ops.harness_delete_force(self.store, out['id']))
+        self.assertEqual(self.store.doorkeeper_of('zcode')['session_id'], 'sess-dk')
+        self.assertIsNotNone(self.store.request_any(out['id']))
+        # 登记文件本来就不在（贴话那步刚清掉登记、请求还没销的边角）也算「调用之后不在」：
+        # clear 给 True，照旧销账——不然这个边角谁也收不了尾
+        (self.store.doorkeepers_dir / 'zcode.json').unlink()
+        self.assertTrue(ops.harness_delete_force(self.store, out['id']))
+        self.assertIsNone(self.store.request_any(out['id']))
+
+    def test_in_flight_delete_request_blocks_a_second_delete(self):
+        # R35：删除在途（守护会话还没注销）再删一次不写第二条请求——不然注销之后会留下
+        # 一条谁也不消费的幽灵请求
+        self.store.register('a1', 'sid-a1')
+        self.store.set_harness_doorkeeper('zcode', 'sess-dk')
+        first = ops.harness_delete(self.store, 'local', 'zcode')
+        for where in ('pending', 'claimed'):
+            with self.subTest(where=where):
+                if where == 'claimed':
+                    replace_retry(self.store.requests_dir / 'pending' / (first['id'] + '.json'),
+                                  self.store.requests_dir / 'claimed' / (first['id'] + '.json'))
+                with self.assertRaises(ops.Invalid) as cm:
+                    ops.harness_delete(self.store, 'local', 'zcode')
+                self.assertEqual(str(cm.exception), '这个 harness 的删除已经在进行中')
+        ids = ([r['id'] for r in self.store.pending_requests()]
+               + [r['id'] for r in self.store.claimed_requests()])
+        self.assertEqual(ids, [first['id']])                                          # 仍只有那一条
+        self.assertEqual(self.store.doorkeeper_of('zcode')['session_id'], 'sess-dk')  # 登记不动
+
+    def test_in_flight_delete_for_other_dept_does_not_block(self):
+        # 别的机器／别的 harness 的在途删除不拦本部门的删除
+        self.store.set_harness_doorkeeper('zcode', 'sess-dk')
+        self.store.register('a1', 'sid-a1')
+        for machine, harness in (('OFFICE-PC', 'zcode'), ('local', 'wb')):
+            with self.subTest(machine=machine, harness=harness):
+                self.store.write_request({'kind': 'harness-delete', 'machine': machine,
+                                          'harness': harness, 'token': 'tok', 'sessions': [],
+                                          'doorkeeper_sid': 'x'})
+                out = ops.harness_delete(self.store, 'local', 'zcode')
+                self.assertEqual(out['machine'], 'local')
+                self.assertTrue(self.store.cancel_request(out['id']))   # 收掉本部门的这条，别拦下一次
+        deletes = sorted((r['machine'], r['harness']) for r in self.store.pending_requests()
+                         if r['kind'] == 'harness-delete')
+        self.assertEqual(deletes, [('OFFICE-PC', 'zcode'), ('local', 'wb')])
+
+
+class TestClearHarnessDoorkeeper(_NamesFileTest):
+    """clear_harness_doorkeeper 的返回值（R34）：True＝调用之后登记文件不在（这次删掉的、
+    或本来就不在）；False 只表示「文件还在、这次没删掉」。"""
+
+    def test_missing_file_is_true(self):
+        self.assertTrue(self.store.clear_harness_doorkeeper('zcode'))
+
+    def test_occupied_forever_is_false_and_file_stays(self):
+        self.store.set_harness_doorkeeper('zcode', 'sess-dk')
+        target = self.store.doorkeepers_dir / 'zcode.json'
+        real_unlink = Path.unlink
+
+        def always_busy(self_path, *args, **kwargs):
+            if self_path == target:
+                raise PermissionError(32, '文件被别的进程占着')
+            return real_unlink(self_path, *args, **kwargs)
+
+        with mock.patch.object(Path, 'unlink', always_busy):
+            self.assertFalse(self.store.clear_harness_doorkeeper('zcode'))
+        self.assertTrue(target.exists())     # 登记还在：调用方必须不销账
+
+    def test_occupied_briefly_then_released_is_true(self):
+        self.store.set_harness_doorkeeper('zcode', 'sess-dk')
+        target = self.store.doorkeepers_dir / 'zcode.json'
+        real_unlink = Path.unlink
+        state = {'bumps': 0}
+
+        def flaky(self_path, *args, **kwargs):
+            if self_path == target and state['bumps'] < 3:
+                state['bumps'] += 1
+                raise PermissionError(32, '文件被别的进程占着')
+            return real_unlink(self_path, *args, **kwargs)
+
+        with mock.patch.object(Path, 'unlink', flaky):
+            self.assertTrue(self.store.clear_harness_doorkeeper('zcode'))
+        self.assertFalse(target.exists())
 
 
 class TestRealRouter(unittest.TestCase):

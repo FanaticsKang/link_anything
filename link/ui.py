@@ -1,7 +1,8 @@
 """可视化界面：snapshot 把 data/ 组装成一份 JSON 快照（数据层），UiServer 起只听 127.0.0.1 的 http 服务
-（页面本身、不需要令牌的 /logo/<harness>.png、带令牌的 /api/state，与带令牌的十条 POST：/api/department/name、
-/api/router/start、/api/router/stop，六个写接口 /api/agent/create、/api/harness/create、/api/group/create、
-/api/agent/delete、/api/request/cancel、/api/request/resend，与桥的开关 /api/bridge/toggle），run 是 link ui 的入口。
+（页面本身、不需要令牌的 /logo/<harness>.png、带令牌的 /api/state，与带令牌的十四条 POST：/api/department/name、
+/api/router/start、/api/router/stop，十个写接口 /api/agent/create、/api/harness/create、/api/group/create、
+/api/agent/delete、/api/request/cancel、/api/request/resend，四条 harness 流程的 /api/harness/delete、
+/api/harness/delete/force、/api/harness/cancel、/api/harness/retry，与桥的开关 /api/bridge/toggle），run 是 link ui 的入口。
 
 快照只读：读文件不改名、不删除、不持目录锁，不调用任何收取类函数（poll_inbox、poll_spool、claim*）；待收的消息
 留在收件箱里，等 agent 自己收取。写入原有三处：改名（POST /api/department/name）经 ops.save_department_name
@@ -14,7 +15,13 @@
 给它的会话留注销通知、写一条归档请求；取消请求（/api/request/cancel）删 pending/claimed 里的请求文件；重发
 （/api/request/resend）把 claimed 里的请求挑回 pending。第五期加桥的开关（POST /api/bridge/toggle，同样验过令牌
 才动盘）：经 ops.set_bridge 读—改—写 bridge.json，router 在线就接着停了再拉起（同上面两条启停）。
-除此之外不写、不改名、不删除任何文件。
+跨机器那期（Task 12）再加四条 harness 流程接口：删除（/api/harness/delete，确认即删身份＋一条
+kind=harness-delete 的请求，flows 的监视线程盯收尾）、强删（/api/harness/delete/force，守护会话不在了
+时直接清登记与请求）、取消与重试（/api/harness/cancel、/api/harness/retry，对在建的请求）；建部门
+（/api/harness/create）同批重写成 {machine, harness, host?, port?, key?, machine_id?} 的完整表单。
+五条 harness 路由的错误约定与旧写接口不同（spec §5.3、§7 要求界面给出具体原因）：Invalid 400 带原因、
+NotFound／编号找不到 404、登记没删成 409——旧写接口那句固定的「参数不合法」不带原因，只留给建 agent、
+建群等旧接口。除写接口写下的请求文件与机器记录（经 ops／flows）之外，不写、不改名、不删除任何文件。
 第四期给"添加成员"的请求体加可选字段 project（值必须在项目注册表的标题里，缺席或空串当没填，
 见 _body_project 与 ops.request_agent 的 ⑥）。
 Store(data_root) 与其它 link 命令一样，在新的或空的数据根下会建出标准骨架目录。正在被写、被挪走的
@@ -22,8 +29,11 @@ Store(data_root) 与其它 link 命令一样，在新的或空的数据根下会
 快照的字段（页面按它取值，名字固定）：
   now、router_alive、errors：当前时间、router 在不在线、读不出或不可用的记录（每项一个文件）；
   departments：每个部门（某台机器上的一个 harness）一块，按 (harness, machine) 排序，含 harness、machine、
+    machine_id（跨机器那期：'local' 或机器名——页面对着机器发请求用）、
     name（显示名：改过名是改过的名字，否则是 machine）、renamed（是否改过名）、logo（图标的地址
     '/logo/<harness>.png'，没有图标是 null）、doorkeeper（registered / last_patrol / stale）、agents；
+    sync（跨机器那期：本机部门 null；对面部门 {state, reason, last_sync, clock_offset}——机器记录里
+    router 那组同步健康）、projects（那台机器注册表里的项目标题数组）；
     每个 agent 含 name、harness、desc、session_id、enrolled_at、last_seen、channel、pending、stuck、groups、
     project（第四期：所属项目的标题，记录里带非空字符串才有，否则 null）。
     部门从 agent 记录推导，∪ 上只有值守登记、还没有 agent 的 harness（machine 取本机、agents 空数组）——
@@ -33,7 +43,12 @@ Store(data_root) 与其它 link 命令一样，在新的或空的数据根下会
     桥的两个服务身份（workbuddy、workbuddy-gw）不进 departments 与 groups（第五期，见 _is_service）。
   requests：进行中的操作（界面写下的请求），pending 与 claimed 合并、按 id 排序，每项含 id、kind、
     harness（记录里没有按 ''，不推导成 zcode）、name（记录里带 name 才有，哪种 kind 都可能带）、
-    state（'pending' 或 'claimed'）、ts。
+    state（'pending' 或 'claimed'）、ts；建 harness 与删 harness 的两类请求不在这里——它们走 harness_flows
+    （跨机器那期）。
+  machines：连过的机器（跨机器那期，machines.list_machines，按机器名排序），每项含 machine、host、port、
+    phase、sync、reason、last_sync、clock_offset（界面与 router 两组字段的并）；
+  harness_flows：在建与在删的 harness（跨机器那期，flows.flow_views——两类 harness 请求各一块）；
+  clock_warn：同步时钟差的警告阈值（秒，sync.CLOCK_WARN——页面判「请校时」用这个数，不把常数抄进页面）。
   projects：项目注册表的标题数组（第四期，注册表顺序）；注册表还没同步出来是空数组——正常状态，
     不报 errors。
   bridge：桥的一段（第五期，只读）——configured（bridge.json 里开关开着）、port（缺了、不合法按默认端口）、
@@ -44,11 +59,13 @@ http 服务：只监听 127.0.0.1；令牌用 secrets 生成，只存在服务�
 http://127.0.0.1:<端口>/#token=<令牌>。GET 只有四条路：/ 返回页面壳（标记＋对样式与脚本的引用，不含任何数据）；
 /api/state 验过令牌后返回 snapshot 的 JSON，读数据出错回 500（原因在终端留一行，连续相同的只打一次）；
 /logo/<harness>.png 返回部门的图标，不需要令牌（图里没有任何数据）；/static/<名字> 返回壳引用的样式或脚本
-文件（静态资产，同样不带任何数据）。POST 有十条：/api/department/name、六个写接口（建 agent、建部门、建群、
-删 agent、取消与重发请求）与桥的开关 /api/bridge/toggle 都收一个 JSON 请求体——Host、路径、令牌依次验过之后才读
-（最多 MAX_BODY 字节）与解析（_read_json_body，改名、写接口与桥的开关共用）；/api/router/start 与
-/api/router/stop——同样验过之后启停 router，都不接收请求体（带了就 400）。十条都回 200，或出错时固定的一句
-（JSON）——处理函数里 ops 抛的任何异常都回 500 固定正文（不枚举异常类型），原因经 report_state_error 在终端留一行。
+文件（静态资产，同样不带任何数据）。POST 有十四条：/api/department/name、十个写接口（建 agent、建部门、建群、
+删 agent、取消与重发请求，跨机器那期再加删 harness、强删、取消与重试建 harness）与桥的开关 /api/bridge/toggle
+都收一个 JSON 请求体——Host、路径、令牌依次验过之后才读（最多 MAX_BODY 字节）与解析（_read_json_body，改名、
+写接口与桥的开关共用）；/api/router/start 与 /api/router/stop——同样验过之后启停 router，都不接收请求体
+（带了就 400）。十四条都回 200，或出错时一句说明（JSON）——旧写接口是固定的一句，五条 harness 路由带具体
+原因（见上面那段）；处理函数里 ops 抛的意外异常都回 500 固定正文（不枚举异常类型），原因经 report_state_error
+在终端留一行。
 启动与桥的开关共用一把锁（UiServer.start_lock）：同一时刻只许一个请求在启停 router，其余回 409。
 验过令牌之后、发出任何回应之前，先把声明的请求体读完（最多 DRAIN_MAX）。拒绝的请求与被拒的其它方法（PUT、DELETE、
 PATCH、HEAD）则在回应发出之后、关连接之前，把声明了却还没读的请求体限时读掉（只丢不解析，至多 DRAIN_SECONDS、
@@ -77,7 +94,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from link import bridge, ops, router, wake
+from link import bridge, dept, machines, ops, remote, router, wake
 from link.ported import now, read_json, read_text_retry, valid_key
 from link.store import SERVICE_SID_PREFIX, Store
 
@@ -236,22 +253,26 @@ def _messages(store, members) -> tuple[list[dict], bool]:
     return msgs[-MAX_MESSAGES:], len(msgs) > MAX_MESSAGES
 
 
-def _doorkeeper(store, key, ts, errors) -> dict:
+def _doorkeeper(store, key, ts, errors, clock_offset=0.0) -> dict:
     """部门标题栏的三个字段：registered、last_patrol、stale；key 是部门的键 (harness, machine)。
 
-    值守登记按部门（harness）存：读本部门 key[0] 的记录（doorkeeper_of），记录不带机器，同
-    harness 的部门都算这一份。last_patrol 不是时间戳（_time_or_none）按空值。读登记、判失联
-    出错（文件读不出、不是 JSON、记录不是字典、last_patrol 不是数字）时只报
-    'doorkeepers/<harness>.json'，按未登记处理。"""
+    值守登记按部门 ID 存（doorkeeper_of）：key 里的 machine 是显示名，本机（machine 就是这台
+    机器的名字）部门的 ID 是 harness 名，对面是 机器__harness。last_patrol 不是时间戳
+    （_time_or_none）按空值。读登记、判失联出错（文件读不出、不是 JSON、记录不是字典、
+    last_patrol 不是数字）时只报 'doorkeepers/<部门 ID>.json'，按未登记处理。clock_offset
+    是对面机器的时钟差（中心 − 对面）：登记是对面写的正本、巡检章按对面时钟盖，失联判定
+    先补差（R38）；last_patrol 照原值下发——页面的相对时间自己补差，不双重修正。"""
     info = {'registered': False, 'last_patrol': None, 'stale': False}
+    # 部门 ID 从 (harness, machine) 拼：本机的 machine 在 key 里是显示名，先归回 'local'
+    did = dept.dept_id(dept.LOCAL if key[1] == ops.this_machine() else key[1], key[0])
     try:
-        rec = store.doorkeeper_of(key[0])
+        rec = store.doorkeeper_of(did)
         if isinstance(rec, dict) and rec:
             # 先判失联再改 info：判失联要再读一次登记，可能抛错；它抛错时 info 还是"未登记"，不会被改了一半
-            stale = wake.patrol_stale(store, key[0], ts)
+            stale = wake.patrol_stale(store, did, ts, clock_offset)
             info.update(registered=True, last_patrol=_time_or_none(rec.get('last_patrol')), stale=stale)
     except (OSError, ValueError, TypeError, AttributeError):
-        errors.append('doorkeepers/%s.json' % key[0])
+        errors.append('doorkeepers/%s.json' % did)
     return info
 
 
@@ -287,6 +308,8 @@ def _requests(store, errors) -> list[dict]:
             rid = rec.get('id')
             if not (isinstance(rid, str) and rid):
                 rid = f.name[:-5]
+            if rec.get('kind') in ('harness', 'harness-delete'):
+                continue   # 建/删 harness 的两类请求走 harness_flows（跨机器那期）：不进"进行中的操作"
             item = {'id': rid, 'kind': _text(rec.get('kind'), ''),
                     'harness': _text(rec.get('harness'), '')}
             name = rec.get('name')
@@ -299,16 +322,18 @@ def _requests(store, errors) -> list[dict]:
     return items
 
 
-def _doorkeeper_harnesses(store, errors) -> list[str]:
-    """有值守登记的部门名（harness），按文件名排序——部门推导的另一半：只有值守、
-    还没有 agent 的 harness 也算一个部门。
+def _doorkeeper_depts(store, errors) -> list[tuple[str, str]]:
+    """有值守登记的部门 (harness, machine)，按文件名排序——部门推导的另一半：只有值守、
+    还没有 agent 的部门也算一个。文件名就是部门 ID（本机 zcode、对面 机器__harness），用
+    dept_split 拆成 (harness, machine)；本机部门的 machine 是 'local'，出部门块时再换成
+    本机名（snapshot 的并集处）。
 
     读法照 _requests：读不出的（不是 JSON、解不成 UTF-8、被占着）与读出来不是对象的报
-    'doorkeepers/<文件名>' 进 errors 后跳过（这样的 harness 认不出来，出不了部门块）；
+    'doorkeepers/<文件名>' 进 errors 后跳过（这样的部门认不出来，出不了部门块）；
     正好在被改写、被替换的（FileNotFoundError）当它不存在。"""
     if not store.doorkeepers_dir.is_dir():
         return []
-    harnesses = []
+    depts = []
     for f in sorted(store.doorkeepers_dir.glob('*.json')):
         try:
             rec = json.loads(read_text_retry(f))
@@ -318,10 +343,11 @@ def _doorkeeper_harnesses(store, errors) -> list[str]:
             errors.append('doorkeepers/' + f.name)
             continue
         if isinstance(rec, dict):
-            harnesses.append(f.name[:-5])
+            machine, harness = dept.dept_split(f.name[:-5])
+            depts.append((harness, machine))
         else:
             errors.append('doorkeepers/' + f.name)
-    return harnesses
+    return depts
 
 
 def logo_url(harness: object) -> str | None:
@@ -544,13 +570,52 @@ def _bridge_section(store, errors) -> dict:
             'events': _tail_lines(store.log_dir / 'bridge.log', BRIDGE_LOG_BYTES, BRIDGE_EVENTS)}
 
 
+def _sync_fields(rec) -> dict:
+    """机器记录里 router 那组同步字段的钉型版本 {state, reason, last_sync, clock_offset}：
+    state、reason 非字符串按 None，last_sync 不是时间戳按 None（_time_or_none），clock_offset
+    不是有限数字按 0.0。记录是 new_machine_record 建齐四键的，手改坏也照旧下发——页面的
+    同步一栏不能因为一个坏值空掉，整份快照也不能混进 NaN（allow_nan=False 会整页 500）。"""
+    offset = rec.get('clock_offset')
+    return {'state': rec.get('sync') if isinstance(rec.get('sync'), str) else None,
+            'reason': rec.get('reason') if isinstance(rec.get('reason'), str) else None,
+            'last_sync': _time_or_none(rec.get('last_sync')),
+            'clock_offset': offset if _finite_number(offset) else 0.0}
+
+
+def _machines_section(store) -> list[dict]:
+    """连过的机器（跨机器那期）：machines.list_machines 整理成 {machine, host, port, phase,
+    sync, reason, last_sync, clock_offset}，按机器名排序——页面的「连过的机器」，port 与
+    同步健康都要显示。host、phase 非字符串按 None，port 不是有限数字按 None；手改坏的
+    记录连自己是谁（machine）都不知道的不出块。"""
+    items = []
+    for rec in machines.list_machines(store):
+        name, host, phase, port = rec.get('machine'), rec.get('host'), rec.get('phase'), rec.get('port')
+        if not isinstance(name, str) or not name:
+            continue
+        # sync 给机器记录里的原值（'none'/'online'/…），departments[].sync 才是 _sync_fields
+        # 那份 {state, …}——两处名字不同，页面按各自的一栏取
+        healthy = _sync_fields(rec)
+        items.append({'machine': name,
+                      'host': host if isinstance(host, str) else None,
+                      'port': port if _finite_number(port) else None,
+                      'phase': phase if isinstance(phase, str) else None,
+                      'sync': healthy['state'], 'reason': healthy['reason'],
+                      'last_sync': healthy['last_sync'], 'clock_offset': healthy['clock_offset']})
+    items.sort(key=lambda item: item['machine'])
+    return items
+
+
 def snapshot(store, ts=None) -> dict:
     """把 data/ 组装成一份快照（只读）；ts 省略时取当前时间。
 
     一个坏记录只报进 errors（每项一个文件），其余照常——不让一个坏文件拖垮整页。
     第四期加两项：顶层 projects（项目注册表的标题数组，store.projects 宽容读——注册表
     还没同步出来是空数组，不报 errors）与每个 agent 的 project（记录里带非空字符串
-    才有，否则 None）。"""
+    才有，否则 None）。跨机器那期（Task 12）再加：machines（连过的机器）、harness_flows
+    （在建与在删的 harness，flows.flow_views——flows 在函数里 import，与 run() 同一条
+    纪律）、clock_warn（sync.CLOCK_WARN，页面判「请校时」），部门的 machine_id、sync
+    （对面的同步健康）与 projects（那台机器注册表里的项目）；R36 又加 pubkeys（本机
+    ~/.ssh 里公钥的名字，新建表单的密钥下拉用——remote 已在顶层 import）。"""
     ts = now() if ts is None else ts
     errors = []
     try:
@@ -599,27 +664,40 @@ def snapshot(store, ts=None) -> dict:
                        and rec.get('project') else None,
         })
 
-    # 门部门∪值守：只有值守登记、还没有 agent 的 harness 也出一块（machine 取本机、agents 空）——
-    # 值守在哪个部门，页面就看得见哪个部门。已有 agent 的 harness（哪怕都在别的机器上）不另出
-    # 本机的空块：它的块已经有了，值守栏本来就读本部门的登记、与机器无关
-    present = {harness for harness, _machine in by_department}
-    for harness in _doorkeeper_harnesses(store, errors):
-        if harness not in present:
-            by_department[(harness, ops.this_machine())] = []
+    # 门部门∪值守：只有值守登记、还没有 agent 的部门也出一块（agents 空数组）——值守在哪个
+    # 部门，页面就看得见哪个部门。登记文件名（部门 ID）拆出的 machine 是 'local'（本机登记文件）
+    # 时换成本机显示名；按换完之后的部门键判重：本机有值守、agent 都在别的机器上的 harness，
+    # 本机这个部门照样出一块空块——那是个真的部门，不是重复
+    for harness, machine in _doorkeeper_depts(store, errors):
+        key = (harness, ops.this_machine() if machine == dept.LOCAL else machine)
+        if key not in by_department:
+            by_department[key] = []
 
     # 部门按 (harness, machine) 排序，不按显示名：改名不挪动部门的位置
     departments = []
     for key in sorted(by_department):
         harness, machine = key
         display, renamed = ops.display_name(dept_names, harness, machine)
+        # 跨机器那期：machine_id 是发请求时对得回机器记录的那个名字（本机 'local'，key 里的
+        # machine 是显示名、本机就是这台机器自己的名字）；对面的部门带上机器记录里 router
+        # 那组同步健康，项目清单按部门的机器读各自的注册表
+        machine_id = dept.LOCAL if machine == ops.this_machine() else machine
+        mrec = machines.get_machine(store, machine_id) or {} if machine_id != dept.LOCAL else {}
+        sync = None if machine_id == dept.LOCAL else _sync_fields(mrec)
         departments.append({
             'harness': harness,
             'machine': machine,
+            'machine_id': machine_id,
             'name': display,
             'renamed': renamed,
             'logo': logo_url(harness),
-            'doorkeeper': _doorkeeper(store, key, ts, errors),
+            # 对面部门的失联判定补上那台机器的时钟差（R38）——就是 sync 里那个数，不再读一遍记录
+            'doorkeeper': _doorkeeper(store, key, ts, errors,
+                                      0.0 if sync is None else sync['clock_offset']),
             'agents': by_department[key],
+            'sync': sync,
+            'projects': [p.get('title') for p in store.projects(machine_id)
+                         if isinstance(p.get('title'), str)],
         })
     groups = []
     for members in blocks:
@@ -633,12 +711,23 @@ def snapshot(store, ts=None) -> dict:
             'truncated': truncated,
             'messages': messages,
         })
+    # 跨机器那期：flows 与 sync 都在函数里 import——flows 的函数里要 import ops（顶层互
+    # import 会成环），sync 顶层拖着 remote；ui 不在钩子热路径上，这两个 import 不付热路径的钱
+    from link import flows
+    from link import sync    # 只取 CLOCK_WARN 一个常数
     return {'now': ts, 'router_alive': router_alive, 'errors': errors,
             'departments': departments, 'groups': groups, 'requests': requests,
             # 第四期：项目注册表的标题数组（注册表顺序）。注册表还没同步出来（值守头一轮
             # 巡检之前）是空数组——那是正常状态，不报 errors；读不出的 store.projects 同样宽容成 []
             'projects': [p.get('title') for p in store.projects()
                          if isinstance(p.get('title'), str)],
+            # 跨机器那期：连过的机器、在建/在删的 harness 流程、时钟差的警告阈值
+            'machines': _machines_section(store),
+            'harness_flows': flows.flow_views(store),
+            'clock_warn': sync.CLOCK_WARN,
+            # R36：新建 harness 表单里密钥下拉的候选——只有 ~/.ssh/*.pub 的文件名（去掉 .pub），
+            # 没有密钥内容；pubkey_choices 本就按名字排序，这里再排一遍不依赖那个约定
+            'pubkeys': sorted(remote.pubkey_choices()),
             'bridge': _bridge_section(store, errors)}
 
 
@@ -665,11 +754,13 @@ DRAIN_MAX = 65536
 # 回应发出之后还剩声明了却没读的请求体时，关连接之前最多再花这么多秒把它读掉（_drain_left）。
 # 是总时长而不是单次读的超时：对端慢慢发，循环也要在时限内自己停
 DRAIN_SECONDS = 0.5
-# POST 只认这些路径，其余 404（前三个是改名与 router 的启停，中间六个是第三期的写接口，最后一个是第五期桥的开关）
+# POST 只认这些路径，其余 404（前三个是改名与 router 的启停；中间六个是第三期的写接口；
+# 再四条是跨机器那期的 harness 流程——删、强删、取消、重试；最后一个是第五期桥的开关）
 POST_ROUTES = ('/api/department/name', '/api/router/start', '/api/router/stop',
                '/api/agent/create', '/api/harness/create', '/api/group/create',
                '/api/agent/delete', '/api/request/cancel', '/api/request/resend',
-               '/api/bridge/toggle')
+               '/api/harness/delete', '/api/harness/delete/force', '/api/harness/cancel',
+               '/api/harness/retry', '/api/bridge/toggle')
 # GET /logo/<harness>.png 只认这个形状，其余 404：harness 是图标文件的文件名，只许 1 到 64 个字母、数字、下划线、
 # 连字符——名字里有别的字符的 harness 永远没有 logo（logo_url 用的是同一条）。不做百分号解码，%2F、%20 都不认。
 # 用 \A...\Z 而不是 ^...$：$ 还会放过尾随换行（同 _LENGTH_RE）
@@ -677,11 +768,12 @@ LOGO_PATH_RE = re.compile(r'\A/logo/([A-Za-z0-9_-]{1,64})\.png\Z')
 
 
 class _Handler(BaseHTTPRequestHandler):
-    """只处理十四个请求：GET /（页面壳，不含任何数据）、GET /api/state（验过令牌后的快照 JSON）、
+    """只处理十八个请求：GET /（页面壳，不含任何数据）、GET /api/state（验过令牌后的快照 JSON）、
     GET /logo/<harness>.png（部门的图标，不需要令牌）、GET /static/<名字>（壳引用的样式与脚本文件，
-    不需要令牌）；十条 POST——/api/department/name（验过令牌后给
-    部门改名）、/api/router/start 与 /api/router/stop（验过令牌后启动、停止 router），与七个收 JSON 请求体的
-    写接口（验过令牌后才读：建 agent、建部门、建群、删 agent、取消与重发请求、桥的开关 /api/bridge/toggle）。
+    不需要令牌）；十四条 POST——/api/department/name（验过令牌后给
+    部门改名）、/api/router/start 与 /api/router/stop（验过令牌后启动、停止 router），与十一个收 JSON 请求体的
+    写接口（验过令牌后才读：建 agent、建部门、建群、删 agent、取消与重发请求、删 harness、强删、取消与重试建
+    harness、桥的开关 /api/bridge/toggle）。
     其余一律拒绝；拿不准的请求（头缺失、畸形、对不上）也一律拒绝。
 
     带着没读完的请求体关连接，Windows 会发 RST，客户端有一定概率收不到刚发出的回应。所以 POST 与被拒的其它方法
@@ -736,6 +828,10 @@ class _Handler(BaseHTTPRequestHandler):
                      '/api/agent/delete': self._agent_delete,
                      '/api/request/cancel': self._request_cancel,
                      '/api/request/resend': self._request_resend,
+                     '/api/harness/delete': self._harness_delete,
+                     '/api/harness/delete/force': self._harness_delete_force,
+                     '/api/harness/cancel': self._harness_cancel,
+                     '/api/harness/retry': self._harness_retry,
                      '/api/bridge/toggle': self._bridge_toggle}.get(path)
             if route is None:
                 self._reply(404, _NOT_FOUND)        # POST_ROUTES 里有、却没有处理函数的路径
@@ -941,7 +1037,7 @@ class _Handler(BaseHTTPRequestHandler):
         中途失败 500 {'error': 'write_failed' | 'stop_failed' | 'spawn_failed'}（ops.BridgeControlFailed 说出
         在哪一步，原始的 OSError 经 report_state_error 在终端留一行）；其余任何异常 500 固定句，同其它写接口。
         no_heartbeat 也回应 200，但照 _router_start 的先例经 report_state_error 在终端留一行。
-        start_lock 在 try/finally 里释放：失败也不留着。"""
+        start_lock 在 try/finally 里释放：失败也不留着；回应在释放之后才发，拿到回应（哪怕 500）就可以立刻重试。"""
         req, problem = self._read_json_body()
         if problem is not None:
             return
@@ -956,22 +1052,27 @@ class _Handler(BaseHTTPRequestHandler):
             result = ops.set_bridge(self.server.store, on)
         except ops.BridgeControlFailed as e:
             self.server.report_state_error(e.exc)
-            self._json(500, {'error': e.outcome})
-            return
+            reply = (500, {'error': e.outcome}, False)
         except Exception as e:  # noqa: BLE001  接任何异常，同其它写接口（心跳文件坏了时 router_alive() 抛的不是 OSError）
             self.server.report_state_error(e)
-            self._json(500, {'error': '处理失败，稍后重试'})
-            return
+            reply = (500, {'error': '处理失败，稍后重试'}, False)
+        else:
+            if result['outcome'] == 'no_heartbeat':
+                # 照 _router_start 的先例：router 没重新起来也得让人在终端看见原因，且不重置 last_state_error
+                self.server.report_state_error(
+                    RuntimeError('router 拉起后 %s 秒内没有写出心跳，原因看 log/router-stderr.log' % ops.START_WAIT))
+                reply = (200, {'outcome': result['outcome']}, False)
+            else:
+                reply = (200, {'outcome': result['outcome']}, True)
         finally:
             self.server.start_lock.release()
-        if result['outcome'] == 'no_heartbeat':
-            # 照 _router_start 的先例：router 没重新起来也得让人在终端看见原因，且不重置 last_state_error
-            self.server.report_state_error(
-                RuntimeError('router 拉起后 %s 秒内没有写出心跳，原因看 log/router-stderr.log' % ops.START_WAIT))
-            self._json(200, {'outcome': result['outcome']})
-            return
-        self.server.last_state_error = None   # 成功：同一个错下次再出现要重新打
-        self._json(200, {'outcome': result['outcome']})
+        # 应答在锁内算好（状态码、正文、算不算成功），发出去一定在 finally 放开锁之后：原先失败分支在锁内
+        # 就把 500 发出去，操作者拿到回应立刻重试（或页面下一轮轮询）会撞上还没放开的锁、得到一个假的
+        # 409 'starting'——窗口只有毫秒级，也是真实的产品时序
+        status, body, ok = reply
+        if ok:
+            self.server.last_state_error = None   # 成功：同一个错下次再出现要重新打
+        self._json(status, body)
 
     def _rename(self) -> None:
         """POST /api/department/name：给部门改名。请求体是一个 JSON 对象 {"harness": …, "machine": …, "name": …}，
@@ -981,11 +1082,14 @@ class _Handler(BaseHTTPRequestHandler):
         if problem is not None:
             return
         # known（现有部门）也在 try 里算：_agent_records 抛的不止 OSError（agent 记录嵌套太深时 json.loads
-        # 抛 RecursionError），同样走下面的兜底回 500，不让连接就这么断掉。部门＝agent 记录推导的 ∪ 只有
-        # 值守登记的（(harness, 本机)，与快照同一条推导）——值守登记了、还没有 agent 的部门也改得名
+        # 抛 RecursionError），同样走下面的兜底回 500，不让连接就这么断掉。部门＝agent 记录推导的 ∪
+        # 值守登记的部门——登记了、还没有 agent 的部门也改得名。登记的 machine 本机是 'local'
+        #（换成本机名）、对面是登记文件名拆出的机器名（Task 1 评审：不再一律映射到本机，
+        # 否则对面部门的改名会 404）
         try:
             known = {ops.department_of(rec) for _f, rec in _agent_records(self.server.store, [])}  # 现有部门，现算
-            known.update((rec['harness'], ops.this_machine())
+            known.update((rec['harness'],
+                          ops.this_machine() if rec['machine'] in (dept.LOCAL, '') else rec['machine'])
                          for rec in self.server.store.list_doorkeepers())
             saved = ops.save_department_name(self.server.store, req.get('harness'), req.get('machine'),
                                              req.get('name'), known)
@@ -1015,7 +1119,8 @@ class _Handler(BaseHTTPRequestHandler):
         """POST /api/router/start：把 router 拉起来并等它写出心跳（ops.start_router）。回应是固定的一句（JSON）：
         带了请求体 400；已有一个启动在进行（start_lock 被占着）409，不再拉起；'started'、'already_running' 200；
         拉起出错 500 'spawn_failed'；没等到心跳 500 'no_heartbeat'。后两种的原因经 report_state_error 在终端留一行。
-        start_lock 在 try/finally 里释放：ops.start_router 抛错也不会留着不放。"""
+        start_lock 在 try/finally 里释放：ops.start_router 抛错也不会留着不放；回应在释放之后才发，
+        拿到回应（哪怕 500）就可以立刻重试。"""
         if self._body_refused():
             return
         if not self.server.start_lock.acquire(blocking=False):
@@ -1028,17 +1133,21 @@ class _Handler(BaseHTTPRequestHandler):
             outcome = ops.start_router(self.server.store)
         except Exception as e:  # noqa: BLE001
             self.server.report_state_error(e)
-            self._json(500, {'error': 'spawn_failed'})
-            return
+            reply = (500, {'error': 'spawn_failed'}, False)
+        else:
+            if outcome == 'no_heartbeat':
+                self.server.report_state_error(
+                    RuntimeError('router 拉起后 %s 秒内没有写出心跳，原因看 log/router-stderr.log' % ops.START_WAIT))
+                reply = (500, {'error': 'no_heartbeat'}, False)
+            else:
+                reply = (200, {'outcome': outcome}, True)
         finally:
             self.server.start_lock.release()
-        if outcome == 'no_heartbeat':
-            self.server.report_state_error(
-                RuntimeError('router 拉起后 %s 秒内没有写出心跳，原因看 log/router-stderr.log' % ops.START_WAIT))
-            self._json(500, {'error': 'no_heartbeat'})
-            return
-        self.server.last_state_error = None   # 启动成功：同一个错下次再出现要重新打
-        self._json(200, {'outcome': outcome})
+        # 应答在锁内算好、锁放开之后才发——为什么见 _bridge_toggle
+        status, body, ok = reply
+        if ok:
+            self.server.last_state_error = None   # 启动成功：同一个错下次再出现要重新打
+        self._json(status, body)
 
     def _router_stop(self) -> None:
         """POST /api/router/stop：请 router 退出并等它的心跳变旧（ops.stop_router）。回应是固定的一句（JSON）：
@@ -1064,7 +1173,8 @@ class _Handler(BaseHTTPRequestHandler):
         """POST /api/agent/create：把"添加成员"的表单值交给 ops.request_agent 校验后写一条创建请求进
         requests/pending/，200 回 {'ok': True, 'id': 请求编号}。请求体 {harness, name, desc, caps_mode, caps}，
         五个字段都得在（缺了 400，与体不是对象同一句，不进 ops）；第四期加可选字段 project（在项目
-        清单里才收得下；缺席或空串当没填，见 _body_project）；字段本身的校验是 ops 的事——
+        清单里才收得下；缺席或空串当没填，见 _body_project）；跨机器那期加可选字段 machine（部门 ID
+        按它拼——dept_id 归一，缺席按本机）。字段本身的校验是 ops 的事——
         Invalid 400 '参数不合法'，其余异常 500 固定句、原因进终端（同 _rename 的兜底）。"""
         req, problem = self._read_json_body()
         if problem is not None:
@@ -1072,9 +1182,16 @@ class _Handler(BaseHTTPRequestHandler):
         if not all(key in req for key in ('harness', 'name', 'desc', 'caps_mode', 'caps')):
             self._json(400, {'error': '请求体不是 JSON 对象'})
             return
+        # F1：harness／machine 非字符串回固定的「参数不合法」——machine=5 会被 dept_id
+        # 归一成本机，对着本机部门写下一条创建请求
+        if (not isinstance(req['harness'], str)
+                or not (req.get('machine') is None or isinstance(req.get('machine'), str))):
+            self._json(400, {'error': '参数不合法'})
+            return
         try:
-            rec = ops.request_agent(self.server.store, req['harness'], req['name'], req['desc'],
-                                    req['caps_mode'], req['caps'], _body_project(req))
+            rec = ops.request_agent(self.server.store, dept.dept_id(req.get('machine'), req['harness']),
+                                    req['name'], req['desc'], req['caps_mode'], req['caps'],
+                                    _body_project(req))
         except ops.Invalid:
             self._json(400, {'error': '参数不合法'})
             return
@@ -1085,21 +1202,48 @@ class _Handler(BaseHTTPRequestHandler):
         self.server.last_state_error = None   # 成功：同一个错下次再出现要重新打
         self._json(200, {'ok': True, 'id': rec['id']})
 
+    # ---- 五条 harness 流程路由（跨机器那期：错误约定见模块头——Invalid 400 带具体原因）----
+
     def _harness_create(self) -> None:
-        """POST /api/harness/create：把"新建部门"的表单值交给 ops.request_harness 校验后写一条建部门请求
-        （kind=harness，带登记令牌）进 requests/pending/，200 回 {'ok': True, 'id': 请求编号}。
-        请求体 {harness}；校验（名字合法、不与现有部门重名）是 ops 的事——Invalid 400 '参数不合法'，
-        其余异常 500 固定句、原因进终端。"""
+        """POST /api/harness/create：把"新建 harness"的表单值校验后写一条建 harness 请求
+        （kind=harness，带登记令牌）进 requests/pending/，并起流程线程（flows.start_create——
+        调用时才取模块属性，测试 patch link.flows.start_create 才拦得住），200 回 {'ok': True,
+        'id': 请求编号}。请求体 {machine: 'local'|'new'|<机器名>, harness, host?, port?, key?,
+        machine_id?}：machine_id 是"连过的机器"里选中的那台（有它就以它当机器，host／port 从
+        机器记录里带）；key 缺或 null＝不传（ssh 默认那把），'new'＝专用密钥 ~/.ssh/link_ed25519，
+        别的名字必须是本机 ~/.ssh 里现成的公钥（否则 400 '没有这把密钥'）。校验（只支持 zcode、
+        目标机器上已有、新电脑在途等）是 ops 的事。错误约定（五条 harness 路由共用）：缺必备键
+        400 '请求体不是 JSON 对象'（同旧写接口）；ops.Invalid 400 {'error': str(exc)}；ops.NotFound
+        404；其余异常 500 固定句、原因进终端（同 _rename 的兜底）。"""
         req, problem = self._read_json_body()
         if problem is not None:
             return
-        if 'harness' not in req:
+        if not all(key in req for key in ('harness', 'machine')):
             self._json(400, {'error': '请求体不是 JSON 对象'})
             return
+        from link import flows   # 函数内 import：flows 的函数里 import ops，顶层互 import 会成环
         try:
-            rec = ops.request_harness(self.server.store, req['harness'])
-        except ops.Invalid:
-            self._json(400, {'error': '参数不合法'})
+            # 密钥：'new' 拼专用密钥的路径，别的名字必须是现成公钥的名字——路径在这里拼好
+            # （正斜杠形式），记进请求，重试不再重挑
+            key = req.get('key')
+            if key is not None:
+                if key == 'new':
+                    key = (remote.ssh_dir() / 'link_ed25519').as_posix()
+                elif isinstance(key, str) and key and key in remote.pubkey_choices():
+                    key = (remote.ssh_dir() / key).as_posix()
+                else:
+                    self._json(400, {'error': '没有这把密钥'})
+                    return
+            machine = req['machine_id'] if isinstance(req.get('machine_id'), str) \
+                and req['machine_id'] else req['machine']
+            rec = ops.request_harness(self.server.store, machine, req['harness'],
+                                      req.get('host'), req.get('port'), key)
+            flows.start_create(self.server.store, rec['id'])
+        except ops.Invalid as e:
+            self._json(400, {'error': str(e)})
+            return
+        except ops.NotFound as e:
+            self._json(404, {'error': str(e)})
             return
         except Exception as e:  # noqa: BLE001  接任何异常，同 _rename（不枚举异常类型）
             self.server.report_state_error(e)
@@ -1107,6 +1251,109 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self.server.last_state_error = None   # 成功：同一个错下次再出现要重新打
         self._json(200, {'ok': True, 'id': rec['id']})
+
+    def _harness_delete(self) -> None:
+        """POST /api/harness/delete：确认删除一个 harness（界面对话框）——ops.harness_delete
+        当场删掉部门里每个 agent 的身份、写一条 kind=harness-delete 的请求，flows.start_delete_watch
+        起监视线程盯收尾，200 回 {'ok': True, 'id': 请求编号}。请求体 {machine, harness}。
+        同部门已有一条在途的删除（R35）Invalid 400 '这个 harness 的删除已经在进行中'；部门没有
+        值守登记 NotFound 404；其余同 _harness_create 的错误约定。"""
+        req, problem = self._read_json_body()
+        if problem is not None:
+            return
+        if not all(key in req for key in ('machine', 'harness')):
+            self._json(400, {'error': '请求体不是 JSON 对象'})
+            return
+        from link import flows   # 函数内 import：同 _harness_create
+        try:
+            rec = ops.harness_delete(self.server.store, req['machine'], req['harness'])
+            flows.start_delete_watch(self.server.store, rec['id'])
+        except ops.Invalid as e:
+            self._json(400, {'error': str(e)})
+            return
+        except ops.NotFound as e:
+            self._json(404, {'error': str(e)})
+            return
+        except Exception as e:  # noqa: BLE001  接任何异常，同 _rename（不枚举异常类型）
+            self.server.report_state_error(e)
+            self._json(500, {'error': '处理失败，稍后重试'})
+            return
+        self.server.last_state_error = None   # 成功：同一个错下次再出现要重新打
+        self._json(200, {'ok': True, 'id': rec['id']})
+
+    def _harness_delete_force(self) -> None:
+        """POST /api/harness/delete/force：守护会话不在了时的兜底（界面的「直接删记录」）——
+        ops.harness_delete_force 清掉该部门的值守登记、取消请求。请求体 {id}。先 store.request_any
+        找请求：没有（编号不是字符串的也算没有，不拿去拼路径）404 '没有这个请求'；force 回 False
+        到这里只剩一种原因（R34：请求不在或不是删 harness 请求——上面已排除；登记文件被占着
+        没删成）→ 409 '守护会话的登记没删掉（文件被占用），稍后再试'，请求留在原地留给下一次；
+        True 回 {'ok': True}。其余异常 500 固定句、原因进终端。"""
+        req, problem = self._read_json_body()
+        if problem is not None:
+            return
+        if 'id' not in req:
+            self._json(400, {'error': '请求体不是 JSON 对象'})
+            return
+        try:
+            found = isinstance(req['id'], str) and self.server.store.request_any(req['id']) is not None
+            done = ops.harness_delete_force(self.server.store, req['id']) if found else False
+        except Exception as e:  # noqa: BLE001  接任何异常，同 _rename（不枚举异常类型）
+            self.server.report_state_error(e)
+            self._json(500, {'error': '处理失败，稍后重试'})
+            return
+        if not found:
+            self._json(404, {'error': '没有这个请求'})
+            return
+        if not done:
+            self._json(409, {'error': '守护会话的登记没删掉（文件被占用），稍后再试'})
+            return
+        self.server.last_state_error = None   # 成功：同一个错下次再出现要重新打
+        self._json(200, {'ok': True})
+
+    def _harness_cancel(self) -> None:
+        """POST /api/harness/cancel：取消一条在途的建 harness 请求（界面对话框的「取消」）——
+        ops.harness_cancel 删请求，机器记录在且不是本机的顺手卸对面的钩子、放回 idle，200 回
+        {'ok': True}；不是在途的 harness 请求（编号不是字符串的也算没有）404 '没有这个请求'。
+        其余异常 500 固定句、原因进终端。"""
+        req, problem = self._read_json_body()
+        if problem is not None:
+            return
+        if 'id' not in req:
+            self._json(400, {'error': '请求体不是 JSON 对象'})
+            return
+        try:
+            done = isinstance(req['id'], str) and ops.harness_cancel(self.server.store, req['id'])
+        except Exception as e:  # noqa: BLE001  接任何异常，同六条写接口（不枚举异常类型）
+            self.server.report_state_error(e)
+            self._json(500, {'error': '处理失败，稍后重试'})
+            return
+        if not done:
+            self._json(404, {'error': '没有这个请求'})
+            return
+        self.server.last_state_error = None   # 成功：同一个错下次再出现要重新打
+        self._json(200, {'ok': True})
+
+    def _harness_retry(self) -> None:
+        """POST /api/harness/retry：重试一条在途的建 harness 请求（界面对话框的「重试」）——
+        ops.harness_retry 清掉 failed 与原因、重新起流程线程（机器已就绪的从等同步接上），200 回
+        {'ok': True}；不是在途的 harness 请求 404 '没有这个请求'。其余异常 500 固定句、原因进终端。"""
+        req, problem = self._read_json_body()
+        if problem is not None:
+            return
+        if 'id' not in req:
+            self._json(400, {'error': '请求体不是 JSON 对象'})
+            return
+        try:
+            done = isinstance(req['id'], str) and ops.harness_retry(self.server.store, req['id'])
+        except Exception as e:  # noqa: BLE001  接任何异常，同六条写接口（不枚举异常类型）
+            self.server.report_state_error(e)
+            self._json(500, {'error': '处理失败，稍后重试'})
+            return
+        if not done:
+            self._json(404, {'error': '没有这个请求'})
+            return
+        self.server.last_state_error = None   # 成功：同一个错下次再出现要重新打
+        self._json(200, {'ok': True})
 
     def _group_create(self) -> None:
         """POST /api/group/create：把成员名单交给 ops.create_group 建群（去重排序、两两双向落边＋一条
@@ -1300,6 +1547,10 @@ def run(data_root, port=0):
         print('错误：界面服务起不来（端口可能已被占用，换一个端口再试）：%s' % e, file=sys.stderr)
         return 1
     print('link 界面：%s（Ctrl+C 停止）' % server.url)
+    from link import flows   # 函数内 import：flows 的函数里 import ops，顶层互 import 会成环
+    rids = flows.resume(server.store)   # 上次界面退出时没做完的：监视重起、中断的标失败、收尾补做
+    if rids:
+        print('续做：%s' % '，'.join(rids))
     try:
         try:
             opened = webbrowser.open(server.url)

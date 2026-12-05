@@ -375,3 +375,90 @@ span.dept-logo.fallback {
   font-size: 13px;
   cursor: pointer;
 }
+
+/* ---- 部门标题栏的 ⋯ 菜单（Task 13）：状态…／删除 harness ---- */
+.dept-menu {
+  flex: none;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 3px;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  cursor: pointer;
+  visibility: hidden;   /* 与改名铅笔同一规矩：鼠标不在标题栏上时不显示 */
+}
+.harness-head:hover .dept-menu, .dept-menu:focus-visible { visibility: visible; }
+.dept-menu:hover { color: var(--text); }
+.menu-pop {
+  position: fixed;
+  z-index: 30;
+  min-width: 150px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: #fff;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.15);
+}
+.menu-item {
+  display: block;
+  width: 100%;
+  padding: 6px 12px;
+  border: 0;
+  border-radius: 3px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.menu-item:hover { background: var(--hover); }
+
+/* ---- 虚框部门行：建 harness 还在途的「部门」占位，点它回到进度对话框 ---- */
+.dept-ghost {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 8px 0;
+  padding: 6px 8px;
+  border: 1px dashed var(--muted);
+  border-radius: 4px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.dept-ghost .dept-name { color: var(--text); }
+.dept-ghost:hover { background: var(--hover); }
+
+/* ---- 横带里 harness 流程的行：整行可点，回到那条流程的对话框 ---- */
+.op-row.linked { cursor: pointer; }
+
+/* ---- 进度／删除对话框：步骤、那段话；状态对话框的行 ---- */
+.flow-steps { margin: 6px 0 4px; }
+.flow-step { display: flex; align-items: baseline; gap: 8px; padding: 2px 0; }
+.flow-mark { flex: none; width: 16px; text-align: center; color: var(--muted); }
+.flow-step.done { color: var(--muted); }
+.flow-step.done .flow-mark { color: var(--green); }
+.flow-step.now { font-weight: 600; }
+.flow-step.now .flow-mark { color: var(--green); }
+.flow-step.failed { color: var(--bad); }
+.flow-step.failed .flow-mark { color: var(--bad); }
+.flow-note { min-width: 0; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.flow-step.failed .flow-note { color: var(--bad); }
+.flow-text {
+  margin: 8px 0 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: #fafafa;
+  font-size: 13px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 240px;
+  overflow-y: auto;
+}
+.status-row { display: flex; gap: 12px; padding: 3px 0; }
+.status-label { flex: none; width: 76px; color: var(--muted); }
+.status-value { min-width: 0; overflow-wrap: anywhere; }
+.status-value.bad { color: var(--bad); }
+.status-clock { padding: 4px 0 0; color: var(--bad); font-size: 12px; }

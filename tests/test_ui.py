@@ -15,7 +15,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
-from link import ops, ui, wake
+from link import ops, remote, sync, ui, wake
 from link.ported import now, read_json, valid_key, write_json
 from link.store import Store
 
@@ -397,17 +397,20 @@ class _SnapshotTest(unittest.TestCase):
                          {'registered': True, 'last_patrol': None, 'stale': False})
         self.assertEqual(snap['errors'], [])
 
-    def test_doorkeeper_harness_with_agents_elsewhere_gets_no_empty_local_block(self):
-        # 值守登记的 harness 已有 agent（哪怕在别的机器上）就不另出本机的空块：
-        # 并集只补"只有值守、没有 agent"的 harness；值守栏照挂在该 harness 已有的块上
+    def test_doorkeeper_only_department_is_a_block_even_if_that_harness_has_agents_elsewhere(self):
+        # 部门＝某台机器上的一个 harness：本机登记了 wb 的值守、wb 的 agent 都在 171docker 上时，
+        # 本机的 wb 是一个真的部门——照样出一块空块（agents 空）。171docker 的 wb 是另一个部门，
+        # 本机没有 171docker__wb.json 的登记，它的值守栏按未登记算；本机 wb 那块读到 wb.json
         rec = self.store.agent('C')
         rec.update(harness='wb', machine='171docker')
         write_json(self.store.agents_dir / 'C.json', rec)
-        self.store.set_harness_doorkeeper('wb', 'sess_wb')
+        self.store.set_harness_doorkeeper('wb', 'sess_wb')             # 本机的登记：doorkeepers/wb.json
         snap = ui.snapshot(self.store, ts=1000.0)
         self.assertEqual([(d['harness'], d['machine'], len(d['agents'])) for d in snap['departments']],
-                         [('wb', '171docker', 1), ('zcode', 'ZHUANZ', 1)])
-        self.assertEqual(snap['departments'][0]['doorkeeper']['registered'], True)
+                         [('wb', '171docker', 1), ('wb', 'ZHUANZ', 0), ('zcode', 'ZHUANZ', 1)])
+        self.assertEqual([(d['harness'], d['machine'], d['doorkeeper']['registered'])
+                          for d in snap['departments']],
+                         [('wb', '171docker', False), ('wb', 'ZHUANZ', True), ('zcode', 'ZHUANZ', False)])
 
     def test_unreadable_doorkeeper_files_report_no_department(self):
         # 值守文件读不出或不成（手改过、写一半）：报 'doorkeepers/<文件名>' 进 errors 后跳过，
@@ -430,9 +433,9 @@ class _SnapshotTest(unittest.TestCase):
                          [('chatgpt', 'ZHUANZ', 'ZHUANZ', False, ['C']),
                           ('zcode', '171docker', '171docker', False, ['B']),
                           ('zcode', 'ZHUANZ', 'ZHUANZ', False, ['A'])])
-        self.store.set_harness_doorkeeper('zcode', 'sess_dk')                          # 值守记录按部门存：zcode 的记录算 zcode 部门的，与机器无关
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')                          # 值守记录按部门存：zcode.json 只算本机 zcode 部门的
         snap = ui.snapshot(self.store, ts=1000.0)
-        self.assertEqual([d['doorkeeper']['registered'] for d in snap['departments']], [False, True, True])
+        self.assertEqual([d['doorkeeper']['registered'] for d in snap['departments']], [False, False, True])
 
     def test_department_names_come_from_departments_json(self):
         write_json(Path(self._tmp.name) / 'departments.json', {'zcode': {'ZHUANZ': '研发部'}})
@@ -600,6 +603,26 @@ class TestBridgeSection(unittest.TestCase):
                           for item in self._bridge()['qa']],
                          [('q2', '', '12345', 0.0, '', 0.0, False),      # 缺时间的排最前
                           ('q1', 'c1', '正常的一问', 1000.0, None, None, False)])
+
+
+class _RecordingLock:
+    """记录型假锁（次序钉子用）：只实现服务真正调用的 acquire(blocking=False) 与 release，
+    带「现在是否持有」的标记与逐次调用记录——回应发出时锁是不是还持有，看的不是时序而是次序。"""
+
+    def __init__(self):
+        self.held = False
+        self.log = []                       # 逐次记录：('acquire', 是否取到)／('release',)
+
+    def acquire(self, blocking=False):
+        got = not self.held
+        if got:
+            self.held = True
+        self.log.append(('acquire', got))
+        return got
+
+    def release(self):
+        self.held = False
+        self.log.append(('release',))
 
 
 class _ServerTest(unittest.TestCase):
@@ -937,12 +960,13 @@ class _ServerTest(unittest.TestCase):
 
     def test_post_routes_and_methods(self):
         auth = {'Authorization': 'Bearer tok123'}
-        # POST 只认列出的十条，一条不多、一条不少（写接口加进来以后白名单照旧收紧）
+        # POST 只认列出的十四条，一条不多、一条不少（跨机器那期加四条 harness 流程路由）
         self.assertEqual(ui.POST_ROUTES,
                          ('/api/department/name', '/api/router/start', '/api/router/stop',
                           '/api/agent/create', '/api/harness/create', '/api/group/create',
                           '/api/agent/delete', '/api/request/cancel', '/api/request/resend',
-                          '/api/bridge/toggle'))
+                          '/api/harness/delete', '/api/harness/delete/force', '/api/harness/cancel',
+                          '/api/harness/retry', '/api/bridge/toggle'))
         self.assertEqual(self._post('/api/state', b'', auth)[0], 404)             # POST 只认列出的路径
         self.assertEqual(self._post('/', b'', auth)[0], 404)
         self.assertEqual(self._post('/api/nope', b'', auth)[0], 404)
@@ -1093,6 +1117,54 @@ class _ServerTest(unittest.TestCase):
         self.assertTrue(self.server.start_lock.acquire(blocking=False))
         self.server.start_lock.release()
 
+    def _pin_start_lock_replies(self):
+        """次序钉子的夹具：把启停锁换成记录型假锁，再给 _Handler._reply（所有回应的出口，_json 也走它）
+        包一层——发每次回应之前记下「此刻启停锁是否还被持有」。返回假锁；记录在 self._pinned_replies
+        （(状态码, 回应发出时锁是否被持有) 的列表），违约由调用方在请求回来之后断言——包裹层若直接抛，
+        服务线程会把连接掐断，客户端反而收不到回应。"""
+        lock = _RecordingLock()
+        self.server.start_lock = lock
+        real_reply = ui._Handler._reply
+        self._pinned_replies = replies = []
+
+        def reply(handler, status, body, content_type='text/plain; charset=utf-8', csp=False):
+            replies.append((status, lock.held))     # 先记后发：进入这一行时锁必须已经放开
+            return real_reply(handler, status, body, content_type, csp)
+
+        patcher = mock.patch.object(ui._Handler, '_reply', reply)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return lock
+
+    def test_replies_go_out_after_start_lock_is_released(self):
+        # 次序钉子（确定性：只认次序、不认时序）：启停两条路由（router 的启停与桥的开关）在失败路径上
+        # 原先在锁内就把 500 发出去——操作者拿到回应立刻重试（或页面下一轮轮询）会撞上还没放开的锁、
+        # 得到一个假的 409 'starting'。每一回发回应之前，锁都必须已经放开；/api/router/stop 不用这把锁，不在钉上。
+        lock = self._pin_start_lock_replies()
+        auth = {'Authorization': 'Bearer tok123'}
+        for name, kwargs, want in (
+                ('失败', dict(side_effect=OSError('起不来')), (500, {'error': 'spawn_failed'})),
+                ('成功', dict(return_value='started'), (200, {'outcome': 'started'})),
+                ('没等到心跳', dict(return_value='no_heartbeat'), (500, {'error': 'no_heartbeat'}))):
+            with self.subTest(route='router/start', case=name), \
+                    mock.patch('link.ops.start_router', **kwargs), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(self._post_json('/api/router/start', auth), want)
+        for name, kwargs, want in (
+                ('失败', dict(side_effect=ops.BridgeControlFailed('write_failed', OSError('写不了'))),
+                 (500, {'error': 'write_failed'})),
+                ('兜底异常', dict(side_effect=ValueError('心跳坏了')), (500, {'error': '处理失败，稍后重试'})),
+                ('成功', dict(return_value={'outcome': 'saved'}), (200, {'outcome': 'saved'})),
+                ('没等到心跳', dict(return_value={'outcome': 'no_heartbeat'}), (200, {'outcome': 'no_heartbeat'}))):
+            with self.subTest(route='bridge/toggle', case=name), \
+                    mock.patch('link.ops.set_bridge', **kwargs), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(self._write('/api/bridge/toggle', {'on': True}), want)
+        for i, (status, held) in enumerate(self._pinned_replies):
+            self.assertFalse(held, '第 %d 条回应（状态码 %s）发出时启停锁还被持有' % (i, status))
+        # 七条请求各自恰好取到并放开了锁：不多占、不漏放
+        self.assertEqual(lock.log, [('acquire', True), ('release',)] * 7)
+
     def test_router_posts_report_a_broken_heartbeat_as_a_500(self):
         # 心跳文件坏了：router_alive() 抛的不是 OSError。页面仍要拿到固定的一句，终端留一行原因；
         # 拉起进程与写标记都排在它后面，所以什么都没做
@@ -1125,13 +1197,26 @@ class _ServerTest(unittest.TestCase):
 
     def test_rename_covers_doorkeeper_only_departments(self):
         # 门部门∪值守（Task 10）：只有值守登记、还没有 agent 的部门也改得名——known 除了 agent 记录
-        # 推导的部门，还要并上每个值守部门的 (harness, 本机)；不认识的 harness 仍然 404
+        # 推导的部门，还要并上每个值守登记的部门（本机登记按本机、对面登记按登记文件名拆出的机器）；
+        # 不认识的 harness 仍然 404
         self.store.set_harness_doorkeeper('wb', 'sess-wb')
         body = {'harness': 'wb', 'machine': ops.this_machine(), 'name': '值守部'}
         self.assertEqual(self._rename(body)[0], 200)
         dept = [d for d in ui.snapshot(self.server.store)['departments'] if d['harness'] == 'wb'][0]
         self.assertEqual((dept['name'], dept['renamed']), ('值守部', True))
         self.assertEqual(self._rename({'harness': 'nope', 'machine': ops.this_machine(),
+                                       'name': 'x'})[0], 404)
+
+    def test_rename_keeps_the_machine_of_a_remote_doorkeeper(self):
+        # Task 1 评审带入：对面值守的登记（OFFICE-PC__wb）不再被映射到本机——known 里它是
+        # (harness, 登记文件名拆出的机器)，给 ('wb', 'OFFICE-PC') 改名成功；('wb', 本机名)
+        # 不在 known 里仍然 404（用 wb 而不是 zcode：夹具里本机 zcode 本来就有 agent A，
+        # ('zcode', 本机名) 永远在 known 里，404 断言无从谈起）
+        self.store.set_harness_doorkeeper('OFFICE-PC__wb', 'sess-dk-remote')
+        self.assertEqual(self._rename({'harness': 'wb', 'machine': 'OFFICE-PC', 'name': '对面部'})[0], 200)
+        dept = [d for d in ui.snapshot(self.server.store)['departments'] if d['machine_id'] == 'OFFICE-PC'][0]
+        self.assertEqual((dept['name'], dept['renamed']), ('对面部', True))
+        self.assertEqual(self._rename({'harness': 'wb', 'machine': ops.this_machine(),
                                        'name': 'x'})[0], 404)
 
     # ---- 六条写接口（第三期：建 agent/建部门/建群、删 agent、取消与重发请求） ----
@@ -1223,7 +1308,9 @@ class _ServerTest(unittest.TestCase):
         self.assertEqual(headers['Cache-Control'], 'no-store')
         pending = self.server.store.pending_requests()
         self.assertEqual([r['id'] for r in pending], [rec['id']])          # 写进 pending 的就是这一条
-        self.assertEqual(pending[0], {'kind': 'agent', **form, 'id': rec['id'], 'ts': pending[0]['ts']})
+        # 部门参数是部门 ID：请求里落 harness 与 machine 两个字段（dept_split('wb')＝('local','wb')）
+        self.assertEqual(pending[0], {'kind': 'agent', **form, 'machine': 'local',
+                                      'id': rec['id'], 'ts': pending[0]['ts']})
 
     def test_agent_create_reports_invalid_forms(self):
         self.store.set_harness_doorkeeper('wb', 'sess-wb')
@@ -1261,7 +1348,8 @@ class _ServerTest(unittest.TestCase):
         pending = self.server.store.pending_requests()
         self.assertEqual((status, rec['ok']), (200, True))
         self.assertEqual([r['id'] for r in pending], [rec['id']])
-        self.assertEqual(pending[0], {'kind': 'agent', 'harness': 'wb', 'name': 'zhang3',
+        self.assertEqual(pending[0], {'kind': 'agent', 'harness': 'wb', 'machine': 'local',
+                                      'name': 'zhang3',
                                       'desc': '说明', 'caps_mode': 'auto',
                                       'project': 'link_anything',
                                       'id': rec['id'], 'ts': pending[0]['ts']})
@@ -1281,17 +1369,63 @@ class _ServerTest(unittest.TestCase):
         self.assertNotIn('project', by_name['zhao6'])
 
     def test_harness_create_route(self):
-        status, rec = self._write('/api/harness/create', {'harness': 'wb'})
-        self.assertEqual((status, sorted(rec), rec['ok'], valid_key(rec['id'])),
-                         (200, ['id', 'ok'], True, True))
-        pending = self.server.store.pending_requests()
-        self.assertEqual([r['id'] for r in pending], [rec['id']])
-        self.assertEqual((pending[0]['kind'], pending[0]['harness']), ('harness', 'wb'))
-        self.assertGreaterEqual(len(pending[0]['token']), 24)     # 登记令牌随请求下发
-        # 部门已存在（agent A 没写 harness，推导成 zcode）：400 参数不合法
-        self.assertEqual(self._write('/api/harness/create', {'harness': 'zcode'}),
-                         (400, {'error': '参数不合法'}))
-        self.assertEqual(len(self.server.store.pending_requests()), 1)
+        # Task 12 重写后的拒绝路径：缺必备键（machine）与 harness 不支持都 400、带具体原因
+        # （五条 harness 路由的错误约定——Invalid 不再收成一句固定的「参数不合法」），一条都不写；
+        # 200 路径由 TestHarnessRoutes.test_create_new_machine_starts_the_flow 覆盖
+        for body, error in (({'harness': 'wb'}, '请求体不是 JSON 对象'),
+                            ({'machine': 'local', 'harness': 'wb'}, '暂不支持这种 harness：只支持 zcode'),
+                            ({'machine': 'local'}, '请求体不是 JSON 对象')):
+            with self.subTest(body=body):
+                self.assertEqual(self._write('/api/harness/create', body), (400, {'error': error}))
+        self.assertEqual(self.server.store.pending_requests(), [])
+
+    def test_harness_create_rejects_unexpected_field_types(self):
+        # F1：host／port／key／harness 的非预期类型（数字、对象、数组）经 ops 的校验回 400
+        # 带原因——不要让 TypeError 落成 500
+        for body, error in (({'machine': 'new', 'harness': 'zcode', 'host': 5},
+                             'ssh 目标只能写 用户@主机、主机名或 ~/.ssh/config 里的别名'),
+                            ({'machine': 'new', 'harness': 'zcode', 'host': ['kang@h']},
+                             'ssh 目标只能写 用户@主机、主机名或 ~/.ssh/config 里的别名'),
+                            ({'machine': 'new', 'harness': 'zcode', 'host': 'kang@h', 'port': '22'},
+                             '端口要是 1 到 65535 的整数'),
+                            ({'machine': 'new', 'harness': 'zcode', 'host': 'kang@h', 'port': True},
+                             '端口要是 1 到 65535 的整数'),
+                            ({'machine': 'new', 'harness': 'zcode', 'host': 'kang@h',
+                              'key': {'name': 'x'}}, '没有这把密钥'),
+                            ({'machine': 'new', 'harness': 'zcode', 'host': 'kang@h', 'key': 5},
+                             '没有这把密钥'),
+                            ({'machine': 'local', 'harness': 5}, '暂不支持这种 harness：只支持 zcode'),
+                            ({'machine': 'local', 'harness': ['zcode']},
+                             '暂不支持这种 harness：只支持 zcode')):
+            with self.subTest(body=body):
+                self.assertEqual(self._write('/api/harness/create', body)[0], 400)
+        self.assertEqual(self.server.store.pending_requests(), [])
+
+    def test_harness_delete_route_rejects_unexpected_field_types(self):
+        # F1：machine／harness 非字符串经 ops 的目标校验回 400（machine=5 原本会被归一成
+        # 本机、误删本机部门——类型不对的第一道就拦下）
+        self.store.register('a1', 'sid-a1')
+        self.store.set_harness_doorkeeper('zcode', 'sess-dk')
+        for body in ({'machine': 5, 'harness': 'zcode'}, {'machine': '../..', 'harness': 'zcode'},
+                     {'machine': 'local', 'harness': 5}, {'machine': 'local', 'harness': ['zcode']}):
+            with self.subTest(body=body):
+                self.assertEqual(self._write('/api/harness/delete', body)[0], 400)
+        names = [r['name'] for r in self.server.store.list_agents()]   # 夹具里的 A 原样在：什么都没删
+        self.assertEqual([n for n in names if n != 'A'], ['a1'])
+        self.assertEqual(self.server.store.pending_requests(), [])
+
+    def test_agent_create_rejects_unexpected_harness_and_machine_types(self):
+        # F1：harness／machine 非字符串回那句固定的「参数不合法」400（machine=5 原本会被
+        # 归一成本机，对着本机部门写下一条创建请求）
+        self.store.set_harness_doorkeeper('zcode', 'sess-dk')
+        form = {'harness': 'zcode', 'name': 'zhang3', 'desc': '说明', 'caps_mode': 'auto',
+                'caps': None}
+        for body in ({**form, 'harness': 5}, {**form, 'harness': ['zcode']},
+                     {**form, 'machine': 5}, {**form, 'machine': ['OFFICE-PC']}):
+            with self.subTest(body=body):
+                self.assertEqual(self._write('/api/agent/create', body),
+                                 (400, {'error': '参数不合法'}))
+        self.assertEqual(self.server.store.pending_requests(), [])
 
     def test_group_create_route(self):
         self.store.register('B', 'sid-B', 'local', '')
@@ -1364,17 +1498,29 @@ class _ServerTest(unittest.TestCase):
                 body = {k: v for k, v in ok.items() if k != key}
                 self.assertEqual(self._write('/api/agent/create', body),
                                  (400, {'error': '请求体不是 JSON 对象'}))
+        # create 的两个必备键也逐一核一遍（F6）
+        ok_create = {'machine': 'local', 'harness': 'zcode'}
+        for key in ('machine', 'harness'):
+            with self.subTest(key=key):
+                body = {k: v for k, v in ok_create.items() if k != key}
+                self.assertEqual(self._write('/api/harness/create', body),
+                                 (400, {'error': '请求体不是 JSON 对象'}))
         for path in ('/api/harness/create', '/api/group/create', '/api/agent/delete',
-                     '/api/request/cancel', '/api/request/resend'):
+                     '/api/request/cancel', '/api/request/resend',
+                     '/api/harness/delete', '/api/harness/delete/force',
+                     '/api/harness/cancel', '/api/harness/retry'):
             with self.subTest(path=path):
                 self.assertEqual(self._write(path, {}), (400, {'error': '请求体不是 JSON 对象'}))
         self.assertEqual(self.server.store.pending_requests(), [])
 
     def test_write_routes_share_the_defense_lines(self):
-        # 六条写接口与改名同一条防线：错令牌 403、错 Host 403、超大体 413、非 JSON 415、体不是对象 400
+        # 写接口（旧的六条加跨机器那期的四条 harness 流程路由）与改名同一条防线：
+        # 错令牌 403、错 Host 403、超大体 413、非 JSON 415、体不是对象 400
         raw = json.dumps({'harness': 'wb'}).encode('utf-8')
         for path in ('/api/agent/create', '/api/harness/create', '/api/group/create',
-                     '/api/agent/delete', '/api/request/cancel', '/api/request/resend'):
+                     '/api/agent/delete', '/api/request/cancel', '/api/request/resend',
+                     '/api/harness/delete', '/api/harness/delete/force',
+                     '/api/harness/cancel', '/api/harness/retry'):
             with self.subTest(path=path):
                 self.assertEqual(self._post(path, raw)[0], 403)                          # 没带令牌
                 self.assertEqual(self._post(path, raw, {'Authorization': 'Bearer wrong'})[0], 403)
@@ -1388,10 +1534,11 @@ class _ServerTest(unittest.TestCase):
 
     def test_write_routes_report_ops_failures_as_a_500(self):
         # 处理函数里 ops/store 抛的任何异常：500 固定的一句，原因经 report_state_error 在终端留一行
+        #（body 带 machine：缺必备键在进 ops 之前就 400 了，压不到这里的兜底）
         err = io.StringIO()
         with mock.patch('link.ops.request_harness', side_effect=RecursionError('嵌套太深')), \
                 contextlib.redirect_stderr(err):
-            status, rec = self._write('/api/harness/create', {'harness': 'wb'})
+            status, rec = self._write('/api/harness/create', {'machine': 'local', 'harness': 'wb'})
         self.assertEqual((status, rec), (500, {'error': '处理失败，稍后重试'}))
         self.assertEqual(err.getvalue().count('\n'), 1)
         self.assertIn('RecursionError', err.getvalue())
@@ -1614,33 +1761,47 @@ class TestPage(unittest.TestCase):
 
     def test_page_fetches_only_known_api_paths(self):
         # fetch 仍然只有一处（全走 request()，自动带 Authorization 头）；页面里出现的每条 /api/ 路径
-        # 都对得上白名单——多写一个字母也算打错路。第三期把 GET 轮询扩成轮询＋六条写接口
+        # 都对得上白名单——多写一个字母也算打错路。第三期把 GET 轮询扩成轮询＋六条写接口，
+        # 跨机器那期页面再添四条 harness 流程路由（删、强删、取消、重试）
         self.assertEqual(self.html.count('fetch('), 1)
         allowed = {'/api/state', '/api/department/name', '/api/router/start', '/api/router/stop',
                    '/api/agent/create', '/api/harness/create', '/api/group/create',
                    '/api/agent/delete', '/api/request/cancel', '/api/request/resend',
-                   '/api/bridge/toggle'}
+                   '/api/harness/delete', '/api/harness/delete/force', '/api/harness/cancel',
+                   '/api/harness/retry', '/api/bridge/toggle'}
         hits = set(re.findall(r'/api/[A-Za-z0-9/_-]+', self.html))
         self.assertTrue(hits)                     # 数得出目标：页面确实指着这些路发请求
         self.assertEqual(hits - allowed, set())   # 每一个都在白名单内
         for path in ('/api/agent/create', '/api/harness/create', '/api/group/create',
-                     '/api/agent/delete', '/api/request/cancel', '/api/request/resend'):
-            self.assertIn(path, self.html, msg=path)    # 六条写接口页面上都有
+                     '/api/agent/delete', '/api/request/cancel', '/api/request/resend',
+                     '/api/harness/delete', '/api/harness/delete/force', '/api/harness/cancel',
+                     '/api/harness/retry'):
+            self.assertIn(path, self.html, msg=path)    # 写接口页面上都有
         self.assertIn('POLL_MS = 2000', self.html)      # 2 秒一轮；验收"5 秒内出现"靠它
         for needle in ('sessionStorage', 'Authorization', 'document.hidden', 'token='):
             self.assertIn(needle, self.html)
 
+    def test_page_has_harness_menu_forms_and_dialogs(self):
+        # 跨机器那期（Task 13）的页面契约：⋯ 菜单两项、新建 harness 表单（机器下拉、密钥、
+        # 本机已有 zcode 的红字）、进度与删除对话框（那段话＋复制＋兜底）、横带行与虚框行
+        for needle in ('新建 harness', '另一台电脑', '新建一把', '本机已有 zcode，要先删除才能新建',
+                       '复制这段话', '守护会话不在了，直接删记录', '删除 harness', '状态…',
+                       '建 harness：', '连接中', '请校时', 'state.harness_flows', 'state.machines'):
+            self.assertIn(needle, self.html, msg=needle)
+        self.assertNotIn('新建部门', self.html)
+
     def test_page_has_the_write_forms_and_double_confirm(self):
-        # 三张表单的入口文案：部门块上的"添加成员"、通讯录底部的"新建部门"、工作流页的"新建工作流"
-        for needle in ('添加成员', '新建部门', '新建工作流', '手填', '自动', '仓库代言人',
+        # 三张表单的入口文案：部门块上的"添加成员"、通讯录底部的"新建 harness"、工作流页的"新建工作流"
+        for needle in ('添加成员', '新建 harness', '新建工作流', '手填', '自动', '仓库代言人',
                        '名字=说明', '这会把这些成员并成一个', '删除'):
             self.assertIn(needle, self.html, msg=needle)
         self.assertGreaterEqual(self.html.count('isComposing'), 2)   # 改名框与弹层表单都带 IME 守卫
         self.assertRegex(self.html, r"confirm\('删除")               # 删除是危险动作：原生 confirm 二次确认
 
     def test_page_requests_strip_and_ghost_rows(self):
-        # 操作横带与幽灵行都从快照 requests 派生：kind 文案、两态芯片、取消与重发
-        for needle in ('进行中的操作', '创建 agent', '建部门', '归档会话', '待值守', '已交值守',
+        # 操作横带与幽灵行都从快照 requests 派生：kind 文案、两态芯片、取消与重发；
+        # harness 流程另从 harness_flows 派生横带行与虚框部门行（Task 13），前缀「建 harness」
+        for needle in ('进行中的操作', '创建 agent', '建 harness', '归档会话', '待值守', '已交值守',
                        '取消', '重发', 'state.requests', 'ghost'):
             self.assertIn(needle, self.html, msg=needle)
 
@@ -1705,6 +1866,153 @@ class TestPage(unittest.TestCase):
         self.assertIn("confirm('停止 router？')", self.html)
         for needle in ('/api/router/start', '/api/router/stop', '正在启动 router', '正在停止 router', '点击启动'):
             self.assertIn(needle, self.html)
+
+
+class TestHarnessSnapshot(_SnapshotTest):
+    """快照的 harness 新字段（Task 12）：machines（连过的机器）、harness_flows（在建与在删的
+    流程）、部门的 machine_id／sync／projects、顶层的 clock_warn；requests 不再包含两类
+    harness 请求（它们走 harness_flows）。"""
+
+    def test_machines_departments_and_flows(self):
+        from link import machines
+        machines.new_machine_record(self.store, 'OFFICE-PC', 'kang@office-pc')
+        write_json(self.store.machines_dir / 'OFFICE-PC' / 'projects.json', {'projects': [
+            {'title': '对面项目', 'project_id': '9a441417-c3f7-4639-bf6a-bb65fbc4d3f2',
+             'source_server_id': 'local'}]})
+        self.store.register('r1', 'sid-r1', 'OFFICE-PC', '', harness='zcode')
+        self.store.set_harness_doorkeeper('OFFICE-PC__zcode', 'sess-dk-remote')
+        rec = self.store.write_request({'kind': 'harness', 'machine': 'local', 'harness': 'zcode',
+                                        # 直接写一条本机的建 harness 请求（夹具里本机已有 agent，走校验会被拒）
+                                        'token': 'tok', 'host': None, 'step': 'paste', 'note': ''})
+        with mock.patch('link.remote.hook_paths', return_value=('C:/py/python.exe', 'C:/l/cli.py')):
+            snap = ui.snapshot(self.store)
+        self.assertEqual(snap['machines'], [{
+            'machine': 'OFFICE-PC', 'host': 'kang@office-pc', 'port': None, 'phase': 'awaiting_password',
+            'sync': 'none', 'reason': None, 'last_sync': None, 'clock_offset': 0.0}])
+        by_machine = {d['machine_id']: d for d in snap['departments']}
+        self.assertEqual(by_machine['OFFICE-PC']['projects'], ['对面项目'])
+        self.assertEqual(by_machine['OFFICE-PC']['sync'],
+                         {'state': 'none', 'reason': None, 'last_sync': None, 'clock_offset': 0.0})
+        self.assertIsNone(by_machine['local']['sync'])
+        [flow] = snap['harness_flows']
+        self.assertEqual((flow['id'], flow['kind'], flow['machine'], flow['harness']),
+                         (rec['id'], 'harness', 'local', 'zcode'))
+        self.assertEqual(flow['steps'], [{'key': 'paste', 'state': 'now', 'note': ''},
+                                         {'key': 'join', 'state': 'todo', 'note': ''}])
+        self.assertIn('doorkeeper-join --machine local', flow['text'])
+        self.assertEqual(snap['requests'], [])            # harness 请求走 harness_flows，不进 requests
+        self.assertEqual(snap['clock_warn'], sync.CLOCK_WARN)   # 页面判「请校时」用这个数，不把常数抄进页面
+
+    def test_remote_create_flow_shows_five_steps_and_failure(self):
+        from link import machines
+        machines.new_machine_record(self.store, 'OFFICE-PC', 'kang@office-pc')
+        rec = ops.request_harness(self.store, 'OFFICE-PC', 'zcode')
+        self.store.update_request(rec['id'], step='deploy', failed='deploy', note='对面没找到 3.10 以上的 Python')
+        [flow] = ui.snapshot(self.store)['harness_flows']
+        self.assertEqual([s['key'] for s in flow['steps']], ['key', 'deploy', 'sync', 'paste', 'join'])
+        self.assertEqual([s['state'] for s in flow['steps']], ['done', 'failed', 'todo', 'todo', 'todo'])
+        self.assertIsNone(flow['text'])                   # 失败了不再贴开场白
+
+    def test_snapshot_carries_pubkey_names_for_the_create_form(self):
+        # R36：新建表单的密钥下拉——快照顶层 pubkeys 只是 ~/.ssh/*.pub 的文件名（去掉 .pub），
+        # 没有密钥内容；读数 patch 掉，测试不碰这台机器真实的 ~/.ssh
+        with mock.patch('link.remote.pubkey_choices', return_value=['id_ed25519']):
+            snap = ui.snapshot(self.store, ts=1000.0)
+        self.assertEqual(snap['pubkeys'], ['id_ed25519'])
+
+    def test_remote_doorkeeper_stale_corrects_for_clock_offset(self):
+        # R38：对面部门的登记是对面写的正本，巡检章按对面时钟盖——失联判定把那台机器记录里
+        # 的 clock_offset（中心 − 对面）补上再比；last_patrol 照原值下发（页面的相对时间自己
+        # 补差，不能双重修正）。对面时钟慢 700 秒、其实 30 秒前刚巡检：不补差会误判失联
+        from link import machines
+        machines.new_machine_record(self.store, 'OFFICE-PC', 'kang@office-pc')
+        self.store.register('r1', 'sid-r1', 'OFFICE-PC', '', harness='zcode')
+        self.store.set_harness_doorkeeper('OFFICE-PC__zcode', 'sess-dk-remote')
+        self.store.update_harness_doorkeeper('OFFICE-PC__zcode', last_patrol=1000.0 - 730)
+        machines.update_sync(self.store, 'OFFICE-PC', sync='online', last_sync=1000.0 - 3,
+                             clock_offset=700.0)
+        [d] = [d for d in ui.snapshot(self.store, ts=1000.0)['departments']
+               if d['machine_id'] == 'OFFICE-PC']
+        self.assertFalse(d['doorkeeper']['stale'])
+        self.assertEqual(d['doorkeeper']['last_patrol'], 1000.0 - 730)   # 原值，不双重修正
+        # 反方向：对面时钟快 1200 秒、其实半小时前——补差后判失联（不补差会漏判）
+        self.store.update_harness_doorkeeper('OFFICE-PC__zcode', last_patrol=1000.0 - 500)
+        machines.update_sync(self.store, 'OFFICE-PC', clock_offset=-1200.0)
+        [d] = [d for d in ui.snapshot(self.store, ts=1000.0)['departments']
+               if d['machine_id'] == 'OFFICE-PC']
+        self.assertTrue(d['doorkeeper']['stale'])
+
+
+class TestHarnessRoutes(_ServerTest):
+    """五条 harness 路由（Task 12）：新建（重写）、删除、强删、取消、重试——错误约定是
+    缺键 400 固定句、Invalid 400 带原因、NotFound／编号找不到 404、登记没删成 409。"""
+
+    def setUp(self):
+        super().setUp()
+        for name in ('start_create', 'start_delete_watch'):
+            patcher = mock.patch('link.flows.' + name)
+            setattr(self, name, patcher.start())
+            self.addCleanup(patcher.stop)
+
+    def test_create_local_refused_when_local_zcode_exists(self):
+        self.store.set_harness_doorkeeper('zcode', 'sess-dk')
+        self.assertEqual(self._write('/api/harness/create', {'machine': 'local', 'harness': 'zcode'}),
+                         (400, {'error': '本机已有 zcode，要先删除才能新建'}))
+
+    def test_create_new_machine_starts_the_flow(self):
+        status, body = self._write('/api/harness/create', {
+            'machine': 'new', 'harness': 'zcode', 'host': 'kang@office-pc', 'port': 2222})
+        self.assertEqual(status, 200)
+        rec = self.store.request_any(body['id'])
+        self.assertEqual((rec['machine'], rec['host'], rec['port'], rec['step']),
+                         (None, 'kang@office-pc', 2222, 'key'))
+        self.assertEqual(rec['kind'], 'harness')          # 写进 pending 的就是这条建 harness 请求
+        # 服务端传它自己的 Store 实例（与 self.store 同一个临时目录、两个对象，见 _ServerTest）
+        self.start_create.assert_called_once_with(self.server.store, body['id'])
+
+    def test_create_known_machine_takes_host_from_record(self):
+        from link import machines
+        machines.new_machine_record(self.store, 'OFFICE-PC', 'kang@office-pc', port=2200)
+        status, body = self._write('/api/harness/create', {
+            'machine': 'new', 'machine_id': 'OFFICE-PC', 'harness': 'zcode'})
+        rec = self.store.request_any(body['id'])
+        self.assertEqual((status, rec['machine'], rec['host'], rec['port']), (200, 'OFFICE-PC', 'kang@office-pc', 2200))
+
+    def test_create_key_must_exist_and_new_means_link_key(self):
+        ssh = remote.ssh_dir()
+        with mock.patch('link.remote.pubkey_choices', return_value=['id_ed25519']):
+            status, body = self._write('/api/harness/create', {
+                'machine': 'new', 'harness': 'zcode', 'host': 'h', 'key': 'nope'})
+            self.assertEqual((status, body['error']), (400, '没有这把密钥'))
+            _status, body = self._write('/api/harness/create', {
+                'machine': 'new', 'harness': 'zcode', 'host': 'h', 'key': 'new'})
+            self.assertEqual(self.store.request_any(body['id'])['key'], (ssh / 'link_ed25519').as_posix())
+            ops.harness_cancel(self.store, body['id'])        # 新机器同一时刻只许一个在途
+            _status, body = self._write('/api/harness/create', {
+                'machine': 'new', 'harness': 'zcode', 'host': 'h', 'key': 'id_ed25519'})
+            self.assertEqual(self.store.request_any(body['id'])['key'], (ssh / 'id_ed25519').as_posix())
+
+    def test_delete_force_cancel_retry(self):
+        self.store.set_harness_doorkeeper('zcode', 'sess-dk')
+        status, body = self._write('/api/harness/delete', {'machine': 'local', 'harness': 'zcode'})
+        self.assertEqual((status, self.store.pending_requests()[0]['kind']), (200, 'harness-delete'))
+        self.start_delete_watch.assert_called_once_with(self.server.store, body['id'])
+        self.assertEqual(self._write('/api/harness/delete', {'machine': 'local', 'harness': 'zcode'}),
+                         # R35：同部门的删除已在途
+                         (400, {'error': '这个 harness 的删除已经在进行中'}))
+        self.assertEqual(self._write('/api/harness/delete/force', {'id': 'no-such'}), (404, {'error': '没有这个请求'}))
+        with mock.patch.object(Store, 'clear_harness_doorkeeper', return_value=False):
+            # R34：登记被占着没删成（patch 类：服务端有自己的 Store 实例）
+            self.assertEqual(self._write('/api/harness/delete/force', {'id': body['id']}),
+                             (409, {'error': '守护会话的登记没删掉（文件被占用），稍后再试'}))
+        self.assertIsNotNone(self.store.request_any(body['id']))                  # 请求留在原地
+        self.assertEqual(self._write('/api/harness/delete/force', {'id': body['id']}), (200, {'ok': True}))
+        self.assertEqual(self._write('/api/harness/delete/force', {'id': body['id']}), (404, {'error': '没有这个请求'}))
+        rec = self.store.write_request({'kind': 'harness', 'machine': 'local', 'harness': 'zcode',
+                                        # 绕开"本机已有 zcode"的校验：夹具里本来就有本机 agent
+                                        'token': 't', 'host': None, 'step': 'paste', 'note': ''})
+        self.assertEqual(self._write('/api/harness/cancel', {'id': rec['id']}), (200, {'ok': True}))
+        self.assertEqual(self._write('/api/harness/retry', {'id': rec['id']})[0], 404)
 
 
 class TestLogoAsset(unittest.TestCase):

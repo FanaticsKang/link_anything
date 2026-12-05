@@ -2,8 +2,9 @@
 单文件页面里的逻辑没有别的办法验。一条用例验一处行为；断言只对着页面契约里的 id 与 class。"""
 import json
 import time
+from unittest import mock
 
-from link import bridge
+from link import bridge, ops
 from link.ported import now, read_json, write_json
 from tests.uichrome import UiChromeCase
 from tests.wbchrome import free_port
@@ -248,3 +249,555 @@ class TestBridgeView(UiChromeCase):
         self.wait("!document.getElementById('notice').hidden")
         self.assertFalse(self.js("document.getElementById('bridge-toggle').disabled"))
         self.assertFalse(self.js("document.getElementById('router').disabled"))
+
+
+class TestHarnessView(UiChromeCase):
+    """跨机器那期（Task 13）的页面：⋯ 菜单、状态对话框、新建 harness 表单、进度对话框、
+    虚框部门行、横带行、删除确认与删除对话框。流程线程（start_create／start_delete_watch）
+    与远端操作（uninstall_remote）全部 patch 掉——同 TestHarnessRoutes 的手法，页面测试
+    绝不连真机；pubkeys 也 patch，不碰这台机器真实的 ~/.ssh。"""
+
+    def setUp(self):
+        for name in ('start_create', 'start_delete_watch'):
+            patcher = mock.patch('link.flows.' + name)
+            setattr(self, name, patcher.start())
+            self.addCleanup(patcher.stop)
+        for target, kwargs in (('link.remote.uninstall_remote', {'return_value': True}),
+                               ('link.remote.hook_paths', {'return_value': ('C:/py/python.exe', 'C:/l/cli.py')}),
+                               ('link.remote.pubkey_choices', {'return_value': ['id_ed25519']})):
+            patcher = mock.patch(target, **kwargs)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.start_ui()
+
+    # ---- 夹具 ----
+
+    def seed_remote(self, sync='online', reason=None, clock_offset=0.0, last_sync=None, patrol_ago=7):
+        """对面机器：OFFICE-PC 上一个 zcode 部门（一个 agent＋值守登记），带同步健康。
+        last_patrol 记的是对面时钟写的原值（登记正本在对面写）。"""
+        from link import machines
+        machines.new_machine_record(self.store, 'OFFICE-PC', 'kang@office-pc')
+        self.store.register('r1', 'sid-r1', 'OFFICE-PC', '对面的分身', harness='zcode')
+        self.store.set_harness_doorkeeper('OFFICE-PC__zcode', 'sess-dk-remote')
+        self.store.update_harness_doorkeeper('OFFICE-PC__zcode', last_patrol=now() - patrol_ago)
+        machines.update_sync(self.store, 'OFFICE-PC', sync=sync, reason=reason,
+                             last_sync=now() - 3 if last_sync is None else last_sync,
+                             clock_offset=clock_offset)
+        return 'OFFICE-PC'
+
+    def seed_local(self):
+        """本机 zcode 部门：两个 agent＋值守登记。"""
+        self.store.register('a', 'sid-a', 'local', '甲')
+        self.store.register('b', 'sid-b', 'local', '乙')
+        self.store.set_harness_doorkeeper('zcode', 'sess-dk')
+        self.store.update_harness_doorkeeper('zcode', last_patrol=now() - 5)
+
+    def seed_delete(self):
+        """一条在途的删除（绕开 ops.harness_delete：夹具里 agent 还在也照写）。返回请求编号。"""
+        rec = self.store.write_request({'kind': 'harness-delete', 'machine': 'local',
+                                        'harness': 'zcode', 'token': 'tok-del',
+                                        'sessions': ['sid-a', 'sid-b'], 'doorkeeper_sid': 'sess-dk'})
+        return rec['id']
+
+    def watch_fetches(self):
+        """给 window.fetch 包一层计数（页面只认 request() 这一个出口）——断言某个路径
+        发没发过。要在 open_ui() 之后调：导航换执行上下文，包在导航前会被扔掉。"""
+        self.js("(() => { window.__fetches = []; const real = window.fetch; "
+                "window.fetch = (...a) => { window.__fetches.push(String(a[0])); return real(...a); }; "
+                "return 0; })()")
+
+    def fetch_hits(self, path):
+        """恰好是这个路径（force 包含 delete 字样，要按整串比）的请求次数。"""
+        return self.js("window.__fetches.filter((p) => p === %s).length" % json.dumps(path))
+
+    def count_confirms(self):
+        """window.confirm 被问了几次。无头 Chrome 会自动关掉原生对话框（按取消），页面里的
+        confirm 一律先换成数数的假件再点按钮。"""
+        self.js("(() => { window.__confirms = 0; window.confirm = () => { "
+                "window.__confirms += 1; return true; }; return 0; })()")
+        return lambda: self.js('window.__confirms')
+
+    def open_dept_menu(self, name):
+        """按部门显示名点它的 ⋯（菜单是弹在 body 上的，不在标题栏里）。"""
+        idx = self.js("[...document.querySelectorAll('.harness-head')].findIndex("
+                      "(h) => h.querySelector('.dept-name').textContent === %s)" % json.dumps(name))
+        self.assertGreaterEqual(idx, 0, msg=name)
+        self.js("document.querySelectorAll('.harness-head .dept-menu')[%d].click()" % idx)
+        self.wait("document.querySelectorAll('.menu-pop .menu-item').length >= 1")
+
+    def click_menu_item(self, label):
+        self.js("[...document.querySelectorAll('.menu-pop .menu-item')]"
+                ".find((b) => b.textContent === %s).click()" % json.dumps(label))
+
+    def click_modal_button(self, label):
+        self.js("[...document.querySelectorAll('#modal button')]"
+                ".find((b) => b.textContent === %s).click()" % json.dumps(label))
+
+    def has_modal_button(self, label):
+        return self.js("[...document.querySelectorAll('#modal button')]"
+                       ".some((b) => b.textContent === %s)" % json.dumps(label))
+
+    def modal_status_values(self):
+        return self.texts('#modal .status-value')
+
+    def select_option(self, index, value):
+        self.js("(() => { const s = document.querySelectorAll('#modal select')[%d]; "
+                "s.value = %s; s.dispatchEvent(new Event('change', {bubbles: true})); return 0; })()"
+                % (index, json.dumps(value)))
+
+    def type_text(self, index, text):
+        self.js("(() => { const i = document.querySelectorAll('#modal input[type=\"text\"]')[%d]; "
+                "i.value = %s; i.dispatchEvent(new Event('input', {bubbles: true})); return 0; })()"
+                % (index, json.dumps(text)))
+
+    # ---- ⋯ 菜单与状态对话框 ----
+
+    def test_menu_offers_status_and_delete_only_for_zcode(self):
+        self.seed_local()
+        self.store.register('x', 'sid-x', 'local', '别的部门', harness='wb')
+        self.open_ui()
+        # wb 部门只有「状态…」；zcode 部门两项都有。部门默认显示名是机器名（两个部门同名），
+        # 按图标的 title（harness：<名>）找 wb 的那个
+        self.js("[...document.querySelectorAll('.harness-head')]"
+                ".find((h) => (h.querySelector('.dept-logo') || {}).title === 'harness：wb')"
+                ".querySelector('.dept-menu').click()")
+        self.wait("document.querySelectorAll('.menu-pop .menu-item').length >= 1")
+        self.assertEqual(self.texts('.menu-pop .menu-item'), ['状态…'])
+        idx = self.js("[...document.querySelectorAll('.harness-head')].findIndex("
+                      "(h) => (h.querySelector('.dept-logo') || {}).title !== 'harness：wb')")
+        self.assertGreaterEqual(idx, 0)
+        self.js("document.querySelectorAll('.harness-head .dept-menu')[%d].click()" % idx)
+        self.wait("[...document.querySelectorAll('.menu-pop .menu-item')].length === 2")
+        self.assertEqual(self.texts('.menu-pop .menu-item'), ['状态…', '删除 harness'])
+
+    def test_status_dialog_shows_local_basics(self):
+        self.seed_local()
+        self.open_ui()
+        self.open_dept_menu(self.texts('.harness-head .dept-name')[0])
+        self.click_menu_item('状态…')
+        self.wait("!document.getElementById('modal').hidden")
+        self.assertEqual(self.texts('#modal .status-label'), ['机器', '守护会话', '成员', '同步'])
+        machine, dk, members, sync = self.modal_status_values()
+        self.assertTrue(machine.startswith('本机（'), msg=machine)
+        self.assertTrue(dk.startswith('在线 · 最近巡检'), msg=dk)
+        self.assertEqual(members, '2 个 agent')
+        self.assertEqual(sync, '—')
+        self.assertEqual(self.js("document.querySelectorAll('#modal .status-clock').length"), 0)
+
+    def test_status_dialog_shows_remote_sync_health(self):
+        name = self.seed_remote()
+        self.open_ui()
+        self.open_dept_menu(name)
+        self.click_menu_item('状态…')
+        self.wait("!document.getElementById('modal').hidden")
+        machine, dk, _members, sync = self.modal_status_values()
+        self.assertEqual(machine, 'OFFICE-PC · kang@office-pc')
+        self.assertTrue(dk.startswith('在线 · 最近巡检'), msg=dk)
+        self.assertTrue(sync.startswith('正常 · '), msg=sync)          # 「正常 · N 秒前」
+        self.assertEqual(self.js("document.querySelectorAll('#modal .status-clock').length"), 0)
+
+    def test_status_dialog_remote_stale_corrects_for_clock_offset(self):
+        # R38：对面时钟慢 700 秒、其实 30 秒前刚巡检过——快照补差后不判失联，对话框显示
+        # 「在线 · 最近巡检 …」且那一行不带红字（修之前按登记原值判成失联，与相对时间自相矛盾）。
+        # 走真服务端：快照、对话框整条路
+        name = self.seed_remote(clock_offset=700.0, patrol_ago=730)
+        self.open_ui()
+        self.open_dept_menu(name)
+        self.click_menu_item('状态…')
+        self.wait("!document.getElementById('modal').hidden")
+        _machine, dk, _members, _sync = self.modal_status_values()
+        self.assertTrue(dk.startswith('在线 · 最近巡检'), msg=dk)
+        classes = self.js("[...document.querySelectorAll('#modal .status-value')].map((n) => n.className)")
+        self.assertNotIn('bad', classes[1])                            # 守护会话那一行不红
+
+    def test_status_dialog_flags_offline_sync_and_clock_drift(self):
+        name = self.seed_remote(sync='offline', reason='ssh 超时', clock_offset=400.0)
+        self.open_ui()
+        self.open_dept_menu(name)
+        self.click_menu_item('状态…')
+        self.wait("!document.getElementById('modal').hidden")
+        _machine, _dk, _members, sync = self.modal_status_values()
+        self.assertEqual(sync, '断开 · ssh 超时')                     # 「断开 · <原因>」
+        classes = self.js("[...document.querySelectorAll('#modal .status-value')].map((n) => n.className)")
+        self.assertIn('bad', classes[-1])                            # 断开那行是红字
+        clock = self.js("document.querySelector('#modal .status-clock').textContent")
+        self.assertIn('请校时', clock)
+        self.assertIn('400', clock)
+
+    # ---- 新建 harness 表单 ----
+
+    def test_create_form_lists_machines_keys_and_fields(self):
+        from link import machines
+        machines.new_machine_record(self.store, 'OFFICE-PC', 'kang@office-pc')   # awaiting_password：不进下拉
+        machines.new_machine_record(self.store, 'LAB-PC', 'kang@lab')
+        machines.update_machine(self.store, 'LAB-PC', phase='idle')              # 连过又删光的：进下拉
+        self.open_ui()
+        self.click('#new-dept')
+        self.wait("!document.getElementById('modal').hidden")
+        self.assertEqual(self.texts('#modal .field-label')[0], '机器')
+        machine_opts = self.js("[...document.querySelectorAll('#modal select')[0].options].map((o) => o.textContent)")
+        self.assertEqual(machine_opts, ['本机', 'LAB-PC（kang@lab）', '另一台电脑'])
+        key_opts = self.js("[...document.querySelectorAll('#modal select')[1].options].map((o) => o.textContent)")
+        self.assertEqual(key_opts, ['自动（link 挑第一把）', 'id_ed25519', '新建一把'])
+        self.assertNotIn('OFFICE-PC', self.js("document.getElementById('modal').textContent"))
+        # 选「另一台电脑」才出现 ssh 目标／端口／密钥三格；换回本机它们收起
+        shown = "[...document.querySelectorAll('#modal .new-machine-only')].map((f) => f.hidden)"
+        self.select_option(0, 'new')
+        self.assertEqual(self.js(shown), [False, False, False])
+        self.select_option(0, 'local')
+        self.assertEqual(self.js(shown), [True, True, True])
+
+    def test_create_form_blocks_local_duplicate(self):
+        self.seed_local()
+        self.open_ui()
+        self.click('#new-dept')
+        self.wait("!document.getElementById('modal').hidden")
+        self.assertTrue(self.js("document.querySelector('#modal .btn.primary').disabled"))
+        self.assertIn('本机已有 zcode，要先删除才能新建',
+                      self.js("document.getElementById('modal').textContent"))
+
+    def test_submit_shows_ghost_row_and_strip_line(self):
+        self.open_ui()
+        self.watch_fetches()
+        self.click('#new-dept')
+        self.wait("!document.getElementById('modal').hidden")
+        self.select_option(0, 'new')
+        self.type_text(0, 'kang@office-pc')
+        self.click('#modal .btn.primary')
+        self.wait("document.querySelectorAll('.dept-ghost').length === 1")
+        # 提交体永远带 machine 与 harness；新电脑带 ssh 目标，没有 machine_id
+        self.assertEqual(self.fetch_hits('/api/harness/create'), 1)
+        [rec] = self.store.pending_requests()
+        self.assertEqual((rec['kind'], rec['machine'], rec['host'], rec['harness']),
+                         ('harness', None, 'kang@office-pc', 'zcode'))
+        self.start_create.assert_called_once()
+        # 虚框部门行：机器名没出来显示「<host> · 连接中」；横带行「建 harness：… － <步>」
+        self.assertIn('kang@office-pc · 连接中', self.js("document.querySelector('.dept-ghost').textContent"))
+        self.assertEqual(self.texts('#ops-rows .op-kind'), ['建 harness'])
+        self.assertTrue(self.js("document.querySelector('#ops-rows .op-name').textContent")
+                        .startswith('kang@office-pc · 连接中 － '))
+        self.assertTrue(self.js("document.getElementById('modal').hidden"))   # 提交成功：表单关掉
+
+    def test_known_machine_submit_carries_machine_id(self):
+        from link import machines
+        machines.new_machine_record(self.store, 'LAB-PC', 'kang@lab')
+        machines.update_machine(self.store, 'LAB-PC', phase='idle')
+        self.open_ui()
+        self.watch_fetches()
+        self.click('#new-dept')
+        self.wait("!document.getElementById('modal').hidden")
+        self.select_option(0, 'LAB-PC')
+        self.click('#modal .btn.primary')
+        self.wait("document.querySelectorAll('.dept-ghost').length === 1")
+        [rec] = self.store.pending_requests()
+        self.assertEqual((rec['machine'], rec['host']), ('LAB-PC', 'kang@lab'))   # host 从机器记录里带
+
+    def test_submit_rejected_shows_the_error_under_the_form(self):
+        # 提交被 400 拒（已有一台新电脑在连接）：应答的 error 用 textContent 落在表单下面的错误行，
+        # 表单不关、可以改了再交
+        self.store.write_request({'kind': 'harness', 'machine': None, 'harness': 'zcode',
+                                  'token': 'tok-other', 'host': 'kang@elsewhere', 'step': 'key', 'note': ''})
+        self.open_ui()
+        self.click('#new-dept')
+        self.wait("!document.getElementById('modal').hidden")
+        self.select_option(0, 'new')
+        self.type_text(0, 'kang@office-pc')
+        self.click('#modal .btn.primary')
+        self.wait("document.querySelector('#modal .form-error').hidden === false")
+        self.assertEqual(self.js("document.querySelector('#modal .form-error').textContent"),
+                         '已有一台新电脑在连接，等它完成或取消')
+        self.assertFalse(self.js("document.getElementById('modal').hidden"))   # 表单还开着
+
+    # ---- 进度对话框、取消与重试 ----
+
+    def seed_paste_flow(self):
+        """一条停在贴话的本机建 harness 请求（对话要 hook_paths，setUp 里已 patch）。"""
+        return self.store.write_request({'kind': 'harness', 'machine': 'local', 'harness': 'zcode',
+                                         'token': 'tok-new', 'host': None, 'step': 'paste', 'note': ''})
+
+    def test_progress_dialog_draws_steps_text_and_copy(self):
+        self.seed_paste_flow()
+        self.open_ui()
+        self.js("document.querySelector('.dept-ghost').click()")
+        self.wait("!document.getElementById('modal').hidden")
+        self.assertTrue(self.js("document.querySelector('#modal h2').textContent").startswith('建 harness：'))
+        self.assertEqual(self.texts('#modal .flow-step .flow-step-name'), ['贴话', '就位'])
+        self.assertEqual(self.js("document.querySelector('#modal .flow-step').className"), 'flow-step now')
+        self.assertIn('doorkeeper-join', self.js("document.querySelector('#modal .flow-text').textContent"))
+        self.assertEqual(self.texts('#modal .flow-step .flow-note'), [])   # 没有原因就不显示
+        self.assertTrue(self.has_modal_button('复制这段话'))
+        self.click_modal_button('复制这段话')                              # 点了不炸（剪贴板失败只吞掉）
+        self.assertFalse(self.has_modal_button('重试'))                    # 没失败就没有重试
+
+    def test_progress_dialog_offers_retry_on_failure(self):
+        self.store.write_request({'kind': 'harness', 'machine': 'OFFICE-PC', 'harness': 'zcode',
+                                  'token': 'tok-new', 'host': 'kang@office-pc', 'step': 'sync',
+                                  'failed': 'sync', 'note': 'router 不在线'})
+        self.open_ui()
+        self.watch_fetches()
+        self.js("document.querySelector('.dept-ghost').click()")
+        self.wait("!document.getElementById('modal').hidden")
+        names = self.texts('#modal .flow-step .flow-step-name')
+        self.assertEqual(names, ['连接', '部署', '同步', '贴话', '就位'])   # 五步
+        failed = self.js("((document.querySelector('#modal .flow-step.failed') || {}).textContent) || ''")
+        self.assertIn('同步', failed)
+        self.assertIn('router 不在线', failed)                             # 失败那步的原因
+        self.click_modal_button('重试')
+        self.wait("!document.querySelector('#modal .flow-step.failed')")   # 重试清掉失败，对话框按新状态重画
+        self.assertEqual(self.fetch_hits('/api/harness/retry'), 1)
+        self.start_create.assert_called_once()
+
+    def test_retry_double_click_posts_once(self):
+        # F5：重试没有在途守卫时，快速双击会对同一条请求起两个流程线程对着跑——
+        # 在途时再点无效（同一 tick 里点两下，只发一次 POST）
+        self.store.write_request({'kind': 'harness', 'machine': 'OFFICE-PC', 'harness': 'zcode',
+                                  'token': 'tok-new', 'host': 'kang@office-pc', 'step': 'sync',
+                                  'failed': 'sync', 'note': 'router 不在线'})
+        self.open_ui()
+        self.watch_fetches()
+        self.js("document.querySelector('.dept-ghost').click()")
+        self.wait("!document.getElementById('modal').hidden")
+        self.js("(() => { const b = [...document.querySelectorAll('#modal button')]"
+                ".find((x) => x.textContent === '重试'); b.click(); b.click(); return 0; })()")
+        self.wait("!document.querySelector('#modal .flow-step.failed')")
+        self.assertEqual(self.fetch_hits('/api/harness/retry'), 1)
+
+    def test_cancel_shows_cancelling_while_the_post_is_in_flight(self):
+        # F5：远端机器的取消在 HTTP 线程里同步跑真 ssh（对面不在线时 ConnectTimeout
+        # 10 秒起步）——点了先显示一行「正在取消…」，返回后再按结果更新
+        self.store.write_request({'kind': 'harness', 'machine': 'OFFICE-PC', 'harness': 'zcode',
+                                  'token': 'tok-new', 'host': 'kang@office-pc', 'step': 'sync',
+                                  'failed': 'sync', 'note': 'router 不在线'})
+        self.open_ui()
+        self.watch_fetches()
+        self.js("document.querySelector('.dept-ghost').click()")
+        self.wait("!document.getElementById('modal').hidden")
+        self.js("(() => { const real = window.post; window.post = (p, b) => "
+                "new Promise((ok) => setTimeout(() => ok(real(p, b)), 400)); return 0; })()")
+        self.click_modal_button('取消')
+        self.wait("document.getElementById('modal').textContent.includes('正在取消…')")
+        self.wait("!document.getElementById('modal').textContent.includes('正在取消…')")
+        self.assertEqual(self.fetch_hits('/api/harness/cancel'), 1)
+        self.wait("document.querySelectorAll('.dept-ghost').length === 0")   # 取消照常完成
+
+    def test_force_delete_double_click_posts_once(self):
+        # F5：兜底同样带在途守卫（confirm 过了之后，在途时再点无效）
+        self.seed_local()
+        self.store.write_request({'kind': 'harness-delete', 'machine': 'local',
+                                  'harness': 'zcode', 'token': 'tok-del',
+                                  'sessions': ['sid-a', 'sid-b'], 'doorkeeper_sid': 'sess-dk'})
+        self.open_ui()
+        self.watch_fetches()
+        confirms = self.count_confirms()
+        self.wait("!document.getElementById('modal').hidden")   # 在途删除：加载时自动打开对话框
+        self.js("(() => { const b = [...document.querySelectorAll('#modal button')]"
+                ".find((x) => x.textContent === '守护会话不在了，直接删记录');"
+                " b.click(); b.click(); return 0; })()")
+        self.assertEqual(confirms(), 1)                      # confirm 只问一次：第二次点被守卫挡住
+        self.wait("document.getElementById('modal').hidden")   # 流程删掉了：对话框自关
+        self.assertEqual(self.fetch_hits('/api/harness/delete/force'), 1)
+
+    def test_cancel_removes_the_flow_and_closes_the_dialog(self):
+        self.store.write_request({'kind': 'harness', 'machine': 'OFFICE-PC', 'harness': 'zcode',
+                                  'token': 'tok-new', 'host': 'kang@office-pc', 'step': 'sync',
+                                  'failed': 'sync', 'note': 'router 不在线'})
+        self.open_ui()
+        self.watch_fetches()
+        self.js("document.querySelector('.dept-ghost').click()")
+        self.wait("!document.getElementById('modal').hidden")
+        self.click_modal_button('取消')
+        self.wait("document.getElementById('modal').hidden")
+        self.wait("document.querySelectorAll('.dept-ghost').length === 0")   # 流程没了：虚框行跟着消失
+        self.assertEqual(self.store.pending_requests(), [])
+        self.assertEqual(self.fetch_hits('/api/harness/cancel'), 1)
+
+    def test_cancel_failure_shows_error_and_keeps_dialog_open(self):
+        # Task 13 评审：取消的 POST 失败（网络断、status 0）时对话框停在失败态，一句解释
+        # 都没有可不行——照 retryFlow 补一行失败反馈、对话框不关
+        self.store.write_request({'kind': 'harness', 'machine': 'OFFICE-PC', 'harness': 'zcode',
+                                  'token': 'tok-new', 'host': 'kang@office-pc', 'step': 'sync',
+                                  'failed': 'sync', 'note': 'router 不在线'})
+        self.open_ui()
+        self.js("document.querySelector('.dept-ghost').click()")
+        self.wait("!document.getElementById('modal').hidden")
+        self.js("(() => { window.post = () => Promise.resolve({ok: false, status: 0, data: null}); "
+                "return 0; })()")                                       # 注入失败的 post（请求没发出去）
+        self.click_modal_button('取消')
+        self.wait("document.querySelector('#modal .form-error').hidden === false")
+        self.assertEqual(self.js("document.querySelector('#modal .form-error').textContent"),
+                         '没取消成，稍后再试')
+        self.assertFalse(self.js("document.getElementById('modal').hidden"))   # 对话框不关
+        self.assertEqual(len(self.store.pending_requests()), 1)                # 服务端什么都没收到
+
+    def test_copy_button_reports_success_with_a_transient_label(self):
+        # Task 13 评审：复制成功要有回音——按钮短暂变「已复制」，约 1.5 秒后复原
+        self.seed_paste_flow()
+        self.open_ui()
+        self.js("document.querySelector('.dept-ghost').click()")
+        self.wait("!document.getElementById('modal').hidden")
+        self.js("(() => { Object.defineProperty(navigator, 'clipboard', {value: "
+                "{writeText: (t) => { window.__copied = t; return Promise.resolve(); }}, "
+                "configurable: true}); return 0; })()")
+        self.click_modal_button('复制这段话')
+        self.wait("document.getElementById('modal').textContent.includes('已复制')")
+        self.assertEqual(self.js('window.__copied'),
+                         self.js("document.querySelector('#modal .flow-text').textContent"))
+        self.wait("document.getElementById('modal').textContent.includes('复制这段话')",
+                  timeout=5)                                             # 约 1.5 秒后复原
+
+    def test_copy_failure_leaves_a_hint_and_the_text_alone(self):
+        # Task 13 评审：clipboard 缺失或被拒时不能什么都不发生——那段话下面留一行提示，
+        # 那段话本身原样在（操作者手动选中一样能复制）
+        self.seed_paste_flow()
+        self.open_ui()
+        self.js("document.querySelector('.dept-ghost').click()")
+        self.wait("!document.getElementById('modal').hidden")
+        self.js("(() => { Object.defineProperty(navigator, 'clipboard', {value: "
+                "{writeText: () => Promise.reject(new Error('denied'))}, "
+                "configurable: true}); return 0; })()")
+        self.click_modal_button('复制这段话')
+        self.wait("document.getElementById('modal').textContent"
+                  ".includes('复制失败：请手动选中这段话复制')")
+        self.assertIn('doorkeeper-join',
+                      self.js("document.querySelector('#modal .flow-text').textContent"))
+        self.assertFalse(self.js("document.getElementById('modal').hidden"))
+
+    # ---- 删除：确认、拒绝、在途、兜底 ----
+
+    def test_delete_confirm_lists_agents_and_opens_dialog(self):
+        self.seed_local()
+        self.open_ui()
+        self.watch_fetches()
+        confirms = self.count_confirms()
+        self.open_dept_menu(self.texts('.harness-head .dept-name')[0])
+        self.click_menu_item('删除 harness')
+        self.wait("!document.getElementById('modal').hidden")
+        asked = confirms()
+        self.assertEqual(asked, 1)                                   # 只确认一次
+        self.assertTrue(self.js("document.querySelector('#modal h2').textContent")
+                        .startswith('删 harness：'))
+        self.assertIn('doorkeeper-leave', self.js("document.querySelector('#modal .flow-text').textContent"))
+        self.assertTrue(self.has_modal_button('复制这段话'))
+        self.assertTrue(self.has_modal_button('守护会话不在了，直接删记录'))
+        self.click_modal_button('复制这段话')                              # 复制按钮点了不炸
+        # POST 打到了删除上、监视线程起起来了；面板里的部门在 POST 一刻就删空了
+        self.assertEqual(self.fetch_hits('/api/harness/delete'), 1)
+        self.start_delete_watch.assert_called_once()
+        self.assertEqual(self.store.list_agents(), [])
+
+    def test_delete_rejected_shows_notice_without_second_confirm(self):
+        self.seed_local()
+        self.open_ui()
+        self.watch_fetches()
+        confirms = self.count_confirms()
+        patcher = mock.patch('link.ops.harness_delete',
+                             side_effect=ops.Invalid('这个 harness 的删除已经在进行中'))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.open_dept_menu(self.texts('.harness-head .dept-name')[0])
+        self.click_menu_item('删除 harness')
+        self.wait("!document.getElementById('notice').hidden")
+        self.assertEqual(self.js("document.getElementById('notice').textContent"),
+                         '这个 harness 的删除已经在进行中')
+        self.assertEqual(confirms(), 1)                              # 不弹第二次确认
+        self.assertTrue(self.js("document.getElementById('modal').hidden"))   # 对话框不开
+        self.assertEqual(self.store.pending_requests(), [])          # 400 的请求一条没写
+
+    def test_inflight_delete_opens_on_load_and_force_wipes_records(self):
+        self.seed_local()
+        rid = self.seed_delete()
+        self.open_ui()
+        self.wait("!document.getElementById('modal').hidden")        # 页面加载即自动打开一次
+        self.watch_fetches()
+        self.count_confirms()                                        # 兜底还要再 confirm 一次
+        self.assertIn('doorkeeper-leave', self.js("document.querySelector('#modal .flow-text').textContent"))
+        # 点兜底之前没有发过删除（在途的删除直接回到对话框，不重发）
+        self.assertEqual(self.fetch_hits('/api/harness/delete'), 0)
+        self.click_modal_button('守护会话不在了，直接删记录')          # confirm 换成了真
+        self.wait("document.getElementById('modal').hidden")         # 登记与请求都没了：对话框自关
+        self.assertIsNone(self.store.doorkeeper_of('zcode'))
+        self.assertEqual(self.store.pending_requests(), [])
+        self.assertEqual(self.fetch_hits('/api/harness/delete/force'), 1)
+        self.assertEqual(self.fetch_hits('/api/harness/delete'), 0)
+        self.assertIsNone(self.store.request_any(rid))
+
+    def test_force_failure_shows_error_and_keeps_dialog_open(self):
+        self.seed_local()
+        self.seed_delete()
+        patcher = mock.patch.object(type(self.store), 'clear_harness_doorkeeper', return_value=False)
+        patcher.start()                                              # R34：登记被占着没删成
+        self.addCleanup(patcher.stop)
+        self.open_ui()
+        self.wait("!document.getElementById('modal').hidden")
+        self.watch_fetches()
+        self.count_confirms()                                        # 兜底还要再 confirm 一次
+        self.click_modal_button('守护会话不在了，直接删记录')
+        self.wait("!document.getElementById('modal').hidden && "
+                  "document.querySelector('#modal .form-error').hidden === false")
+        self.assertIn('守护会话的登记没删掉', self.js("document.querySelector('#modal .form-error').textContent"))
+        self.assertEqual(len(self.store.pending_requests()), 1)      # 请求留在原地
+        self.assertEqual(self.fetch_hits('/api/harness/delete/force'), 1)
+
+    def test_force_404_closes_dialog_without_a_snapshot(self):
+        self.seed_local()
+        rid = self.seed_delete()
+        self.open_ui()
+        self.wait("!document.getElementById('modal').hidden")
+        # 挂住快照：404 之后对话框要靠 POST 自己关，不能等下一轮（同 TestBridgeView 的手法）
+        self.js("(() => { const real = window.request; window.request = (path, options) => "
+                "path === '/api/state' ? new Promise(() => {}) : real(path, options); return 0; })()")
+        time.sleep(2.6)
+        self.store.cancel_request(rid)                               # 请求先没了
+        self.watch_fetches()
+        self.count_confirms()                                        # 兜底还要再 confirm 一次
+        self.click_modal_button('守护会话不在了，直接删记录')
+        self.wait("document.getElementById('modal').hidden")
+        self.assertEqual(self.fetch_hits('/api/harness/delete/force'), 1)
+
+    def test_strip_row_reopens_delete_dialog_without_posting(self):
+        self.seed_local()
+        self.seed_delete()
+        self.open_ui()
+        self.wait("!document.getElementById('modal').hidden")
+        self.watch_fetches()
+        confirms = self.count_confirms()
+        # 横带行：「删 harness：<机器> · <harness> － 等守护会话收尾」
+        self.assertEqual(self.texts('#ops-rows .op-kind'), ['删 harness'])
+        strip = self.js("document.querySelector('#ops-rows .op-name').textContent")
+        self.assertIn(' · zcode － 等守护会话收尾', strip)
+        self.js("document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape'}))")
+        self.wait("document.getElementById('modal').hidden")         # 先把自动打开的对话框关掉
+        self.js("document.querySelector('#ops-rows .op-row').click()")   # 点横带行：回到删除对话框
+        self.wait("!document.getElementById('modal').hidden")
+        self.assertEqual(confirms(), 0)                              # 没有确认，也没有 POST
+        self.assertEqual(self.fetch_hits('/api/harness/delete'), 0)
+        self.assertEqual(self.fetch_hits('/api/harness/delete/force'), 0)
+        # ⋯ → 删除 harness 同样直接回到对话框
+        self.open_dept_menu(self.texts('.harness-head .dept-name')[0])
+        self.click_menu_item('删除 harness')
+        self.wait("!document.getElementById('modal').hidden")
+        self.assertEqual(confirms(), 0)
+        self.assertEqual(self.fetch_hits('/api/harness/delete'), 0)
+
+    # ---- 添加成员跟着部门走（跨机器那期带入） ----
+
+    def test_agent_form_uses_department_projects_and_machine(self):
+        from link import machines
+        machines.new_machine_record(self.store, 'OFFICE-PC', 'kang@office-pc')
+        write_json(self.store.machines_dir / 'OFFICE-PC' / 'projects.json', {'projects': [
+            {'title': '对面项目', 'project_id': '9a441417-c3f7-4639-bf6a-bb65fbc4d3f2',
+             'source_server_id': 'local'}]})
+        self.seed_remote()
+        self.open_ui()
+        idx = self.js("[...document.querySelectorAll('.harness-head')].findIndex("
+                      "(h) => h.querySelector('.dept-name').textContent === 'OFFICE-PC')")
+        self.assertGreaterEqual(idx, 0)
+        self.js("document.querySelectorAll('.harness-head .dept-add')[%d].click()" % idx)
+        self.wait("!document.getElementById('modal').hidden")
+        self.assertEqual(self.texts('#modal select option'), ['默认（不选）', '对面项目'])
+        self.type_text(0, 'newkid')
+        self.click('#modal .btn.primary')
+        self.wait("document.getElementById('modal').hidden")
+        [rec] = self.store.pending_requests()
+        self.assertEqual((rec['machine'], rec['harness'], rec['name']),
+                         ('OFFICE-PC', 'zcode', 'newkid'))           # 请求体带上了部门的 machine

@@ -47,7 +47,7 @@ function headOf(key) {
   return null;
 }
 
-// 名单里这一行上一轮的 sig（行还没建过是 null）：正在改名的标题栏沿用它，轮询不把输入框重画掉
+// 名单里这一行上一轮的 sig（行还没建过是 null）：正在改名的标题栏沿用上一轮的 sig，轮询不把输入框重画掉
 function lastSigOf(container, key) {
   const entries = lists.get(container);
   const entry = entries && entries.get(key);
@@ -144,6 +144,53 @@ function endEdit() {
   render();
 }
 
+// ---- 部门的 ⋯ 菜单：状态…／删除 harness（Task 13）。zcode 类型的部门才给删除；
+// 一次只开一个，点外面（⋯ 按钮自己除外——那是开关）或按 Esc 关 ----
+
+let deptMenuEl = null;   // 开着的 ⋯ 菜单（弹在 body 上，钉在按钮下面）；关着是 null
+
+function closeDeptMenu() {
+  if (!deptMenuEl) return;
+  deptMenuEl.remove();
+  deptMenuEl = null;
+  document.removeEventListener('mousedown', onDeptMenuDoc, true);
+  document.removeEventListener('keydown', onDeptMenuKey, true);
+}
+
+function onDeptMenuDoc(event) {
+  // 点在别的 ⋯ 按钮上不在这里关：那是开关，click 里换了菜单再关
+  if (deptMenuEl && !deptMenuEl.contains(event.target)
+      && !(event.target.closest && event.target.closest('.dept-menu'))) closeDeptMenu();
+}
+
+function onDeptMenuKey(event) {
+  if (event.key === 'Escape') closeDeptMenu();
+}
+
+function openDeptMenu(key, anchor) {
+  if (deptMenuEl && deptMenuEl.dataset.dept === key) { closeDeptMenu(); return; }   // 再点同一个 ⋯：收起
+  closeDeptMenu();
+  const d = deptOf(key);
+  if (!d) return;
+  const pop = el('div', 'menu-pop');
+  pop.dataset.dept = key;
+  const item = (label, fn) => {
+    const b = el('button', 'menu-item', label);
+    b.type = 'button';
+    b.addEventListener('click', () => { closeDeptMenu(); fn(); });
+    pop.append(b);
+  };
+  item('状态…', () => openStatusDialog(key));
+  if (d.harness === 'zcode') item('删除 harness', () => menuDelete(d));   // workbuddy 等别的类型不给删
+  document.body.append(pop);
+  const r = anchor.getBoundingClientRect();
+  pop.style.top = (r.bottom + 4) + 'px';
+  pop.style.left = Math.max(8, r.right - pop.offsetWidth) + 'px';   // 右缘对齐 ⋯：菜单不伸出左栏
+  deptMenuEl = pop;
+  document.addEventListener('mousedown', onDeptMenuDoc, true);
+  document.addEventListener('keydown', onDeptMenuKey, true);
+}
+
 // ================= 通讯录 =================
 
 // 最近活动：有时间的显示相对时间（每轮重算），没有的显示“未知”
@@ -169,7 +216,7 @@ function buildAgentRow(agent) {
 // ---- 项目分组（第四期）：部门块里的成员按所属项目分桶，每桶前一条小标题 ----
 
 // 注册表里的项目标题（快照 projects 的宽容读）：只留非空字符串，按注册表顺序去重——
-// 桶序与添加成员表单的下拉选项都按这一份来
+// 部门成员分桶的桶序按这一份来（添加成员的下拉已改按部门的 projects，不再用这份）
 function projectTitles() {
   const titles = state && Array.isArray(state.projects) ? state.projects : [];
   return Array.from(new Set(titles.filter((t) => typeof t === 'string' && t)));
@@ -206,7 +253,7 @@ function projectBuckets(agents) {
   return buckets;
 }
 
-// ---- 在途请求：部门块里的幽灵行与左栏底部的横带（都只从快照 requests 派生，页面自己不记状态） ----
+// ---- 在途请求：部门块里的幽灵行与左栏底部的横带（都只从快照派生，页面自己不记状态） ----
 
 // 这一部门在途的成员创建请求：harness 对得上、kind 是 agent 的每条一条（名字还没落进注册表）
 function agentRequestsOf(harness) {
@@ -225,17 +272,34 @@ function buildGhostRow(req) {
   return row;
 }
 
-// 左栏底部的“进行中的操作”横带：快照里每条在途请求一行——kind、名字或部门、两态芯片、取消与重发
-function renderOps() {
-  const reqs = (state && state.requests) || [];
-  opsEl.hidden = reqs.length === 0;
-  syncList(opsRowsEl, reqs.map((req) => {
-    const label = req.kind === 'harness' ? req.harness : req.name;
-    return ['op:' + req.id, JSON.stringify([req.kind, label, req.state]), () => buildOpRow(req)];
-  }));
+// 虚框部门行：建 harness 还在途的「部门」占位（Task 13）——机器名没探到（新电脑还在连接）
+// 显示「<host> · 连接中」（R37）。点它回到那条流程的进度对话框
+function buildDeptGhostRow(f) {
+  const row = el('div', 'dept-ghost');
+  row.append(buildDeptLogo({ harness: f.harness, logo: null }), el('span', 'dept-name', flowName(f)));
+  row.title = '点这里看这条新建的进度';
+  row.addEventListener('click', () => openFlowDialog(f));
+  return row;
 }
 
-// 横带里的一行：取消对两态都可用；重发只对已交值守的（pending 的本来就在等值守，挑不动）
+// 左栏底部的“进行中的操作”横带：快照里每条在途请求一行（kind、名字或部门、两态芯片、取消与
+// 重发），加上 harness 流程（建／删）各一行——流程行整行可点，回到那条流程的对话框
+function renderOps() {
+  const reqs = (state && state.requests) || [];
+  const flows = harnessFlows();
+  opsEl.hidden = reqs.length === 0 && flows.length === 0;
+  syncList(opsRowsEl,
+           reqs.map((req) => {
+             const label = req.kind === 'harness' ? req.harness : req.name;
+             return ['op:' + req.id, JSON.stringify([req.kind, label, req.state]), () => buildOpRow(req)];
+           }).concat(flows.map((f) => {
+             return ['flow:' + f.id, JSON.stringify([f.kind, f.machine, f.host, f.harness,
+                                                     currentStep(f).key, currentStep(f).state]),
+                     () => buildFlowOpRow(f)];
+           })));
+}
+
+// 横带里的一行（请求）：取消对两态都可用；重发只对已交值守的（pending 的本来就在等值守，挑不动）
 function buildOpRow(req) {
   const row = el('div', 'op-row');
   row.append(el('span', 'op-kind', REQ_KIND.get(req.kind) || String(req.kind)));
@@ -253,6 +317,16 @@ function buildOpRow(req) {
   resend.disabled = req.state !== 'claimed';
   resend.addEventListener('click', () => requestAction('/api/request/resend', req.id, row));
   row.append(resend);
+  return row;
+}
+
+// 横带里 harness 流程的一行：没有按钮——取消与重试在对话框里；点整行回到那条流程
+function buildFlowOpRow(f) {
+  const row = el('div', 'op-row linked');
+  const parts = flowParts(f);
+  row.append(el('span', 'op-kind', parts.kind), el('span', 'op-name', parts.name));
+  row.title = '点这里回到这条流程';
+  row.addEventListener('click', () => openFlowDialog(f));
   return row;
 }
 
@@ -298,7 +372,7 @@ function buildDoorkeeperLine(dk) {
 }
 
 // 部门的标题栏：折叠箭头、图标、部门名（只有这三样，没有 harness 名、没有人数）；失联的标记也放在
-// 标题里——折叠时它仍要看得见。✎ 与 ＋ 添加成员 是独立的按钮，不嵌在标题按钮里（按钮里不套按钮）
+// 标题里——折叠时它仍要看得见。✎、⋯ 与 ＋ 添加成员 是独立的按钮，不嵌在标题按钮里（按钮里不套按钮）
 function buildDepartmentHead(d, isFolded) {
   const dk = d.doorkeeper;
   const key = deptKey(d);
@@ -322,6 +396,12 @@ function buildDepartmentHead(d, isFolded) {
   rename.title = '改名';
   rename.addEventListener('click', () => startEdit(key));
   head.append(rename);
+  // ⋯ 菜单：状态…／删除 harness。与改名铅笔同一规矩：鼠标不在标题栏上时不显示
+  const menu = el('button', 'dept-menu', '⋯');
+  menu.type = 'button';
+  menu.title = '部门菜单';
+  menu.addEventListener('click', () => openDeptMenu(key, menu));
+  head.append(menu);
   const addMember = el('button', 'dept-add', '＋ 添加成员');
   addMember.type = 'button';
   addMember.title = '在这个部门里建一个 agent';
@@ -333,8 +413,9 @@ function buildDepartmentHead(d, isFolded) {
 }
 
 // 左栏：每个部门一个块（标题栏，展开时下面是它的 agent 按项目分桶——每桶一条分组条加成员行；
-// 在途的创建请求排成幽灵行垫在全部桶后面）。标题栏的“最近巡检”和行的“最近活动”跟着每一份快照走：
-// 重画判据里只放“有没有这个时间”，时间戳本身由 retime 每轮换新
+// 在途的创建请求排成幽灵行垫在全部桶后面），再垫上在途的建 harness 的虚框部门行（删除在途不出
+// 虚框行：部门块还挂着）。标题栏的“最近巡检”和行的“最近活动”跟着每一份快照走：重画判据里只放
+// “有没有这个时间”，时间戳本身由 retime 每轮换新
 function renderContacts() {
   flowsEl.hidden = true;
   topicsEl.hidden = true;
@@ -372,6 +453,14 @@ function renderContacts() {
       }
     }
   }
+  // 在途的建 harness：每条一个虚框部门行，垫在全部部门块后面——部门建好（值守登记或成员
+  // 注册回来）之前，它就是通讯录里那个部门的替身
+  for (const f of harnessFlows()) {
+    if (f.kind !== 'harness') continue;
+    rows.push(['f:' + f.id,
+               JSON.stringify([f.machine, f.host, f.harness, currentStep(f).key, currentStep(f).state]),
+               () => buildDeptGhostRow(f)]);
+  }
   showList(contactsEl, rows, '还没有 agent 注册');
   markPicked(contactsEl, picked.contacts);
   renderAgentDetail();
@@ -393,4 +482,3 @@ function renderAgentDetail() {
   const flows = agent.groups.map((id) => id.split(',').join('、'));
   setText($('agent-groups'), flows.length ? flows.join('、') : '未接线');
 }
-

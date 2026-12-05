@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from link import ops
+from link import machines, ops
 from link.ported import locked, read_json, valid_key, write_json
 from link.store import DEFAULT_HARNESS, MAX_BODY, STOP_FILE, Store
 
@@ -311,6 +311,32 @@ class TestStore(unittest.TestCase):
         self.assertEqual(self.store.wake_state('A'), {})
         self.store.clear_wake_state('A')               # 无文件时静默
 
+    def test_clear_wake_state_notes_deletion_for_listed_paths(self):
+        # 同步接线（Task 8）：真删掉了 wakestate 文件才记待删——没删成（文件不在、被占）
+        # 不记，不重复记
+        machines.set_sync_state(self.store, 'OFFICE-PC',
+                                {'listing': {'wakestate/A.json': 'h'}})
+        self.store.set_wake_state('A', {'claims': 1})
+        self.store.clear_wake_state('A')               # 真删掉了：记待删
+        self.assertEqual(machines.sync_state(self.store, 'OFFICE-PC')['pending_del'],
+                         ['wakestate/A.json'])
+        self.store.clear_wake_state('A')               # 文件已不在：不重复记
+        self.assertEqual(machines.sync_state(self.store, 'OFFICE-PC')['pending_del'],
+                         ['wakestate/A.json'])
+
+    def test_heartbeat_survives_corrupt_hb_file(self):
+        # Task 2 评审遗留：钩子每个事件都会调 heartbeat——对面支读到坏 JSON 的 hb 文件
+        # 按空对象处理，不抛
+        write_json(self.store.root / 'machine.json', {'machine': 'OFFICE-PC'})
+        self.store.hb_dir.mkdir(parents=True, exist_ok=True)
+        (self.store.root / 'hb' / 'bob.json').write_text('{not json', encoding='utf-8')
+        self.store.heartbeat('bob')                    # 不抛
+        rec = read_json(self.store.root / 'hb' / 'bob.json')
+        self.assertIn('last_seen', rec)                # 文件被重建成合法 JSON
+        self.assertEqual(self.store.last_poll('bob'), 0.0)   # 缺的键按 0.0 算
+        self.store.touch_poll('bob')                   # 不抛
+        self.assertIn('last_poll', read_json(self.store.root / 'hb' / 'bob.json'))
+
     def test_doorkeeper_registration(self):
         self.assertIsNone(self.store.doorkeeper_of('zcode'))
         self.store.update_harness_doorkeeper('zcode', last_patrol=5.0)  # 没有记录时静默
@@ -386,16 +412,42 @@ class TestRequests(unittest.TestCase):
     # ---- 认领：只搬本部门的，别的部门的原地不动 ----
 
     def test_claim_requests_filters_by_harness(self):
+        # Task 10 起建 harness 的请求不再是闸门的待办（谁都不认领，登记走 doorkeeper-join）：
+        # 只有 agent／archive 且部门对得上的才搬走
         self.store.write_request({'kind': 'harness', 'harness': 'wb', 'token': 't1'})
         self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': 'A'})
         self.store.write_request({'kind': 'agent', 'harness': 'wb', 'name': 'B'})
         got = self.store.claim_requests('zcode')
-        # kind=='harness' 或 harness=='zcode' 的搬走（建部门请求谁巡到谁认领），wb 的 agent 请求原地不动
-        self.assertEqual(sorted(r['kind'] for r in got), ['agent', 'harness'])
-        self.assertEqual([r['name'] for r in self.store.pending_requests()], ['B'])
-        self.assertEqual(sorted(r['kind'] for r in self.store.claimed_requests()), ['agent', 'harness'])
-        self.assertEqual(self.store.claim_requests('zcode'), [])     # 再跑一遍没有新的可搬
+        self.assertEqual([r['name'] for r in got], ['A'])            # harness 的原地不动
+        left = self.store.pending_requests()
+        self.assertEqual(sorted(r['kind'] for r in left), ['agent', 'harness'])
+        self.assertEqual([r['name'] for r in left if 'name' in r], ['B'])
+        self.assertEqual([r['kind'] for r in self.store.claimed_requests()], ['agent'])
         self.assertEqual([r['name'] for r in self.store.claim_requests('wb')], ['B'])  # 留给了 wb 的值守
+        self.assertEqual([r['kind'] for r in self.store.pending_requests()], ['harness'])
+        self.assertEqual(self.store.claim_requests('zcode'), [])     # 再跑一遍没有新的可搬
+        # 另一台机器的部门是另一个部门：带 machine='OFFICE-PC' 的 agent 请求只被 'OFFICE-PC__zcode' 认领
+        self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'machine': 'OFFICE-PC', 'name': 'R'})
+        self.assertEqual(self.store.claim_requests('zcode'), [])     # 本机 zcode 认领不到它
+        self.assertEqual([r['name'] for r in self.store.claim_requests('OFFICE-PC__zcode')], ['R'])
+
+    def test_remote_doorkeeper_is_a_different_department(self):
+        self.store.register('bob', 'sid-bob', 'OFFICE-PC', '', harness='zcode')
+        self.store.set_harness_doorkeeper('OFFICE-PC__zcode', 'sess-dk-remote')
+        self.assertIsNone(self.store.doorkeeper_of('zcode'))
+        self.assertEqual(self.store.doorkeeper_by_session('sess-dk-remote'), 'OFFICE-PC__zcode')
+        self.assertEqual([(r['harness'], r['machine']) for r in self.store.list_doorkeepers()],
+                         [('zcode', 'OFFICE-PC')])
+        self.store.request_wake('bob', 'sid-bob')
+        self.assertEqual(self.store.claim_wake('zcode'), [])
+        self.assertEqual([r['name'] for r in self.store.claim_wake('OFFICE-PC__zcode')], ['bob'])
+
+    def test_write_request_stamps_machine_local_by_default(self):
+        rec = self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': 'zoe'})
+        self.assertEqual(rec['machine'], 'local')
+        rec = self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': 'rex',
+                                        'machine': 'OFFICE-PC'})
+        self.assertEqual(rec['machine'], 'OFFICE-PC')
 
     def test_claim_requests_concurrent_no_double_claim(self):
         for i in range(10):
@@ -432,6 +484,35 @@ class TestRequests(unittest.TestCase):
         self.assertTrue(self.store.cancel_request(pending['id']))   # pending 里删
         self.assertFalse(self.store.cancel_request(pending['id']))  # 两处都没有：False
 
+    def test_cancel_cannot_land_inside_an_update_request(self):
+        # F4：取消的 unlink 若落在 update_request 的读与写之间，write_json 会在删除
+        # 之后把文件重建——cancel 已返回 True、界面显示已取消，流程线程下一轮又读到
+        # 请求。修法：cancel 的删除与 update 的读改写同持 requests 目录锁，删除只能
+        # 排在整段读改写之前或之后。这里手工摆出那个时序：持锁（＝update 已读、还没
+        # 写）让另一线程取消，再补上 update 的写——没有锁时取消插在中间、写把请求
+        # 复活；有锁时取消只能排在写之后，文件最终不在
+        rec = self.store.write_request({'kind': 'harness', 'machine': 'local',
+                                        'harness': 'zcode', 'token': 't', 'step': 'key'})
+        path = self.store.requests_dir / 'pending' / (rec['id'] + '.json')
+        started, finished = threading.Event(), threading.Event()
+        outcome = {}
+
+        def cancel_thread():
+            started.set()
+            outcome['v'] = self.store.cancel_request(rec['id'])
+            finished.set()
+
+        t = threading.Thread(target=cancel_thread)
+        with locked(self.store.requests_dir):            # update_request 的临界区（读已发生）
+            t.start()                                    # 取消线程此刻才动手：必然排在锁后面
+            self.assertTrue(started.wait(5))
+            finished.wait(1.0)                           # 没有锁的旧世界：这里等到了删除
+            write_json(path, dict(rec))                  # update 的写：旧世界把请求复活
+        t.join(5)
+        self.assertTrue(outcome.get('v'))
+        self.assertFalse(path.exists())                  # 修复后：取消排在写之后，文件不在
+        self.assertIsNone(self.store.request_any(rec['id']))
+
     def test_resend_request_back_to_pending(self):
         rec = self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': 'A'})
         rid = rec['id']
@@ -441,6 +522,21 @@ class TestRequests(unittest.TestCase):
         self.assertEqual(self.store.pending_requests(), [rec])
         self.assertEqual(self.store.claimed_requests(), [])
         self.assertFalse(self.store.resend_request(rid))  # 已回 pending：不在 claimed
+
+    def test_resend_request_queues_del_for_remote_machine(self):
+        # 同步接线（Task 8）：对面部门的请求挑回 pending 时，中心 claimed 这份消失——
+        # 对面上那份已认领的正本也要删，记进那台机器的待删名单；本机部门的请求不记
+        remote_rec = self.store.write_request({'kind': 'agent', 'harness': 'zcode',
+                                               'name': 'r2', 'machine': 'OFFICE-PC'})
+        self.store.claim_requests('OFFICE-PC__zcode')
+        self.assertTrue(self.store.resend_request(remote_rec['id']))
+        self.assertEqual(machines.sync_state(self.store, 'OFFICE-PC')['pending_del'],
+                         ['requests/claimed/%s.json' % remote_rec['id']])
+        local_rec = self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': 'A2'})
+        self.store.claim_requests('zcode')   # 只认领本机部门的：重发的 r2 是对面部门，原地不动
+        self.assertTrue(self.store.resend_request(local_rec['id']))
+        self.assertEqual(machines.sync_state(self.store, 'OFFICE-PC')['pending_del'],
+                         ['requests/claimed/%s.json' % remote_rec['id']])
 
     # ---- 宽容读：坏文件不拖垮清单、不被认领 ----
 
@@ -477,14 +573,14 @@ class TestRequests(unittest.TestCase):
             (self.store.requests_dir / 'pending' / 'zz-bad.json').write_bytes(b'\xff\xfe\xfa garbage')
 
         def label(rec):
-            return rec['name'] if 'name' in rec else rec['kind']    # 建部门、认不出的 kind 没有 name：用 kind 当标签
-        for harness, expected in (('zcode', ['A', 'harness', 'weird']), ('wb', ['B', 'harness']),
-                                  ('chatgpt', ['harness'])):
+            return rec['name'] if 'name' in rec else rec['kind']    # 没有名字的记录（认不出的 kind 等）：用 kind 当标签
+        for dept, expected in (('zcode', ['A']), ('wb', ['B']), ('chatgpt', [])):
+            # Task 10 起 harness 请求与认不出的 kind 都不算待办：只有 agent／archive 且部门对得上
             seed()
-            self.assertEqual(sorted(map(label, self.store.claimable_requests(harness))), expected, harness)
-            self.assertEqual(len(list((self.store.requests_dir / 'pending').glob('*.json'))), 6, harness)   # 只读：一个都没搬走
-            self.assertEqual(self.store.claimed_requests(), [], harness)
-            self.assertEqual(sorted(map(label, self.store.claim_requests(harness))), expected, harness)   # 与真认领结论相同
+            self.assertEqual(sorted(map(label, self.store.claimable_requests(dept))), expected, dept)
+            self.assertEqual(len(list((self.store.requests_dir / 'pending').glob('*.json'))), 6, dept)   # 只读：一个都没搬走
+            self.assertEqual(self.store.claimed_requests(), [], dept)
+            self.assertEqual(sorted(map(label, self.store.claim_requests(dept))), expected, dept)   # 与真认领结论相同
         self.store.claim_requests('zcode')
         self.store.claim_requests('wb')                         # 四条都搬走之后：空（坏文件不算）
         self.assertEqual(self.store.claimable_requests('zcode'), [])

@@ -22,6 +22,8 @@ from link import ask, wake
 from link.ported import now, read_json, replace_retry
 from link.store import Store
 
+# 钩子命令的兜底路径：只在没有安装记录（install.json 缺失）的老环境里用——
+# 欢迎信给 agent 的命令行优先取装好的那份（remote.hook_paths()）
 PY = 'C:/Users/kang/AppData/Local/Programs/Python/Python312/python.exe'
 CLI = 'C:/Users/kang/Documents/project/link_anything/link/cli.py'
 DATA_ROOT = Path(__file__).resolve().parent.parent / 'data'
@@ -64,17 +66,31 @@ def process_msg(msg, store):
     return len(targets)
 
 
-def _welcome_body(name):
+def _welcome_body(name, machine='', store=None):
+    # 钩子命令指向装好的那份（有安装记录时）；没有记录退回仓库常量，老环境逐字不变。
+    # 对面机器上的 agent（R42，真机预演抓到的缺陷）：命令行按那个 agent 所在的机器取
+    # ——机器记录里部署时探到的 python 与 cli；记录不在、或缺任一字段，才退回中心
+    # 这一对。欢迎信不频繁，machines／remote／dept 都在函数内 import 就行（钩子冷启动
+    # 路径不多背模块）。
+    from link.dept import LOCAL, norm_machine
+    from link import machines, remote
+    py = cli = None
+    if norm_machine(machine) != LOCAL and store is not None:
+        rec = machines.get_machine(store, machine)
+        if isinstance(rec, dict):
+            py, cli = rec.get('python'), rec.get('cli')
+    if not py or not cli:
+        py, cli = remote.hook_paths() or (PY, CLI)
     return '\n'.join([
         '[link] 欢迎加入 link_anything。你的名字：%s。' % name,
         '当前通道状态：未接线，发送会被退回。请操作者为你接线后才能发送。',
         '发消息（盲发，不带收件人，由中心按接线分发）：',
-        '%s "%s" send --body "<内容>"' % (PY, CLI),
-        '收取并查看：%s "%s" inbox' % (PY, CLI),
+        '%s "%s" send --body "<内容>"' % (py, cli),
+        '收取并查看：%s "%s" inbox' % (py, cli),
         '声明能力项（接着你的 agent 才能问你；说明里不要写路径、会话 ID 之类）：',
-        '%s "%s" caps --add "查合同=能查合同台账"' % (PY, CLI),
-        '看你能问什么（接线之后，每次你开口都会自动带上清单）：%s "%s" caps' % (PY, CLI),
-        '查询自己的名字与通道方向：%s "%s" me' % (PY, CLI),
+        '%s "%s" caps --add "查合同=能查合同台账"' % (py, cli),
+        '看你能问什么（接线之后，每次你开口都会自动带上清单）：%s "%s" caps' % (py, cli),
+        '查询自己的名字与通道方向：%s "%s" me' % (py, cli),
         '其他 agent 发来的消息会以 [link 消息] 开头出现在你的上下文。',
     ])
 
@@ -104,7 +120,7 @@ def process_reg(req, store):
         return
     # 新注册，或同会话重放（崩溃恢复）：投欢迎，确定性 id 幂等
     msg = store.welcome_msg(name)
-    msg['body'] = _welcome_body(name)
+    msg['body'] = _welcome_body(name, req.get('machine', ''), store)
     store.deliver(name, msg)
 
 
@@ -160,6 +176,15 @@ def _handle_one(store, subdir, path, handler):
     except Exception:  # noqa: BLE001  坏消息隔离后继续
         _quarantine_and_log(store, subdir, path)
         return 0
+    if subdir in ('msgs', 'regs', 'caps'):
+        # 这三路队列的正本在对面上（中心只是镜像）：中心消费掉就记进待删名单，
+        # 下一轮同步删对面的那份。topo/ 不在同步归属表里，不记。记待删失败（盘上
+        # 写不出等）不许让它逃出 _handle_one——否则已认领的文件滞留 processing/。
+        from link import machines   # 函数内 import：钩子每次冷导入 cli 都付这份钱
+        try:
+            machines.note_deleted(store, 'queue/%s/%s' % (subdir, path.name))
+        except OSError:
+            pass  # 下一轮同步按清单比对仍会对齐，这里先保住消息路由
     _delete(store.processing_dir / subdir / path.name)
     return 1
 
@@ -258,6 +283,9 @@ def serve():
     store.clear_stop()  # 上一次没被消费的停止标记：不清掉，循环第一轮就会退出
     store.reclaim_processing()
     mounted = _mount(store)
+    from link import sync as sync_mod   # 懒加载（同 bridge 一族）：钩子热路径不付重链
+    syncer = sync_mod.Supervisor(store)   # 同步总管：每台 ready 的对面机器一个对账线程
+    syncer.start()
     threads = (None, None)          # start 返回的线程句柄：收尾判 join 超时用
     if mounted is not None:
         threads = (mounted[0].start(), mounted[1].start())   # 先桥后网关，顺序照 _mount 的元组
@@ -281,6 +309,7 @@ def serve():
         except KeyboardInterrupt:
             pass
     finally:
+        syncer.stop()   # 总管最先收：不再起新的对账线程、手上的也停（在网关与桥之前）
         if mounted is not None:
             from link.bridge import BRIDGE_JOIN_TIMEOUT   # 懒加载配套（终审 F2）：收尾才取桥的 join 上限
             svc_bridge, svc_gw = mounted

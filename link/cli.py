@@ -1,6 +1,6 @@
 """cli：link_anything 命令行——agent 侧（register / send / inbox / me / caps / ask / answer / collect）、
-操作者侧（agents / connect / disconnect / graph / status / serve / hooks / doorkeeper / ui / bridge）、
-值守会话侧（whoami / wake-wait / doorkeeper-join / request-done / projects-add / projects-commit）与 hook 入口。
+操作者侧（agents / connect / disconnect / graph / status / serve / install / hooks / doorkeeper / ui / bridge）、
+值守会话侧（whoami / wake-wait / doorkeeper-join / doorkeeper-leave / request-done / projects-add / projects-commit）与 hook 入口。
 
 操作者命令在 zcode 会话内一律拒绝（退出 2）。hook 永远放行：任何异常吞掉、写 log/hook-errors.log、exit 0；只有闸门拦下（wake.Blocked）时退出 2。
 PreToolUse 分支例外地往 stdout 打 allow JSON（autoperm）：link 会话（注册过的 agent／登记过的值守／新鲜预登记标记）自动放行，其余会话零输出——放行判定出错也按零输出处理，永不把调用方挂死。
@@ -8,6 +8,7 @@ PreToolUse 分支例外地往 stdout 打 allow JSON（autoperm）：link 会话�
 """
 import argparse
 import json
+import math
 import os
 import secrets
 import sys
@@ -20,7 +21,7 @@ _PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
 if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
-from link import ask, wake
+from link import ask, dept, remote, wake
 from link.ported import new_id, now, read_text_retry, replace_retry, valid_key, write_json
 from link.router import (BRIDGE_CONF_NAME, BRIDGE_DEFAULT_PORT, CHANNEL_CN,
                          _bridge_conf, _bridge_on, _bridge_port)
@@ -30,9 +31,7 @@ DATA_ROOT = Path(__file__).resolve().parent.parent / 'data'
 POLL_INTERVAL = 10.0
 PY = Path(sys.executable).as_posix()
 SELF = Path(__file__).resolve().as_posix()
-HOOK_PY = 'C:/Users/kang/AppData/Local/Programs/Python/Python312/python.exe'
-HOOK_CLI = 'C:/Users/kang/Documents/project/link_anything/link/cli.py'
-CONFIG_PATH = Path('C:/Users/kang/.zcode/cli/config.json')
+CONFIG_PATH = Path(os.environ.get('USERPROFILE') or Path.home()) / '.zcode' / 'cli' / 'config.json'
 HOOK_EVENTS = ('UserPromptSubmit', 'PostToolUse', 'PreToolUse')
 
 # ---- autoperm：PreToolUse 自动放行（spec docs/superpowers/specs/2026-12-02-link-anything-agent-autoperm-design.md）----
@@ -44,8 +43,8 @@ MARKER_TTL = 600.0          # 预登记标记有效期（秒）：兜新会话�
 # 两处字面若日后漂移，tests/test_cli.py 钉四版真前缀的用例会红）
 OPENING_AGENT_PREFIX = '你是 link_anything 的 agent。'            # manual/auto 两版共用
 OPENING_DOORKEEPER_PREFIX = '你是 link_anything 的值守会话。'    # 手工值守
-OPENING_HARNESS_PREFIX = '你是 link_anything '                   # harness 版：部门名插在后面
-OPENING_HARNESS_MARK = '部门的值守会话。'                        # harness 版首句必含
+OPENING_HARNESS_PREFIX = '你是 link_anything '                   # harness 版：机器与部门插在后面
+OPENING_HARNESS_MARK = '部门的守护会话。'                        # harness 版首句必含（旧版「值守会话」不再算）
 
 
 def _data_root():
@@ -135,7 +134,8 @@ def _auto_allow(store, sid):
 
 def _is_opening_prompt(prompt):
     """四版固定开场白的字面前缀判定（agent manual/auto、手工值守整前缀；harness 版按
-    `你是 link_anything ` 开头且首个自然句含 `部门的值守会话。` 判——部门名是变量，拼不进字面）。"""
+    `你是 link_anything ` 开头且首个自然句含 `部门的守护会话。` 判——机器名与部门名是
+    变量，拼不进字面）。"""
     if not isinstance(prompt, str):
         return False
     if prompt.startswith(OPENING_AGENT_PREFIX) or prompt.startswith(OPENING_DOORKEEPER_PREFIX):
@@ -226,7 +226,8 @@ def hook(event, payload):
         store.touch_poll(rec['name'])
         msgs = store.poll_inbox(rec['name'])
     elif event == 'PostToolUse':
-        if now() - (rec.get('last_poll') or 0) < POLL_INTERVAL:
+        # 节流读 store.last_poll：中心看记录、对面看 hb/（对面记录上没有 last_poll）
+        if now() - store.last_poll(rec['name']) < POLL_INTERVAL:
             return None
         store.touch_poll(rec['name'])
         msgs = store.poll_inbox(rec['name'])
@@ -295,8 +296,9 @@ def _register_from_request(store, sid, rid):
             print('错误：%s' % problem, file=sys.stderr)
             return 1
     project = rec.get('project') if isinstance(rec.get('project'), str) else ''
-    store.enqueue_reg(name, sid, 'local', rec.get('desc') or '', rec.get('harness') or '',
-                      project)
+    # machine 盖本机身份：中心是 'local'，对面是自己的机器名（machine.json），router 落记录时带上
+    store.enqueue_reg(name, sid, store.machine_token() or 'local',
+                      rec.get('desc') or '', rec.get('harness') or '', project)
     if caps:
         store.enqueue_caps(name, sid, caps, [])
     store.consume_request(rid)
@@ -322,7 +324,9 @@ def _cmd_register(args):
               file=sys.stderr)
         return 1
     name = args.name or _auto_name(store)
-    store.enqueue_reg(name, sid, 'local', args.desc or '', args.harness or '')
+    # machine 盖本机身份：中心是 'local'，对面是自己的机器名（machine.json），router 落记录时带上
+    store.enqueue_reg(name, sid, store.machine_token() or 'local',
+                      args.desc or '', args.harness or '')
     print('注册请求已入队（名字 %s）。' % name)
     _warn_router(store)
     print('建议：调用 RenameSession 工具把本会话（%s）标题改为 %s@link。' % (sid, name))
@@ -399,26 +403,85 @@ def _cmd_wake_wait(args):
     return 0
 
 
+def _machine_mismatch(store, machine) -> bool:
+    """贴话命令（doorkeeper-join／leave）的机器闸门：本机身份（machine.json 的 machine，
+    中心没有这份文件、machine_token 给 None 时按 'local'）与 --machine 归一后不一致时
+    打一句「错误：…」并返回 True——贴话是给某台机器上的会话的，本机不是那台机器就
+    什么都不写。machine_token 在中心返回 None：norm_machine 把它归一成 'local'，「本机
+    就是 local」那条帮助文案不变。"""
+    me = dept.norm_machine(store.machine_token())
+    if me != dept.norm_machine(machine):
+        print('错误：这段话是给 %s 上的会话的，本机不是那台机器' % machine, file=sys.stderr)
+        return True
+    return False
+
+
 def _cmd_doorkeeper_join(args):
-    """doorkeeper-join：新部门的值守会话凭令牌自登记（会话 ID 取环境变量）。
-    扫已交值守的建部门请求，部门与令牌都对上才登记并销账；对不上时什么都不写，
-    请求留在原地。部门名要拼进 doorkeepers/ 的文件路径：不合法的部门也对不上任何
-    合法请求，跟扫不到一起走「对不上」的报错。"""
+    """doorkeeper-join：贴出去的那段话在那台机器的新 ZCode 会话里跑——凭建 harness 请求
+    里的令牌自登记成守护会话（会话 ID 取环境变量）。先照 _cmd_sync 的做法比机器：本机
+    （machine.json 的 machine，中心缺省算 local）与 --machine 不一致时拒绝、什么都不写
+    ——两台机器的 ZCode 会话长一个样，把给对面的贴话误贴进中心会话会写下一条幻影登记
+    （中心这份 doorkeepers/ 没有正本、不会被同步清掉，重建被「那台电脑上已经有 zcode 了」
+    拦住）。之后扫 pending 与 claimed 里的建 harness 请求，harness、机器、令牌三样都对上
+    才按部门 ID（本机 harness 名、对面 机器__harness）登记并销账；对不上时什么都不写、
+    请求留在原地。"""
     sid = require_session()
     if not sid:
         return 1
     store = _store()
-    if valid_key(args.harness):
-        for rec in store.claimed_requests():
-            if rec.get('kind') != 'harness' or rec.get('harness') != args.harness:
-                continue
-            if rec.get('token') != args.token:
-                continue
-            store.set_harness_doorkeeper(args.harness, sid)
-            store.consume_request(rec.get('id') or '')
-            print('已登记值守会话（部门 %s）。' % args.harness)
-            return 0
-    print('错误：部门或令牌对不上（没有待认领的建部门请求）', file=sys.stderr)
+    if _machine_mismatch(store, args.machine):
+        return 1
+    for rec in store.pending_requests() + store.claimed_requests():
+        if rec.get('kind') != 'harness' or rec.get('harness') != args.harness:
+            continue
+        machine = dept.norm_machine(rec.get('machine'))
+        if machine != dept.norm_machine(args.machine) or rec.get('token') != args.token:
+            continue
+        new_dept = dept.dept_id(machine, args.harness)
+        store.set_harness_doorkeeper(new_dept, sid)
+        # 销账：请求落在 pending（中心推给对面的镜像也在 pending），claimed 只兜旧数据——
+        # cancel_request 两处都会删
+        store.cancel_request(rec.get('id') or '')
+        print('已登记守护会话（部门 %s）。' % new_dept)
+        return 0
+    print('错误：部门或令牌对不上（没有待登记的建 harness 请求）', file=sys.stderr)
+    return 1
+
+
+def _cmd_doorkeeper_leave(args):
+    """doorkeeper-leave：删 harness 的贴话在那个部门的守护会话里跑——凭删 harness 请求
+    里的令牌注销登记（会话 ID 取环境变量）。先比机器（同 doorkeeper-join：把给中心的
+    收尾话误贴进对面的守护会话，会销掉中心的删除请求）。之后扫 pending 与 claimed 里的
+    harness-delete 请求，harness、机器、令牌三样都对上才清该部门的登记并销账；登记被占
+    没删掉时（clear 给 False）不销账、报错退出 1——登记还在而请求先销，删除的两条恢复
+    路径会同时失效。随后写预登记标记——注销之后本会话不再是登记会话，贴话第 4 步
+    「归档自己」的自动放行靠这个标记。对不上时什么都不写、请求留在原地。"""
+    sid = require_session()
+    if not sid:
+        return 1
+    store = _store()
+    if _machine_mismatch(store, args.machine):
+        return 1
+    for rec in store.pending_requests() + store.claimed_requests():
+        if rec.get('kind') != 'harness-delete' or rec.get('harness') != args.harness:
+            continue
+        machine = dept.norm_machine(rec.get('machine'))
+        if machine != dept.norm_machine(args.machine) or rec.get('token') != args.token:
+            continue
+        dept_str = dept.dept_id(machine, args.harness)
+        if not store.clear_harness_doorkeeper(dept_str):
+            # 登记被并发读句柄占着、这次没删掉：不能销账——登记还在而请求先销，删除的
+            # 两条恢复路径（贴话、兜底）会同时失效；报错退出，请求留在原地，贴话可再来
+            print('错误：值守登记没删掉（文件被占用），本次不注销，请求留在原地。', file=sys.stderr)
+            return 1
+        # 销账：请求落在 pending（中心推给对面的镜像也在 pending），claimed 只兜旧数据——
+        # cancel_request 两处都会删
+        store.cancel_request(rec.get('id') or '')
+        if valid_key(sid):   # 标记的文件名拼自会话 ID：不合法的不写（与 hook 的预登记同一条规矩）
+            _write_marker(sid)
+        print('已注销守护会话（部门 %s）。' % dept_str)
+        return 0
+    print('错误：部门或令牌对不上（没有待注销的删 harness 请求）', file=sys.stderr)
     return 1
 
 
@@ -591,11 +654,23 @@ def require_operator_terminal():
         raise SystemExit(2)
 
 
-def _our_matcher(event):
-    """本工具往 config 注入的 hooks 匹配器（用于幂等插入与精确摘除）。"""
-    return {'hooks': [{'type': 'process', 'command': HOOK_PY,
-                       'args': [HOOK_CLI, 'hook', event],
-                       'timeoutMs': 10000}]}
+def is_ours(entry, event):
+    """结构判定：这个内层钩子条目是不是本工具注入的——type 对、args 尾两项对得上就行，
+    不看路径（安装记录换了 python 与 cli 也认得）。组对象没有 type 键，到这里是 False。"""
+    return (isinstance(entry, dict)
+            and entry.get('type') == 'process'
+            and isinstance(entry.get('args'), list)
+            and entry['args'][-2:] == ['hook', event])
+
+
+def hook_cmd(event):
+    """我们的钩子条目（内层）：python 与 cli 取安装记录；没有安装记录装不了。"""
+    paths = remote.hook_paths()
+    if paths is None:
+        raise RuntimeError('没有安装记录：先运行 install')
+    python, cli_path = paths
+    return {'type': 'process', 'command': python,
+            'args': [cli_path, 'hook', event], 'timeoutMs': 10000}
 
 
 def _patch_config(path, cfg, backup_raw=None):
@@ -620,8 +695,11 @@ def _patch_config(path, cfg, backup_raw=None):
 
 
 def hooks_on(config_path):
-    """幂等插入：保留用户已有的 hooks 与其他事件，只加我们的事件（HOOK_EVENTS 里的每一条，
-    含 PreToolUse——autoperm 的放行分支就挂在这条上）。"""
+    """幂等插入：保留用户已有的 hooks 与其他事件，只动我们的内层条目（HOOK_EVENTS 里的
+    每一条，含 PreToolUse——autoperm 的放行分支就挂在这条上）。事件列表是「组」的数组，
+    我们的条目散在组的 hooks 里：一个都没有就往列表末尾追加一个组
+    {'hooks': [hook_cmd(event)]}；有旧路径的在原组内原地换成新的，组的顺序一字不动。
+    手工改坏的配置（列表层面有裸条目）先 hooks off 再 hooks on。"""
     path = Path(config_path)
     raw = read_text_retry(path)  # 不存在 → FileNotFoundError
     cfg = json.loads(raw)
@@ -632,12 +710,23 @@ def hooks_on(config_path):
     if not isinstance(events, dict):
         events = {}
     for event in HOOK_EVENTS:
-        entries = events.get(event)
-        if not isinstance(entries, list):
-            entries = []
-        if _our_matcher(event) not in entries:
-            entries = entries + [_our_matcher(event)]
-        events[event] = entries
+        groups = events.get(event)
+        if not isinstance(groups, list):
+            groups = []
+        wanted = hook_cmd(event)
+        found = False
+        for group in groups:
+            inner = group.get('hooks') if isinstance(group, dict) else None
+            if not isinstance(inner, list):
+                continue        # 病态元素不是我们的：原样保留（整理文件不是本命令的事）
+            for i, entry in enumerate(inner):
+                if is_ours(entry, event):
+                    if entry != wanted:   # 旧路径：原地换成新条目
+                        inner[i] = wanted
+                    found = True
+        if not found:
+            groups.append({'hooks': [wanted]})
+        events[event] = groups
     hooks['events'] = events
     hooks['enabled'] = True
     cfg['hooks'] = hooks
@@ -645,8 +734,9 @@ def hooks_on(config_path):
 
 
 def hooks_off(config_path):
-    """精确卸载：只摘除本工具注入的事件（HOOK_EVENTS 里的每一条，含 PreToolUse）；
-    用户自己的 hooks 原样保留。"""
+    """精确卸载：所有组里 is_ours 的内层条目摘掉（HOOK_EVENTS 里的每一条，含 PreToolUse），
+    摘空的组删掉；列表层面恰好是我们的裸条目（非法形状的兜底）也一并摘。用户自己的
+    hooks 原样保留。"""
     path = Path(config_path)
     raw = read_text_retry(path)
     cfg = json.loads(raw)
@@ -655,9 +745,19 @@ def hooks_off(config_path):
         events = hooks.get('events')
         if isinstance(events, dict):
             for event in HOOK_EVENTS:
-                entries = events.get(event)
-                if isinstance(entries, list):
-                    events[event] = [e for e in entries if e != _our_matcher(event)]
+                groups = events.get(event)
+                if isinstance(groups, list):
+                    kept = []
+                    for group in groups:
+                        inner = group.get('hooks') if isinstance(group, dict) else None
+                        if isinstance(inner, list):
+                            inner = [e for e in inner if not is_ours(e, event)]
+                            if inner:          # 摘空的组删掉
+                                group['hooks'] = inner
+                                kept.append(group)
+                        elif not is_ours(group, event):
+                            kept.append(group)  # 用户的裸元素/病态元素原样保留
+                    events[event] = kept
                 if not events.get(event):
                     events.pop(event, None)
             if not events:
@@ -839,14 +939,31 @@ def _cmd_status(_args):
     if not recs:
         print('值守：未登记')
     else:
-        # 值守登记按部门存：每个部门一行，失联与否也按各部门自己的巡检记录算
+        # 值守登记按部门存：每个部门一行，失联与否也按各部门自己的巡检记录算。部门 ID 用
+        # machine＋harness 拼（R39 之前错把 harness 当部门 ID：对面部门的行查到的一直是本机
+        # 的登记）。登记是对面写的正本、巡检章按对面的时钟盖——对面部门把那台机器的时钟差
+        # （中心 − 对面）补上再判，那一行「最近巡检」也显示补差后的时间；取数与 ui._sync_fields
+        # 同一口径：有限数字才算，否则 0.0
+        from link import machines   # 函数内 import（模块头纪律：不加重顶层依赖）
         for rec in recs:
             harness = rec['harness']
+            machine = rec['machine']
             last_patrol = rec.get('last_patrol')
+            offset = 0.0
+            if dept.norm_machine(machine) != dept.LOCAL:
+                mrec = machines.get_machine(store, machine)
+                value = mrec.get('clock_offset') if isinstance(mrec, dict) else None
+                if type(value) is int or (type(value) is float and math.isfinite(value)):
+                    offset = float(value)
+            shown = last_patrol + offset if offset and last_patrol is not None else last_patrol
+            # 同一个 harness 在本机与对面各有一行，标签相同分不出哪行是哪台：对面那行带
+            # @ 机器；本机那行一字不变（这几行格式固定，测试与手动验收按它核对）
+            label = harness if dept.norm_machine(machine) == dept.LOCAL \
+                else '%s @ %s' % (harness, machine)
             line = '值守 %s：已登记（会话 %s）；最近巡检 %s' % (
-                harness, rec.get('session_id'),
-                _stamp(last_patrol) if last_patrol is not None else '无')
-            if wake.patrol_stale(store, harness):
+                label, rec.get('session_id'),
+                _stamp(shown) if shown is not None else '无')
+            if wake.patrol_stale(store, dept.dept_id(machine, harness), clock_offset=offset):
                 line += '；失联（超过 10 分钟没有巡检）'
             print(line)
     claimed_at = wake.last_claim(store)
@@ -873,13 +990,29 @@ def _cmd_hooks(args):
     except FileNotFoundError:
         print('错误：配置文件不存在：%s' % path, file=sys.stderr)
         return 1
+    except RuntimeError as e:      # hooks on 遇到「没有安装记录」：不给 traceback
+        print('错误：%s' % e, file=sys.stderr)
+        return 1
     print('hooks %s 完成：%s' % (args.action, path))
+    return 0
+
+
+def _cmd_install(args):
+    """install：安装三步——拷代码到 ~/.link_anything、写 install.json、hooks on
+    把本机钩子指到装好的那份（--config 可选，缺省是 ZCode 的 config.json）。"""
+    try:
+        remote.install_local(args.config)
+    except FileNotFoundError:
+        path = Path(args.config) if args.config else CONFIG_PATH
+        print('错误：配置文件不存在：%s' % path, file=sys.stderr)
+        return 1
+    print('已安装到 %s' % remote.install_root())
     return 0
 
 
 def _cmd_doorkeeper(args):
     """不带参数：打印建立值守会话的步骤。--session <ID>：校验后登记为值守会话
-    （--harness 选部门，默认 zcode——手工兜底与换值守的路径）。"""
+    （--harness 选部门 ID（本机 zcode 就是 zcode），默认 zcode——手工兜底与换值守的路径）。"""
     if args.session is None:
         print(wake.doorkeeper_howto(PY, SELF))
         return 0
@@ -888,7 +1021,8 @@ def _cmd_doorkeeper(args):
               file=sys.stderr)
         return 1
     if not valid_key(args.harness):
-        print('错误：部门名不合法（只允许字母、数字、下划线、连字符，长度不超过 80）：%r' % args.harness,
+        print('错误：部门 ID（本机 zcode 就是 zcode）不合法（只允许字母、数字、下划线、连字符，'
+              '长度不超过 80）：%r' % args.harness,
               file=sys.stderr)
         return 1
     # 换人只改登记记录：各 agent 的重试状态（含「叫不醒」的降频）原样保留
@@ -934,6 +1068,58 @@ def _cmd_ui(args):
     会话内走不到这里（前面已被操作者防线拒绝），link.ui 也就不会加载。"""
     from link import ui
     return ui.run(data_root=_data_root(), port=args.port)
+
+
+# ---- 对面机器侧（中心经 ssh 下发／对面的自检；不进 operator_cmds）----
+
+def _cmd_sync(args):
+    """对面上定时跑的同步应答：按 --url 经反向隧道用 HTTP 取中心的请求（对面的
+    sshd 上标准输入不可用，真机实测），整轮应答以一行 JSON 打上标准输出。取请求
+    必须用禁系统代理的 opener——对面的代理不放 127.* 例外（spec §9），不禁会被
+    发去代理；应答按 ensure_ascii 序列化（纯 ASCII 一行），中心按 UTF-8 解码才不
+    会把中文解坏。只认 --machine 指定的那台机器：中心或别的机器一律拒绝（退出 2）。"""
+    import urllib.error
+    import urllib.request
+    from link import sync as sync_mod   # 函数内 import：钩子每次冷导入 cli 都付这份钱
+    store = _store()
+    me = store.machine_token()
+    if me != args.machine:
+        print('只有那台机器能跑 sync', file=sys.stderr)
+        return 2
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(args.url, timeout=60) as resp:
+            raw = resp.read()
+    except (urllib.error.URLError, OSError) as e:
+        print('取不到同步请求：%s' % e, file=sys.stderr)
+        return 1
+    try:
+        request = json.loads(raw.decode('utf-8'))
+    except ValueError:
+        print('同步请求不是合法的 JSON', file=sys.stderr)
+        return 1
+    # serve_remote 先整份校验：不过也是一行 ok=False 的「拒收」应答（对面正确应答，
+    # 退出码 0），落盘交给它
+    print(json.dumps(sync_mod.serve_remote(store, request), ensure_ascii=True))
+    return 0
+
+
+def _cmd_sync_probe(_args):
+    """对面装完代码后的自检：逐个 import 对面要跑的模块（sync.LINK_MODULES），全部
+    成功打印一行 LINK_SYNC_PROBE（install_remote 按这个前缀核对自检结果）；任何一个
+    失败把模块名与异常写到 stderr、退出 1。"""
+    import importlib
+    from link import sync as sync_mod   # 函数内 import：同 _cmd_sync
+    for name in sync_mod.LINK_MODULES:
+        try:
+            importlib.import_module('link.' + name)
+        except Exception as e:  # noqa: BLE001  自检要报出是哪个模块、什么错
+            print('自检失败：link.%s：%r' % (name, e), file=sys.stderr)
+            return 1
+    token = _store().machine_token() or 'local'
+    print('LINK_SYNC_PROBE machine=%s python=%d.%d'
+          % (token, sys.version_info[0], sys.version_info[1]))
+    return 0
 
 
 def _cmd_hook(args):
@@ -982,9 +1168,15 @@ def main(argv):
     w.add_argument('--timeout', type=float, default=wake.WAIT_MAX,
                    help='挂等秒数（默认与上限 %d 秒；负数按 0 处理；NaN 按默认值）' % wake.WAIT_MAX)
     dj = sub.add_parser('doorkeeper-join',
-                        help='（会话侧）新部门的值守会话凭建部门请求里的令牌自登记')
-    dj.add_argument('--harness', required=True, help='部门名')
-    dj.add_argument('--token', required=True, help='建部门请求里的令牌')
+                        help='（会话侧）贴话里的新会话凭建 harness 请求里的令牌自登记成守护会话')
+    dj.add_argument('--machine', required=True, help='机器名（须与请求记录一致，本机就是 local）')
+    dj.add_argument('--harness', required=True, help='harness 名')
+    dj.add_argument('--token', required=True, help='建 harness 请求里的登记令牌')
+    dl = sub.add_parser('doorkeeper-leave',
+                        help='（会话侧）删 harness 贴话里的守护会话凭删 harness 请求里的令牌注销登记')
+    dl.add_argument('--machine', required=True, help='机器名（须与请求记录一致，本机就是 local）')
+    dl.add_argument('--harness', required=True, help='harness 名')
+    dl.add_argument('--token', required=True, help='删 harness 请求里的注销令牌')
     rd = sub.add_parser('request-done',
                         help='销账一条已交值守的请求（值守销账或操作者兜底都行，不要求会话内；不存在也算成功）')
     rd.add_argument('id', help='请求编号')
@@ -1019,6 +1211,9 @@ def main(argv):
     sub.add_parser('graph', help='（操作者）看整张有向图')
     sub.add_parser('status', help='（操作者）router、队列与唤醒状态')
     sub.add_parser('serve', help='（操作者）前台启动 router')
+    inst = sub.add_parser('install',
+                          help='（操作者）把代码装到 ~/.link_anything 并把钩子指过去')
+    inst.add_argument('--config', default=None)
     k = sub.add_parser('hooks', help='（操作者）安装/卸载 zcode hooks')
     k.add_argument('action', choices=['on', 'off'])
     k.add_argument('--config', default=None)
@@ -1035,10 +1230,18 @@ def main(argv):
     bri.add_argument('action', nargs='?', default=None, choices=['on', 'off', 'model'])
     bri.add_argument('--remove', dest='remove', action='store_true',
                      help='（model）摘除已装的供应商而不是安装')
+    sy = sub.add_parser('sync',
+                        help='（对面机器上跑）应答一轮同步：按 --url 取中心经反向隧道'
+                             '给的请求，应答一行 JSON')
+    sy.add_argument('--machine', required=True, help='本机的机器名（machine.json 里的）')
+    sy.add_argument('--url', required=True,
+                    help='请求的地址（http://127.0.0.1:端口/令牌/req.json，经反向隧道）')
+    sub.add_parser('sync-probe', help='（对面机器上跑）自检：逐个 import link 的模块，'
+                                      '全部成功打印一行 LINK_SYNC_PROBE')
     args = parser.parse_args(argv)
 
     operator_cmds = ('agents', 'connect', 'disconnect', 'graph',
-                     'status', 'serve', 'hooks', 'doorkeeper', 'ui', 'bridge')
+                     'status', 'serve', 'install', 'hooks', 'doorkeeper', 'ui', 'bridge')
     if args.cmd in operator_cmds:
         require_operator_terminal()
 
@@ -1064,6 +1267,8 @@ def main(argv):
         return _cmd_status(args)
     if args.cmd == 'serve':
         return _cmd_serve(args)
+    if args.cmd == 'install':
+        return _cmd_install(args)
     if args.cmd == 'hooks':
         return _cmd_hooks(args)
     if args.cmd == 'whoami':
@@ -1072,6 +1277,8 @@ def main(argv):
         return _cmd_wake_wait(args)
     if args.cmd == 'doorkeeper-join':
         return _cmd_doorkeeper_join(args)
+    if args.cmd == 'doorkeeper-leave':
+        return _cmd_doorkeeper_leave(args)
     if args.cmd == 'request-done':
         return _cmd_request_done(args)
     if args.cmd == 'projects-add':
@@ -1092,6 +1299,10 @@ def main(argv):
         return _cmd_ui(args)
     if args.cmd == 'bridge':
         return _cmd_bridge(args)
+    if args.cmd == 'sync':
+        return _cmd_sync(args)
+    if args.cmd == 'sync-probe':
+        return _cmd_sync_probe(args)
     return 0
 
 

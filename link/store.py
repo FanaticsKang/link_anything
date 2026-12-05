@@ -3,7 +3,9 @@
 可视化界面写 pending，巡检闸门认领进 claimed，值守执行后消费）、值守登记（doorkeepers/
 <harness>.json：每个部门一份，构造时把旧的单份 doorkeeper.json 迁给 zcode 部门）、项目
 注册表（projects.json：agent 项目归属清单，add 进 projects.staging.json 暂存、commit 原子
-换正本，projects.attempt.json 是同步退避标记）。
+换正本，projects.attempt.json 是同步退避标记）。数据根里有 machine.json 的是对面机器：
+它的心跳写 hb/（不动 agents/）、别的机器的项目注册表在 machines/<机器>/projects.json、
+sync/ 留给数据同步——这三个目录只记路径，写入方按需建。
 
 全部落文件；写操作持目录锁；控制消息（welcome/bounce/notice）用确定性 id，
 配合 deliver 的同名跳过，router 崩溃重放天然幂等（见 SDD ledger 预检裁定）。
@@ -21,6 +23,7 @@ import re
 import time
 from pathlib import Path
 
+from link.dept import LOCAL, dept_id, dept_of_record, dept_split
 from link.ported import (
     locked,
     new_id,
@@ -87,11 +90,12 @@ def _check_project_entry(entry):
         raise ValueError('暂存里有非本机的项目条目：%r' % (entry,))
 
 
-def _request_claimable_by(rec: dict, harness: str) -> bool:
-    """这条待办归哪个部门的值守认领：kind=='harness'（建部门请求——还没有部门值守在，哪个部门的
-    值守先巡到哪个认领），或 harness 字段等于给定部门。claim_requests（真认领）与 claimable_requests
-    （只读判断）共用这一条判据，两种读法不会走样。"""
-    return rec.get('kind') == 'harness' or rec.get('harness') == harness
+def _request_claimable_by(rec: dict, dept: str) -> bool:
+    """这条待办归哪个部门的值守认领：kind 是 agent／archive（真正的待办）且记录的部门 ID
+    （dept_of_record）等于给定部门。建与删 harness 的请求不是闸门的待办（Task 10 起：创建
+    走 flows 流程线程、登记走 doorkeeper-join，谁都不认领）。claim_requests（真认领）与
+    claimable_requests（只读判断）共用这一条判据，两种读法不会走样。"""
+    return rec.get('kind') in ('agent', 'archive') and dept_of_record(rec) == dept
 
 
 class Store:
@@ -114,6 +118,12 @@ class Store:
         self.outbox_root = self.root / 'outbox'
         self.requests_dir = self.root / 'requests'
         self.doorkeepers_dir = self.root / 'doorkeepers'
+        # 对面身份的三个目录只记路径、不预建（预建会在中心留下空目录）：hb/ 放对面的
+        # 高频心跳，machines/<机器>/ 放各机器的项目注册表，sync/ 留给数据同步——都由
+        # 写入方按需建（write_json 会建父目录）
+        self.hb_dir = self.root / 'hb'
+        self.machines_dir = self.root / 'machines'
+        self.sync_dir = self.root / 'sync'
         # 项目注册表三个根级文件：正本、暂存、同步尝试标记——都是文件不是目录，不 mkdir
         self.projects_path = self.root / 'projects.json'
         self.projects_staging_path = self.root / 'projects.staging.json'
@@ -138,6 +148,23 @@ class Store:
             if old.exists() and not new.exists():
                 replace_retry(old, new)
 
+    # ---- 本机身份：数据根里有 machine.json 的那份知道自己是对面，没有的是中心 ----
+
+    def machine_token(self):
+        """本机机器名（machine.json 的 machine 字段）：文件在、是对象、machine 是非空字符串
+        才给；文件不在、读不出、不成形都给 None——当中心看待，宁可少做事。每次调用都读
+        文件、不缓存：钩子每几秒起一个新进程，缓存无意义，手改文件也要立刻生效。"""
+        try:
+            rec = read_json(self.root / 'machine.json')
+        except (ValueError, OSError):
+            return None
+        machine = rec.get('machine') if isinstance(rec, dict) else None
+        return machine if isinstance(machine, str) and machine else None
+
+    def is_remote(self):
+        """本数据根是不是对面（有 machine.json 就算）。"""
+        return self.machine_token() is not None
+
     # ---- 注册表 ----
 
     def register(self, name, session_id, machine='', desc='', harness='', project=''):
@@ -154,8 +181,12 @@ class Store:
             if path.exists():
                 raise ValueError('name unavailable: %s' % name)
             rec = {'name': name, 'session_id': session_id, 'machine': machine,
-                   'desc': desc, 'enrolled_at': now(), 'last_seen': now(),
-                   'last_poll': 0.0}
+                   'desc': desc, 'enrolled_at': now()}
+            if not self.is_remote():
+                # 活跃字段只在中心落记录：对面的心跳写 hb/（见 _touch），记录里这两样
+                # 落了也永远不会更新，反而误导
+                rec['last_seen'] = now()
+                rec['last_poll'] = 0.0
             if harness:
                 # 部门（harness）只在非空时写进记录：没有这个字段的照旧推导成 zcode
                 rec['harness'] = harness
@@ -186,10 +217,37 @@ class Store:
         self._touch(name, 'last_poll')
 
     def _touch(self, name, field):
+        if self.is_remote():
+            # 对面：活跃字段写 hb/<名字>.json，不动 agent 记录（记录归中心管，高频心跳
+            # 不去搅它）；先读旧文件再改这一个键，last_seen 与 last_poll 互相保留。
+            # 坏 JSON（写一半、手改坏）按空对象处理，不抛——钩子每个事件都会调到这里
+            path = self.hb_dir / (name + '.json')
+            try:
+                hb = read_json(path)
+            except (OSError, ValueError):
+                hb = {}
+            if not isinstance(hb, dict):
+                hb = {}
+            hb[field] = now()
+            write_json(path, hb)
+            return
         rec = self.agent(name)
         if rec:
             rec[field] = now()
             write_json(self.agents_dir / (name + '.json'), rec)
+
+    def last_poll(self, name):
+        """agent 上次收信时间：中心读 agent 记录的 last_poll，对面读 hb/；两边都没有给
+        0.0。cli 的 PostToolUse 节流用它：对面记录上没有这个字段，得从 hb/ 来。
+        坏 JSON 的 hb 文件按没有算（钩子热路径，不抛）。"""
+        if self.is_remote():
+            try:
+                hb = read_json(self.hb_dir / (name + '.json'))
+            except (OSError, ValueError):
+                hb = None
+            return float(hb.get('last_poll') or 0.0) if isinstance(hb, dict) else 0.0
+        rec = self.agent(name)
+        return float(rec.get('last_poll') or 0.0) if rec else 0.0
 
     # ---- 拓扑：一个方向一个文件，双向边=两个方向各一文件 ----
 
@@ -369,7 +427,11 @@ class Store:
     def write_heartbeat(self):
         write_json(self.root / 'router.heartbeat', {'pid': os.getpid(), 'ts': now()})
 
-    def router_alive(self, stale=5.0):
+    def router_alive(self, stale=None):
+        # stale 缺省：中心 5 秒；对面放宽到 45 秒——router.heartbeat 从中心同步过来，
+        # 路上有延迟，按中心的标准会常年误报不在线
+        if stale is None:
+            stale = 45.0 if self.is_remote() else 5.0
         hb = read_json(self.root / 'router.heartbeat')
         if not hb:
             return False
@@ -405,15 +467,14 @@ class Store:
                 reqs.append(rec)
         return reqs
 
-    def claim_wake(self, harness=None):
+    def claim_wake(self, dept=None):
         """持 wake 目录锁读走唤醒请求，改名进 archive/wake/。
 
-        harness 为 None 时整箱搬走（老行为；gate 迁移前的过渡也靠它）；给了 harness 时逐个读：
-        请求的 agent 注册记录在、且其部门等于给定值才搬，其余原地不动——别部门的请求留给别部门
-        的值守。部门是记录里的 harness 字段，不是非空字符串按 DEFAULT_HARNESS（与
-        ops.department_of 同一条规则；store 不能 import ops，会成环，这里内联重复一份）。
+        dept 为 None 时整箱搬走（老行为；gate 迁移前的过渡也靠它）；给了 dept 时逐个读：
+        请求的 agent 注册记录在、且其部门 ID（dept_of_record）等于给定值才搬，其余原地不动——
+        别部门的请求留给别部门的值守。部门 ID 的算法在 link.dept（store import 它，不反向）。
         读不出的请求文件、读不出或不成形的注册记录都认不出部门，同样原地不动。"""
-        if harness is None:
+        if dept is None:
             return self._drain(self.wake_dir, self.archive_root / 'wake')
         if not self.wake_dir.is_dir():
             return []
@@ -441,10 +502,7 @@ class Store:
                     continue  # 注册记录读不出（坏文件）：认不出部门，原地不动
                 if not isinstance(rec, dict):
                     continue  # 注册记录不成形（手改过、写一半）：同上
-                h = rec.get('harness')
-                if not isinstance(h, str) or not h:
-                    h = DEFAULT_HARNESS
-                if h != harness:
+                if dept_of_record(rec) != dept:
                     continue  # 别部门的请求：留给它的值守
                 try:
                     replace_retry(f, archive / f.name)
@@ -464,38 +522,64 @@ class Store:
         try:
             (self.wake_state_dir / (name + '.json')).unlink()
         except FileNotFoundError:
-            pass  # 没有记录时静默
+            return  # 没有记录时静默
         except PermissionError:
             # Windows 上文件被别的进程打开着时删不掉。留着不动、也不重试：
             # 巡检每 5 秒一轮，下一轮自然会再清一次；抛出去反而会让整轮巡检半途出错
-            pass
+            return
+        from link import machines   # 函数内 import：钩子链不付这份钱（与 router 同纪律）
+        # 真删掉了才记待删：对面上若有一份同名正本（清单里有的话），下一轮同步删掉
+        machines.note_deleted(self, 'wakestate/%s.json' % name)
 
-    # ---- 值守登记（doorkeepers/<harness>.json：每个部门一份） ----
+    # ---- 值守登记（doorkeepers/<部门 ID>.json：每个部门一份；本机部门的 ID 就是 harness 名） ----
 
-    def doorkeeper_of(self, harness: str) -> dict | None:
-        """某部门（harness）的值守会话登记；没有登记返回 None。"""
-        return read_json(self.doorkeepers_dir / (harness + '.json'))
+    def doorkeeper_of(self, dept: str) -> dict | None:
+        """某部门（部门 ID）的值守会话登记；没有登记返回 None。"""
+        return read_json(self.doorkeepers_dir / (dept + '.json'))
 
-    def set_harness_doorkeeper(self, harness: str, session_id: str) -> None:
-        # 新建记录：挂等预算与巡检时间都从 None 起算。harness 只体现在文件名上、不进记录
+    def set_harness_doorkeeper(self, dept: str, session_id: str) -> None:
+        # 新建记录：挂等预算与巡检时间都从 None 起算。部门 ID 只体现在文件名上、不进记录
         # （落盘字段与迁移前完全一样，旧 doorkeeper.json 迁过来一个字段都不用改）。
         # 与 update_harness_doorkeeper 同锁：否则登记可能落进它读改写的中间，被写回的旧记录覆盖
         with locked(self.wake_state_dir):
-            write_json(self.doorkeepers_dir / (harness + '.json'),
+            write_json(self.doorkeepers_dir / (dept + '.json'),
                        {'session_id': session_id, 'ts': now(), 'wait_started': None, 'last_patrol': None})
 
-    def update_harness_doorkeeper(self, harness: str, **fields) -> None:
+    def update_harness_doorkeeper(self, dept: str, **fields) -> None:
         """持目录锁读改写，只改给定字段；没有记录时静默。"""
         with locked(self.wake_state_dir):
-            rec = self.doorkeeper_of(harness)
+            rec = self.doorkeeper_of(dept)
             if rec is None:
                 return
             rec.update(fields)
-            write_json(self.doorkeepers_dir / (harness + '.json'), rec)
+            write_json(self.doorkeepers_dir / (dept + '.json'), rec)
+
+    def clear_harness_doorkeeper(self, dept: str) -> bool:
+        """删掉某部门（部门 ID）的值守登记。返回值是「调用之后登记文件不在了」：这次删掉
+        的、或本来就不在，都给 True；False 只表示「文件还在、这次没删掉」——unlink 撞上
+        并发读句柄（Windows 的 PermissionError，监视线程每两秒读一次这个文件）时在锁内
+        按 ops._unlink_retry 的节奏重试（50×0.002 秒；store 不 import ops，内联同节奏的
+        小循环），重试完仍删不掉才 False。调用方（doorkeeper-leave／harness_delete_force）
+        见 False 必须不销账：登记还在而请求先销，删除的两条恢复路径会同时失效。
+        与 set_harness_doorkeeper／update_harness_doorkeeper 持同一把锁：登记的注销不得
+        落进它们读改写的中间。"""
+        with locked(self.wake_state_dir):
+            path = self.doorkeepers_dir / (dept + '.json')
+            for i in range(50):
+                try:
+                    path.unlink()
+                    return True
+                except FileNotFoundError:
+                    return True  # 本来就不在：调用之后同样不在，True
+                except PermissionError:
+                    if i == 49:
+                        return False  # 重试完仍被占：没删成，调用方不得销账
+                    time.sleep(0.002)
 
     def list_doorkeepers(self) -> list[dict]:
-        """全部部门的值守登记，按文件名（即 harness 名）排序。每条是记录本身外加一个 harness
-        键：部门名从文件名来、不落盘。宽容读：读不出的文件（不是 JSON、解不成 UTF-8、被占着）
+        """全部部门的值守登记，按文件名（即部门 ID）排序。每条是记录本身外加 harness 与 machine
+        两个键：都从文件名用 dept_split 拆出（本机 zcode.json 拆成 harness='zcode'、machine='local'）、
+        不落盘。宽容读：读不出的文件（不是 JSON、解不成 UTF-8、被占着）
         跳过，读出来不是对象（手改过、写一半）的也跳过——状态页与闸门还要往下走，一个坏文件
         不该拖垮整份清单。"""
         if not self.doorkeepers_dir.is_dir():
@@ -507,17 +591,18 @@ class Store:
             except (ValueError, OSError):
                 continue  # 读不出
             if isinstance(rec, dict):
-                # harness 放后面：记录里手改塞进的 harness 键盖不过文件名（部门名从文件名来）
-                recs.append({**rec, 'harness': f.name[:-5]})
+                # harness/machine 放后面：记录里手改塞进的键盖不过文件名（部门从文件名来）
+                machine, harness = dept_split(f.name[:-5])
+                recs.append({**rec, 'harness': harness, 'machine': machine})
         return recs
 
     def doorkeeper_by_session(self, sid: str) -> str | None:
-        """反查一个会话是哪个部门的值守：遍历 list_doorkeepers（按文件名排序），取第一个
-        session_id 对得上的——同一会话登记了两个部门时按 harness 名取最小，结果确定。
+        """反查一个会话是哪个部门（部门 ID）的值守：遍历 list_doorkeepers（按文件名排序），取第一个
+        session_id 对得上的——同一会话登记了两个部门时按部门 ID（文件名）取最小，结果确定。
         不是任何部门的值守返回 None。"""
         for rec in self.list_doorkeepers():
             if rec.get('session_id') == sid:
-                return rec['harness']
+                return dept_id(rec['machine'], rec['harness'])
         return None
 
     # ---- 能力项（caps/<名字>.json：一个 agent 一个文件，router 是唯一的写者） ----
@@ -747,9 +832,12 @@ class Store:
 
     def write_request(self, rec: dict) -> dict:
         """可视化界面侧写一条请求（建 agent／建部门）：补上编号与时间后落 requests/pending/<id>.json，
-        返回完整记录。不校验 kind 与字段——写它的人（ops 函数）与消费它的值守各自把关，
-        这一层只管存取。"""
+        返回完整记录。没有 machine 键的补上 'local'（本机部门）；显式写了 None 的原样留着
+        （新机器的建 harness 请求在探到机器名之前就是 None）。不校验 kind 与字段——写它的人
+        （ops 函数）与消费它的值守各自把关，这一层只管存取。"""
         rec = dict(rec)
+        if 'machine' not in rec:
+            rec['machine'] = LOCAL
         rec['id'] = new_id()
         rec['ts'] = now()
         write_json(self.requests_dir / 'pending' / (rec['id'] + '.json'), rec)
@@ -779,10 +867,10 @@ class Store:
         """已交值守、尚未执行的请求（requests/claimed/），按文件名排序。"""
         return self._requests_in(self.requests_dir / 'claimed')
 
-    def claim_requests(self, harness: str) -> list[dict]:
+    def claim_requests(self, dept: str) -> list[dict]:
         """持 requests 目录锁（pending 与 claimed 共用一把），把 pending 里属于本部门的请求逐个改名进
-        claimed/ 并返回：kind=='harness'（建部门请求——还没有部门值守在，哪个部门的值守先巡到哪个
-        认领，认领后由 doorkeeper-join 对部门与令牌），或 harness 字段等于本部门的。
+        claimed/ 并返回：kind 是 agent／archive 且记录的部门 ID（dept_of_record）等于本部门的
+        （判据见 _request_claimable_by；建 harness 的请求不是待办，谁都不认领）。
         别部门的原地不动，留给它们的值守。认领与 claim 同路数：先读内容再 replace_retry 改名，
         抢不到（被取消、被别的认领者拿走）算没认领。读不出的文件（不是 JSON、解不成 UTF-8、
         被删被占——手改坏）同样原地跳过，不拖垮整轮认领。"""
@@ -802,7 +890,7 @@ class Store:
                     continue  # 读不出内容：认不出是哪个部门的，原地不动
                 if not isinstance(rec, dict):
                     continue
-                if not _request_claimable_by(rec, harness):
+                if not _request_claimable_by(rec, dept):
                     continue  # 别部门的：留给它的值守
                 try:
                     replace_retry(f, self.requests_dir / 'claimed' / f.name)
@@ -811,11 +899,11 @@ class Store:
                 got.append(rec)
         return got
 
-    def claimable_requests(self, harness: str) -> list[dict]:
+    def claimable_requests(self, dept: str) -> list[dict]:
         """pending 里本部门的闸门现在就会认领的请求（只读、不搬）：判据与 claim_requests 同一条
         （_request_claimable_by）。挂等用它发现「值守忙着的时候来了新待办」（create-then-wait）。
         读法同 pending_requests：读不出的坏文件跳过。"""
-        return [rec for rec in self.pending_requests() if _request_claimable_by(rec, harness)]
+        return [rec for rec in self.pending_requests() if _request_claimable_by(rec, dept)]
 
     def request(self, rid: str) -> dict | None:
         """编号为 rid 的请求（只在 claimed 里找）：没有、读不出、读出来不是对象（手改过）都返回
@@ -830,64 +918,135 @@ class Store:
         return rec if isinstance(rec, dict) else None
 
     def consume_request(self, rid: str) -> None:
-        """值守执行完删掉这条请求（claimed/<rid>.json）；没有文件时静默，编号不合法时同样静默。"""
+        """值守执行完删掉这条请求（claimed/<rid>.json）；没有文件时静默，编号不合法时同样静默。
+        删除在 requests 目录锁内：与 update_request 的读改写、claim_requests 的改名同一把锁
+        ——删与改交错会把删掉的请求重建（见 cancel_request）。"""
         if not valid_key(rid):
             return
-        try:
-            (self.requests_dir / 'claimed' / (rid + '.json')).unlink()
-        except (FileNotFoundError, PermissionError):
-            pass  # 没有文件时静默；被别的进程占着删不掉也不抛，留给下一次清理
+        with locked(self.requests_dir):
+            try:
+                (self.requests_dir / 'claimed' / (rid + '.json')).unlink()
+            except (FileNotFoundError, PermissionError):
+                pass  # 没有文件时静默；被别的进程占着删不掉也不抛，留给下一次清理
+
+    def request_any(self, rid: str) -> dict | None:
+        """编号为 rid 的请求，pending 与 claimed 两处都找（先 pending）：两处都没有、编号
+        不合法、读不出（不是 JSON、被占着）都返回 None。"""
+        if not valid_key(rid):
+            return None
+        for folder in (self.requests_dir / 'pending', self.requests_dir / 'claimed'):
+            try:
+                rec = read_json(folder / (rid + '.json'))
+            except (ValueError, OSError):
+                continue  # 读不出
+            if isinstance(rec, dict):
+                return rec
+        return None
+
+    def update_request(self, rid: str, **fields) -> dict | None:
+        """原地改一条建 harness 请求（pending/<rid>.json，文件名不变——页面与对账都靠这个
+        编号找它）：持 requests 目录锁整份读改写、原子替换。值为 None 的字段从记录里去掉
+        （set_step／harness_retry 靠它清 failed），其余并入。只看 pending：harness 请求不会
+        被闸门认领，claimed 里不该有它（目录不在也按没有）。记录的 kind 不是 harness／
+        harness-delete 抛 ValueError；没有这条请求（编号不合法、读不出）返回 None，改成了
+        返回改后的整份记录。"""
+        if not valid_key(rid):
+            return None
+        with locked(self.requests_dir):
+            folder = self.requests_dir / 'pending'
+            if not folder.is_dir():
+                return None
+            try:
+                rec = read_json(folder / (rid + '.json'))
+            except (ValueError, OSError):
+                return None  # 没有这条请求（或读不出）
+            if not isinstance(rec, dict) or rec.get('kind') not in ('harness', 'harness-delete'):
+                raise ValueError('只有建／删 harness 的请求能原地改：%r' % (rec.get('kind') if isinstance(rec, dict) else rec,))
+            for key, value in fields.items():
+                if value is None:
+                    rec.pop(key, None)   # None＝去掉这个键（清 failed 用）
+                else:
+                    rec[key] = value
+            write_json(folder / (rid + '.json'), rec)
+            return rec
 
     def cancel_request(self, rid: str) -> bool:
         """取消一条请求：pending、claimed 里各找一遍，删到哪个都算取消成功；两处都没有返回 False。
-        编号不合法时也返回 False（不拿去拼路径）。"""
+        编号不合法时也返回 False（不拿去拼路径）。删除在 requests 目录锁内（与 update_request
+        的整份读改写同锁）：不然取消的 unlink 落在它的读与写之间，write_json 会在删除之后把
+        文件重建——cancel 已返回 True、界面显示已取消，流程线程下一轮又读到请求、继续走完
+        部署与贴话。"""
         if not valid_key(rid):
             return False
-        for f in (self.requests_dir / 'pending' / (rid + '.json'),
-                  self.requests_dir / 'claimed' / (rid + '.json')):
-            try:
-                f.unlink()
-                return True
-            except FileNotFoundError:
-                continue
-            except PermissionError:
-                return False  # 文件被别的进程占着删不掉：没取消成，不抛
+        with locked(self.requests_dir):
+            for f in (self.requests_dir / 'pending' / (rid + '.json'),
+                      self.requests_dir / 'claimed' / (rid + '.json')):
+                try:
+                    f.unlink()
+                    return True
+                except FileNotFoundError:
+                    continue
+                except PermissionError:
+                    return False  # 文件被别的进程占着删不掉：没取消成，不抛
         return False
 
     def resend_request(self, rid: str) -> bool:
         """把已交值守的请求挑回 pending（值守迟迟不执行时用户重发）：claimed/<rid>.json 改名回
-        pending/<rid>.json，内容不动。不在 claimed（还没被认领、或已被消费/取消）返回 False。"""
+        pending/<rid>.json，内容不动。不在 claimed（还没被认领、或已被消费/取消）返回 False。
+        对面部门的请求挑回时，中心 claimed 这份没了——对面上那份已认领的正本也要删，
+        记进那台机器的待删名单（本机部门的请求没有对面正本，不记）。"""
         if not valid_key(rid):
             return False
+        path = self.requests_dir / 'claimed' / (rid + '.json')
         try:
-            replace_retry(self.requests_dir / 'claimed' / (rid + '.json'),
-                          self.requests_dir / 'pending' / (rid + '.json'))
+            rec = read_json(path)
+        except (ValueError, OSError):
+            rec = None
+        try:
+            replace_retry(path, self.requests_dir / 'pending' / (rid + '.json'))
         except (FileNotFoundError, PermissionError):
             return False  # 不在 claimed，或改名抢输了
+        machine = rec.get('machine') if isinstance(rec, dict) else None
+        if machine and machine not in (LOCAL, self.machine_token()):
+            from link import machines   # 函数内 import：钩子链不付这份钱
+            machines.queue_del(self, machine, ['requests/claimed/%s.json' % rid])
         return True
 
     # ---- 项目注册表（projects.json：add 进暂存、commit 原子换正本、attempt 标记退避） ----
 
-    def projects(self) -> list[dict]:
-        """正本里的项目清单（宽容读）：文件缺、读不出（不是 JSON、解不成 UTF-8、被占着）、读出来
-        不是对象、projects 不是列表都返回 []；列表里不是对象的条目跳过——条目顺序＝写入序
-        （commit 时的暂存序），没有别的稳定键。读不持锁：换正本是原子的，读到新旧哪份都整份。"""
+    def _registry_path(self, machine):
+        """machine 那台机器的项目注册表在哪：'local' 或本数据根自己的机器名都读根目录
+        正本 projects.json——对面按自己的机器名查项目（建 agent 的项目校验走这条路），
+        读的仍是自己根目录那份，对面不会给自己建 machines/<自己>/；别的机器读
+        machines/<机器>/projects.json。"""
+        if machine == LOCAL or machine == self.machine_token():
+            return self.projects_path
+        return self.machines_dir / machine / 'projects.json'
+
+    def projects(self, machine=None) -> list[dict]:
+        """machine 那台机器的正本项目清单（宽容读）：machine 缺省取本机身份（有 machine.json
+        按机器名，没有按 'local'），机器取哪份文件见 _registry_path。文件缺、读不出（不是
+        JSON、解不成 UTF-8、被占着）、读出来不是对象、projects 不是列表都返回 []；列表里
+        不是对象的条目跳过——条目顺序＝写入序（commit 时的暂存序），没有别的稳定键。读
+        不持锁：换正本是原子的，读到新旧哪份都整份。"""
+        if machine is None:
+            machine = self.machine_token() or LOCAL
         try:
-            rec = read_json(self.projects_path)
+            rec = read_json(self._registry_path(machine))
         except (ValueError, OSError):
             return []
         if not isinstance(rec, dict) or not isinstance(rec.get('projects'), list):
             return []
         return [p for p in rec['projects'] if isinstance(p, dict)]
 
-    def project_by_title(self, title) -> dict | None:
-        """按标题找项目：正本里第一个标题对得上且条目成形的项；没有返回 None（宽容读，
-        见 projects）。读侧校验：标题得是字符串、project_id 得过 _UUID_RE、source_server_id
-        得恰为 'local'——与写侧 _check_project_entry 同一套规矩（§5.9 的受控值不能只在写时
-        把关，读时同样把关）。手改坏但标题恰好对得上的条目按「查不到→跳过」走：缺键的
-        条目若照旧命中，render_jobs 会 KeyError（整轮巡检 fail-closed），不成形的值更不该
-        进值守注入。"""
-        for p in self.projects():
+    def project_by_title(self, title, machine=None) -> dict | None:
+        """按标题找 machine 那台机器注册表里的项目（机器取法见 projects）：正本里第一个
+        标题对得上且条目成形的项；没有返回 None（宽容读，见 projects）。读侧校验：标题
+        得是字符串、project_id 得过 _UUID_RE、source_server_id 得恰为 'local'——与写侧
+        _check_project_entry 同一套规矩（§5.9 的受控值不能只在写时把关，读时同样把关）。
+        手改坏但标题恰好对得上的条目按「查不到→跳过」走：缺键的条目若照旧命中，
+        render_jobs 会 KeyError（整轮巡检 fail-closed），不成形的值更不该进值守注入。"""
+        for p in self.projects(machine):
             if (isinstance(p.get('title'), str) and p.get('title') == title
                     and isinstance(p.get('project_id'), str)
                     and _UUID_RE.match(p['project_id'])

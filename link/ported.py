@@ -14,6 +14,20 @@ from pathlib import Path
 # 用 \A...\Z 而不是 ^...$：$ 还会匹配尾随换行之前的位置，会放过 'sid\n'
 KEY_RE = re.compile(r'\A[A-Za-z0-9_-]+\Z')
 
+# Windows 保留设备名：名字叫这些的文件／目录在 Win32 上建不出来（OSError）——agent
+# 叫 con 会让 inbox/con/ 建不出目录，serve_remote 当场崩、没有应答。不分大小写、按
+# 第一个点之前的词干比（con.json 也算）；console、con-1 这类只共享前缀的不受影响。
+# 名单放这里：valid_key 与 sync._seg_ok 共用一张
+RESERVED_DEVICE_STEMS = frozenset(
+    ('con', 'prn', 'aux', 'nul',
+    'com1', 'com2', 'com3', 'com4', 'com5', 'com6', 'com7', 'com8', 'com9',
+    'lpt1', 'lpt2', 'lpt3', 'lpt4', 'lpt5', 'lpt6', 'lpt7', 'lpt8', 'lpt9'))
+
+
+def is_reserved_device(key):
+    """是不是 Windows 保留设备名：第一个点之前的词干（不分大小写）在名单里就算。"""
+    return isinstance(key, str) and key.split('.', 1)[0].lower() in RESERVED_DEVICE_STEMS
+
 
 def now():
     return time.time()
@@ -27,6 +41,8 @@ def valid_key(key):
     # 非字符串按不合法处理，不抛异常：入参可能来自外部 JSON，不保证是字符串
     if not isinstance(key, str):
         return False
+    if is_reserved_device(key):
+        return False   # Windows 保留设备名（con 一类）：用它当名字建不出收件箱目录
     return bool(key) and len(key) <= 80 and bool(KEY_RE.match(key))
 
 

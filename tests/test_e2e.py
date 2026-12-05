@@ -8,15 +8,26 @@
 第四期再覆盖带项目归属的全链（TestUi4ProjectFlow）：注册表建起 → 请求带项目 → 注入项目对象 →
 注册落库 → 项目失踪后整块跳过。
 再覆盖代建后挂等的全链（TestCreateThenWaitFlow）：创建 → 挂等内认领新 agent → 挂等期间新待办让路。
+跨机器那期再覆盖假 ssh 的全链路（TestRemoteHarnessChain，夹具 tests/fakessh.py）：
+新建 → 就位 → 添加成员 → 注册 → 互发 → 叫醒 → 删除，外加 R40（改过的建 harness 请求
+在对面上 join 之后不得复活）。
 """
 import json
+import tempfile
 import time
 import unittest
+from pathlib import Path
+from unittest import mock
 
-from link import ops, wake
+from link import cli, flows, machines, ops, wake
 from link.ported import now, read_json, write_json
 from link.router import maybe_sweep, run_once
+from tests.fakessh import REMOTE_USER_HOOK, Chain
 from tests.test_cli import _CliTestBase
+
+# 对面的项目注册表条目（受控值，与 tests/test_sync.py 的 PROJECT 同一形状）
+PROJECT = {'title': '对面项目', 'project_id': '9a441417-c3f7-4639-bf6a-bb65fbc4d3f2',
+           'source_server_id': 'local'}
 
 
 class TestLocalAcceptanceFlow(_CliTestBase):
@@ -423,6 +434,208 @@ class TestCreateThenWaitFlow(_CliTestBase):
         self.assertEqual([r['id'] for r in store.pending_requests()], [rec2['id']])
         text = wake.gate(store, 'sess_dk', wake.PATROL_PROMPT, self.PY, self.CLI)
         self.assertIn('register --request %s' % rec2['id'], text)
+
+
+class TestRemoteHarnessChain(unittest.TestCase):
+    """跨机器全链路（Task 14）：假 ssh、中心与对面两个数据根。整条链全走真件——
+    flows.run_create 经真的 remote.probe／install_remote 在对面的临时用户目录里装出
+    link/ 与 install.json、跑真的 hooks on；对账经 sync.DirectTransport；对面的会话
+    动作（doorkeeper-join、register、send、doorkeeper-leave）经 chain.remote_cli 跑
+    真的 cli.main。不连任何真机、不碰生产数据：一切落在临时目录（remote-home、中心的
+    临时数据根、假 ~/.ssh、对面临时 config）；FileServer 只监听 127.0.0.1，取字节用
+    禁代理的 opener。夹具见 tests/fakessh.py（Chain／FakeSsh）。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.chain = Chain(Path(self._tmp.name))
+        self.addCleanup(self.chain.close)
+        center = self.chain.center
+        # 夹具预置：机器记录已在（免密已通由 deps 里的 test_login mock 代表——真机顺序
+        # 是先连过一次才有记录）；main 是本机操作者的 agent；r1 是对面上另一个部门（wb）
+        # 的既有成员，做「镜像」的样例——也保证第 7 步删 zcode 部门时成员只剩 r2
+        #（sessions 的断言值是 ['sid-r2']）。边给 r1→main 单向：第 1 步 edges/ 有东西
+        # 可镜像，而第 5 步 main 发的「yo」只投 r2（r1 不会收到信、第 6 步巡检只叫 r2）
+        machines.new_machine_record(center, 'OFFICE-PC', 'kang@office-pc', port=2222)
+        center.register('main', 'sid-main')
+        center.register('r1', 'sid-r1', 'OFFICE-PC', '', harness='wb')
+        center.add_edge('r1', 'main', one_way=True)
+
+    def remote_config(self):
+        """对面临时 config 的内容（FakeSsh 预置的那份，被 hooks on／off 改过之后）。"""
+        return json.loads(self.chain.fake.config_path.read_text(encoding='utf-8'))
+
+    def our_entries(self, cfg, event):
+        """对面临时 config 里「我们的」钩子条目（结构判定，跨组收集）。"""
+        events = cfg.get('hooks', {}).get('events', {})
+        return [h for g in events.get(event, [])
+                for h in g.get('hooks', []) if cli.is_ours(h, event)]
+
+    @staticmethod
+    def tree(store, sub):
+        """store 的 <sub>/ 目录下的 json 文件名（排序）；目录不在给空表。"""
+        d = Path(store.root) / sub
+        return sorted(p.name for p in d.glob('*.json')) if d.is_dir() else []
+
+    def test_full_chain(self):
+        chain = self.chain
+        center = chain.center
+
+        # ---- 1. 新建：ops.request_harness → flows.run_create（真的 probe／
+        # install_remote 经 FakeSsh 在对面临时目录里装出 link/、install.json、
+        # machine.json，再跑真的 hooks on），停在贴话 ----
+        rec = ops.request_harness(center, 'OFFICE-PC', 'zcode')
+        self.assertEqual(flows.run_create(center, rec['id'], chain.deps()), 'paste')
+        # 对面临时 config：我们的钩子每个事件一条（共 3 条）、用户自己的 PreToolUse
+        # 组原样在；install.json 的 python 与 cli 都是正斜杠形式
+        cfg = self.remote_config()
+        self.assertEqual([len(self.our_entries(cfg, e)) for e in cli.HOOK_EVENTS],
+                         [1, 1, 1])
+        self.assertIn(REMOTE_USER_HOOK, cfg['hooks']['events']['PreToolUse'])
+        install = json.loads((chain.remote_home / '.link_anything' / 'install.json')
+                             .read_text(encoding='utf-8'))
+        self.assertEqual(install['cli'],
+                         chain.remote_home.as_posix() + '/.link_anything/link/cli.py')
+        self.assertNotIn('\\', install['python'] + install['cli'])
+        m = machines.get_machine(center, 'OFFICE-PC')
+        self.assertEqual((m['phase'], m['hooks_installed'], m['python_version']),
+                         ('ready', True, '3.12.9'))   # 部署完成（等同步靠夹具的 sleep 推进）
+        chain.pump()
+        store = chain.remote               # machine.json 落地后对面这一侧才有数据根
+        self.assertIsNotNone(store)
+        self.assertEqual(self.tree(store, 'agents'), ['r1.json'])   # 镜像到了对面
+        self.assertEqual(self.tree(store, 'edges'), ['r1__main.json'])
+        self.assertEqual([r['id'] for r in store.pending_requests()], [rec['id']])
+
+        # ---- 2. 就位：对面的新 ZCode 会话照贴话跑 doorkeeper-join（真 cli.main），
+        # 登记与销账经对账回到中心。--token 用空格写法——生产模板正是这么写的，端到端
+        # 要钉的就是它；令牌由 ops.new_token 生成、首字符保证是字母数字，不会被参数
+        # 解析当成选项（R43）----
+        self.assertEqual(chain.remote_cli(['doorkeeper-join', '--machine', 'OFFICE-PC',
+                                           '--harness', 'zcode', '--token', rec['token']],
+                                          sid='sess-dk-remote'), 0)
+        chain.pump()
+        self.assertEqual(center.doorkeeper_of('OFFICE-PC__zcode')['session_id'],
+                         'sess-dk-remote')
+        self.assertIsNone(center.request_any(rec['id']))     # 请求两边都收了尾
+
+        # ---- 3. 添加成员：对面的项目注册表（夹具写进对面的 projects.json）经对账
+        # 回到中心（machines/OFFICE-PC/projects.json）；建 agent 的请求推到对面，
+        # 对面值守的闸门（真 wake.gate）注入里的项目行带注册表对象、编号可建 ----
+        write_json(store.root / 'projects.json', {'synced_at': now(), 'projects': [PROJECT]})
+        chain.pump()
+        self.assertTrue((center.root / 'machines' / 'OFFICE-PC' / 'projects.json').is_file())
+        job = ops.request_agent(center, 'OFFICE-PC__zcode', 'r2', '对面的 agent',
+                                'auto', None, project='对面项目')
+        chain.pump()
+        self.assertIn(job['id'], [r['id'] for r in store.pending_requests()])
+        text = wake.gate(store, 'sess-dk-remote', wake.PATROL_PROMPT, 'py', 'cli')
+        self.assertIsInstance(text, str)                     # 放行注入（不是 Blocked）
+        self.assertIn(job['id'], text)
+        self.assertIn('projectId": "%s' % PROJECT['project_id'], text)
+
+        # ---- 4. 注册：对面的新会话照注入自注册（真 cli.main），注册经对账回到中心、
+        # agent 记录镜像回对面 ----
+        self.assertEqual(chain.remote_cli(['register', '--request', job['id']],
+                                          sid='sid-r2'), 0)
+        chain.pump()
+        self.assertEqual(center.agent('r2')['machine'], 'OFFICE-PC')
+        self.assertEqual(store.agent('r2')['machine'], 'OFFICE-PC')   # 镜像回到对面
+        # r2 的会话读一次信：生产里 PostToolUse 钩子每次工具调用后都 poll_inbox（夹具
+        # 没有真钩子，用一次收取代表它）——欢迎信进对面的归档，第 5 步的计数才干净
+        store.poll_inbox('r2')
+        chain.pump()
+        self.assertEqual(self.tree(store, 'inbox/r2'), [])
+        self.assertEqual(self.tree(center, 'inbox/r2'), [])
+
+        # ---- 5. 互发：接线镜像到对面；对面发的一封经对账＋router 到中心的 main
+        # 收件箱，中心 main 发的一封投到对面的 r2 收件箱 ----
+        center.add_edge('main', 'r2')
+        chain.pump()
+        self.assertEqual(chain.remote_cli(['send', '--body', 'hi'], sid='sid-r2'), 0)
+        chain.pump()
+        self.assertEqual(len(self.tree(center, 'inbox/main')), 1)
+        center.enqueue_msg('main', 'yo')
+        chain.pump()
+        self.assertEqual(len(self.tree(store, 'inbox/r2')), 1)
+
+        # ---- 6. 叫醒：巡检把 r2 看成空闲写出唤醒请求 → 推到对面 → 对面值守认领
+        #（真 wake.claim：计数与归档都是对面归属）→ 经对账对回中心 ----
+        # main 这会儿在干活（操作者自己的会话，读了那封 hi——生产里 PostToolUse 钩子
+        # 每次工具调用后都 poll_inbox）：巡检眼里只有 r2 空闲且有信
+        center.poll_inbox('main')
+        self.assertEqual(wake.sweep(center, ts=now() + 3600.0), 1)
+        self.assertTrue((center.root / 'queue' / 'wake' / 'r2.json').is_file())
+        chain.pump()
+        roster = wake.claim(store, dept='OFFICE-PC__zcode')
+        self.assertEqual([r['name'] for r in roster], ['r2'])
+        chain.pump()
+        self.assertEqual(center.wake_state('r2')['claims'], 1)
+        self.assertEqual((self.tree(center, 'queue/wake'), self.tree(store, 'queue/wake')),
+                         ([], []))
+        self.assertEqual((self.tree(center, 'archive/wake'), self.tree(store, 'archive/wake')),
+                         (['r2.json'], ['r2.json']))
+
+        # ---- 7. 删除：确认即删 r2 的身份＋写 harness-delete 请求 → 推到对面 → 贴话
+        #（真 cli.main 的 doorkeeper-leave）经对账回来 → 监视线程收尾：真 hooks off
+        # 摘对面 config 里的钩子、机器记录放回 idle ----
+        leave = ops.harness_delete(center, 'OFFICE-PC', 'zcode')
+        self.assertEqual(leave['sessions'], ['sid-r2'])
+        self.assertEqual(leave['doorkeeper_sid'], 'sess-dk-remote')
+        with self.assertRaises(ops.Invalid):                 # R35：同部门的删除在途时再删一次不写第二条
+            ops.harness_delete(center, 'OFFICE-PC', 'zcode')
+        self.assertEqual([r['id'] for r in center.pending_requests() if r.get('kind') == 'harness-delete'],
+                         [leave['id']])
+        chain.pump()
+        # 空格写法同 doorkeeper-join 那处：注销令牌同样首字符保证是字母数字（R43）
+        argv = ['doorkeeper-leave', '--machine', 'OFFICE-PC', '--harness', 'zcode',
+                '--token', leave['token']]
+
+        def leave_and_pump(_seconds):
+            # 真机顺序：请求先在、贴话发生在监视线程的等待窗口里（run_delete_watch 对
+            # 「一开始请求就没了」返回 'gone'——那是兜底路径，不是这条链）
+            self.assertEqual(chain.remote_cli(argv, sid='sess-dk-remote'), 0)
+            chain.pump()
+
+        self.assertEqual(flows.run_delete_watch(
+            center, leave['id'], chain.deps(sleep=mock.Mock(side_effect=leave_and_pump))),
+            'done')
+        self.assertIsNone(center.doorkeeper_of('OFFICE-PC__zcode'))
+        self.assertEqual(center.pending_requests(), [])
+        self.assertEqual([r['name'] for r in center.list_agents()], ['main', 'r1'])
+        m = machines.get_machine(center, 'OFFICE-PC')
+        self.assertEqual((m['phase'], m['hooks_installed']), ('idle', False))
+        # 对面临时 config：我们的钩子全摘掉，用户的 PreToolUse 组原样在
+        cfg = self.remote_config()
+        for event in cli.HOOK_EVENTS:
+            self.assertEqual(self.our_entries(cfg, event), [])
+        self.assertIn(REMOTE_USER_HOOK, cfg['hooks']['events']['PreToolUse'])
+
+    def test_create_request_does_not_revive_after_remote_join(self):
+        # R40 的全链路版（照真机的顺序）：流程以 step=sync 把请求推给对面、最后一步
+        # set_step('paste') 改了请求还没推；对面的会话赶在下一轮对账之前 join 销账——
+        # 下一轮对账不得把改过的请求复活（Center.cycle 开头的收请求兜住）
+        chain = self.chain
+        center = chain.center
+        rec = ops.request_harness(center, 'OFFICE-PC', 'zcode')
+        self.assertEqual(flows.run_create(center, rec['id'], chain.deps()), 'paste')
+        # 此刻对面拿着的是上一轮同步的 sync 版，中心这份已是 paste 版：什么都不 pump，
+        # 对面直接照贴话 join（真机顺序：贴话发生在下一轮对账之前）
+        self.assertEqual([r['id'] for r in chain.remote.pending_requests()], [rec['id']])
+        # 竞态前提钉住（Task 14 评审）：中心这份已是 paste 版、对面那份还是 sync 版——
+        # 「中心改过＋对面还没拿到」这个窗口才是 R40 要兜的场景
+        self.assertEqual(center.request_any(rec['id'])['step'], 'paste')
+        self.assertEqual(chain.remote.request_any(rec['id'])['step'], 'sync')
+        # 空格写法同 test_full_chain 第 2 步那处（R43 之后令牌首字符必是字母数字）
+        self.assertEqual(chain.remote_cli(['doorkeeper-join', '--machine', 'OFFICE-PC',
+                                           '--harness', 'zcode', '--token', rec['token']],
+                                          sid='sess-dk-remote'), 0)
+        chain.pump()
+        self.assertIsNone(center.request_any(rec['id']))
+        self.assertEqual(chain.remote.pending_requests(), [])
+        self.assertEqual(chain.remote.claimed_requests(), [])
+        self.assertEqual(center.doorkeeper_of('OFFICE-PC__zcode')['session_id'],
+                         'sess-dk-remote')
 
 
 if __name__ == '__main__':
