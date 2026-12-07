@@ -109,6 +109,16 @@ def ssh_exe():
     return str(bundled) if bundled.is_file() else 'ssh'
 
 
+def _no_window() -> int:
+    """起 ssh（控制台程序）要带的窗口抑制标志：Windows 上是 CREATE_NO_WINDOW，其余平台 0。
+    同步线程跑在无控制台的 router（DETACHED_PROCESS）里，从它里面起的每条 ssh 都会被
+    Windows 配一个新控制台窗口——同步活跃期每 3 秒一轮、一轮一弹（真机全链路抓到）；
+    界面进程（有控制台）里起的 ssh 本来就继承控制台不闪窗，带上也无妨。pop_key_deploy
+    的弹窗是故意给操作者输密码的，不用它。"""
+    import subprocess
+    return subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+
+
 def _plain_word(part):
     """cmd 里裸放不会变形的字：非空的 ASCII 字母数字与 -、_。"""
     return bool(part) and part.isascii() and all(c.isalnum() or c in '-_' for c in part)
@@ -159,7 +169,8 @@ def run_ssh(host, port=None, key=None, command=None, stdin=None, timeout=20.0):
     import subprocess
     argv = ssh_argv(host, port, key, command)
     try:
-        done = subprocess.run(argv, input=stdin, capture_output=True, timeout=timeout)
+        done = subprocess.run(argv, input=stdin, capture_output=True, timeout=timeout,
+                              creationflags=_no_window())
     except subprocess.TimeoutExpired:
         raise SshError('超时')
     return (done.returncode, _decode_remote(done.stdout), _decode_remote(done.stderr))
@@ -408,7 +419,8 @@ def run_tunnel_ssh(host, port=None, key=None, *, remote_port, center_port, comma
     argv = tunnel_argv(host, port, key, remote_port=remote_port, center_port=center_port,
                        command=command)
     try:
-        done = subprocess.run(argv, capture_output=True, timeout=timeout)
+        done = subprocess.run(argv, capture_output=True, timeout=timeout,
+                              creationflags=_no_window())
     except subprocess.TimeoutExpired:
         raise SshError('超时')
     return (done.returncode, _decode_remote(done.stdout), _decode_remote(done.stderr))

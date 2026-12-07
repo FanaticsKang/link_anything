@@ -185,6 +185,17 @@ class TestSsh(unittest.TestCase):
             with self.assertRaisesRegex(remote.SshError, '超时'):
                 remote.run_ssh('h', command='CMD', timeout=0.5)
 
+    def test_run_ssh_suppresses_console_window(self):
+        # 真机全链路钉子：同步线程跑在无控制台的 router（DETACHED_PROCESS）里，从它
+        # 里面起的每条 ssh 若不带 CREATE_NO_WINDOW，Windows 会给每条 ssh 配一个新的
+        # 控制台窗口——同步活跃期每 3 秒一轮、一轮一弹。界面进程（有控制台）里起的
+        # ssh 本来就继承控制台不闪窗，带上这个标志也无妨
+        fake = mock.Mock(returncode=0, stdout=b'', stderr=b'')
+        with mock.patch('subprocess.run', return_value=fake) as run:
+            remote.run_ssh('h', command='CMD')
+        self.assertTrue(run.call_args.kwargs.get('creationflags', 0)
+                        & subprocess.CREATE_NO_WINDOW)
+
     def test_decode_remote_falls_back_to_ansi_codepage(self):
         # 真机钉子：对面上 cmd／PowerShell 的报错按系统代码页（中文 Windows 是 GBK）
         # 编码，UTF-8 严格解不出时按本机 ANSI 代码页解，界面上的失败原因才读得懂
@@ -431,6 +442,15 @@ class TestTunnel(unittest.TestCase):
         self.assertEqual(argv, base + ['-o', 'ExitOnForwardFailure=yes',
                                        '-R', '127.0.0.1:20001:127.0.0.1:5001',
                                        'kang@office-pc', 'CMD'])
+
+    def test_run_tunnel_ssh_suppresses_console_window(self):
+        # 同 test_run_ssh_suppresses_console_window：同步的每一轮走的就是这条带反向
+        # 隧道的 ssh，从无控制台的 router 里起，一样不能闪控制台窗口
+        fake = mock.Mock(returncode=0, stdout=b'', stderr=b'')
+        with mock.patch('subprocess.run', return_value=fake) as run:
+            remote.run_tunnel_ssh('h', remote_port=20001, center_port=5001, command='CMD')
+        self.assertTrue(run.call_args.kwargs.get('creationflags', 0)
+                        & subprocess.CREATE_NO_WINDOW)
 
     def test_fetch_file_serves_bytes_over_tunnel_and_returns_port(self):
         data = b'code zip bytes'
