@@ -791,7 +791,13 @@ def next_delay(state: dict, now: float, last_cycle, last_change) -> float:
     """距下一轮对账还要等多少秒：失败过按 BACKOFF 退避；两个方向最近 ACTIVE_WINDOW
     内有过变化（按 cycle() 的返回值判定——心跳文件的 put 每轮都来但值没变不算）给
     ACTIVE_INTERVAL，否则 IDLE_INTERVAL；再减掉离上一轮已经过去的时间，最小 0。
-    从没成功过也没失败过（冷启动）给 0——开局先对一轮账。"""
+    线程自己还没有过一轮（last_cycle 为 None）给 0——开局先对一轮账，把线程的节奏
+    立起来：照搬整段间隔的话，重启时盘面恰好无差异（due 为假）的机器永远到不了
+    时刻，同步从此不再跑（R46，真机 2026-12-07 抓到：17:39 一次空闲中的重启让同步
+    停了 80 分钟；重启在退避期内时，这一轮也只多试一次 ssh，之后 BACKOFF 照常倒数）。
+    state 的冷启动（从没成功过也没失败过）同样给 0。"""
+    if last_cycle is None:
+        return 0.0
     failures = state.get('failures') or 0
     if not state.get('last_ok') and not failures:
         return 0.0
@@ -801,8 +807,6 @@ def next_delay(state: dict, now: float, last_cycle, last_change) -> float:
         interval = ACTIVE_INTERVAL
     else:
         interval = IDLE_INTERVAL
-    if last_cycle is None:
-        return interval
     return max(0.0, interval - (now - last_cycle))
 
 

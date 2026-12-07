@@ -671,6 +671,11 @@ class TestPacing(unittest.TestCase):
         self.assertEqual(nd({'failures': 9, 'last_ok': 1.0}, 100.0, 100.0, None), 60.0)
         self.assertEqual(nd({'failures': 0, 'last_ok': 1.0}, 200.0, 199.5, 195.0), 2.5)
         self.assertEqual(nd({'failures': 0, 'last_ok': 1.0}, 400.0, 399.0, 10.0), 14.0)
+        # R46：线程自己还没有过一轮（last_cycle=None）时给 0——开局先对一轮账。
+        # 照搬整段间隔的话，重启时盘面恰好无差异（due 为假）的机器永远到不了时刻，
+        # 同步从此不再跑（真机 2026-12-07 17:39 一次空闲中的重启停了 80 分钟）
+        self.assertEqual(nd({'failures': 0, 'last_ok': 1.0}, 100.0, None, None), 0.0)
+        self.assertEqual(nd({'failures': 9, 'last_ok': 1.0}, 100.0, None, None), 0.0)
 
 
 class _Sleeper:
@@ -767,6 +772,49 @@ class TestSyncThread(_Stores):
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0], 1000.0)
         self.assertAlmostEqual(calls[1], 1005.4, places=6)    # 9×0.6 的浮点累积，按近似比
+
+    def test_restart_with_freshly_synced_state_opens_cadence(self):
+        # R46（真机 2026-12-07 抓到）：router 重启时盘面刚对平、没有任何该送的东西——
+        # 线程自己还没有过一轮（_last_cycle=None），若 next_delay 照搬整段间隔，delay
+        # 永远到不了 0、due 又为假：线程从此空转，同步再不跑（17:39 一次空闲中的重启
+        # 让同步停了 80 分钟）。修＝线程没有属于自己的上一轮时给 0：开局先对一轮账，
+        # _last_cycle 随之立起来，节奏照旧
+        self.ready()
+        now_holder = [1000.0]
+
+        def clock():
+            return now_holder[0]
+
+        calls = []
+
+        class Counting:
+            def __init__(self, inner):
+                self.inner = inner
+
+            def exchange(self, request, timeout=None):
+                calls.append(now_holder[0])
+                return self.inner.exchange(request, timeout=timeout)
+
+        first = sync.SyncThread(self.center, 'OFFICE-PC', clock=clock, wall=clock,
+                                sleep=lambda s: None,
+                                transport=Counting(sync.DirectTransport(self.remote)))
+        state = machines.sync_state(self.center, 'OFFICE-PC')
+        for _ in range(5):                                    # 对到不动点（冒烟同款：2–3 轮）
+            self.assertTrue(first.run_once_if_ready())
+            now_holder[0] += 20.0                             # 每轮之间隔过空闲期
+            state = machines.sync_state(self.center, 'OFFICE-PC')
+        request = sync.build_request(self.center, 'OFFICE-PC', state, now_holder[0])
+        self.assertFalse(request['push'] or request['del'] or request['purge'])   # 已对平
+        base = len(calls)
+        # 「重启」：新线程继承盘面上刚对平的状态（last_ok 新鲜、due 为假）
+        second = sync.SyncThread(self.center, 'OFFICE-PC', clock=clock, wall=clock,
+                                 sleep=lambda s: None,
+                                 transport=Counting(sync.DirectTransport(self.remote)))
+        self.assertTrue(second.run_once_if_ready())           # 线程没有自己的上一轮：开局先对一轮
+        self.assertEqual(len(calls), base + 1)
+        now_holder[0] += 30.0                                 # 之后照常进空闲节奏
+        self.assertTrue(second.run_once_if_ready())
+        self.assertEqual(len(calls), base + 2)
 
     def test_supervisor_spawns_only_ready_machines_and_stops_on_request(self):
         self.ready()
