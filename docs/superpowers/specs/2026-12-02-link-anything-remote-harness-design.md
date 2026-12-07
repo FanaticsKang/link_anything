@@ -229,7 +229,7 @@
 | `router.heartbeat` | 对面每次成功对账后自己写 | — | — | — |
 | `outbox/`、`preagents/`、`log/`、`processing/`、`quarantine/`、`projects.staging.json`、`projects.attempt.json`、`router.stop`、`machine.json`、`bridge*.json`、`departments.json`、`machines/`、`sync/` | 不同步 | | | |
 
-对面的 `agents/` 只镜像这台机器自己的 agent（别的机器的会话 ID 不外送）；`edges/` 与 `caps/` 镜像全部，和本机 agent 今天能读到的一样。
+对面的 `agents/` 只镜像这台机器自己的 agent（别的机器的会话 ID 不外送）；`edges/` 与 `caps/` 镜像全部，和本机 agent 今天能读到的一样。提供方的判据（能力清单与提问路由共用）因此**不看注册记录**：＝双向边＋caps 文件在——要求记录会让对面 agent 的清单恒为空、永远不知道能问谁（R44，真机验收抓到；正常删除路径连 caps 与边一起删，孤儿 caps 只可能来自手改）。
 
 **协议**：一轮一次 ssh，这条 ssh 同时带一条反向隧道；对面跑 `"<python>" "<cli>" sync --machine <机器名> --url http://127.0.0.1:端口/令牌/req.json`——请求（一行 JSON）由对面经隧道用 HTTP 取回，应答是一行纯 ASCII 的 JSON 打印在标准输出，退出。**不用标准输入**（§9 实测：对面 sshd 上经标准输入送数据会卡死、截断；标准输出到 6 MB 逐字可靠）。
 
