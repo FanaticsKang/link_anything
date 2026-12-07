@@ -288,16 +288,25 @@ class TestCatalog(_AskTest):
         self.assertIn({'name': '写代码', 'desc': '会写'}, ask.catalog(self.store, 'B'))
         self.assertNotIn({'name': '查合同', 'desc': '能查合同台账'}, ask.catalog(self.store, 'B'))
 
-    def test_catalog_excludes_one_way_orphans_and_bad_files(self):
+    def test_catalog_excludes_one_way_and_bad_files(self):
         self.store.set_caps('D', [{'name': 'AAA', 'desc': '单向接着的'}])
         self.store.add_edge('A', 'D', one_way=True)             # 只能发，等不到答案
-        write_json(self.store.caps_dir / 'Z.json', {'name': 'Z', 'caps': [{'name': 'BBB', 'desc': '孤儿'}], 'ts': 1})
-        for edge in ('A__Z', 'Z__A'):                           # 悬空的边不算
-            write_json(self.store.edges_dir / (edge + '.json'), {'from': edge[0], 'to': edge[-1]})
         (self.store.caps_dir / 'C.json').write_text('坏文件', encoding='utf-8')
         self.assertEqual([c['name'] for c in ask.catalog(self.store, 'A')], ['查合同'])
         self.assertEqual(ask.catalog(self.store, 'D'), [])
         self.assertEqual(ask.catalog(self.store, '没这个人'), [])
+
+    def test_catalog_on_remote_mirror_without_peer_record(self):
+        # 跨机镜像盘（真机验收抓到的缺陷）：agents/ 只镜像这台机器自己的 agent（别的
+        # 机器的会话 ID 不外送），edges/ 与 caps/ 全镜像——对面盘面上没有对端的注册
+        # 记录。清单判据不能要求注册记录，否则远端 agent 的清单恒为空、永远不知道能
+        # 问谁；判据＝双向边 ＋ caps 文件在（正常删除路径连 caps 与边一起删，文件在
+        # 即提供方在）。清单与路由共用这一个判据，两处一起钉
+        (self.store.agents_dir / 'C.json').unlink()             # 对端的注册记录不镜像
+        self.assertEqual([c['name'] for c in ask.catalog(self.store, 'A')],
+                         ['查合同', '翻译'])
+        self.assertEqual(ask.find_provider(self.store, 'A', '翻译'), 'C')
+        self.assertEqual(ask.find_provider(self.store, 'A', '没有这项'), None)
 
     def test_render_catalog_text(self):
         text = ask.render_catalog(ask.catalog(self.store, 'A'), 'py', 'cli')

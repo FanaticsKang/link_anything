@@ -163,13 +163,16 @@ def process_caps(req: dict, store: Store) -> None:
 # ---- 清单：A 能问什么（设计 6.2）----
 
 def _peer_caps(store: Store, name: str) -> dict[str, list[dict]]:
-    """name 的提供方 → 它们的能力项：注册记录还在、不是 name 自己、与 name 双向接着的 agent。
+    """name 的提供方 → 它们的能力项：不是 name 自己、与 name 双向接着、caps 文件在的 agent。
     清单与路由找提供方共用这一个判据——同一个盘面下，清单里有的一项就找得到提供方，清单里没有的就找不到。
-    孤儿文件（注册记录已不在）不算；单向接着的不算——只能发，等不到回答。"""
+    判据不看注册记录：跨机镜像盘上只有本机自己的 agent 记录（spec §5.9，别的机器的会话
+    ID 不外送），edges/ 与 caps/ 全镜像——要求记录会让远端 agent 的清单恒为空，永远不知道
+    能问谁（真机验收抓到）。caps 文件在即提供方在：正常删除路径连 caps 与边一起删，对不上
+    记录的孤儿 caps 只可能来自手改。单向接着的不算——只能发，等不到回答。"""
     outs = store.out_edges(name)
     peers = {}
     for provider, caps in store.all_caps().items():
-        if provider == name or store.agent(provider) is None:
+        if provider == name:
             continue
         if provider not in outs or name not in store.out_edges(provider):
             continue
@@ -178,8 +181,9 @@ def _peer_caps(store: Store, name: str) -> dict[str, list[dict]]:
 
 
 def catalog(store: Store, name: str) -> list[dict]:
-    """name 的清单：与它双向接着、注册记录还在的 agent 的全部能力项，合并后按名字排序；不含自己的。
-    纯读盘，不经 router。all_caps() 是宽容读法，读不出的文件已经跳过。"""
+    """name 的清单：与它双向接着、caps 文件在的 agent 的全部能力项，合并后按名字排序；不含自己的。
+    判据不看注册记录（跨机镜像盘上没有对端的记录，见 _peer_caps）；纯读盘，不经 router。
+    all_caps() 是宽容读法，读不出的文件已经跳过。"""
     items = []
     for caps in _peer_caps(store, name).values():
         items += caps
