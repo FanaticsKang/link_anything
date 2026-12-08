@@ -331,3 +331,204 @@ class TestHelpers(_TrayCase):
         with mock.patch('link.tray.os.name', 'posix'):
             self.assertIs(real(self.root), True)
             self.assertIs(real(self.root), True)      # Windows 之外不做这一步：拿多少次都放行
+
+
+class TestRouterControl(_TrayCase):
+
+    def _server(self):
+        return ui.make_server(self.root)              # 上面的替身：真服务，令牌定死
+
+    def test_start_holds_the_page_lock_while_starting(self):
+        server = self._server()
+        seen = []
+        self.start_router.side_effect = lambda store: (seen.append(server.start_lock.locked()), 'started')[1]
+        outcome, log = self._logged(lambda: tray.RouterControl(server).start())
+        self.assertEqual((outcome, seen), ('started', [True]))    # 调 ops 的时候锁在手里：与网页的"启动"互斥
+        self.assertFalse(server.start_lock.locked())              # 完事放开
+        self.assertEqual(log.count('\n'), 1, repr(log))
+        self.assertIn('启动 router：started', log)
+
+    def test_start_waits_for_a_start_the_page_has_in_flight(self):
+        server = self._server()
+        control = tray.RouterControl(server)
+
+        def wait_it_out():
+            worker = threading.Thread(target=control.start)
+            with server.start_lock:                  # 网页那边正在启动：start_lock 被它握着
+                worker.start()
+                self.assertFalse(self.started.wait(0.3))  # 托盘的启动在等锁，还没去拉
+            worker.join(5)
+
+        _, log = self._logged(wait_it_out)           # 整段接着标准错误：后台线程写的那行日志也要收到
+        self.assertTrue(self.started.is_set())
+        self.assertIn('启动 router：started', log)
+        self.assertFalse(server.start_lock.locked())
+
+    def test_outcomes_are_logged(self):
+        control = tray.RouterControl(self._server())
+        cases = [(control.start, self.start_router, 'already_running', '启动 router：already_running'),
+                 (control.start, self.start_router, 'no_heartbeat',
+                  '启动 router：拉起了，8.0 秒内没有写出心跳，原因看 log/router-stderr.log'),
+                 (control.stop, self.stop_router, 'stopped', '停止 router：stopped'),
+                 (control.stop, self.stop_router, 'not_running', '停止 router：not_running'),
+                 (control.stop, self.stop_router, 'still_running', '停止 router：still_running')]
+        for work, spy, outcome, line in cases:
+            with self.subTest(outcome=outcome):
+                spy.side_effect = None               # 不再走"报事件"的那条：直接给结果
+                spy.return_value = outcome
+                got, log = self._logged(work)
+                self.assertEqual(got, outcome)
+                self.assertEqual(log.count('\n'), 1, repr(log))    # 一个结果一行，没有别的
+                self.assertIn(line, log)
+                self.box.assert_not_called()           # 只记日志，不弹窗
+
+    def test_ops_error_is_logged_in_full_and_not_raised(self):
+        self.start_router.side_effect = RuntimeError('心跳文件坏了')
+        outcome, log = self._logged(lambda: tray.RouterControl(self._server()).start())
+        self.assertEqual(outcome, 'error')
+        self.assertIn('启动 router：出错\n', log)
+        self.assertIn('Traceback', log)
+        self.assertIn('RuntimeError: 心跳文件坏了', log)
+        self.assertFalse(self.started.is_set())
+        self.box.assert_not_called()                   # ops 出错也只记日志，不弹窗
+
+
+class TestTrayIcon(_TrayCase):
+
+    def test_icon_follows_router_and_only_changes_when_it_changes(self):
+        state = {'on': False}
+        t = self.make_tray(alive=lambda: state['on'])
+        icon = t._icon
+        self.assertIs(icon, self.fake.last)
+        self.assertEqual((icon.icon.fill, icon.title, icon.icon_sets), (GRAY, 'link：router 不在线', 0))
+        t.refresh()                                  # 还是不在线：没变不动图标
+        self.assertEqual(icon.icon_sets, 0)
+        state['on'] = True
+        t.refresh()
+        self.assertEqual((icon.icon.fill, icon.title, icon.icon_sets), (GREEN, 'link：router 在线', 1))
+        t.refresh()                                  # 还是在线：不重设
+        self.assertEqual(icon.icon_sets, 1)
+        state['on'] = False
+        t.refresh()
+        self.assertEqual((icon.icon.fill, icon.title, icon.icon_sets), (GRAY, 'link：router 不在线', 2))
+
+    def test_menu_is_four_items_and_open_is_the_default(self):
+        menu = self.make_tray()._icon.menu
+        self.assertEqual(menu_texts(self.fake, menu), ['打开界面', '启动 router', '停止 router', '退出'])
+        self.assertEqual([item.text for item in menu if item.default], ['打开界面'])
+
+    def test_broken_heartbeat_counts_as_offline(self):
+        # 图标跟 alive() 走：心跳文件坏了算不在线（灰点），写出心跳就变绿
+        store = Store(self.tmp)
+        (self.tmp / 'router.heartbeat').write_text('[1]', encoding='utf-8')
+        t = self.make_tray(alive=lambda: tray._alive(store))
+        t.refresh()
+        self.assertEqual(t._icon.icon_sets, 0)       # 还是灰的：没变不动图标
+        store.write_heartbeat()
+        t.refresh()
+        self.assertEqual((t._icon.icon.fill, t._icon.title), (GREEN, 'link：router 在线'))
+
+    def test_the_refresh_loop_follows_the_router_by_itself(self):
+        state = {'on': False}
+        t = self.make_tray(alive=lambda: state['on'], poll=0.02)
+        t._setup(t._icon)                              # pystray 起来之后调的那一段：图标显示出来、刷新循环开跑
+        self.assertTrue(t._icon.visible)
+        state['on'] = True
+        self.assertTrue(_wait(lambda: t._icon.icon.fill == GREEN))   # 没人调 refresh：循环自己换的图标
+
+    def test_click_opens_the_page_once_per_double_click(self):
+        now = [100.0]
+        t = self.make_tray(clock=lambda: now[0])
+        t._icon()                                     # pystray 的 Windows 后端：每次左键抬起触发一次默认项
+        self.open_browser.assert_called_once_with(URL)
+        now[0] += 0.2                                 # 双击的第二下：相隔不到 0.5 秒，不开
+        t._icon()
+        self.assertEqual(self.open_browser.call_count, 1)
+        now[0] = 100.5                                # 离上一次恰好 0.5 秒：不算连点，照开
+        t._icon()
+        self.assertEqual(self.open_browser.call_count, 2)
+
+    def test_browser_not_opening_is_logged_without_the_token(self):
+        cases = [({'return_value': False}, '没能打开浏览器，请从右键菜单再试"打开界面"'),
+                 ({'side_effect': OSError('第一行\n第二行')},
+                  '没能打开浏览器（OSError: 第一行 第二行），请从右键菜单再试"打开界面"')]
+        for how, line in cases:
+            with self.subTest(how=how):
+                self.open_browser.reset_mock(return_value=True, side_effect=True)
+                self.open_browser.configure_mock(**how)
+                outcome, log = self._logged(self.make_tray()._icon)
+                self.assertIsNone(outcome)            # 不抛：托盘照常跑
+                self.assertEqual(log.count('\n'), 1, repr(log))     # 压成一行，带时刻
+                self.assertIn(line, log)
+                self.assertNotIn('test-token', log)   # 地址里有令牌，不进日志
+
+    def test_menu_actions_run_in_background_and_refresh_the_icon(self):
+        gate, entered = threading.Event(), threading.Event()
+        state = {'on': False}
+
+        def start():
+            entered.set()
+            gate.wait(5)
+            state['on'] = True
+
+        def stop():
+            entered.set()
+            gate.wait(5)
+            state['on'] = False
+
+        t = self.make_tray(alive=lambda: state['on'], start=start, stop=stop)
+        for text, color in (('启动 router', GREEN), ('停止 router', GRAY)):
+            with self.subTest(text=text):
+                entered.clear()
+                gate.clear()
+                began = time.monotonic()
+                t._icon.choose(text)                  # 回调立刻返回：动作在后台线程里等
+                self.assertLess(time.monotonic() - began, 1.0)
+                self.assertTrue(entered.wait(5))
+                self.assertEqual(t._icon.icon.fill, GRAY if color is GREEN else GREEN)   # 做完才刷新
+                gate.set()
+                self.assertTrue(_wait(lambda: t._icon.icon.fill == color))
+
+    def test_quit_stops_the_icon_without_touching_the_router(self):
+        t = self.make_tray()
+        t._icon.choose(tray.MENU_QUIT)
+        self.assertTrue(_wait(lambda: t._icon.stopped))
+        t._start.assert_not_called()
+        t._stop.assert_not_called()
+
+    def test_run_waits_for_an_action_still_in_flight(self):
+        gate, entered, done = threading.Event(), threading.Event(), []
+
+        def stop():
+            entered.set()
+            gate.wait(5)
+            done.append(True)
+
+        t = self.make_tray(stop=stop)
+
+        def on_run(icon):
+            icon.choose(tray.MENU_STOP)
+            self.assertTrue(entered.wait(5))
+            threading.Timer(0.3, gate.set).start()    # run() 等着的时候动作才做完
+            icon.choose(tray.MENU_QUIT)
+
+        self.fake.on_run = on_run
+        t.run()
+        self.assertEqual(done, [True])    # 没有"返回前等后台动作收尾"这一步，这里多半还是空的
+
+    def test_real_pystray_and_pillow_accept_our_calls(self):
+        # 替身与真库的漂移在这里露头：真的 PIL 画出 RGBA 图、真的 pystray 收得下菜单与图标，真的 Icon()
+        # 也照样走到"打开界面"（只搭图标不 run：不起窗口）。没装就跳过——托盘是可选功能
+        if self.real_libs is None:
+            self.skipTest('这台机器上没装 pystray／Pillow')
+        pystray, Image, ImageDraw = self.real_libs
+        t = tray.Tray(self.real_libs, alive=lambda: False, url=URL, start=mock.Mock(), stop=mock.Mock())
+        self.assertEqual([(i.mode, i.size) for i in t._icons.values()], [('RGBA', (64, 64))] * 2)
+        self.assertEqual(menu_texts(pystray, t._icon.menu), ['打开界面', '启动 router', '停止 router', '退出'])
+        self.assertEqual((t._icon.title, t._icon.visible), ('link：router 不在线', False))
+        t._alive = lambda: True
+        t.refresh()                                   # 图标没显示：只换下图像，不碰托盘
+        self.assertIs(t._icon.icon, t._icons['on'])
+        self.assertEqual(t._icon.title, 'link：router 在线')
+        t._icon()                                     # 真的 Icon.__call__：触发默认项
+        self.open_browser.assert_called_once_with(URL)

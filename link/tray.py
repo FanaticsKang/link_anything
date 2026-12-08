@@ -154,3 +154,117 @@ def make_icons(Image, ImageDraw):
             (5, 5, 59, 59), fill=(r, g, b, 255), outline=(255, 255, 255, 255), width=4)
         icons[state] = image
     return icons
+
+
+class RouterControl:
+    """托盘这一侧的 router 启停：调的就是网页那两个按钮背后的 ops.start_router／ops.stop_router，结果写日志。
+    启动与网页的"启动"共用 UiServer.start_lock（同一时刻只许一个在启停）：网页那边正在启动就等它完事，
+    等到了多半是 already_running。"""
+
+    def __init__(self, server):
+        self._server = server
+
+    def start(self) -> str:
+        """拉起 router 并等它写出心跳，返回 ops.start_router 的结果。"""
+        with self._server.start_lock:
+            return self._report('启动 router', ops.start_router)
+
+    def stop(self) -> str:
+        """请 router 退出并等它的心跳变旧，返回 ops.stop_router 的结果。"""
+        return self._report('停止 router', ops.stop_router)
+
+    def _report(self, verb, work) -> str:
+        """调 work(store)，把结果写进日志并返回。ops 抛的任何异常只留整段、返回 'error'——接任何异常，
+        同界面的两个接口（心跳文件坏了时 router_alive() 抛的不是 OSError）。"""
+        try:
+            outcome = work(self._server.store)
+        except Exception:  # noqa: BLE001
+            _log('%s：出错\n%s' % (verb, traceback.format_exc()))
+            return 'error'
+        if outcome == 'no_heartbeat':
+            _log('%s：拉起了，%s 秒内没有写出心跳，原因看 log/router-stderr.log' % (verb, ops.START_WAIT))
+        else:
+            _log('%s：%s' % (verb, outcome))
+        return outcome
+
+
+class Tray:
+    """托盘的可见部分：一个图标（按 alive() 变色）、四项菜单（动作转给 start／stop，"退出"停图标）。
+    怎么起服务、怎么启停 router 都不在这里——这里只管显示什么、点了调谁。"""
+
+    def __init__(self, libs, *, alive, url, start, stop, clock=time.monotonic, poll=POLL):
+        pystray, Image, ImageDraw = libs
+        self._alive, self._url, self._start, self._stop = alive, url, start, stop
+        self._clock, self._poll = clock, poll
+        self._icons = make_icons(Image, ImageDraw)
+        self._state = 'off'             # 上一次刷出来的 router 状态：图标一出来就是灰的；没变不动图标
+        self._last_open = None          # 上一次开网页的时刻：连点只开一次
+        self._refresh_lock = threading.Lock()   # 刷新循环与菜单动作都会 refresh：不许两个线程同时换图标
+        self._workers = []              # 后台线程的句柄：run() 返回前等它们收尾
+        self._icon = pystray.Icon(
+            APP_TITLE, icon=self._icons['off'], title=TOOLTIP['off'], menu=pystray.Menu(
+                # pystray 的 Windows 后端每次左键抬起都触发默认项：单击就开，双击触发两次（_open 里挡掉第二次）
+                pystray.MenuItem(MENU_OPEN, self._open, default=True),
+                pystray.MenuItem(MENU_START, lambda icon, item: self.background(self._do_start)),
+                pystray.MenuItem(MENU_STOP, lambda icon, item: self.background(self._do_stop)),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem(MENU_QUIT, lambda icon, item: self.background(self._icon.stop)),
+            ))
+
+    def run(self) -> None:
+        """阻塞到用户点"退出"；必须在主线程调用（pystray 的要求）。返回前等在途的后台动作收尾——
+        它们正在写的日志行要落盘，之后调用方才会关掉日志。"""
+        try:
+            self._icon.run(setup=self._setup)
+        finally:
+            deadline = self._clock() + JOIN_WAIT
+            for worker in list(self._workers):
+                worker.join(max(0.0, deadline - self._clock()))
+
+    def background(self, work) -> None:
+        """把 work 放后台线程跑：菜单回调跑在 pystray 的消息线程上，在那里等（启停各要等心跳、
+        最多 ops.START_WAIT 秒）会卡住托盘。"""
+        worker = threading.Thread(target=work, daemon=True, name='link-tray-action')
+        self._workers.append(worker)
+        worker.start()
+
+    def refresh(self) -> None:
+        """按 alive() 的最新结果换图标与悬停文字；状态没变不动图标。"""
+        with self._refresh_lock:
+            state = 'on' if self._alive() else 'off'
+            if state == self._state:
+                return
+            self._state = state
+            self._icon.icon = self._icons[state]
+            self._icon.title = TOOLTIP[state]
+
+    def _setup(self, icon) -> None:
+        icon.visible = True
+        self.refresh()
+        threading.Thread(target=self._refresh_loop, daemon=True, name='link-tray-refresh').start()
+
+    def _refresh_loop(self) -> None:
+        while True:
+            time.sleep(self._poll)
+            self.refresh()
+
+    def _open(self, icon, item) -> None:
+        now = self._clock()
+        if self._last_open is not None and now - self._last_open < DOUBLE_CLICK:
+            return
+        self._last_open = now
+        try:
+            opened = webbrowser.open(self._url)
+        except Exception as e:  # noqa: BLE001  打不开浏览器不算托盘的错：留一行（不带地址——地址里有令牌），照常跑
+            _log('没能打开浏览器（%s），请从右键菜单再试"打开界面"' % _brief(e))
+            return
+        if not opened:
+            _log('没能打开浏览器，请从右键菜单再试"打开界面"')
+
+    def _do_start(self) -> None:
+        self._start()
+        self.refresh()
+
+    def _do_stop(self) -> None:
+        self._stop()
+        self.refresh()
