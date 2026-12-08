@@ -856,6 +856,16 @@ class _ServerTest(unittest.TestCase):
                 self.assertEqual(err.getvalue().count('\n'), 1, repr(err.getvalue()))
                 self.assertIn(reason, err.getvalue())
 
+    def test_port_problem_is_one_rule_for_ui_and_tray(self):
+        # link ui 与 link tray 共用这一条：合法是 None；不合法给一句以"错误：--port"开头的原因
+        self.assertIsNone(ui.port_problem(0))
+        self.assertIsNone(ui.port_problem(8765))
+        for port, reason in ((-1, '65535'), (99999, '65535'), ('8765', '65535'), (True, '65535'), (80, 'Host')):
+            with self.subTest(port=port):
+                problem = ui.port_problem(port)
+                self.assertTrue(problem.startswith('错误：--port'), repr(problem))
+                self.assertIn(reason, problem)
+
     def test_run_warns_when_browser_does_not_open(self):
         # 浏览器没打开（返回 False，或抛异常——消息里有换行也只占一行）：往 stderr 留一行、带着地址，
         # 照常服务，退出码仍是 0

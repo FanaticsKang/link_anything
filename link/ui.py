@@ -1527,19 +1527,28 @@ def make_server(data_root, token=None, port=0):
     return UiServer(data_root, token or secrets.token_urlsafe(32), port)
 
 
+def port_problem(port):
+    """端口不合法时返回一句原因（run 与 link tray 共用这一套规则），合法返回 None。
+    不合法：不是 int（bool 也算）、不在 0 到 65535 之间、或是 80——越界的端口会从 bind() 抛 OverflowError；
+    80 端口上浏览器发的 Host 头不带端口号，界面服务的 Host 校验会拒绝所有请求。所以都要在起服务之前拦。"""
+    if type(port) is not int or not 0 <= port <= 65535:
+        return '错误：--port 必须是 0 到 65535 之间的整数（0 表示自动挑一个空闲端口），收到的是 %r' % (port,)
+    if port == 80:
+        return ('错误：--port 不能用 80：浏览器对 80 端口发的 Host 头不带端口号，界面服务的 Host 校验会拒绝所有请求，'
+                '请换一个端口')
+    return None
+
+
 def run(data_root, port=0):
     """`link ui` 的入口：起服务，打印一行地址并打开浏览器，服务到 Ctrl+C；返回退出码。
 
-    端口不合法（不是 int、不在 0 到 65535 之间、或是 80）：往 stderr 报一句原因，不起服务、不开浏览器，返回 1。
+    端口不合法（不是 int、不在 0 到 65535 之间、或是 80，见 port_problem）：往 stderr 报一句原因，
+    不起服务、不开浏览器，返回 1。
     起服务出错（多半是 --port 指定的端口已被占用，也可能是数据目录建不了）：往 stderr 报一句
     （带系统给出的原因）、不开浏览器，返回 1。浏览器没能打开只往 stderr 留一行（地址已经打印过），照常服务。"""
-    if type(port) is not int or not 0 <= port <= 65535:
-        print('错误：--port 必须是 0 到 65535 之间的整数（0 表示自动挑一个空闲端口），收到的是 %r' % (port,),
-              file=sys.stderr)
-        return 1
-    if port == 80:
-        print('错误：--port 不能用 80：浏览器对 80 端口发的 Host 头不带端口号，界面服务的 Host 校验会拒绝所有请求，'
-              '请换一个端口', file=sys.stderr)
+    problem = port_problem(port)
+    if problem is not None:
+        print(problem, file=sys.stderr)
         return 1
     try:
         server = make_server(data_root, port=port)
