@@ -1324,6 +1324,48 @@ class TestCliUi(_CliTestBase):
         self.assertIn('打开可视化界面', out)
         self.assertNotIn('只看', out)
 
+    # ---- tray（托盘常驻：操作者命令，与 ui 同一道防线）----
+
+    def test_tray_refused_in_session(self):
+        with mock.patch('link.tray.run') as run:
+            rc, out, err = self._run(['tray'], sid='sid-A')
+        self.assertEqual(rc, 2)
+        self.assertIn('操作者命令', err)
+        run.assert_not_called()
+
+    def test_tray_passes_data_root_and_port(self):
+        with mock.patch('link.tray.run', return_value=0) as run:
+            rc, out, _ = self._run(['tray'], sid=None)
+            self.assertEqual((rc, run.call_args.kwargs), (0, {'data_root': self.tmp, 'port': 0}))
+            rc, out, _ = self._run(['tray', '--port', '8788'], sid=None)
+            self.assertEqual((rc, run.call_args.kwargs), (0, {'data_root': self.tmp, 'port': 8788}))
+
+    def test_tray_exit_code_follows_run(self):
+        with mock.patch('link.tray.run', return_value=1):
+            rc, out, _ = self._run(['tray'], sid=None)
+        self.assertEqual(rc, 1)
+
+    def test_tray_script_invocation_by_absolute_path(self):
+        # 真实调用形状：start.cmd 就是拿绝对路径直调 cli.py（pythonw 没有控制台）；会话内必须被拒绝，
+        # 而不是真的起一个托盘——防线一旦回归，子进程会常驻，用超时抓它
+        cli = Path(__file__).resolve().parent.parent / 'link' / 'cli.py'
+        env = {k: v for k, v in os.environ.items() if k != 'ZCODE_SESSION_ID'}
+        env['LINK_DATA'] = str(self.tmp)
+        env['ZCODE_SESSION_ID'] = 'sid-A'
+        try:
+            r = subprocess.run([sys.executable, str(cli), 'tray'], capture_output=True, env=env,
+                               encoding='utf-8', timeout=30)
+        except subprocess.TimeoutExpired:
+            self.fail('会话内的 tray 没被拒绝：子进程没有退出')
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('操作者命令', r.stderr)
+
+    def test_tray_help_lists_the_command(self):
+        # 子命令的 help 字符串只在主命令的 --help 里渲染（ui --help 只列用法与选项），所以打主命令
+        rc, out, _err = self._run(['--help'], sid=None)
+        self.assertEqual(rc, 0)
+        self.assertIn('托盘常驻', out)
+
 
 class TestCliProjects(_CliTestBase):
 

@@ -1,5 +1,5 @@
 """cli：link_anything 命令行——agent 侧（register / send / inbox / me / caps / ask / answer / collect）、
-操作者侧（agents / connect / disconnect / graph / status / serve / install / hooks / doorkeeper / ui / bridge）、
+操作者侧（agents / connect / disconnect / graph / status / serve / install / hooks / doorkeeper / ui / bridge / tray）、
 值守会话侧（whoami / wake-wait / doorkeeper-join / doorkeeper-leave / request-done / projects-add / projects-commit）与 hook 入口。
 
 操作者命令在 zcode 会话内一律拒绝（退出 2）。hook 永远放行：任何异常吞掉、写 log/hook-errors.log、exit 0；只有闸门拦下（wake.Blocked）时退出 2。
@@ -1070,6 +1070,13 @@ def _cmd_ui(args):
     return ui.run(data_root=_data_root(), port=args.port)
 
 
+def _cmd_tray(args):
+    """托盘常驻（托盘图标＋界面服务，见 link/tray.py）：跑到用户点"退出"，退出码是 tray.run 的返回值。
+    会话内走不到这里（前面已被操作者防线拒绝），link.tray 也就不会加载。"""
+    from link import tray
+    return tray.run(data_root=_data_root(), port=args.port)
+
+
 # ---- 对面机器侧（中心经 ssh 下发／对面的自检；不进 operator_cmds）----
 
 def _cmd_sync(args):
@@ -1224,6 +1231,9 @@ def main(argv):
     dk.add_argument('--harness', default=DEFAULT_HARNESS, help='登记到哪个部门（默认 zcode）')
     u = sub.add_parser('ui', help='（操作者）打开可视化界面')
     u.add_argument('--port', type=int, default=0, help='省略时自动挑一个空闲端口')
+    t = sub.add_parser('tray', help='（操作者）托盘常驻：托盘图标＋界面服务，跑到点"退出"'
+                                    '（双击 start.cmd 走的就是它）')
+    t.add_argument('--port', type=int, default=0, help='省略时自动挑一个空闲端口')
     bri = sub.add_parser('bridge',
                          help='（操作者）workbuddy 桥：无参看状态；on/off 启停'
                               '（serve 启动时生效）；model 装模型供应商（--remove 摘除）')
@@ -1241,7 +1251,7 @@ def main(argv):
     args = parser.parse_args(argv)
 
     operator_cmds = ('agents', 'connect', 'disconnect', 'graph',
-                     'status', 'serve', 'install', 'hooks', 'doorkeeper', 'ui', 'bridge')
+                     'status', 'serve', 'install', 'hooks', 'doorkeeper', 'ui', 'bridge', 'tray')
     if args.cmd in operator_cmds:
         require_operator_terminal()
 
@@ -1297,6 +1307,8 @@ def main(argv):
         return _cmd_doorkeeper(args)
     if args.cmd == 'ui':
         return _cmd_ui(args)
+    if args.cmd == 'tray':
+        return _cmd_tray(args)
     if args.cmd == 'bridge':
         return _cmd_bridge(args)
     if args.cmd == 'sync':

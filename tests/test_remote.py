@@ -104,6 +104,40 @@ class TestInstall(_Home):
             remote.install_local(self.cfg)
         self.assertNotIn('SECRET', out.getvalue())
 
+    def test_install_local_brings_the_launcher(self):
+        # 托盘常驻：install 把项目根下的 start.cmd 一并带到安装目录根下，字节照搬
+        remote.install_local(self.cfg)
+        source = Path(remote.__file__).resolve().parent.parent / remote.LAUNCHER
+        self.assertEqual((self.home / remote.LAUNCHER).read_bytes(), source.read_bytes())
+
+    def test_install_launcher_without_a_launcher_in_the_source(self):
+        # 源目录根下没有 start.cmd（对面的部署包、测试夹具可能只有 link/）：不拷也不报错
+        self.assertFalse(remote.install_launcher(self.home, source=self.tmp))
+        self.assertFalse((self.home / remote.LAUNCHER).exists())
+        (self.tmp / remote.LAUNCHER).write_bytes(b'@echo off\r\n')
+        self.assertTrue(remote.install_launcher(self.home, source=self.tmp))
+        self.assertEqual((self.home / remote.LAUNCHER).read_bytes(), b'@echo off\r\n')
+
+    def test_install_launcher_copy_failure_is_not_swallowed(self):
+        # 拷不动原样抛出，不吞：拷失败要让装的人看见（它排在 hooks on 之后，不影响前三步）
+        (self.tmp / remote.LAUNCHER).write_bytes(b'@echo off\r\n')
+        with mock.patch('shutil.copyfile', side_effect=OSError('盘满了')):
+            with self.assertRaises(OSError):
+                remote.install_launcher(self.home, source=self.tmp)
+
+    def test_start_cmd_is_the_four_line_launcher(self):
+        # 双击启动的批处理：纯 ASCII（cmd 按系统代码页读文件）、恰好四行、进到自己所在的目录、
+        # 用写死的 pythonw 绝对路径直调 %~dp0link\cli.py tray——PATH 上排第一的 pythonw 不一定是装了
+        # pystray 的那个；cli.py 用绝对路径，进程表里才分得清哪个托盘是哪份代码的
+        raw = (Path(remote.__file__).resolve().parent.parent / remote.LAUNCHER).read_bytes()
+        self.assertTrue(raw.isascii(), raw)
+        self.assertEqual(raw.decode('ascii').splitlines(), [
+            '@echo off',
+            'rem Start the link_anything tray hidden (pythonw, no console window). Double-click this file.',
+            'cd /d "%~dp0"',
+            'start "" "C:\\Users\\kang\\AppData\\Local\\Programs\\Python\\Python312\\pythonw.exe" '
+            '"%~dp0link\\cli.py" tray'])
+
 
 class TestIsOurs(_Home):
 
