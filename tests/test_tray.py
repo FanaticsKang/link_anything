@@ -532,3 +532,121 @@ class TestTrayIcon(_TrayCase):
         self.assertEqual(t._icon.title, 'link：router 在线')
         t._icon()                                     # 真的 Icon.__call__：触发默认项
         self.open_browser.assert_called_once_with(URL)
+
+
+class TestRun(_TrayCase):
+
+    def test_run_serves_the_page_and_starts_the_router(self):
+        seen, streams = {}, (sys.stdout, sys.stderr)
+
+        def on_run(icon):
+            server = self.servers[0]
+            port = server.server_address[1]
+            seen['page'] = self._get(port, '/')
+            seen['state'] = self._get(port, '/api/state')[0]
+            seen['look'] = (icon.visible, icon.title)
+            self.assertIs(sys.stdout, sys.stderr)              # 标准输出与标准错误都接着日志
+            print('界面服务的一行错', file=sys.stderr)
+
+        self.assertEqual(self.run_tray(on_run), 0)
+        server = self.servers[0]
+        port = server.server_address[1]
+        self.assertEqual((seen['page'][0], seen['state']), (200, 403))    # 页面在听；没带令牌照旧 403
+        self.assertIn(b'<title>link</title>', seen['page'][1])
+        self.assertEqual(seen['look'], (True, 'link：router 不在线'))
+        self.assertEqual((sys.stdout, sys.stderr), streams)
+        self.assertEqual(self.acquire.call_args.args, (self.root,))
+        self.make_server.assert_called_once_with(self.root, port=0)
+        self.assertEqual((self.resume.call_args.args, self.start_router.call_args.args),
+                         ((server.store,), (server.store,)))
+        self.assertEqual(server.socket.fileno(), -1)           # 界面服务收掉了
+        self.stop_router.assert_not_called()                   # 退出不停 router
+        self.open_browser.assert_not_called()                  # 启动不自动开浏览器：点托盘才开
+        self.box.assert_not_called()
+        log = self.log_text()
+        for line in ('已启动：界面服务 http://127.0.0.1:%d（令牌只在本进程内存里），数据根 %s' % (port, self.root),
+                     '启动 router：started', '界面服务的一行错', '已退出'):
+            self.assertIn(line, log)
+
+    def test_click_opens_the_real_page_and_the_token_never_reaches_the_disk(self):
+        self.assertEqual(self.run_tray(lambda icon: icon()), 0)
+        self.open_browser.assert_called_once_with(self.servers[0].url)
+        hits = [p for p in self.root.rglob('*') if p.is_file() and TOKEN.encode() in p.read_bytes()]
+        self.assertEqual(hits, [])                             # 令牌不写进任何文件——日志也不行
+        self.assertNotIn('#token=', self.log_text())
+
+    def test_resumed_work_is_named_in_the_log(self):
+        self.resume.return_value = ['r-1', 'r-2']
+        self.assertEqual(self.run_tray(), 0)
+        self.assertIn('；续做：r-1，r-2', self.log_text())
+
+    def test_run_passes_an_explicit_port(self):
+        with socket.socket() as probe:
+            probe.bind(('127.0.0.1', 0))
+            port = probe.getsockname()[1]
+        self.assertEqual(self.run_tray(port=port), 0)
+        self.make_server.assert_called_once_with(self.root, port=port)
+        self.assertEqual(self.servers[0].server_address[1], port)
+
+    def test_bad_ports_are_refused_like_link_ui(self):
+        for port in (-1, 99999, 80):
+            with self.subTest(port=port):
+                rc, err = self._logged(lambda: tray.run(self.root, port=port))
+                self.assertEqual(rc, 1)
+                self.box.assert_called_with(ui.port_problem(port))
+                self.assertIn(ui.port_problem(port), err)    # 日志还没起来：原因退回标准错误，终端里也看得见
+                self.assertFalse(self.root.exists())         # 校验在起服务、建目录之前
+        self.assertEqual(self.box.call_count, 3)
+        self.make_server.assert_not_called()
+
+    def test_second_launch_on_the_same_data_root_is_refused(self):
+        self.acquire.return_value = False
+        rc, err = self._logged(lambda: tray.run(self.root))
+        self.assertEqual(rc, 1)
+        message = 'link 托盘已经在运行（数据根 %s）。' % self.root
+        self.box.assert_called_once_with(message)
+        self.assertIn(message, err)                  # 日志还没起：标准错误上也有一行
+        self.assertIn(message, self.log_text())      # 那个数据根上有托盘在跑：tray.log 里也补得进
+        self.make_server.assert_not_called()
+        self.assertEqual(sorted(p.relative_to(self.root).as_posix() for p in self.root.rglob('*')),
+                         ['log', 'log/tray.log'])    # 除了这一行日志，什么都没建
+
+    def test_missing_pystray_is_reported_with_an_install_hint(self):
+        with mock.patch.dict(sys.modules, {'pystray': None}):
+            self.assertEqual(tray.run(self.root), 1)
+        self.box.assert_called_once_with(
+            '没有装 pystray。请在终端执行：\n"%s" -m pip install pystray' % tray._console_python())
+        self.make_server.assert_not_called()
+
+    def test_port_in_use_is_reported(self):
+        with socket.socket() as blocker:
+            blocker.bind(('127.0.0.1', 0))
+            blocker.listen()
+            port = blocker.getsockname()[1]
+            self.assertEqual(tray.run(self.root, port=port), 1)
+        self.box.assert_called_once()
+        self.assertIn('界面服务起不来（端口可能已被占用，换一个端口再试）：', self.box.call_args.args[0])
+        self.open_browser.assert_not_called()
+        self.assertIn('界面服务起不来', self.log_text())
+
+    def test_unwritable_log_is_reported(self):
+        self.root.mkdir()
+        (self.root / 'log').write_text('占着这个名字的是一个文件', encoding='utf-8')
+        rc, err = self._logged(lambda: tray.run(self.root))
+        self.assertEqual(rc, 1)
+        self.box.assert_called_once()
+        self.assertIn('起不了运行日志 %s：' % (self.root / 'log' / 'tray.log'), self.box.call_args.args[0])
+        self.assertIn('起不了运行日志', err)
+        self.make_server.assert_not_called()
+
+    def test_a_broken_tray_closes_the_page_and_exits_hard(self):
+        self.fake.run_error = RuntimeError('托盘坏了')
+        with mock.patch('os._exit', side_effect=SystemExit(1)) as hard_exit:
+            with self.assertRaises(SystemExit):
+                tray.run(self.root)
+        hard_exit.assert_called_once_with(1)
+        self.assertEqual(self.servers[0].socket.fileno(), -1)    # 界面服务先收掉
+        self.box.assert_called_once_with('托盘启动失败，详情见 log\\tray.log。')
+        log = self.log_text()
+        self.assertIn('托盘出了错：', log)
+        self.assertIn('RuntimeError: 托盘坏了', log)

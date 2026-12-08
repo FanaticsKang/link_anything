@@ -268,3 +268,69 @@ class Tray:
     def _do_stop(self) -> None:
         self._stop()
         self.refresh()
+
+
+def run(data_root, port=0) -> int:
+    """`link tray` 的入口：跑到用户点"退出"，返回退出码——正常退出 0；起不来 1（弹窗说明原因）。
+    数据根与端口同 link ui（LINK_DATA 覆盖，否则 <代码根>/data；端口 0 表示自动挑一个空闲的）。"""
+    try:
+        return _run(Path(data_root), port)
+    except Exception as e:  # noqa: BLE001  pythonw 没有控制台：组装段的任何意外失败都要弹窗，不许静默
+        _log('启动失败：\n%s' % traceback.format_exc())
+        return fatal('启动失败：%s' % _brief(e))
+
+
+def _run(root, port) -> int:
+    """启动序列的前半段（spec §4.3）：端口校验、重复启动检测、起日志；之后交给 _serve。"""
+    global _log_stream
+    problem = ui.port_problem(port)
+    if problem is not None:
+        return fatal(problem)
+    if not _acquire_singleton(root):
+        return fatal('link 托盘已经在运行（数据根 %s）。' % root, root)
+    try:
+        log = _open_log(root)
+    except OSError as e:
+        return fatal('起不了运行日志 %s：%s' % (root / LOG_NAME, _brief(e)))
+    _log_stream = log
+    try:
+        with _stdio(log):
+            return _serve(root, port, log)
+    finally:
+        _log_stream = None
+        log.close()
+
+
+def _serve(root, port, log) -> int:
+    """启动序列的后半段：装库、起界面服务、起托盘，阻塞到退出。调用方保证日志已起、标准输出与标准错误已接好。"""
+    try:
+        libs = _load_tray_libs()
+    except ImportError:
+        return fatal('没有装 pystray。请在终端执行：\n"%s" -m pip install pystray' % _console_python())
+    try:
+        server = ui.make_server(root, port=port)
+    except OSError as e:
+        return fatal('界面服务起不来（端口可能已被占用，换一个端口再试）：%s' % e)
+    threading.Thread(target=server.serve_forever, name='link-tray-ui', daemon=True).start()
+    from link import flows   # 函数内 import（同 ui.run：flows 的函数里 import ops，顶层互 import 会成环）
+    rids = flows.resume(server.store)
+    _log('已启动：界面服务 http://%s:%d（令牌只在本进程内存里），数据根 %s%s' % (
+        ui.HOST, server.server_address[1], root, '；续做：%s' % '，'.join(rids) if rids else ''))
+    control = RouterControl(server)
+    tray = Tray(libs, alive=lambda: _alive(server.store), url=server.url,
+                start=control.start, stop=control.stop)
+    tray.background(control.start)      # 启动时 router 不在线就拉起：放后台，不挡图标出现
+    try:
+        tray.run()
+    except Exception:  # noqa: BLE001
+        _log('托盘出了错：\n%s' % traceback.format_exc())
+        server.shutdown()
+        server.server_close()
+        log.flush()
+        _message_box('托盘启动失败，详情见 log\\tray.log。')
+        os._exit(1)     # pystray 起托盘的那个线程不是守护线程：托盘没就绪就出了错，它还卡着，正常返回会让进程挂死
+    server.shutdown()
+    server.server_close()
+    _log('已退出')
+    log.flush()
+    return 0
