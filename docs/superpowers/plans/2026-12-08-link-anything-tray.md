@@ -500,7 +500,7 @@ class TestHelpers(_TrayCase):
 - [ ] **Step 2: 跑它，确认是红的**
 
 Run: `python -m unittest tests.test_tray`
-Expected: 整个模块加载不了——`ImportError: cannot import name 'tray' from 'link'`，8 个用例一个没跑
+Expected: 整个模块加载不了——`ImportError: cannot import name 'tray' from 'link'`，9 个用例一个没跑
 
 - [ ] **Step 3: 实现**——新建 `link/tray.py`
 
