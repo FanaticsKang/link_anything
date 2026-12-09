@@ -1,5 +1,5 @@
 """cli：link_anything 命令行——agent 侧（register / send / inbox / me / caps / ask / answer / collect）、
-操作者侧（agents / connect / disconnect / graph / status / serve / install / hooks / doorkeeper / ui / bridge / tray）、
+操作者侧（agents / connect / disconnect / graph / status / serve / install / hooks / doorkeeper / ui / tray）、
 值守会话侧（whoami / wake-wait / doorkeeper-join / doorkeeper-leave / request-done / projects-add / projects-commit）与 hook 入口。
 
 操作者命令在 zcode 会话内一律拒绝（退出 2）。hook 永远放行：任何异常吞掉、写 log/hook-errors.log、exit 0；只有闸门拦下（wake.Blocked）时退出 2。
@@ -10,7 +10,6 @@ import argparse
 import json
 import math
 import os
-import secrets
 import sys
 import time
 import traceback
@@ -23,8 +22,7 @@ if _PROJECT_ROOT not in sys.path:
 
 from link import ask, dept, remote, wake
 from link.ported import new_id, now, read_text_retry, replace_retry, valid_key, write_json
-from link.router import (BRIDGE_CONF_NAME, BRIDGE_DEFAULT_PORT, CHANNEL_CN,
-                         _bridge_conf, _bridge_on, _bridge_port)
+from link.router import CHANNEL_CN
 from link.store import DEFAULT_HARNESS, Store
 
 DATA_ROOT = Path(__file__).resolve().parent.parent / 'data'
@@ -767,105 +765,6 @@ def hooks_off(config_path):
     _patch_config(path, cfg, backup_raw=raw)
 
 
-# ---- bridge model：模型供应商安装（spec §6.18/§11 值源） ----
-
-# 供应商/模型命名（spec §11）：改安装就改这两个常量
-PROVIDER_ID = 'workbuddy-bridge'
-MODEL_ID = 'workbuddy:chat'
-
-
-def _provider_config_path():
-    """ZCode 的供应商配置文件：运行中的应用热加载（改完 ListModels 即可见，无需重启）。"""
-    return Path.home() / '.zcode' / 'v2' / 'provider_config.json'
-
-
-def _provider_shape_ok(cfg):
-    """漂移守卫：顶层 schemaVersion == 1 且 config 下三键形状齐（providerOrder、
-    providerConfigRules.providerRules、modelConfigRules.providerModelRules 均为
-    期望类型）才允许我们改这份文件——形状漂移说明 schema 变了，自动 patch 可能
-    写坏，宁可退手动。"""
-    if not isinstance(cfg, dict) or cfg.get('schemaVersion') != 1:
-        return False
-    conf = cfg.get('config')
-    if not isinstance(conf, dict):
-        return False
-    if not isinstance(conf.get('providerOrder'), list):
-        return False
-    rules = conf.get('providerConfigRules')
-    if not isinstance(rules, dict) or not isinstance(rules.get('providerRules'), list):
-        return False
-    models = conf.get('modelConfigRules')
-    if not isinstance(models, dict) or not isinstance(models.get('providerModelRules'), list):
-        return False
-    return True
-
-
-def _manual_steps(port):
-    """漂移退路的手动三步文案（spec §6.18）：设置里加 anthropic-messages 供应商、
-    baseUrl、apiKey。"""
-    return '\n'.join([
-        '配置文件结构与预期不符（schemaVersion 或 config 键形状漂移），已拒改。请手动三步安装：',
-        '① 在 ZCode 设置里添加模型供应商，接口类型选 anthropic-messages；',
-        '② baseUrl 填 http://127.0.0.1:%d/api；' % port,
-        '③ apiKey 填任意非空值（网关不校验），模型列表里启用 workbuddy:chat。',
-    ])
-
-
-def bridge_model_install(store, config_path, remove=False):
-    """把供应商 workbuddy-bridge＋模型 workbuddy:chat 装进 ZCode 供应商配置
-    （remove=True 时精确摘除）。只做幂等插入/精确摘除，不做其它整理——应用会
-    周期性重写这份文件（spec 事实 11）。已有同 providerId 的规则整块替换，
-    providerOrder 不重复追加。漂移（schemaVersion 或三键形状不符）拒改并退
-    手动三步；写入复用 _patch_config：写前备份＋临时文件替换＋回读校验，失败
-    从备份恢复（不半写）。返回 (成功与否, 给用户看的一句话)。"""
-    path = Path(config_path)
-    raw = read_text_retry(path)      # 不存在 → FileNotFoundError（调用方报错）
-    port = _bridge_port(store)
-    try:
-        cfg = json.loads(raw)
-    except ValueError:               # 坏 JSON 也是形状不符：拒改退手动
-        cfg = None
-    if not _provider_shape_ok(cfg):
-        return False, _manual_steps(port)
-    conf = cfg['config']
-    # 摘出我们自己的条目（列表里病态的非对象条目不是我们的：原样保留，整理文件不是
-    # 本命令的事）；重装时旧条目整块替换，幂等由此而来
-    rules = [r for r in conf['providerConfigRules']['providerRules']
-             if not isinstance(r, dict) or r.get('providerId') != PROVIDER_ID]
-    order = [o for o in conf['providerOrder'] if o != PROVIDER_ID]
-    models = [m for m in conf['modelConfigRules']['providerModelRules']
-              if not isinstance(m, dict)
-              or (m.get('providerId') != PROVIDER_ID and m.get('modelId') != MODEL_ID)]
-    if remove:
-        note = '已摘除模型供应商 %s。' % PROVIDER_ID
-    else:
-        # apiKey 用随机占位：网关不校验（spec §6.16 v1 撤 token），占位纯为 schema 非空
-        provider_rule = {'providerId': PROVIDER_ID, 'providerName': 'WorkBuddy 桥',
-                         'templateId': None,
-                         'config': {'group': 'standard-personal',
-                                    'access': {'type': 'api-key',
-                                               'apiKey': secrets.token_hex(8)},
-                                    'api': {'type': 'anthropic-messages',
-                                            'baseUrl': 'http://127.0.0.1:%d/api' % port},
-                                    'personalModelIds': [MODEL_ID],
-                                    'modelOrder': [MODEL_ID]}}
-        model_rule = {'modelId': MODEL_ID, 'providerId': PROVIDER_ID,
-                      'config': {'enabled': True}}
-        rules.append(provider_rule)
-        order.append(PROVIDER_ID)
-        models.append(model_rule)
-        note = '已安装模型供应商 %s（模型 %s），ZCode 热加载即时生效。' % (PROVIDER_ID, MODEL_ID)
-    conf['providerConfigRules']['providerRules'] = rules
-    conf['providerOrder'] = order
-    conf['modelConfigRules']['providerModelRules'] = models
-    try:
-        _patch_config(path, cfg, backup_raw=raw)
-    except Exception as e:  # noqa: BLE001
-        # 回读校验失败等：_patch_config 已从备份恢复原文件——拒改不半写
-        return False, '写入失败（已从备份恢复，未半写）：%s' % e
-    return True, note
-
-
 def _cmd_agents(_args):
     store = _store()
     rows = store.list_agents()
@@ -1029,37 +928,6 @@ def _cmd_doorkeeper(args):
     store = _store()
     store.set_harness_doorkeeper(args.harness, args.session)
     print('已登记值守会话（部门 %s）：%s' % (args.harness, args.session))
-    return 0
-
-
-def _cmd_bridge(args):
-    """bridge：无参看状态；on/off 直接改写数据根的 bridge.json（v1 只认 workbuddy 项，
-    已有的 port 字段原样保留，不经队列）；model 把供应商装进 ZCode 的
-    provider_config.json（幂等安装，--remove 精确摘除，漂移拒改退手动三步），
-    应用热加载即生效。bridge.json 在 serve() 启动时读取——on/off 改了配置要重启
-    router 才生效，router 在线时提示。"""
-    store = _store()
-    if args.action is None:
-        print('workbuddy 桥：%s' % ('开' if _bridge_on(store) else '关'))
-        return 0
-    if args.action == 'model':
-        path = _provider_config_path()
-        try:
-            ok, note = bridge_model_install(store, path, remove=args.remove)
-        except FileNotFoundError:
-            print('错误：配置文件不存在：%s' % path, file=sys.stderr)
-            return 1
-        print(note)      # 只打一句话：不回显文件内容（内含密钥）
-        return 0 if ok else 1
-    conf = _bridge_conf(store)
-    conf['workbuddy'] = args.action == 'on'
-    if args.action == 'on':
-        # 开着时的完整形状：{"workbuddy": true, "port": 8765}——已有 port（含手改的）不动
-        conf.setdefault('port', BRIDGE_DEFAULT_PORT)
-    write_json(_data_root() / BRIDGE_CONF_NAME, conf)
-    print('已%s workbuddy 桥。' % ('开启' if args.action == 'on' else '停用'))
-    if store.router_alive():
-        print('router 在线，需重启 router 生效。')
     return 0
 
 
@@ -1234,12 +1102,6 @@ def main(argv):
     t = sub.add_parser('tray', help='（操作者）托盘常驻：托盘图标＋界面服务，跑到点"退出"'
                                     '（双击 start.cmd 走的就是它）')
     t.add_argument('--port', type=int, default=0, help='省略时自动挑一个空闲端口')
-    bri = sub.add_parser('bridge',
-                         help='（操作者）workbuddy 桥：无参看状态；on/off 启停'
-                              '（serve 启动时生效）；model 装模型供应商（--remove 摘除）')
-    bri.add_argument('action', nargs='?', default=None, choices=['on', 'off', 'model'])
-    bri.add_argument('--remove', dest='remove', action='store_true',
-                     help='（model）摘除已装的供应商而不是安装')
     sy = sub.add_parser('sync',
                         help='（对面机器上跑）应答一轮同步：按 --url 取中心经反向隧道'
                              '给的请求，应答一行 JSON')
@@ -1251,7 +1113,7 @@ def main(argv):
     args = parser.parse_args(argv)
 
     operator_cmds = ('agents', 'connect', 'disconnect', 'graph',
-                     'status', 'serve', 'install', 'hooks', 'doorkeeper', 'ui', 'bridge', 'tray')
+                     'status', 'serve', 'install', 'hooks', 'doorkeeper', 'ui', 'tray')
     if args.cmd in operator_cmds:
         require_operator_terminal()
 
@@ -1309,8 +1171,6 @@ def main(argv):
         return _cmd_ui(args)
     if args.cmd == 'tray':
         return _cmd_tray(args)
-    if args.cmd == 'bridge':
-        return _cmd_bridge(args)
     if args.cmd == 'sync':
         return _cmd_sync(args)
     if args.cmd == 'sync-probe':
