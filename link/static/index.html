@@ -11,7 +11,6 @@
   <nav class="tabs">
     <button type="button" id="tab-contacts" class="tab" aria-pressed="true">通讯录</button>
     <button type="button" id="tab-workflow" class="tab" aria-pressed="false">工作流</button>
-    <button type="button" id="tab-bridge" class="tab" aria-pressed="false">桥接</button>
   </nav>
   <div class="status">
     <span id="failure" class="failure" aria-live="polite" hidden></span>
@@ -25,8 +24,6 @@
       <p id="list-note" class="note" hidden></p>
       <div id="contacts"></div>
       <div id="flows" hidden></div>
-      <div id="topics-title" class="list-title" hidden>话题</div>
-      <div id="topics" hidden></div>
     </div>
     <div id="foot" class="foot">
       <button type="button" id="new-dept" class="foot-add" hidden>＋ 新建 harness</button>
@@ -68,28 +65,6 @@
         <div id="flow-canvas"></div>
       </aside>
     </div>
-    <div id="pane-bridge" class="bridge" hidden>
-      <div class="strip">
-        <span class="strip-name">workbuddy 桥</span>
-        <span id="bridge-pill" class="pill"></span>
-        <span id="bridge-net" class="strip-note"></span>
-        <span id="bridge-last" class="strip-note"></span>
-        <span id="bridge-reg" class="strip-note"></span>
-        <button type="button" id="bridge-toggle" class="toggle"></button>
-      </div>
-      <div id="bridge-hint" class="hint" hidden></div>
-      <div class="bridge-head">
-        <h2 id="bridge-title"></h2>
-        <div id="bridge-sub" class="head-sub"></div>
-      </div>
-      <div id="bridge-area" class="msgs">
-        <div id="bridge-qa"></div>
-      </div>
-      <div class="events">
-        <div class="events-title">最近事件</div>
-        <div id="bridge-event-lines"></div>
-      </div>
-    </div>
   </section>
 </main>
 <div id="modal" class="backdrop" hidden></div>
@@ -98,7 +73,6 @@
 <script src="/static/app.js"></script>
 <script src="/static/contacts.js"></script>
 <script src="/static/workflow.js"></script>
-<script src="/static/bridge.js"></script>
 <script src="/static/forms.js"></script>
 <script src="/static/boot.js"></script>
 </body>

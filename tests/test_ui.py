@@ -462,149 +462,6 @@ class _SnapshotTest(unittest.TestCase):
                          [('a b', None), ('chatgpt', None), ('zcode', '/logo/zcode.png')])
 
 
-class TestBridgeSection(unittest.TestCase):
-    """快照的 bridge 段：读桥的配置、两个服务身份的问答与日志（第五期）。
-    不继承 _SnapshotTest：那是个带测试方法的基类，继承会把它的用例原样再跑一遍。"""
-
-    def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        self.store = Store(Path(self._tmp.name))
-        patcher = mock.patch('link.ops.this_machine', return_value='ZHUANZ')   # 快照里的机器名不随机器变
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
-    def _identities(self, names=('workbuddy', 'workbuddy-gw')):
-        for name in names:
-            self.store.register(name, 'link-bridge-' + name, 'local', '桥', harness='workbuddy')
-
-    def _bridge(self):
-        return ui.snapshot(self.store, ts=1000.0)['bridge']
-
-    def _ask(self, mid, conv, q, ts):
-        """往 workbuddy 的归档里放一条提问。conv 是 None 表示旧语义的普通提问（正文不是 JSON）。"""
-        body = q if conv is None else json.dumps({'conv': conv, 'q': q, 'ctx': ''})
-        self.store.deliver('workbuddy', msg(mid, 'workbuddy-gw', body, ts, kind='ask', ask='ask-' + mid))
-        self.store.poll_inbox('workbuddy')
-
-    def _answer(self, mid, reply_to, body, ts, sender='workbuddy'):
-        self.store.deliver('workbuddy-gw', msg(mid, sender, body, ts, kind='answer', ask='ask-' + reply_to,
-                                               reply_to=reply_to))
-        self.store.poll_inbox('workbuddy-gw')
-
-    def test_defaults_when_the_bridge_was_never_used(self):
-        snap = ui.snapshot(self.store, ts=1000.0)
-        self.assertEqual(snap['errors'], [])            # bridge.json、bridge-conv.json 都还没有：不算读不出
-        b = dict(snap['bridge'])
-        del b['listening']                              # 默认端口上有没有人听看机器（开发机上可能真有网关在听）：不钉
-        self.assertEqual(b, {'configured': False, 'port': 8765, 'registered': False, 'topics': [], 'qa': [], 'events': []})
-
-    def test_listening_follows_the_port_and_registered_needs_both_identities(self):
-        self._identities(('workbuddy',))                 # 只注册了一个：不算
-        closed = socket.socket()
-        closed.bind(('127.0.0.1', 0))
-        closed_port = closed.getsockname()[1]
-        closed.close()                                   # 拿了号就关：此刻没人听的端口
-        write_json(self.store.root / 'bridge.json', {'workbuddy': True, 'port': closed_port})
-        b = self._bridge()
-        self.assertEqual((b['configured'], b['port'], b['listening'], b['registered']),
-                         (True, closed_port, False, False))
-        self._identities(('workbuddy-gw',))              # 另一个也来了：两个都在了
-        listener = socket.socket()
-        self.addCleanup(listener.close)
-        listener.bind(('127.0.0.1', 0))
-        listener.listen(1)
-        port = listener.getsockname()[1]
-        write_json(self.store.root / 'bridge.json', {'workbuddy': True, 'port': port})
-        b = self._bridge()
-        self.assertEqual((b['port'], b['listening'], b['registered']), (port, True, True))
-        write_json(self.store.root / 'bridge.json', {'workbuddy': True, 'port': 'abc'})   # 端口不合法：按默认
-        self.assertEqual(self._bridge()['port'], 8765)
-
-    def test_topics_group_by_conversation_with_titles_counts_and_failures(self):
-        self._identities()
-        write_json(self.store.root / 'bridge-conv.json', {'c1': {'title': 'Python 冒泡排序', 'ts': 1.0}})
-        self._ask('q1', 'c1', '你好，请简单介绍一下你自己', 1000.0)
-        self._answer('a1', 'q1', '你好！我是 WorkBuddy', 1005.0)
-        self._ask('q2', 'c1', '再来一次', 2000.0)
-        self._answer('a2', 'q2', '桥选择器失效，需维护', 2001.0)        # ERR_SELECTORS：答失败
-        self._ask('q3', 'c2', '甲' * 35 + '乙', 3000.0)                  # c2 没有标题：用第一句问话的前 30 个字
-        self._answer('a3', 'q3', '「workbuddy问答」现在问不到', 3001.0, sender='link')   # 没人能答的代答：答失败
-        self._ask('q4', 'c2', '还在等', 4000.0)                         # 没人回答
-        self._ask('q5', None, '旧式的普通提问', 5000.0)                 # conv 为空：并进旧式提问
-        self._answer('a5', 'q5', '答好了', 5001.0)
-        b = self._bridge()
-        self.assertEqual(b['topics'], [
-            {'id': '(旧式提问)', 'title': '旧式提问', 'titled': True, 'ts': 5000.0,
-             'asks': 1, 'answered': 1, 'failed': 0, 'waiting': 0, 'legacy': True},
-            {'id': 'c2', 'title': '甲' * 30, 'titled': False, 'ts': 4000.0,
-             'asks': 2, 'answered': 0, 'failed': 1, 'waiting': 1},
-            {'id': 'c1', 'title': 'Python 冒泡排序', 'titled': True, 'ts': 2000.0,
-             'asks': 2, 'answered': 1, 'failed': 1, 'waiting': 0}])
-        self.assertEqual(b['qa'], [
-            {'id': 'q1', 'conv': 'c1', 'q': '你好，请简单介绍一下你自己', 'qts': 1000.0,
-             'a': '你好！我是 WorkBuddy', 'ats': 1005.0, 'failed': False, 'qcut': False, 'acut': False},
-            {'id': 'q2', 'conv': 'c1', 'q': '再来一次', 'qts': 2000.0,
-             'a': '桥选择器失效，需维护', 'ats': 2001.0, 'failed': True, 'qcut': False, 'acut': False},
-            {'id': 'q3', 'conv': 'c2', 'q': '甲' * 35 + '乙', 'qts': 3000.0,
-             'a': '「workbuddy问答」现在问不到', 'ats': 3001.0, 'failed': True, 'qcut': False, 'acut': False},
-            {'id': 'q4', 'conv': 'c2', 'q': '还在等', 'qts': 4000.0,
-             'a': None, 'ats': None, 'failed': False, 'qcut': False, 'acut': False},
-            {'id': 'q5', 'conv': '', 'q': '旧式的普通提问', 'qts': 5000.0,
-             'a': '答好了', 'ats': 5001.0, 'failed': False, 'qcut': False, 'acut': False}])
-
-    def test_bodies_are_cut_and_flagged(self):
-        self._identities()
-        self._ask('q1', 'c1', '问' * (ui.BRIDGE_Q_MAX + 5), 1000.0)
-        self._answer('a1', 'q1', '答' * (ui.BRIDGE_A_MAX + 5), 1005.0)
-        q = self._bridge()['qa'][0]
-        self.assertEqual((len(q['q']), q['qcut'], len(q['a']), q['acut']), (2000, True, 4000, True))
-
-    def test_only_the_newest_files_in_each_folder_are_read(self):
-        self._identities()
-        for i in range(ui.BRIDGE_QA_FILES + 5):
-            mid = 'q%03d' % i
-            self._ask(mid, 'c1', '第 %d 问' % i, 1000.0 + i)
-            self._answer('a%03d' % i, mid, '第 %d 答' % i, 1000.5 + i)
-            for f in (self.store.archive_dir('workbuddy') / (mid + '.json'),             # 修改时间由测试定：
-                      self.store.archive_dir('workbuddy-gw') / ('a%03d.json' % i)):      # 写得太快时分不出先后
-                os.utime(f, (2000.0 + i, 2000.0 + i))
-        b = self._bridge()
-        self.assertEqual(len(b['qa']), ui.BRIDGE_QA_MAX)
-        self.assertEqual([item['id'] for item in b['qa']][:2], ['q005', 'q006'])         # 最旧的 5 条不在了
-        self.assertEqual(b['topics'], [{'id': 'c1', 'title': '第 5 问', 'titled': False, 'ts': 1204.0,
-                                        'asks': ui.BRIDGE_QA_MAX, 'answered': ui.BRIDGE_QA_MAX,
-                                        'failed': 0, 'waiting': 0}])
-
-    def test_unreadable_config_and_map_are_reported_not_fatal(self):
-        (self.store.root / 'bridge.json').write_text('坏', encoding='utf-8')
-        (self.store.root / 'bridge-conv.json').write_text('[1]', encoding='utf-8')
-        snap = ui.snapshot(self.store, ts=1000.0)
-        self.assertIn('bridge.json', snap['errors'])
-        self.assertIn('bridge-conv.json', snap['errors'])
-        self.assertEqual((snap['bridge']['configured'], snap['bridge']['port']), (False, 8765))
-
-    def test_events_are_the_last_lines_with_a_cut_first_line_dropped(self):
-        # 每行 420 字节上下、共 15 行：最后 4KB 里只装得下 9 行整的，开头是第 6 行的半截——
-        # 不丢它，它会挤进"最后 10 行"
-        lines = ['2026-12-02 10:%02d:00 %s' % (i, 'x' * 400) for i in range(15)]
-        (self.store.log_dir / 'bridge.log').write_text('\n'.join(lines) + '\n', encoding='utf-8')
-        self.assertEqual(self._bridge()['events'], lines[6:])
-
-    def test_odd_message_files_are_skipped_or_normalised(self):
-        self._identities()
-        self._ask('q1', 'c1', '正常的一问', 1000.0)
-        (self.store.archive_dir('workbuddy') / 'junk.json').write_text('[1, 2]', encoding='utf-8')   # 不是对象：跳过
-        write_json(self.store.archive_dir('workbuddy') / 'q2.json',                     # 时间缺、正文不是字符串
-                   {'id': 'q2', 'kind': 'ask', 'from': 'workbuddy-gw', 'body': 12345})
-        write_json(self.store.archive_dir('workbuddy-gw') / 'a2.json',                  # 正文缺、时间不是数字
-                   {'id': 'a2', 'kind': 'answer', 'reply_to': 'q2', 'body': None, 'ts': 'bad'})
-        self.assertEqual([(item['id'], item['conv'], item['q'], item['qts'], item['a'], item['ats'], item['failed'])
-                          for item in self._bridge()['qa']],
-                         [('q2', '', '12345', 0.0, '', 0.0, False),      # 缺时间的排最前
-                          ('q1', 'c1', '正常的一问', 1000.0, None, None, False)])
-
-
 class _RecordingLock:
     """记录型假锁（次序钉子用）：只实现服务真正调用的 acquire(blocking=False) 与 release，
     带「现在是否持有」的标记与逐次调用记录——回应发出时锁是不是还持有，看的不是时序而是次序。"""
@@ -970,13 +827,13 @@ class _ServerTest(unittest.TestCase):
 
     def test_post_routes_and_methods(self):
         auth = {'Authorization': 'Bearer tok123'}
-        # POST 只认列出的十四条，一条不多、一条不少（跨机器那期加四条 harness 流程路由）
+        # POST 只认列出的十三条，一条不多、一条不少（跨机器那期加四条 harness 流程路由）
         self.assertEqual(ui.POST_ROUTES,
                          ('/api/department/name', '/api/router/start', '/api/router/stop',
                           '/api/agent/create', '/api/harness/create', '/api/group/create',
                           '/api/agent/delete', '/api/request/cancel', '/api/request/resend',
                           '/api/harness/delete', '/api/harness/delete/force', '/api/harness/cancel',
-                          '/api/harness/retry', '/api/bridge/toggle'))
+                          '/api/harness/retry'))
         self.assertEqual(self._post('/api/state', b'', auth)[0], 404)             # POST 只认列出的路径
         self.assertEqual(self._post('/', b'', auth)[0], 404)
         self.assertEqual(self._post('/api/nope', b'', auth)[0], 404)
@@ -1147,7 +1004,7 @@ class _ServerTest(unittest.TestCase):
         return lock
 
     def test_replies_go_out_after_start_lock_is_released(self):
-        # 次序钉子（确定性：只认次序、不认时序）：启停两条路由（router 的启停与桥的开关）在失败路径上
+        # 次序钉子（确定性：只认次序、不认时序）：启停路由（router 的启动）在失败路径上
         # 原先在锁内就把 500 发出去——操作者拿到回应立刻重试（或页面下一轮轮询）会撞上还没放开的锁、
         # 得到一个假的 409 'starting'。每一回发回应之前，锁都必须已经放开；/api/router/stop 不用这把锁，不在钉上。
         lock = self._pin_start_lock_replies()
@@ -1160,20 +1017,10 @@ class _ServerTest(unittest.TestCase):
                     mock.patch('link.ops.start_router', **kwargs), \
                     contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(self._post_json('/api/router/start', auth), want)
-        for name, kwargs, want in (
-                ('失败', dict(side_effect=ops.BridgeControlFailed('write_failed', OSError('写不了'))),
-                 (500, {'error': 'write_failed'})),
-                ('兜底异常', dict(side_effect=ValueError('心跳坏了')), (500, {'error': '处理失败，稍后重试'})),
-                ('成功', dict(return_value={'outcome': 'saved'}), (200, {'outcome': 'saved'})),
-                ('没等到心跳', dict(return_value={'outcome': 'no_heartbeat'}), (200, {'outcome': 'no_heartbeat'}))):
-            with self.subTest(route='bridge/toggle', case=name), \
-                    mock.patch('link.ops.set_bridge', **kwargs), \
-                    contextlib.redirect_stderr(io.StringIO()):
-                self.assertEqual(self._write('/api/bridge/toggle', {'on': True}), want)
         for i, (status, held) in enumerate(self._pinned_replies):
             self.assertFalse(held, '第 %d 条回应（状态码 %s）发出时启停锁还被持有' % (i, status))
-        # 七条请求各自恰好取到并放开了锁：不多占、不漏放
-        self.assertEqual(lock.log, [('acquire', True), ('release',)] * 7)
+        # 三条请求各自恰好取到并放开了锁：不多占、不漏放
+        self.assertEqual(lock.log, [('acquire', True), ('release',)] * 3)
 
     def test_router_posts_report_a_broken_heartbeat_as_a_500(self):
         # 心跳文件坏了：router_alive() 抛的不是 OSError。页面仍要拿到固定的一句，终端留一行原因；
@@ -1235,75 +1082,6 @@ class _ServerTest(unittest.TestCase):
         """POST 一个 JSON 对象到写接口，返回 (状态码, 解析后的 JSON)。"""
         status, _h, raw = self._post(path, json.dumps(body).encode('utf-8'), self._json_headers())
         return status, json.loads(raw.decode('utf-8'))
-
-    def test_bridge_toggle_route_saves_config_without_a_running_router(self):
-        self.assertEqual(self._write('/api/bridge/toggle', {'on': True}), (200, {'outcome': 'saved'}))
-        self.assertEqual(read_json(self.server.store.root / 'bridge.json'), {'workbuddy': True, 'port': 8765})
-        self.assertEqual(self._write('/api/bridge/toggle', {'on': False}), (200, {'outcome': 'saved'}))
-        self.assertEqual(read_json(self.server.store.root / 'bridge.json'), {'workbuddy': False, 'port': 8765})
-
-    def test_bridge_toggle_restarts_a_running_router(self):
-        write_json(self.server.store.root / 'router.heartbeat', {'pid': 1, 'ts': now()})
-        with mock.patch('link.ops.stop_router', return_value='stopped') as stop, \
-                mock.patch('link.ops.start_router', return_value='started') as start:
-            self.assertEqual(self._write('/api/bridge/toggle', {'on': True}), (200, {'outcome': 'restarted'}))
-        stop.assert_called_once_with(self.server.store)
-        start.assert_called_once_with(self.server.store)
-        self.assertEqual(read_json(self.server.store.root / 'bridge.json')['workbuddy'], True)
-
-    def test_bridge_toggle_outcomes_and_failures(self):
-        for outcome in ('still_running', 'saved'):    # no_heartbeat 会往终端留一行，有它自己的测试
-            with self.subTest(outcome=outcome), \
-                    mock.patch('link.ops.set_bridge', return_value={'outcome': outcome}):
-                self.assertEqual(self._write('/api/bridge/toggle', {'on': True}),
-                                 (200, {'outcome': outcome}))
-        for outcome in ('write_failed', 'stop_failed', 'spawn_failed'):
-            why = '原因-' + outcome                      # 每轮换一句：同一个错终端只打一次
-            with self.subTest(outcome=outcome), \
-                    mock.patch('link.ops.set_bridge',
-                               side_effect=ops.BridgeControlFailed(outcome, OSError(why))) as set_bridge, \
-                    contextlib.redirect_stderr(io.StringIO()) as err:
-                self.assertEqual(self._write('/api/bridge/toggle', {'on': True}), (500, {'error': outcome}))
-            set_bridge.assert_called_once_with(self.server.store, True)
-            self.assertIn(why, err.getvalue())            # 原始的错因在终端留了一行
-        with mock.patch('link.ops.set_bridge', side_effect=ValueError('心跳坏了')), \
-                contextlib.redirect_stderr(io.StringIO()) as err:
-            self.assertEqual(self._write('/api/bridge/toggle', {'on': True}),
-                             (500, {'error': '处理失败，稍后重试'}))
-        self.assertIn('心跳坏了', err.getvalue())
-
-    def test_bridge_toggle_without_a_heartbeat_leaves_a_line(self):
-        # 停下来了、没重新起来：回应照旧是 200 no_heartbeat，终端留一行、指到 log/router-stderr.log（照 /api/router/start 的先例）
-        err = io.StringIO()
-        with mock.patch('link.ops.set_bridge', return_value={'outcome': 'no_heartbeat'}), \
-                contextlib.redirect_stderr(err):
-            self.assertEqual(self._write('/api/bridge/toggle', {'on': True}), (200, {'outcome': 'no_heartbeat'}))
-        self.assertEqual(err.getvalue().count('\n'), 1)
-        self.assertIn('router-stderr.log', err.getvalue())
-
-    def test_bridge_toggle_refuses_bad_bodies_and_a_second_caller(self):
-        raw = json.dumps({'on': True}).encode('utf-8')
-        self.assertEqual(self._post('/api/bridge/toggle', raw)[0], 403)                          # 没有令牌
-        self.assertEqual(self._post('/api/bridge/toggle', raw,
-                                    {**self._json_headers(), 'Host': 'evil.example'})[0], 403)   # Host 不对
-        for body, error in (({}, '参数不合法'), ({'on': 1}, '参数不合法'), ({'on': 'true'}, '参数不合法'),
-                            ([True], '请求体不是 JSON 对象')):
-            with self.subTest(body=body):
-                self.assertEqual(self._write('/api/bridge/toggle', body), (400, {'error': error}))
-        self.assertFalse((self.server.store.root / 'bridge.json').exists())     # 一次都没写
-        self.assertTrue(self.server.start_lock.acquire(blocking=False))        # 别的窗口正占着启停锁
-        try:
-            with mock.patch('link.ops.set_bridge') as set_bridge:
-                self.assertEqual(self._write('/api/bridge/toggle', {'on': True}), (409, {'error': 'starting'}))
-            set_bridge.assert_not_called()
-        finally:
-            self.server.start_lock.release()
-        with mock.patch('link.ops.set_bridge',
-                        side_effect=ops.BridgeControlFailed('write_failed', OSError('x'))), \
-                contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(self._write('/api/bridge/toggle', {'on': True}), (500, {'error': 'write_failed'}))
-        self.assertTrue(self.server.start_lock.acquire(blocking=False))        # 失败之后锁是放开的
-        self.server.start_lock.release()
 
     def test_agent_create_writes_a_pending_request(self):
         self.store.set_harness_doorkeeper('wb', 'sess-wb')
@@ -1721,7 +1499,7 @@ class TestDrainLeft(unittest.TestCase):
 
 class TestPage(unittest.TestCase):
     # 页面拆分后（2026-12-03）：壳＋样式＋六个脚本拼起来当"页面全文"钉字符串——钉子语义与单文件时代一致
-    JS_FILES = ('app.js', 'contacts.js', 'workflow.js', 'bridge.js', 'forms.js', 'boot.js')
+    JS_FILES = ('app.js', 'contacts.js', 'workflow.js', 'forms.js', 'boot.js')
 
     def setUp(self):
         parts = [ui.INDEX.read_text(encoding='utf-8'),
@@ -1778,7 +1556,7 @@ class TestPage(unittest.TestCase):
                    '/api/agent/create', '/api/harness/create', '/api/group/create',
                    '/api/agent/delete', '/api/request/cancel', '/api/request/resend',
                    '/api/harness/delete', '/api/harness/delete/force', '/api/harness/cancel',
-                   '/api/harness/retry', '/api/bridge/toggle'}
+                   '/api/harness/retry'}
         hits = set(re.findall(r'/api/[A-Za-z0-9/_-]+', self.html))
         self.assertTrue(hits)                     # 数得出目标：页面确实指着这些路发请求
         self.assertEqual(hits - allowed, set())   # 每一个都在白名单内
@@ -1824,10 +1602,10 @@ class TestPage(unittest.TestCase):
                        "requestAction('/api/request/resend', req.id, row)"):
             self.assertIn(needle, self.html, msg=needle)
 
-    def test_page_has_three_tabs_and_a_workflow_view(self):
-        # 第五期：页签三个（通讯录｜工作流｜桥接）；群聊那一节改名工作流——列表 #flows、右栏 #pane-workflow；
-        # 会话记录只滤掉 link 的欢迎信与通知（bounce／rejection／代答照旧显示）
-        for needle in ('id="tab-contacts"', 'id="tab-workflow"', 'id="tab-bridge"', '>工作流</button>', '>桥接</button>',
+    def test_page_has_two_tabs_and_a_workflow_view(self):
+        # 第五期建了三页签，桥移除后是两个（通讯录｜工作流）；群聊那一节改名工作流——列表 #flows、
+        # 右栏 #pane-workflow；会话记录只滤掉 link 的欢迎信与通知（bounce／rejection／代答照旧显示）
+        for needle in ('id="tab-contacts"', 'id="tab-workflow"', '>工作流</button>',
                        'id="flows"', 'id="pane-workflow"', 'id="flow-messages"', 'id="flow-canvas"',
                        "HIDDEN_KINDS = new Set(['welcome', 'notice'])", 'function visibleMessages(',
                        'function flowEntries(', 'function renderFlows(', 'function renderFlowDetail(',
@@ -1846,19 +1624,6 @@ class TestPage(unittest.TestCase):
                        'function applyArrowStates(',
                        "m.from === 'link' || state.now - m.ts >= FRESH_S"):
             self.assertIn(needle, self.html, msg=needle)
-
-    def test_page_has_a_bridge_view_with_a_toggle(self):
-        # 第五期：桥接页——状态条、开关（先弹页面自己的确认框，三句话各占一行）、话题、问答、最近事件；
-        # 开关是一条新增的写接口，白名单在 test_page_fetches_only_known_api_paths 里钉着
-        for needle in ('id="pane-bridge"', 'id="topics"', 'id="topics-title"', 'id="bridge-pill"', 'id="bridge-net"', 'id="bridge-reg"',
-                       'id="bridge-toggle"', 'id="bridge-qa"', 'id="bridge-event-lines"', 'function renderBridge(',
-                       'function toggleNotice(', 'function bridgeToggleClick(', "post('/api/bridge/toggle'", 'bridgeBusy',
-                       "(q.conv || '(旧式提问)')",
-                       '① 开关改了配置，要重启 router 才生效；', '② 重启的那几秒里，正在用 workbuddy 模型的会话会断一下；',
-                       '③ 消息投递暂停几秒，重启后接着投。', '并重启 router',
-                       '开关改过，router 还没重启，现在的状态不算数。'):
-            self.assertIn(needle, self.html, msg=needle)
-        self.assertNotIn("confirm('停用", self.html)     # 开关的确认框是页面自己的：原生 confirm 的按钮写不了"并重启 router"
 
     def test_page_modal_enter_leaves_buttons_alone(self):
         # 弹层表单的回车提交不抢按钮的活：焦点在取消/提交按钮上按 Enter 走按钮原生行为（click）

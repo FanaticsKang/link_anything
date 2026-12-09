@@ -25,29 +25,25 @@ let lastOkAt = 0;       // 最近一次取到快照的时刻（浏览器时钟�
 let inFlight = false;   // 上一轮的请求还没回来：不叠着发
 let routerBusy = '';    // '' | 'starting' | 'stopping'：一条启停请求在途；期间按钮 disabled，文案不被轮询冲掉
 let routerNote = '';    // 启动或停止失败时的半句（'启动失败' / '停止失败' / '另一个窗口正在启动'）；下一次点击清掉
-let view = 'contacts';                                        // 当前页签：通讯录 / 工作流 / 桥接
-const picked = { contacts: null, workflow: null, bridge: null };  // 三个页签各自选中的项：agent 名 / 工作流编号 / 话题编号
+let view = 'contacts';                                        // 当前页签：通讯录 / 工作流
+const picked = { contacts: null, workflow: null };  // 两个页签各自选中的项：agent 名 / 工作流编号
 let collapsed = new Set();   // 折叠着的部门的键（deptKey 的文本）
 let editingKey = null;      // 正在改名的部门的键；没在改时是 null
 let submitting = false;     // 改名的请求在途：输入框随后的失焦不再当取消
 let saveFailedKey = null;   // 最近一次改名没保存成功的部门；再保存成功前留着那句提示
 let modalBusy = false;      // 弹层表单的一次提交在途：Esc 与取消不当关——响应回来之前表单不能凭空消失
 let deleteBusy = false;     // 删除的请求在途：按钮灰着，连点不出第二条
-let bridgeBusy = false;     // 桥的开关请求在途：开关与顶栏的 router 按钮都灰着
 let noticeTimer = 0;        // 底部提示行的自动收起计时
 
 const $ = (id) => document.getElementById(id);
-const listEl = $('list'), noteEl = $('list-note'), contactsEl = $('contacts'), flowsEl = $('flows'), topicsEl = $('topics'), topicsTitleEl = $('topics-title');
-const emptyEl = $('pane-empty'), agentPaneEl = $('pane-agent'), workflowPaneEl = $('pane-workflow'), bridgePaneEl = $('pane-bridge');
+const listEl = $('list'), noteEl = $('list-note'), contactsEl = $('contacts'), flowsEl = $('flows');
+const emptyEl = $('pane-empty'), agentPaneEl = $('pane-agent'), workflowPaneEl = $('pane-workflow');
 const flowTitleEl = $('flow-title'), flowAreaEl = $('flow-area'), truncatedEl = $('flow-truncated'), flowMsgsEl = $('flow-messages');
 const flowCanvasEl = $('flow-canvas');
-const bridgePillEl = $('bridge-pill'), bridgeNetEl = $('bridge-net'), bridgeLastEl = $('bridge-last'), bridgeRegEl = $('bridge-reg');
-const bridgeHintEl = $('bridge-hint'), bridgeTitleEl = $('bridge-title'), bridgeSubEl = $('bridge-sub'), bridgeQaEl = $('bridge-qa');
-const bridgeAreaEl = $('bridge-area'), bridgeEventLinesEl = $('bridge-event-lines');
 const failureEl = $('failure'), routerEl = $('router'), routerTextEl = $('router-text'), refreshEl = $('refresh');
 const errorsEl = $('errors');
 const newDeptEl = $('new-dept'), newFlowEl = $('new-flow'), opsEl = $('ops'), opsRowsEl = $('ops-rows');
-const modalEl = $('modal'), noticeEl = $('notice'), deleteEl = $('agent-delete'), bridgeToggleEl = $('bridge-toggle');
+const modalEl = $('modal'), noticeEl = $('notice'), deleteEl = $('agent-delete');
 
 // ================= 小工具 =================
 
@@ -212,7 +208,7 @@ function readToken() {
 // ================= 请求 =================
 
 // 整个页面唯一的 fetch 调用：headers 里自动带 Authorization: Bearer <令牌>。
-// 轮询与各条 POST（改名、router 启停、建 agent／部门／工作流、删除、取消与重发请求、桥的开关）都走它
+// 轮询与各条 POST（改名、router 启停、建 agent／部门／工作流、删除、取消与重发请求）都走它
 async function request(path, options = {}) {
   const headers = Object.assign({}, options.headers);
   headers.Authorization = 'Bearer ' + token;
@@ -285,14 +281,14 @@ function renderRouter() {
   else text = on ? 'router 在线 · ' + routerNote : 'router 不在线 · ' + routerNote;
   routerEl.className = 'router ' + (on === null ? '' : on ? 'on' : 'off');
   setText(routerTextEl, text);
-  routerEl.disabled = on === null || routerBusy !== '' || bridgeBusy;
+  routerEl.disabled = on === null || routerBusy !== '';
 }
 
 // 点顶栏的 router：不在线就拉起来；在线先 confirm，确认了才停。请求在途时按钮 disabled，连点不出第二条；
 // 结束后按结果留一句失败提示（409 是别的窗口正在启动，网络错误不设——连接断开由 #failure 说），再取一次快照
 async function routerClick() {
   routerNote = '';   // 下一次点击：上一次的提示先清掉
-  if (routerBusy || bridgeBusy || !state) return;
+  if (routerBusy || !state) return;
   const on = state.router_alive;
   if (on && !confirm('停止 router？')) return;
   routerBusy = on ? 'stopping' : 'starting';
@@ -322,12 +318,11 @@ function renderErrors() {
 
 // ================= 总览：一次重画 =================
 
-// 右栏四种内容只显示一种：一句提示、agent 详情、工作流、桥接
+// 右栏三种内容只显示一种：一句提示、agent 详情、工作流
 function showPane(which) {
   emptyEl.hidden = which !== 'empty';
   agentPaneEl.hidden = which !== 'agent';
   workflowPaneEl.hidden = which !== 'workflow';
-  bridgePaneEl.hidden = which !== 'bridge';
 }
 
 function showEmpty(text) {
@@ -348,8 +343,7 @@ function render() {
   listEl.hidden = !state;
   if (!state) { showEmpty('还没取到数据'); return; }
   if (view === 'contacts') renderContacts();
-  else if (view === 'workflow') renderFlows();
-  else renderBridge();
+  else renderFlows();
   watchFlows();   // 在途删除的对话框自动开关与进度对话框的重画：跟着每一份快照走
   updateAgo();
 }

@@ -1,8 +1,8 @@
 """可视化界面：snapshot 把 data/ 组装成一份 JSON 快照（数据层），UiServer 起只听 127.0.0.1 的 http 服务
-（页面本身、不需要令牌的 /logo/<harness>.png、带令牌的 /api/state，与带令牌的十四条 POST：/api/department/name、
+（页面本身、不需要令牌的 /logo/<harness>.png、带令牌的 /api/state，与带令牌的十三条 POST：/api/department/name、
 /api/router/start、/api/router/stop，十个写接口 /api/agent/create、/api/harness/create、/api/group/create、
 /api/agent/delete、/api/request/cancel、/api/request/resend，四条 harness 流程的 /api/harness/delete、
-/api/harness/delete/force、/api/harness/cancel、/api/harness/retry，与桥的开关 /api/bridge/toggle），run 是 link ui 的入口。
+/api/harness/delete/force、/api/harness/cancel、/api/harness/retry），run 是 link ui 的入口。
 
 快照只读：读文件不改名、不删除、不持目录锁，不调用任何收取类函数（poll_inbox、poll_spool、claim*）；待收的消息
 留在收件箱里，等 agent 自己收取。写入原有三处：改名（POST /api/department/name）经 ops.save_department_name
@@ -13,8 +13,7 @@
 建 agent（/api/agent/create）与建部门（/api/harness/create）各写一条请求进 requests/pending/（创建走值守代建）；
 建群（/api/group/create）两两双向落边＋一条 topo 事件；删 agent（/api/agent/delete）按删除面直删该 agent 的文件、
 给它的会话留注销通知、写一条归档请求；取消请求（/api/request/cancel）删 pending/claimed 里的请求文件；重发
-（/api/request/resend）把 claimed 里的请求挑回 pending。第五期加桥的开关（POST /api/bridge/toggle，同样验过令牌
-才动盘）：经 ops.set_bridge 读—改—写 bridge.json，router 在线就接着停了再拉起（同上面两条启停）。
+（/api/request/resend）把 claimed 里的请求挑回 pending。
 跨机器那期（Task 12）再加四条 harness 流程接口：删除（/api/harness/delete，确认即删身份＋一条
 kind=harness-delete 的请求，flows 的监视线程盯收尾）、强删（/api/harness/delete/force，守护会话不在了
 时直接清登记与请求）、取消与重试（/api/harness/cancel、/api/harness/retry，对在建的请求）；建部门
@@ -51,22 +50,18 @@ Store(data_root) 与其它 link 命令一样，在新的或空的数据根下会
   clock_warn：同步时钟差的警告阈值（秒，sync.CLOCK_WARN——页面判「请校时」用这个数，不把常数抄进页面）。
   projects：项目注册表的标题数组（第四期，注册表顺序）；注册表还没同步出来是空数组——正常状态，
     不报 errors。
-  bridge：桥的一段（第五期，只读）——configured（bridge.json 里开关开着）、port（缺了、不合法按默认端口）、
-    listening（本机这个端口上有人听）、registered（两个服务身份都注册了）、topics（话题：id、title、titled、ts、
-    asks、answered、failed、waiting，旧式提问另带 legacy）、qa（问答：id、conv、q、qts、a、ats、failed、qcut、acut）、
-    events（log/bridge.log 的最后几行）；bridge.json、bridge-conv.json 读不出时把文件名报进 errors，不存在不报。
 http 服务：只监听 127.0.0.1；令牌用 secrets 生成，只存在服务进程的内存里，地址形如
 http://127.0.0.1:<端口>/#token=<令牌>。GET 只有四条路：/ 返回页面壳（标记＋对样式与脚本的引用，不含任何数据）；
 /api/state 验过令牌后返回 snapshot 的 JSON，读数据出错回 500（原因在终端留一行，连续相同的只打一次）；
 /logo/<harness>.png 返回部门的图标，不需要令牌（图里没有任何数据）；/static/<名字> 返回壳引用的样式或脚本
-文件（静态资产，同样不带任何数据）。POST 有十四条：/api/department/name、十个写接口（建 agent、建部门、建群、
-删 agent、取消与重发请求，跨机器那期再加删 harness、强删、取消与重试建 harness）与桥的开关 /api/bridge/toggle
-都收一个 JSON 请求体——Host、路径、令牌依次验过之后才读（最多 MAX_BODY 字节）与解析（_read_json_body，改名、
-写接口与桥的开关共用）；/api/router/start 与 /api/router/stop——同样验过之后启停 router，都不接收请求体
+文件（静态资产，同样不带任何数据）。POST 有十三条：/api/department/name、十个写接口（建 agent、建部门、建群、
+删 agent、取消与重发请求，跨机器那期再加删 harness、强删、取消与重试建 harness）
+都收一个 JSON 请求体——Host、路径、令牌依次验过之后才读（最多 MAX_BODY 字节）与解析（_read_json_body，改名与
+写接口共用）；/api/router/start 与 /api/router/stop——同样验过之后启停 router，都不接收请求体
 （带了就 400）。十四条都回 200，或出错时一句说明（JSON）——旧写接口是固定的一句，五条 harness 路由带具体
 原因（见上面那段）；处理函数里 ops 抛的意外异常都回 500 固定正文（不枚举异常类型），原因经 report_state_error
 在终端留一行。
-启动与桥的开关共用一把锁（UiServer.start_lock）：同一时刻只许一个请求在启停 router，其余回 409。
+启动与停止 router 共用一把锁（UiServer.start_lock）：同一时刻只许一个请求在启停 router，其余回 409。
 验过令牌之后、发出任何回应之前，先把声明的请求体读完（最多 DRAIN_MAX）。拒绝的请求与被拒的其它方法（PUT、DELETE、
 PATCH、HEAD）则在回应发出之后、关连接之前，把声明了却还没读的请求体限时读掉（只丢不解析，至多 DRAIN_SECONDS、
 DRAIN_MAX；没声明请求体或已读完的不碰套接字）——这是回应（包括拒绝）能到达客户端的机制：Windows 上带着没读的
@@ -94,7 +89,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from link import bridge, dept, machines, ops, remote, router, wake
+from link import dept, machines, ops, remote, router, wake
 from link.ported import now, read_json, read_text_retry, valid_key
 from link.store import SERVICE_SID_PREFIX, Store
 
@@ -114,20 +109,9 @@ STATIC_TYPES = {
     'app.js': 'text/javascript; charset=utf-8',
     'contacts.js': 'text/javascript; charset=utf-8',
     'workflow.js': 'text/javascript; charset=utf-8',
-    'bridge.js': 'text/javascript; charset=utf-8',
     'forms.js': 'text/javascript; charset=utf-8',
     'boot.js': 'text/javascript; charset=utf-8',
 }
-
-# ---- 常量 ----
-BRIDGE_QA_FILES = 200      # 桥的问答：四个目录（两个身份的收件箱与归档）每个只读修改时间最新的这么多文件
-BRIDGE_QA_MAX = 200        # qa 最多带这么多条问答
-BRIDGE_Q_MAX = 2000        # 问话正文最多带这么多字，超出截断（qcut 记 True）
-BRIDGE_A_MAX = 4000        # 回答正文同理（acut 记 True）
-BRIDGE_EVENTS = 10         # events 最多带这么多行
-BRIDGE_LOG_BYTES = 4096    # 读日志时从文件尾读这么多字节
-BRIDGE_PROBE_TIMEOUT = 0.3  # 探测网关端口连不连得上的超时秒数（实测：没人听时本机回环要等满它）
-BRIDGE_LEGACY_ID = '(旧式提问)'   # 旧语义普通提问（conv 为空）并成的那一个话题的编号
 
 
 def _agent_records(store, errors) -> list[tuple[str, dict]]:
@@ -370,204 +354,9 @@ def logo_url(harness: object) -> str | None:
 
 def _is_service(rec) -> bool:
     """桥的服务身份（workbuddy、workbuddy-gw）：session_id 以 SERVICE_SID_PREFIX 开头。
-    它们不进通讯录和工作流；桥接页另读它们的问答（见 _bridge_section）。"""
+    它们不进通讯录和工作流。"""
     sid = rec.get('session_id')
     return isinstance(sid, str) and sid.startswith(SERVICE_SID_PREFIX)
-
-
-# ---- 第五期：桥的一段（开关、网关、话题与问答、最近事件）----
-
-_MISSING = object()   # read_json 的 default：文件不存在时它返回这个、不抛异常
-
-
-def _read_mapping(path, name, errors) -> dict:
-    """数据根下一个映射文件（bridge.json、bridge-conv.json）的宽容读法。read_json 对不存在的文件
-    不抛异常、返回 default——所以"缺失"与"读不出"要靠 default 分开：文件不存在当空映射、不报错；
-    文件在却读不出（坏 JSON、被占死）或读出来不是对象——当空映射，并把文件名报进 errors。"""
-    try:
-        rec = read_json(path, default=_MISSING)
-    except (ValueError, OSError):
-        errors.append(name)
-        return {}
-    if rec is _MISSING:
-        return {}
-    if not isinstance(rec, dict):
-        errors.append(name)
-        return {}
-    return rec
-
-
-def _bridge_config(store, errors) -> dict:
-    """bridge.json 的宽容读法（同 router._bridge_conf：缺了、读不出、不是对象都当空配置），只多一件事：
-    文件在却读不出、或读出来不是对象时，把文件名报进 errors（顶栏的"读不出的记录"会显示）。"""
-    return _read_mapping(store.root / router.BRIDGE_CONF_NAME, router.BRIDGE_CONF_NAME, errors)
-
-
-def _bridge_conv_map(store, errors) -> dict:
-    """bridge-conv.json（{conv: {title, ts}}）的宽容读法：缺失当空；在却读不出、不是对象——当空并报进 errors。"""
-    return _read_mapping(store.root / bridge.CONV_MAP_NAME, bridge.CONV_MAP_NAME, errors)
-
-
-def _bridge_registered(store) -> bool:
-    """桥的两个服务身份（workbuddy、workbuddy-gw）都在注册表里、且都是读得出的对象记录。"""
-    for name in (bridge.BRIDGE_HARNESS, bridge.GW_HARNESS):
-        try:
-            rec = store.agent(name)
-        except (OSError, ValueError):
-            return False
-        if not isinstance(rec, dict) or not rec:
-            return False
-    return True
-
-
-def _port_open(port) -> bool:
-    """此刻 127.0.0.1:port 连不连得上：连上立刻关，不发数据（对网关是一条空请求，静默关掉）。
-    连不上、超时、任何 OSError 都算没在听。"""
-    try:
-        with socket.create_connection(('127.0.0.1', port), timeout=BRIDGE_PROBE_TIMEOUT):
-            pass
-    except OSError:
-        return False
-    return True
-
-
-def _latest_files(folder, limit) -> list:
-    """folder 里修改时间最新的 limit 个 *.json（并列时按文件名倒序）；mtime 拿不到的跳过，
-    目录不存在、读不了都当空。"""
-    dated = []
-    for f in folder.glob('*.json'):
-        try:
-            dated.append((f.stat().st_mtime, f.name, f))
-        except OSError:
-            continue
-    dated.sort(reverse=True)
-    return [f for _mtime, _name, f in dated[:limit]]
-
-
-def _read_msg(f):
-    """读一个消息文件：读不出（被占、刚被移走）、不是 JSON、不是对象——None。"""
-    try:
-        rec = json.loads(read_text_retry(f))
-    except (OSError, ValueError):
-        return None
-    return rec if isinstance(rec, dict) else None
-
-
-def _tail_lines(path, nbytes, limit) -> list:
-    """path 的最后 limit 行：从文件尾读最后 nbytes 字节（解码不了的字节替换掉）；不是从文件开头
-    读起时，落在截断处的不完整第一行丢掉；空行不算。文件不存在、读不出都当空。"""
-    try:
-        with open(path, 'rb') as fh:
-            fh.seek(0, os.SEEK_END)
-            size = fh.tell()
-            fh.seek(max(0, size - nbytes))
-            data = fh.read()
-    except OSError:
-        return []
-    lines = data.decode('utf-8', errors='replace').splitlines()
-    if size > nbytes and lines:
-        lines = lines[1:]
-    return [line for line in lines if line.strip()][-limit:]
-
-
-def _cut(text: str, limit: int) -> tuple:
-    """正文截到 limit 个字：返回 (正文, 是否截过)。"""
-    return (text, False) if len(text) <= limit else (text[:limit], True)
-
-
-def _bridge_qa(store, errors) -> tuple:
-    """桥的问答。ask 取 workbuddy 收件箱与归档里 kind=='ask' 的消息（正文照 bridge.parse_ask_body 解：
-    协议问取 conv、q；旧语义的普通提问 conv 记空串）；answer 取 workbuddy-gw 收件箱与归档里
-    kind=='answer' 的消息，按 reply_to 对到 ask 上（一条 ask 对多条时取时间最晚的）。四个目录每个只读
-    修改时间最新的 BRIDGE_QA_FILES 个文件。返回 (topics, qa)：
-      qa 每项 {id, conv, q, qts, a, ats, failed, qcut, acut}，按 (qts, id) 升序，只留最新的 BRIDGE_QA_MAX 条；
-        没对上回答的 a、ats 是 None（等回答）；failed＝回答是 link 的"没人能答"代答，或正文等于两种失败短句；
-      topics 每项 {id, title, titled, ts, asks, answered, failed, waiting}，按 (ts 倒序, id) 排；旧语义的
-        提问并成一个话题（id＝BRIDGE_LEGACY_ID、title＝'旧式提问'、titled＝True、另带 legacy: True）；
-        没有标题的 conv 用第一句问话的前 30 个字当标题（titled＝False）。
-    文字与时间字段照 _messages 的规矩钉类型（_text、_time_or_none），整份快照永远发得出去。"""
-    asks = {}       # ask 编号 → {conv, q, qts}
-    for folder in (store.inbox_dir(bridge.BRIDGE_HARNESS), store.archive_dir(bridge.BRIDGE_HARNESS)):
-        for f in _latest_files(folder, BRIDGE_QA_FILES):
-            rec = _read_msg(f)
-            if not rec or _text(rec.get('kind'), '') != 'ask':
-                continue
-            mid = rec.get('id')
-            if not isinstance(mid, str) or not mid:
-                continue
-            body = rec.get('body')
-            parsed = bridge.parse_ask_body(body)
-            ts = _time_or_none(rec.get('ts'))
-            asks[mid] = {'conv': parsed['conv'] if parsed else '',
-                         'q': parsed['q'] if parsed else _text(body, ''),
-                         'qts': 0.0 if ts is None else ts}
-    answers = {}    # reply_to → {body, ts, from_link}
-    for folder in (store.inbox_dir(bridge.GW_HARNESS), store.archive_dir(bridge.GW_HARNESS)):
-        for f in _latest_files(folder, BRIDGE_QA_FILES):
-            rec = _read_msg(f)
-            if not rec or _text(rec.get('kind'), '') != 'answer':
-                continue
-            to = rec.get('reply_to')
-            if not isinstance(to, str) or not to:
-                continue
-            ts = _time_or_none(rec.get('ts'))
-            ts = 0.0 if ts is None else ts
-            if to not in answers or ts >= answers[to]['ts']:
-                answers[to] = {'body': _text(rec.get('body'), ''), 'ts': ts,
-                               'from_link': _text(rec.get('from'), '') == 'link'}
-    qa = []
-    for mid, a in asks.items():
-        q, qcut = _cut(a['q'], BRIDGE_Q_MAX)
-        hit = answers.get(mid)
-        if hit is None:
-            qa.append({'id': mid, 'conv': a['conv'], 'q': q, 'qts': a['qts'], 'a': None, 'ats': None,
-                       'failed': False, 'qcut': qcut, 'acut': False})
-            continue
-        text, acut = _cut(hit['body'], BRIDGE_A_MAX)
-        failed = hit['from_link'] or hit['body'] in (bridge.ERR_CONNECT, bridge.ERR_SELECTORS)
-        qa.append({'id': mid, 'conv': a['conv'], 'q': q, 'qts': a['qts'], 'a': text, 'ats': hit['ts'],
-                   'failed': failed, 'qcut': qcut, 'acut': acut})
-    qa.sort(key=lambda item: (item['qts'], item['id']))
-    qa = qa[-BRIDGE_QA_MAX:]
-    topics = {}
-    for item in qa:
-        tid = item['conv'] or BRIDGE_LEGACY_ID
-        t = topics.setdefault(tid, {'id': tid, 'title': '', 'titled': False, 'ts': item['qts'],
-                                    'asks': 0, 'answered': 0, 'failed': 0, 'waiting': 0})
-        t['asks'] += 1
-        t['ts'] = max(t['ts'], item['qts'])
-        if item['a'] is None:
-            t['waiting'] += 1
-        elif item['failed']:
-            t['failed'] += 1
-        else:
-            t['answered'] += 1
-    mapping = _bridge_conv_map(store, errors)
-    for tid, t in topics.items():
-        if tid == BRIDGE_LEGACY_ID:
-            t.update(title='旧式提问', titled=True, legacy=True)
-            continue
-        rec = mapping.get(tid)
-        title = rec.get('title') if isinstance(rec, dict) else None
-        if isinstance(title, str) and title:
-            t.update(title=title, titled=True)
-        else:
-            first = min((item for item in qa if item['conv'] == tid),
-                        key=lambda item: (item['qts'], item['id']))
-            t.update(title=first['q'][:30], titled=False)
-    topics = sorted(topics.values(), key=lambda t: (-t['ts'], t['id']))
-    return topics, qa
-
-
-def _bridge_section(store, errors) -> dict:
-    """快照的 bridge 段（只读）：{configured, port, listening, registered, topics, qa, events}。
-    port 的判法同 router._bridge_port（缺了、不合法按默认端口）。"""
-    conf = _bridge_config(store, errors)
-    port = router._bridge_port(store)
-    topics, qa = _bridge_qa(store, errors)
-    return {'configured': bool(conf.get('workbuddy')), 'port': port, 'listening': _port_open(port),
-            'registered': _bridge_registered(store), 'topics': topics, 'qa': qa,
-            'events': _tail_lines(store.log_dir / 'bridge.log', BRIDGE_LOG_BYTES, BRIDGE_EVENTS)}
 
 
 def _sync_fields(rec) -> dict:
@@ -727,8 +516,7 @@ def snapshot(store, ts=None) -> dict:
             'clock_warn': sync.CLOCK_WARN,
             # R36：新建 harness 表单里密钥下拉的候选——只有 ~/.ssh/*.pub 的文件名（去掉 .pub），
             # 没有密钥内容；pubkey_choices 本就按名字排序，这里再排一遍不依赖那个约定
-            'pubkeys': sorted(remote.pubkey_choices()),
-            'bridge': _bridge_section(store, errors)}
+            'pubkeys': sorted(remote.pubkey_choices())}
 
 
 # ---- http 服务与防线 ----
@@ -755,12 +543,12 @@ DRAIN_MAX = 65536
 # 是总时长而不是单次读的超时：对端慢慢发，循环也要在时限内自己停
 DRAIN_SECONDS = 0.5
 # POST 只认这些路径，其余 404（前三个是改名与 router 的启停；中间六个是第三期的写接口；
-# 再四条是跨机器那期的 harness 流程——删、强删、取消、重试；最后一个是第五期桥的开关）
+# 再四条是跨机器那期的 harness 流程——删、强删、取消、重试）
 POST_ROUTES = ('/api/department/name', '/api/router/start', '/api/router/stop',
                '/api/agent/create', '/api/harness/create', '/api/group/create',
                '/api/agent/delete', '/api/request/cancel', '/api/request/resend',
                '/api/harness/delete', '/api/harness/delete/force', '/api/harness/cancel',
-               '/api/harness/retry', '/api/bridge/toggle')
+               '/api/harness/retry')
 # GET /logo/<harness>.png 只认这个形状，其余 404：harness 是图标文件的文件名，只许 1 到 64 个字母、数字、下划线、
 # 连字符——名字里有别的字符的 harness 永远没有 logo（logo_url 用的是同一条）。不做百分号解码，%2F、%20 都不认。
 # 用 \A...\Z 而不是 ^...$：$ 还会放过尾随换行（同 _LENGTH_RE）
@@ -768,12 +556,12 @@ LOGO_PATH_RE = re.compile(r'\A/logo/([A-Za-z0-9_-]{1,64})\.png\Z')
 
 
 class _Handler(BaseHTTPRequestHandler):
-    """只处理十八个请求：GET /（页面壳，不含任何数据）、GET /api/state（验过令牌后的快照 JSON）、
+    """只处理十七个请求：GET /（页面壳，不含任何数据）、GET /api/state（验过令牌后的快照 JSON）、
     GET /logo/<harness>.png（部门的图标，不需要令牌）、GET /static/<名字>（壳引用的样式与脚本文件，
-    不需要令牌）；十四条 POST——/api/department/name（验过令牌后给
-    部门改名）、/api/router/start 与 /api/router/stop（验过令牌后启动、停止 router），与十一个收 JSON 请求体的
+    不需要令牌）；十三条 POST——/api/department/name（验过令牌后给
+    部门改名）、/api/router/start 与 /api/router/stop（验过令牌后启动、停止 router），与十个收 JSON 请求体的
     写接口（验过令牌后才读：建 agent、建部门、建群、删 agent、取消与重发请求、删 harness、强删、取消与重试建
-    harness、桥的开关 /api/bridge/toggle）。
+    harness）。
     其余一律拒绝；拿不准的请求（头缺失、畸形、对不上）也一律拒绝。
 
     带着没读完的请求体关连接，Windows 会发 RST，客户端有一定概率收不到刚发出的回应。所以 POST 与被拒的其它方法
@@ -831,8 +619,7 @@ class _Handler(BaseHTTPRequestHandler):
                      '/api/harness/delete': self._harness_delete,
                      '/api/harness/delete/force': self._harness_delete_force,
                      '/api/harness/cancel': self._harness_cancel,
-                     '/api/harness/retry': self._harness_retry,
-                     '/api/bridge/toggle': self._bridge_toggle}.get(path)
+                     '/api/harness/retry': self._harness_retry}.get(path)
             if route is None:
                 self._reply(404, _NOT_FOUND)        # POST_ROUTES 里有、却没有处理函数的路径
             else:
@@ -1030,50 +817,6 @@ class _Handler(BaseHTTPRequestHandler):
             return None, 400
         return req, None
 
-    def _bridge_toggle(self) -> None:
-        """POST /api/bridge/toggle：改 workbuddy 桥的开关，router 在线就停了再拉起（ops.set_bridge）。
-        请求体恰好 {"on": true} 或 {"on": false}。回应是固定的一句（JSON）：请求体不是对象 400；on 不是布尔
-        400 '参数不合法'；已有一次启停在途（start_lock 被占着）409，不再动 router；200 {'outcome': …}；
-        中途失败 500 {'error': 'write_failed' | 'stop_failed' | 'spawn_failed'}（ops.BridgeControlFailed 说出
-        在哪一步，原始的 OSError 经 report_state_error 在终端留一行）；其余任何异常 500 固定句，同其它写接口。
-        no_heartbeat 也回应 200，但照 _router_start 的先例经 report_state_error 在终端留一行。
-        start_lock 在 try/finally 里释放：失败也不留着；回应在释放之后才发，拿到回应（哪怕 500）就可以立刻重试。"""
-        req, problem = self._read_json_body()
-        if problem is not None:
-            return
-        on = req.get('on')
-        if not isinstance(on, bool):
-            self._json(400, {'error': '参数不合法'})
-            return
-        if not self.server.start_lock.acquire(blocking=False):
-            self._json(409, {'error': 'starting'})
-            return
-        try:
-            result = ops.set_bridge(self.server.store, on)
-        except ops.BridgeControlFailed as e:
-            self.server.report_state_error(e.exc)
-            reply = (500, {'error': e.outcome}, False)
-        except Exception as e:  # noqa: BLE001  接任何异常，同其它写接口（心跳文件坏了时 router_alive() 抛的不是 OSError）
-            self.server.report_state_error(e)
-            reply = (500, {'error': '处理失败，稍后重试'}, False)
-        else:
-            if result['outcome'] == 'no_heartbeat':
-                # 照 _router_start 的先例：router 没重新起来也得让人在终端看见原因，且不重置 last_state_error
-                self.server.report_state_error(
-                    RuntimeError('router 拉起后 %s 秒内没有写出心跳，原因看 log/router-stderr.log' % ops.START_WAIT))
-                reply = (200, {'outcome': result['outcome']}, False)
-            else:
-                reply = (200, {'outcome': result['outcome']}, True)
-        finally:
-            self.server.start_lock.release()
-        # 应答在锁内算好（状态码、正文、算不算成功），发出去一定在 finally 放开锁之后：原先失败分支在锁内
-        # 就把 500 发出去，操作者拿到回应立刻重试（或页面下一轮轮询）会撞上还没放开的锁、得到一个假的
-        # 409 'starting'——窗口只有毫秒级，也是真实的产品时序
-        status, body, ok = reply
-        if ok:
-            self.server.last_state_error = None   # 成功：同一个错下次再出现要重新打
-        self._json(status, body)
-
     def _rename(self) -> None:
         """POST /api/department/name：给部门改名。请求体是一个 JSON 对象 {"harness": …, "machine": …, "name": …}，
         经 ops.save_department_name 写进 departments.json。出错的正文都是固定的一句（JSON），不带请求里的任何内容；
@@ -1143,7 +886,7 @@ class _Handler(BaseHTTPRequestHandler):
                 reply = (200, {'outcome': outcome}, True)
         finally:
             self.server.start_lock.release()
-        # 应答在锁内算好、锁放开之后才发——为什么见 _bridge_toggle
+        # 应答在锁内算好、锁放开之后才发——次序由 test_replies_go_out_after_start_lock_is_released 钉着
         status, body, ok = reply
         if ok:
             self.server.last_state_error = None   # 启动成功：同一个错下次再出现要重新打

@@ -181,7 +181,7 @@ function openDeptMenu(key, anchor) {
     pop.append(b);
   };
   item('状态…', () => openStatusDialog(key));
-  if (d.harness === 'zcode') item('删除 harness', () => menuDelete(d));   // workbuddy 等别的类型不给删
+  if (d.harness === 'zcode') item('删除 harness', () => menuDelete(d));   // 非 zcode 部门不给删
   document.body.append(pop);
   const r = anchor.getBoundingClientRect();
   pop.style.top = (r.bottom + 4) + 'px';
@@ -418,8 +418,6 @@ function buildDepartmentHead(d, isFolded) {
 // “有没有这个时间”，时间戳本身由 retime 每轮换新
 function renderContacts() {
   flowsEl.hidden = true;
-  topicsEl.hidden = true;
-  topicsTitleEl.hidden = true;
   newFlowEl.hidden = true;
   newDeptEl.hidden = false;   // 常驻：还没有部门也建得出
   renderOps();

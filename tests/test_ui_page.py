@@ -4,7 +4,7 @@ import json
 import time
 from unittest import mock
 
-from link import bridge, ops
+from link import ops
 from link.ported import now, read_json, write_json
 from tests.uichrome import UiChromeCase
 from tests.wbchrome import free_port
@@ -36,7 +36,6 @@ class TestWorkflowView(UiChromeCase):
     def test_rows_are_wired_groups_then_lone_agents(self):
         self.open_ui()
         self.assertEqual(self.js("document.getElementById('tab-workflow').textContent"), '工作流')
-        self.assertEqual(self.js("document.getElementById('tab-bridge').textContent"), '桥接')
         self.click('#tab-workflow')
         self.wait("document.querySelectorAll('#flows .row').length === 2")
         self.assertEqual(self.js("document.getElementById('tab-workflow').getAttribute('aria-pressed')"), 'true')
@@ -63,8 +62,8 @@ class TestWorkflowView(UiChromeCase):
         self.assertEqual(self.js("document.querySelector('#flows .row .row-line:last-child .row-sub').textContent"), '退回：没接线')
         self.click('#tab-contacts')
         self.wait("document.getElementById('flows').hidden && document.getElementById('new-flow').hidden")   # 回通讯录：列表与按钮收起
-        # “话题”小标题是桥接页专属的：回到通讯录要跟着收起
-        self.assertTrue(self.js("document.getElementById('topics-title').hidden"))
+        # “话题”小标题是桥接页专属的：桥移除后连同容器一起从页面壳里删掉了
+        self.assertEqual(self.js("document.getElementById('topics-title')"), None)
 
 
 class TestDiagram(UiChromeCase):
@@ -157,98 +156,6 @@ class TestDiagram(UiChromeCase):
         self.wait("document.querySelectorAll('#flow-canvas .dg-arrow').length === 3")
         self.assertEqual(self.js("document.querySelector('#flow-canvas .dg-arrow[data-from=\"B\"][data-to=\"A\"]')"), None)
         self.assertEqual(self.js("document.querySelectorAll('#flow-canvas .dg-box').length"), 3)
-
-
-class TestBridgeView(UiChromeCase):
-    """桥接页：状态条、话题、问答记录、最近事件；开关先弹确认框再 POST。"""
-
-    def setUp(self):
-        self.start_ui()
-        for name in ('workbuddy', 'workbuddy-gw'):
-            self.store.register(name, 'link-bridge-' + name, 'local', '桥', harness='workbuddy')
-        self.gw_port = free_port()                 # 拿了号不用：此刻没人听的端口
-        write_json(self.store.root / 'bridge.json', {'workbuddy': True, 'port': self.gw_port})
-        write_json(self.store.root / 'bridge-conv.json', {'c1': {'title': 'Python 冒泡排序', 'ts': 1.0}})
-        (self.store.log_dir / 'bridge.log').write_text(
-            '2026-12-02 09:48:46 回答失败：q9（CDPError）\n2026-12-02 17:16:41 桥线程启动\n', encoding='utf-8')
-        self._ask('q1', 'c1', '你好，请简单介绍一下你自己', 1000.0)
-        self._answer('a1', 'q1', '你好！我是 WorkBuddy', 1005.0)
-        self._ask('q2', 'c2', '你好', 2000.0)
-        self._answer('a2', 'q2', bridge.ERR_SELECTORS, 2001.0)              # 答失败
-        self._ask('q3', 'c2', '再来一次', 3000.0)                           # 还在等回答
-
-    def _ask(self, mid, conv, q, ts):
-        self.store.deliver('workbuddy', msg(mid, 'workbuddy-gw', json.dumps({'conv': conv, 'q': q, 'ctx': ''}), ts, kind='ask'))
-        self.store.poll_inbox('workbuddy')
-
-    def _answer(self, mid, reply_to, body, ts):
-        self.store.deliver('workbuddy-gw', msg(mid, 'workbuddy', body, ts, kind='answer', reply_to=reply_to))
-        self.store.poll_inbox('workbuddy-gw')
-
-    def open_bridge(self):
-        self.open_ui()
-        self.click('#tab-bridge')
-        self.wait("!document.getElementById('pane-bridge').hidden && document.querySelectorAll('#topics .row').length === 2")
-
-    def test_topics_qa_and_the_status_strip(self):
-        self.open_bridge()
-        self.assertNotIn('workbuddy', self.js("document.getElementById('contacts').textContent"))   # 桥身份不进通讯录
-        self.assertEqual(self.texts('#topics .row .row-name'), ['你好（没起标题）', 'Python 冒泡排序'])   # 最近有问话的在前
-        self.assertEqual(self.js("document.getElementById('topics-title').textContent"), '话题')
-        self.assertFalse(self.js("document.getElementById('topics-title').hidden"))
-        self.js("document.querySelectorAll('#topics .row')[0].click()")
-        self.wait("document.getElementById('bridge-title').textContent === '你好'")
-        self.assertEqual(self.js("document.getElementById('bridge-sub').textContent"), 'ZCode 会话 c2　⇄　WorkBuddy 话题')
-        self.assertEqual(self.js("document.querySelectorAll('#bridge-qa .turn.q').length"), 2)
-        failed = self.js("[...document.querySelectorAll('#bridge-qa .turn.a')].map((n) => n.getAttribute('class') + '|' + n.querySelector('.turn-body').textContent)")
-        self.assertEqual(failed, ['turn a failed|' + bridge.ERR_SELECTORS])          # 答失败：红字
-        self.assertIn('等回答…', self.js("document.querySelector('#bridge-qa .waiting').textContent"))
-        self.assertEqual(self.js("document.getElementById('bridge-pill').textContent"), '开')
-        self.assertEqual(self.js("document.getElementById('bridge-net').textContent"),
-                         '网关 127.0.0.1:%d 没在听' % self.gw_port)
-        self.assertEqual(self.js("document.getElementById('bridge-last').textContent"), '最近活动 12-02 17:16')
-        self.assertEqual(self.texts('#bridge-event-lines .line'),
-                         ['2026-12-02 09:48:46 回答失败：q9（CDPError）', '2026-12-02 17:16:41 桥线程启动'])
-        self.assertFalse(self.js("document.getElementById('bridge-hint').hidden"))     # 配置开着、网关没在听：对不上，有提示
-        self.assertEqual(self.js("document.getElementById('bridge-toggle').textContent"), '停用')
-
-    def test_toggle_asks_first_then_posts_and_reports_the_outcome(self):
-        self.open_bridge()
-        self.click('#bridge-toggle')
-        self.wait("!document.getElementById('modal').hidden")
-        self.assertEqual(self.js("document.querySelector('#modal h2').textContent"), '停用 workbuddy 桥？')
-        self.assertEqual(self.texts('#modal .form-sub'),
-                         ['① 开关改了配置，要重启 router 才生效；',
-                          '② 重启的那几秒里，正在用 workbuddy 模型的会话会断一下；',
-                          '③ 消息投递暂停几秒，重启后接着投。'])
-        self.js("document.querySelector('#modal .btn').click()")                 # 取消：什么都不发
-        self.wait("document.getElementById('modal').hidden")
-        self.assertEqual(read_json(self.store.root / 'bridge.json')['workbuddy'], True)
-        self.click('#bridge-toggle')
-        self.wait("!document.getElementById('modal').hidden")
-        self.js("document.querySelector('#modal .btn.primary').click()")          # 确认
-        self.wait("!document.getElementById('notice').hidden")
-        self.assertEqual(self.js("document.getElementById('notice').textContent"),
-                         '已停用 workbuddy 桥，下次启动 router 时生效。')        # 这里 router 不在线：只写配置
-        self.assertEqual(read_json(self.store.root / 'bridge.json'), {'workbuddy': False, 'port': self.gw_port})
-        self.wait("document.getElementById('bridge-pill').textContent === '关'")   # 下一轮快照上屏
-        self.assertEqual(self.js("document.getElementById('bridge-toggle').textContent"), '开启')
-
-    def test_toggle_releases_the_button_without_waiting_for_a_snapshot(self):
-        # 标签页在后台时 poll 不发：请求回来后必须自己重画一次，两个按钮不能一直灰着。
-        # 让 GET /api/state 永不返回来模拟"没有下一轮快照"：页面用 setInterval(poll) 抓住了原函数，换 window.poll 没用，
-        # 换 window.request 才管用——在途的那一轮挂住，之后的轮询见 inFlight 直接返回；POST 照常走原函数。
-        # 先等 2.6 秒，让上一轮快照落地之后的下一轮真的挂上去，免得它替页面把按钮放开
-        self.open_bridge()
-        self.js("(() => { const real = window.request; window.request = (path, options) => "
-                "path === '/api/state' ? new Promise(() => {}) : real(path, options); return 0; })()")
-        time.sleep(2.6)
-        self.click('#bridge-toggle')
-        self.wait("!document.getElementById('modal').hidden")
-        self.js("document.querySelector('#modal .btn.primary').click()")
-        self.wait("!document.getElementById('notice').hidden")
-        self.assertFalse(self.js("document.getElementById('bridge-toggle').disabled"))
-        self.assertFalse(self.js("document.getElementById('router').disabled"))
 
 
 class TestHarnessView(UiChromeCase):

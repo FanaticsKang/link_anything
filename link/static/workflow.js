@@ -70,8 +70,6 @@ function buildMessage(m) {
 // 左栏：每个工作流一行。预览与“几天前”取最后一条会显示的消息——被藏起来的欢迎信不算数
 function renderFlows() {
   contactsEl.hidden = true;
-  topicsEl.hidden = true;
-  topicsTitleEl.hidden = true;
   newDeptEl.hidden = true;
   newFlowEl.hidden = false;
   opsEl.hidden = true;   // “进行中的操作”横带挂在通讯录底部：工作流页不显示
