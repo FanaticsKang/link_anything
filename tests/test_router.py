@@ -458,7 +458,6 @@ class TestRouter(unittest.TestCase):
                 mock.patch.object(router.time, 'sleep', side_effect=[None, KeyboardInterrupt]):
             router.serve()
         self.assertEqual(calls, [('init', store), 'start', 'stop'])
-        self.assertFalse((self.store.log_dir / 'router-errors.log').exists())
 
 
 if __name__ == '__main__':

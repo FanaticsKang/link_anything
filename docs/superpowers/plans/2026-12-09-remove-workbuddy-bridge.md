@@ -377,9 +377,10 @@ rm -r ~/.link_anything/data/archive/workbuddy ~/.link_anything/data/archive/work
 - [ ] **Step 4: 兜底搜索**
 
 ```bash
-grep -ril "workbuddy\|link-bridge-" ~/.link_anything/data/ | grep -v "/log/" | grep -v "/sync/"
+find ~/.link_anything/data -type f -not -path "*/log/*" -not -path "*/sync/*" \
+     -exec grep -l -i -e workbuddy -e link-bridge- {} +
 ```
-Expected: 零输出。`sync/CQCA202018948.json` 里的 workbuddy 字样属对端镜像状态（spec 裁定 4），不动。
+Expected: 零输出。（终审 I-2：不能用 `grep -r | grep -v "/log/"` 管道——Git Bash 的 grep -r 输出走反斜杠分隔，`-v "/…/"` 拦不住；find 的 -path 归一化成斜杠，靠它排除目录才可靠。）
 
 - [ ] **Step 5: 汇报与移交**
 
