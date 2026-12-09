@@ -24,6 +24,7 @@ TOKEN = 'test-token'
 URL = 'http://127.0.0.1:8787/#token=' + TOKEN       # 只搭图标这一层的单测用的地址（run 那一层用真服务给的地址）
 GREEN = (46, 160, 67, 255)
 GRAY = (125, 125, 125, 255)
+RED = (229, 83, 75, 255)
 
 
 def _real_libs():
@@ -139,6 +140,9 @@ class _FakeImageDraw:
     def ellipse(self, bbox, fill=None, outline=None, width=1):
         self.image.fill = fill
 
+    def rounded_rectangle(self, bbox, radius=0, fill=None, outline=None, width=1):
+        self.image.fill = fill
+
 
 class FakePil:
     """顶替 PIL、PIL.Image、PIL.ImageDraw：图标画成什么样记在 image.fill 上（真库里是画在像素里）。"""
@@ -199,9 +203,9 @@ class _TrayCase(unittest.TestCase):
         event.set()
         return outcome
 
-    def make_tray(self, alive=lambda: False, **overrides):
+    def make_tray(self, connection=lambda: ('off', []), **overrides):
         """不经 run、直接搭一个托盘：图标与菜单这一层的单测用。start／stop 默认是 Mock，可以换掉。"""
-        kwargs = dict(alive=alive, url=URL, start=mock.Mock(), stop=mock.Mock())
+        kwargs = dict(connection=connection, url=URL, start=mock.Mock(), stop=mock.Mock())
         kwargs.update(overrides)
         return tray.Tray((self.fake, self.pil.Image, self.pil.ImageDraw), **kwargs)
 
@@ -263,6 +267,64 @@ class TestHelpers(_TrayCase):
                 self.assertIs(tray._alive(store), False)
         store.write_heartbeat()
         self.assertIs(tray._alive(store), True)
+
+    def test_broken_reads_machine_records_with_the_page_judgment(self):
+        from link import machines
+        store = Store(self.tmp)
+        self.assertEqual(tray._broken(store), [])              # 没有机器：空
+        def ready(name, sync):
+            machines.new_machine_record(store, name, 'host')
+            machines.update_machine(store, name, phase='ready', hooks_installed=True)
+            machines.update_sync(store, name, sync=sync, reason=None)
+        ready('changan', 'online')
+        ready('nurec', 'offline')
+        self.assertEqual(tray._broken(store), ['nurec'])       # offline 算断；按 machines 文件名序
+        machines.update_sync(store, 'changan', sync='none', reason=None)
+        self.assertEqual(tray._broken(store), ['changan', 'nurec'])   # 建好了没通过第一轮也算断
+
+    def test_broken_counts_only_ready_hooked_machines(self):
+        from link import machines
+        store = Store(self.tmp)
+        machines.new_machine_record(store, 'building', 'host')         # 建到一半
+        machines.update_machine(store, 'building', phase='deploying')
+        machines.update_sync(store, 'building', sync='offline', reason=None)
+        machines.new_machine_record(store, 'nohook', 'host')           # 就绪但钩子没装
+        machines.update_machine(store, 'nohook', phase='ready')
+        machines.update_sync(store, 'nohook', sync='offline', reason=None)
+        machines.new_machine_record(store, 'gone', 'host')             # 删光回 idle：记录留着
+        machines.update_machine(store, 'gone', phase='idle', hooks_installed=True)
+        machines.update_sync(store, 'gone', sync='offline', reason=None)
+        self.assertEqual(tray._broken(store), [])
+
+    def test_broken_skips_handbroken_records_and_weird_sync_values(self):
+        from link import machines
+        store = Store(self.tmp)
+        (self.tmp / 'machines').mkdir()
+        (self.tmp / 'machines' / 'bad.json').write_text(
+            '{"phase": "ready", "sync": "online"}', encoding='utf-8')   # 缺 machine 名：跳过
+        self.assertEqual(tray._broken(store), [])
+        machines.new_machine_record(store, 'weird', 'host')
+        machines.update_machine(store, 'weird', phase='ready', hooks_installed=True)
+        machines.update_sync(store, 'weird', sync='unknown', reason=None)
+        self.assertEqual(tray._broken(store), ['weird'])               # 不认识的 sync 值按断算
+
+    def test_broken_tolerates_a_failing_machine_listing(self):
+        store = Store(self.tmp)
+        with mock.patch('link.tray.machines.list_machines', side_effect=OSError('盘没了')):
+            self.assertEqual(tray._broken(store), [])                  # 清单读不出：按没有机器算
+
+    def test_connection_states(self):
+        from link import machines
+        store = Store(self.tmp)
+        self.assertEqual(tray._connection(store), ('off', []))         # 心跳不在：灰
+        store.write_heartbeat()
+        self.assertEqual(tray._connection(store), ('on', []))          # 在线、没断的机器：绿
+        machines.new_machine_record(store, 'changan', 'host')
+        machines.update_machine(store, 'changan', phase='ready', hooks_installed=True)
+        machines.update_sync(store, 'changan', sync='offline', reason=None)
+        self.assertEqual(tray._connection(store), ('warn', ['changan']))
+        machines.update_sync(store, 'changan', sync='online', reason=None)
+        self.assertEqual(tray._connection(store), ('on', []))          # 恢复了：回绿，名字消失
 
     def test_open_log_appends_into_a_log_that_did_not_exist(self):
         for line in ('第一行', '第二行'):
@@ -396,21 +458,59 @@ class TestRouterControl(_TrayCase):
 class TestTrayIcon(_TrayCase):
 
     def test_icon_follows_router_and_only_changes_when_it_changes(self):
-        state = {'on': False}
-        t = self.make_tray(alive=lambda: state['on'])
+        state = {'conn': ('off', [])}
+        t = self.make_tray(connection=lambda: state['conn'])
         icon = t._icon
         self.assertIs(icon, self.fake.last)
         self.assertEqual((icon.icon.fill, icon.title, icon.icon_sets), (GRAY, 'link：router 不在线', 0))
         t.refresh()                                  # 还是不在线：没变不动图标
         self.assertEqual(icon.icon_sets, 0)
-        state['on'] = True
+        state['conn'] = ('on', [])
         t.refresh()
         self.assertEqual((icon.icon.fill, icon.title, icon.icon_sets), (GREEN, 'link：router 在线', 1))
         t.refresh()                                  # 还是在线：不重设
         self.assertEqual(icon.icon_sets, 1)
-        state['on'] = False
+        state['conn'] = ('off', [])
         t.refresh()
         self.assertEqual((icon.icon.fill, icon.title, icon.icon_sets), (GRAY, 'link：router 不在线', 2))
+
+    def test_warn_state_shows_red_and_names_the_broken_machines(self):
+        conn = {'state': 'warn', 'broken': ['changan', 'nurec']}
+        t = self.make_tray(connection=lambda: (conn['state'], conn['broken']))
+        icon = t._icon
+        self.assertEqual((icon.icon.fill, icon.title, icon.icon_sets), (GRAY, 'link：router 不在线', 0))
+        t.refresh()
+        self.assertEqual((icon.icon.fill, icon.title, icon.icon_sets),
+                         (RED, 'link：router 在线；跨机断：changan、nurec', 1))
+        conn['broken'] = ['changan']                 # 还是 warn 但名单变了：换文字、不换图标
+        t.refresh()
+        self.assertEqual((icon.icon.fill, icon.title, icon.icon_sets),
+                         (RED, 'link：router 在线；跨机断：changan', 1))
+        conn['state'], conn['broken'] = 'on', []
+        t.refresh()
+        self.assertEqual((icon.icon.fill, icon.title, icon.icon_sets), (GREEN, 'link：router 在线', 2))
+
+    def test_warn_tooltip_is_clipped_when_the_names_do_not_fit(self):
+        # Windows 的悬停是 128 字定长缓冲，超长 pystray 是抛错不是截：写不下就从头贪心收名字、尾缀"…"
+        long_names = ['m' * 40 + str(i) for i in range(10)]    # 41 字的名字 10 个：全拼出来远超 TIP_LIMIT
+        conn = {'state': 'warn', 'broken': list(long_names)}
+        t = self.make_tray(connection=lambda: (conn['state'], conn['broken']))
+        t.refresh()
+        self.assertEqual((t._icon.icon.fill, t._icon.icon_sets), (RED, 1))     # 图标照常换
+        tip = t._icon.title
+        self.assertLessEqual(len(tip), tray.TIP_LIMIT)
+        self.assertTrue(tip.startswith(tray.WARN_TOOLTIP))
+        self.assertTrue(tip.endswith('…'))
+        self.assertEqual(tip, tray.WARN_TOOLTIP + '、'.join(long_names[:2]) + '…')   # 从头收：头两个放得下
+        conn['broken'] = ['n' * (tray.TIP_LIMIT - len(tray.WARN_TOOLTIP))]     # 恰好放得下：不带"…"
+        t.refresh()
+        self.assertEqual(t._icon.title, tray.WARN_TOOLTIP + conn['broken'][0])
+        self.assertEqual(t._icon.icon_sets, 1)                  # 还是 warn：只换文字不换图标
+
+    def test_make_icons_draws_three_rounded_l_shapes(self):
+        icons = tray.make_icons(self.pil.Image, self.pil.ImageDraw)
+        self.assertEqual(set(icons), {'off', 'on', 'warn'})
+        self.assertEqual([icons[s].fill for s in ('off', 'on', 'warn')], [GRAY, GREEN, RED])
 
     def test_menu_is_four_items_and_open_is_the_default(self):
         menu = self.make_tray()._icon.menu
@@ -418,10 +518,10 @@ class TestTrayIcon(_TrayCase):
         self.assertEqual([item.text for item in menu if item.default], ['打开界面'])
 
     def test_broken_heartbeat_counts_as_offline(self):
-        # 图标跟 alive() 走：心跳文件坏了算不在线（灰点），写出心跳就变绿
+        # 图标跟 connection() 走：心跳文件坏了算不在线（灰 L），写出心跳就变绿
         store = Store(self.tmp)
         (self.tmp / 'router.heartbeat').write_text('[1]', encoding='utf-8')
-        t = self.make_tray(alive=lambda: tray._alive(store))
+        t = self.make_tray(connection=lambda: tray._connection(store))
         t.refresh()
         self.assertEqual(t._icon.icon_sets, 0)       # 还是灰的：没变不动图标
         store.write_heartbeat()
@@ -429,11 +529,11 @@ class TestTrayIcon(_TrayCase):
         self.assertEqual((t._icon.icon.fill, t._icon.title), (GREEN, 'link：router 在线'))
 
     def test_the_refresh_loop_follows_the_router_by_itself(self):
-        state = {'on': False}
-        t = self.make_tray(alive=lambda: state['on'], poll=0.02)
+        state = {'conn': ('off', [])}
+        t = self.make_tray(connection=lambda: state['conn'], poll=0.02)
         t._setup(t._icon)                              # pystray 起来之后调的那一段：图标显示出来、刷新循环开跑
         self.assertTrue(t._icon.visible)
-        state['on'] = True
+        state['conn'] = ('on', [])
         self.assertTrue(_wait(lambda: t._icon.icon.fill == GREEN))   # 没人调 refresh：循环自己换的图标
 
     def test_click_opens_the_page_once_per_double_click(self):
@@ -464,19 +564,19 @@ class TestTrayIcon(_TrayCase):
 
     def test_menu_actions_run_in_background_and_refresh_the_icon(self):
         gate, entered = threading.Event(), threading.Event()
-        state = {'on': False}
+        state = {'conn': ('off', [])}
 
         def start():
             entered.set()
             gate.wait(5)
-            state['on'] = True
+            state['conn'] = ('on', [])
 
         def stop():
             entered.set()
             gate.wait(5)
-            state['on'] = False
+            state['conn'] = ('off', [])
 
-        t = self.make_tray(alive=lambda: state['on'], start=start, stop=stop)
+        t = self.make_tray(connection=lambda: state['conn'], start=start, stop=stop)
         for text, color in (('启动 router', GREEN), ('停止 router', GRAY)):
             with self.subTest(text=text):
                 entered.clear()
@@ -522,11 +622,11 @@ class TestTrayIcon(_TrayCase):
         if self.real_libs is None:
             self.skipTest('这台机器上没装 pystray／Pillow')
         pystray, Image, ImageDraw = self.real_libs
-        t = tray.Tray(self.real_libs, alive=lambda: False, url=URL, start=mock.Mock(), stop=mock.Mock())
-        self.assertEqual([(i.mode, i.size) for i in t._icons.values()], [('RGBA', (64, 64))] * 2)
+        t = tray.Tray(self.real_libs, connection=lambda: ('off', []), url=URL, start=mock.Mock(), stop=mock.Mock())
+        self.assertEqual([(i.mode, i.size) for i in t._icons.values()], [('RGBA', (64, 64))] * 3)
         self.assertEqual(menu_texts(pystray, t._icon.menu), ['打开界面', '启动 router', '停止 router', '退出'])
         self.assertEqual((t._icon.title, t._icon.visible), ('link：router 不在线', False))
-        t._alive = lambda: True
+        t._connection = lambda: ('on', [])
         t.refresh()                                   # 图标没显示：只换下图像，不碰托盘
         self.assertIs(t._icon.icon, t._icons['on'])
         self.assertEqual(t._icon.title, 'link：router 在线')

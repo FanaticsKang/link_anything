@@ -1,7 +1,7 @@
 """托盘常驻：`link tray` 的入口（run）。托盘进程里跑现有的界面服务（ui.make_server：端口自动挑、令牌只存内存），
-图标按 router 在不在线变色，点图标在默认浏览器里开界面，右键菜单四项——打开界面、启动 router、停止 router、退出。
+图标三态：灰＝router 不在线、绿＝在线且跨机全通、红＝在线但有跨机机器断，断的名单进悬停文字，点图标在默认浏览器里开界面，右键菜单四项——打开界面、启动 router、停止 router、退出。
 退出只收托盘和界面服务，router 不动（它本来就是独立的后台进程）。
-设计见 docs/superpowers/specs/2026-12-08-link-anything-tray-design.md。
+设计见 docs/superpowers/specs/2026-12-08-link-anything-tray-design.md；图标改 L 三态的补订见 docs/superpowers/specs/2026-12-09-link-anything-tray-l-icon-design.md。
 
 模块顶层只 import 标准库与 link 自己的模块；pystray、Pillow 只在 _load_tray_libs 里、确定要起托盘时才 import——
 link 的代码要保持纯标准库（要推到没外网的内网机，那边没有也不需要 pystray）。所以本模块不进 sync.LINK_MODULES，
@@ -20,7 +20,7 @@ import traceback
 import webbrowser
 from pathlib import Path
 
-from link import ops, ui
+from link import machines, ops, ui
 
 APP_TITLE = 'link_anything'              # 托盘图标的名字；致命错弹窗的标题是"<它> 启动失败"
 LOG_NAME = 'log/tray.log'
@@ -28,8 +28,10 @@ POLL = 2.0                               # 图标跟着 router 状态刷新的�
 DOUBLE_CLICK = 0.5                       # 两次开网页相隔不到这么久，第二次不算（Windows 双击间隔的缺省值）
 # run() 返回前等在途的后台动作收尾的上限（秒）：启停各要等心跳，最多 ops.START_WAIT 秒
 JOIN_WAIT = ops.START_WAIT + 2.0
-COLORS = {'on': (46, 160, 67), 'off': (125, 125, 125)}      # 绿＝router 在线；灰＝不在线
-TOOLTIP = {'on': 'link：router 在线', 'off': 'link：router 不在线'}
+COLORS = {'off': (125, 125, 125), 'on': (46, 160, 67), 'warn': (229, 83, 75)}   # 灰＝不在线；绿＝在线且跨机全通；红＝在线但有跨机断
+TOOLTIP = {'off': 'link：router 不在线', 'on': 'link：router 在线'}
+WARN_TOOLTIP = 'link：router 在线；跨机断：'    # 悬停里接顿号隔开的机器名（_connection 只在非空名单时给 warn）
+TIP_LIMIT = 120                          # 悬停文字总长上限：Windows 的 szTip 是 128 字定长缓冲，pystray 塞超了是抛 ValueError 不是截断，留 8 字余量
 MENU_OPEN = '打开界面'
 MENU_START = '启动 router'
 MENU_STOP = '停止 router'
@@ -131,6 +133,31 @@ def _alive(store):
         return False
 
 
+def _broken(store):
+    """跨机里「断」了的机器名（machines 文件名序）：只看建完（phase=ready）且钩子已装的
+    机器——sync 不是 online（offline，或建好了还没通过第一轮的 none、乃至不认识的值）都算
+    断，宁可误报不可漏报；建到一半与删光回 idle 的不算。记录里 machine 不是非空字符串的
+    跳过（悬停里写不出名字）。清单读不出按没有机器算，不让一个坏文件拖垮图标（同 _alive
+    的口径）。"""
+    try:
+        recs = machines.list_machines(store)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return []
+    return [rec.get('machine') for rec in recs
+            if rec.get('phase') == 'ready' and rec.get('hooks_installed')
+            and rec.get('sync') != 'online'
+            and isinstance(rec.get('machine'), str) and rec.get('machine')]
+
+
+def _connection(store):
+    """托盘图标的状态与断的机器名单：('off', [])＝router 不在线（心跳口径同 _alive）；
+    ('on', [])＝在线且跨机全通（包括没有跨机机器）；('warn', 名单)＝在线但有断的。"""
+    if not _alive(store):
+        return 'off', []
+    broken = _broken(store)
+    return ('warn', broken) if broken else ('on', [])
+
+
 def _load_tray_libs():
     """这一刻才 import pystray 与 Pillow；没装抛 ImportError。返回 (pystray 模块, PIL.Image, PIL.ImageDraw)。"""
     import pystray
@@ -146,12 +173,15 @@ def _console_python():
 
 
 def make_icons(Image, ImageDraw):
-    """两种状态的图标：64×64 的圆点加白色描边（画法同参照工程 changan_chennel）。"""
+    """三种状态的图标：64×64 的圆角 L 加白色描边（大写 L＝link；白描边画法同参照工程
+    changan_chennel 的圆点——色块之下垫一圈放大两像素的白色同形）。"""
     icons = {}
     for state, (r, g, b) in COLORS.items():
         image = Image.new('RGBA', (64, 64), (0, 0, 0, 0))
-        ImageDraw.Draw(image).ellipse(
-            (5, 5, 59, 59), fill=(r, g, b, 255), outline=(255, 255, 255, 255), width=4)
+        draw = ImageDraw.Draw(image)
+        for grow, color in ((2, (255, 255, 255, 255)), (0, (r, g, b, 255))):
+            draw.rounded_rectangle((12 - grow, 6 - grow, 26 + grow, 58 + grow), radius=4 + grow, fill=color)
+            draw.rounded_rectangle((12 - grow, 44 - grow, 54 + grow, 58 + grow), radius=4 + grow, fill=color)
         icons[state] = image
     return icons
 
@@ -189,15 +219,16 @@ class RouterControl:
 
 
 class Tray:
-    """托盘的可见部分：一个图标（按 alive() 变色）、四项菜单（动作转给 start／stop，"退出"停图标）。
+    """托盘的可见部分：一个图标（三态：灰＝router 不在线、绿＝在线且跨机全通、红＝在线但有跨机机器断，
+    断的名单进悬停文字）、四项菜单（动作转给 start／stop，"退出"停图标）。
     怎么起服务、怎么启停 router 都不在这里——这里只管显示什么、点了调谁。"""
 
-    def __init__(self, libs, *, alive, url, start, stop, clock=time.monotonic, poll=POLL):
+    def __init__(self, libs, *, connection, url, start, stop, clock=time.monotonic, poll=POLL):
         pystray, Image, ImageDraw = libs
-        self._alive, self._url, self._start, self._stop = alive, url, start, stop
+        self._connection, self._url, self._start, self._stop = connection, url, start, stop
         self._clock, self._poll = clock, poll
         self._icons = make_icons(Image, ImageDraw)
-        self._state = 'off'             # 上一次刷出来的 router 状态：图标一出来就是灰的；没变不动图标
+        self._shown = ('off', ())       # 上一次刷出来的（状态，断的机器名单）：全都没变就不动托盘
         self._last_open = None          # 上一次开网页的时刻：连点只开一次
         self._refresh_lock = threading.Lock()   # 刷新循环与菜单动作都会 refresh：不许两个线程同时换图标
         self._workers = []              # 后台线程的句柄：run() 返回前等它们收尾
@@ -229,14 +260,33 @@ class Tray:
         worker.start()
 
     def refresh(self) -> None:
-        """按 alive() 的最新结果换图标与悬停文字；状态没变不动图标。"""
+        """按 connection() 的最新结果换图标与悬停文字：状态变了换图标，状态或断的名单变了
+        都更新文字（warn 之下又断一台、或断的那台恢复了，"断的是哪几台"要跟着变）；
+        全都没变就不碰托盘。断的机器太多、悬停写不下全部名字时（Windows 的悬停是定长缓冲，
+        超长 pystray 是抛错不是截断）按 TIP_LIMIT 从头贪心收名字，尾缀"…"。"""
         with self._refresh_lock:
-            state = 'on' if self._alive() else 'off'
-            if state == self._state:
+            state, broken = self._connection()
+            shown = (state, tuple(broken))
+            if shown == self._shown:
                 return
-            self._state = state
-            self._icon.icon = self._icons[state]
-            self._icon.title = TOOLTIP[state]
+            changed = state != self._shown[0]
+            self._shown = shown
+            if changed:
+                self._icon.icon = self._icons[state]
+            if state == 'warn':
+                tip = WARN_TOOLTIP + '、'.join(broken)
+                if len(tip) > TIP_LIMIT:        # 写不下：从头贪心收名字，收到再加下一个会超为止，尾缀"…"
+                    taken, used = [], len(WARN_TOOLTIP)
+                    for name in broken:
+                        extra = len(name) + (1 if taken else 0)    # 名字前那一下顿号
+                        if used + extra + 1 > TIP_LIMIT:           # +1 留给"…"；名字有界，第一个总收得下
+                            break
+                        taken.append(name)
+                        used += extra
+                    tip = WARN_TOOLTIP + '、'.join(taken) + '…'
+                self._icon.title = tip
+            else:
+                self._icon.title = TOOLTIP[state]
 
     def _setup(self, icon) -> None:
         icon.visible = True
@@ -318,7 +368,7 @@ def _serve(root, port, log) -> int:
         _log('已启动：界面服务 http://%s:%d（令牌只在本进程内存里），数据根 %s%s' % (
             ui.HOST, server.server_address[1], root, '；续做：%s' % '，'.join(rids) if rids else ''))
         control = RouterControl(server)
-        tray = Tray(libs, alive=lambda: _alive(server.store), url=server.url,
+        tray = Tray(libs, connection=lambda: _connection(server.store), url=server.url,
                     start=control.start, stop=control.stop)
         tray.background(control.start)      # 启动时 router 不在线就拉起：放后台，不挡图标出现
     except Exception:  # noqa: BLE001  日志还开着：先把整段记进 tray.log，再交给 run() 的兜底弹窗
