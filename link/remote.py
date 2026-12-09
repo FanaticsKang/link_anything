@@ -30,7 +30,6 @@ from link.ported import now, read_text_retry, write_json
 # ---- 安装：两台机器同一套三步（spec §5.5）----
 
 INSTALL_RECORD = 'install.json'
-LAUNCHER = 'start.cmd'      # 双击启动托盘的批处理（项目根下）；install 把它带到安装目录根下
 
 
 def install_root():
@@ -77,31 +76,16 @@ def write_install_record(root, python, cli, ts=None):
     return rec
 
 
-def install_launcher(dest, source=None):
-    """把 source 根下的启动器 LAUNCHER（缺省是正在跑的这份代码的项目根）拷到 dest 根下，字节照搬，
-    dest 不存在就建。源目录没有这个文件就不拷、返回 False（对面的部署包与测试夹具可能只有 link/）；
-    拷不动抛 OSError，不吞。"""
-    import shutil
-    root = Path(source) if source is not None else Path(__file__).resolve().parent.parent
-    src = root / LAUNCHER
-    if not src.is_file():
-        return False
-    dst = Path(dest) / LAUNCHER
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(src, dst)
-    return True
-
-
 def install_local(config_path=None):
-    """安装：拷代码到 install_root()、写 install.json（python＝本次安装的解释器，
-    cli＝装好的 cli.py）、hooks_on 把本机钩子指到装好的那份，最后把启动器 start.cmd 带到
-    安装目录根下（源目录没有就不带）。启动器排在最后：它拷不动不影响前三步。返回安装记录。"""
+    """安装三步：拷代码到 install_root()、写 install.json（python＝本次安装的解释器，
+    cli＝装好的 cli.py）、hooks_on 把本机钩子指到装好的那份。不再带启动器：唯一的
+    start.cmd 在检出树根、自钉 LINK_DATA——装到安装根下会多出一份可点错的
+    （2026-12-09 两次「界面空白」事故）。返回安装记录。"""
     root = install_root()
     install_code(root)
     rec = write_install_record(root, sys.executable, root / 'link' / 'cli.py')
     from link import cli   # cli 顶层 import 本模块，反向在这里才接上
     cli.hooks_on(config_path or cli.CONFIG_PATH)
-    install_launcher(root)
     return rec
 
 

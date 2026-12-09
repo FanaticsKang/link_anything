@@ -104,36 +104,27 @@ class TestInstall(_Home):
             remote.install_local(self.cfg)
         self.assertNotIn('SECRET', out.getvalue())
 
-    def test_install_local_brings_the_launcher(self):
-        # 托盘常驻：install 把项目根下的 start.cmd 一并带到安装目录根下，字节照搬
+    def test_install_local_leaves_no_launcher(self):
+        # 唯一启动器定在检出树根（start.cmd 自钉 LINK_DATA 起本检出的托盘）：
+        # install 不再带启动器——安装根下不得长出第二份可双击的
         remote.install_local(self.cfg)
-        source = Path(remote.__file__).resolve().parent.parent / remote.LAUNCHER
-        self.assertEqual((self.home / remote.LAUNCHER).read_bytes(), source.read_bytes())
+        self.assertFalse((self.home / 'start.cmd').exists())
 
-    def test_install_launcher_without_a_launcher_in_the_source(self):
-        # 源目录根下没有 start.cmd（对面的部署包、测试夹具可能只有 link/）：不拷也不报错
-        self.assertFalse(remote.install_launcher(self.home, source=self.tmp))
-        self.assertFalse((self.home / remote.LAUNCHER).exists())
-        (self.tmp / remote.LAUNCHER).write_bytes(b'@echo off\r\n')
-        self.assertTrue(remote.install_launcher(self.home, source=self.tmp))
-        self.assertEqual((self.home / remote.LAUNCHER).read_bytes(), b'@echo off\r\n')
-
-    def test_install_launcher_copy_failure_is_not_swallowed(self):
-        # 拷不动原样抛出，不吞：拷失败要让装的人看见（它排在 hooks on 之后，不影响前三步）
-        (self.tmp / remote.LAUNCHER).write_bytes(b'@echo off\r\n')
-        with mock.patch('shutil.copyfile', side_effect=OSError('盘满了')):
-            with self.assertRaises(OSError):
-                remote.install_launcher(self.home, source=self.tmp)
-
-    def test_start_cmd_is_the_four_line_launcher(self):
-        # 双击启动的批处理：纯 ASCII（cmd 按系统代码页读文件）、恰好四行、进到自己所在的目录、
-        # 用写死的 pythonw 绝对路径直调 %~dp0link\cli.py tray——PATH 上排第一的 pythonw 不一定是装了
-        # pystray 的那个；cli.py 用绝对路径，进程表里才分得清哪个托盘是哪份代码的
-        raw = (Path(remote.__file__).resolve().parent.parent / remote.LAUNCHER).read_bytes()
+    def test_start_cmd_is_the_six_line_launcher(self):
+        # 双击启动的批处理：纯 ASCII（cmd 按系统代码页读文件）、恰好六行、CRLF 落盘（cmd 对
+        # LF-only 的批处理有历史坑）、进到自己所在的目录、钉死 LINK_DATA 到安装根的数据根
+        # （数据根跟着代码走，不钉就起一套空仓库 data/ 的托盘）、用写死的 pythonw 绝对路径
+        # 直调 %~dp0link\cli.py tray——PATH 上排第一的 pythonw 不一定是装了 pystray 的那个；
+        # cli.py 用绝对路径，进程表里才分得清哪个托盘是哪份代码的
+        raw = (Path(remote.__file__).resolve().parent.parent / 'start.cmd').read_bytes()
         self.assertTrue(raw.isascii(), raw)
+        self.assertEqual(raw.count(b'\r\n'), 6)
+        self.assertNotIn(b'\n', raw.replace(b'\r\n', b''))
         self.assertEqual(raw.decode('ascii').splitlines(), [
             '@echo off',
-            'rem Start the link_anything tray hidden (pythonw, no console window). Double-click this file.',
+            'rem The only launcher on this machine: starts the tray of THIS checkout with the real data root.',
+            'rem cli.py resolves its data root next to the code copy, so LINK_DATA is pinned here.',
+            'set "LINK_DATA=%USERPROFILE%\\.link_anything\\data"',
             'cd /d "%~dp0"',
             'start "" "C:\\Users\\kang\\AppData\\Local\\Programs\\Python\\Python312\\pythonw.exe" '
             '"%~dp0link\\cli.py" tray'])
