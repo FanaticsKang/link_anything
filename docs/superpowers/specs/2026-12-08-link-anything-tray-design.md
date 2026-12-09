@@ -71,7 +71,7 @@
 - **图标**：64×64 的圆点加白色描边（同参照工程的画法）。
 - **刷新**：每 2 秒读一次 `store.router_alive()`，与界面顶栏那颗圆点同一个口径（心跳文件坏了按不在线算）；状态没变不重设图标。
 - **点击**：单击、双击都开网页；两次触发相隔不到 0.5 秒，第二次忽略（pystray 每次左键抬起都触发，不挡的话双击会开两个标签页）。浏览器打不开只记日志。
-- **菜单**：四项的动作一律放后台线程跑——pystray 的菜单回调跑在消息线程上，启停各要等最多 8 秒，阻塞它会卡住托盘。
+- **菜单**：启停两项的动作放后台线程跑——pystray 的菜单回调跑在消息线程上，启停各要等最多 8 秒，阻塞它会卡住托盘；打开界面留在消息线程（毫秒级的 `webbrowser.open`，而且连点去重的状态因此只被一个线程碰）。
   - 打开界面：同"点击"。
   - 启动 router：同 4.3 第 6 步，做完立刻刷新图标；已在线时 `ops.start_router` 自己返回 `already_running`，不动它。
   - 停止 router：`ops.stop_router`，结果写日志，做完刷新图标。不二次确认（照参照工程的"全部停止"；起回来也是一下）。
@@ -139,7 +139,7 @@
 ## 9. 验收记录（2026-12-09，分支 tray）
 
 - **基线**：`main@845f412` 全量 1058 全绿（仓库外副本，374.997 秒）。
-- **新增用例**：43 条——`tests/test_tray.py` 33、`tests/test_cli.py` 5、`tests/test_remote.py` 4、`tests/test_ui.py` 1（它加在 `_ServerTest` 里，子类连测试方法一起继承、跑两遍，所以全量多 43）；全量 `Ran 1102 tests in 371.966s`，OK。
+- **新增用例**：43 条——`tests/test_tray.py` 33、`tests/test_cli.py` 5、`tests/test_remote.py` 4、`tests/test_ui.py` 1（它加在 `_ServerTest` 里，子类连测试方法一起继承、跑两遍，所以全量多 43）；全量 `Ran 1102 tests in 371.966s`，OK。终审修复又添 1 条（`test_a_failure_in_the_middle_of_serving_is_logged_in_full`），全量 `Ran 1103 tests in 375.427s`，OK。
 - **真实进程冒烟**：照 `start.cmd` 的真实形状（cmd → pythonw，没有控制台）起——托盘进程在、界面服务 `GET /` 200 且无令牌 `/api/state` 403、router 由 pythonw 起的托盘拉起并写出心跳、`tray.log` 有启动行与 `启动 router：started` 且没有令牌、同一数据根第二次启动被拦住并在日志里留了一行；清场后无残留进程、无残留目录。
 - **写计划时抓到并修掉的真机问题**：①命名互斥体带路径会报 3 → 名字改成数据根的散列；②第二个托盘在开日志之前就被拦下，"已经在运行"那行在 pythonw 下无处可去 → 直接补写进 `tray.log`；③启动器用相对路径时进程表里认不出是哪份代码 → `cli.py` 改绝对路径。
 - **留给用户的真机验收**（界面才能做的）：`python link\cli.py install` → 双击 `C:\Users\kang\.link_anything\start.cmd` → 托盘出现、不出终端窗口；点托盘三个页签里是真实的 agent 与工作流；右键四项各试一遍；退出后 `link status` 里 router 仍在线。

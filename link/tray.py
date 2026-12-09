@@ -312,14 +312,18 @@ def _serve(root, port, log) -> int:
     except OSError as e:
         return fatal('界面服务起不来（端口可能已被占用，换一个端口再试）：%s' % e)
     threading.Thread(target=server.serve_forever, name='link-tray-ui', daemon=True).start()
-    from link import flows   # 函数内 import（同 ui.run：flows 的函数里 import ops，顶层互 import 会成环）
-    rids = flows.resume(server.store)
-    _log('已启动：界面服务 http://%s:%d（令牌只在本进程内存里），数据根 %s%s' % (
-        ui.HOST, server.server_address[1], root, '；续做：%s' % '，'.join(rids) if rids else ''))
-    control = RouterControl(server)
-    tray = Tray(libs, alive=lambda: _alive(server.store), url=server.url,
-                start=control.start, stop=control.stop)
-    tray.background(control.start)      # 启动时 router 不在线就拉起：放后台，不挡图标出现
+    try:
+        from link import flows   # 函数内 import（同 ui.run：flows 的函数里 import ops，顶层互 import 会成环）
+        rids = flows.resume(server.store)
+        _log('已启动：界面服务 http://%s:%d（令牌只在本进程内存里），数据根 %s%s' % (
+            ui.HOST, server.server_address[1], root, '；续做：%s' % '，'.join(rids) if rids else ''))
+        control = RouterControl(server)
+        tray = Tray(libs, alive=lambda: _alive(server.store), url=server.url,
+                    start=control.start, stop=control.stop)
+        tray.background(control.start)      # 启动时 router 不在线就拉起：放后台，不挡图标出现
+    except Exception:  # noqa: BLE001  日志还开着：先把整段记进 tray.log，再交给 run() 的兜底弹窗
+        _log('启动失败：\n%s' % traceback.format_exc())
+        raise
     try:
         tray.run()
     except Exception:  # noqa: BLE001

@@ -650,3 +650,14 @@ class TestRun(_TrayCase):
         log = self.log_text()
         self.assertIn('托盘出了错：', log)
         self.assertIn('RuntimeError: 托盘坏了', log)
+
+    def test_a_failure_in_the_middle_of_serving_is_logged_in_full(self):
+        # _serve 中段（续做、装配托盘）出的意外：弹窗兜底之外，整段 traceback 也要进 tray.log
+        # ——"详情见 log\tray.log"这句话在这种路径上也要成立
+        self.resume.side_effect = RuntimeError('续做炸了')
+        rc, err = self._logged(lambda: tray.run(self.root))
+        self.assertEqual(rc, 1)
+        self.box.assert_called_once_with('启动失败：RuntimeError: 续做炸了')
+        log = self.log_text()
+        self.assertIn('Traceback', log)
+        self.assertIn('RuntimeError: 续做炸了', log)

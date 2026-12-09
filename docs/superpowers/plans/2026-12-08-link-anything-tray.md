@@ -1810,3 +1810,6 @@ git commit -m "docs(tray): 验收记录——基线、新增用例、真实进�
 ## 执行记录（执行时填）
 
 （执行期裁定、实际的红绿输出、偶发失败都记在这里。）
+
+- 终审修复两笔（2026-12-09）：①`_serve` 中段包 try／`_log(traceback)`／raise——中段意外时"详情见 log\tray.log"成立（新用例 `test_a_failure_in_the_middle_of_serving_is_logged_in_full`）；②spec §4.4 的"四项一律后台"收窄为"启停两项"——打开界面留在消息线程，连点去重因此单线程（裁定见台账）。
+- 终审 parked：install_launcher 按 install.json 现场重写 pythonw 路径（免绑本机）；install 顺序断言测试——未来改进，不阻塞。
