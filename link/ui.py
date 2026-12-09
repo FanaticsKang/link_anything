@@ -39,7 +39,6 @@ Store(data_root) 与其它 link 命令一样，在新的或空的数据根下会
     值守登记了哪个部门，页面就看得见哪个部门；
   groups：接着线的 agent 连成的一组，含 id（成员名用逗号连接）、members、wires（from / to）、truncated、messages；
     每条消息含 id、ts、from、kind、body、to（持有它的成员）、unread（它还在收件箱里的成员）。
-    桥的两个服务身份（workbuddy、workbuddy-gw）不进 departments 与 groups（第五期，见 _is_service）。
   requests：进行中的操作（界面写下的请求），pending 与 claimed 合并、按 id 排序，每项含 id、kind、
     harness（记录里没有按 ''，不推导成 zcode）、name（记录里带 name 才有，哪种 kind 都可能带）、
     state（'pending' 或 'claimed'）、ts；建 harness 与删 harness 的两类请求不在这里——它们走 harness_flows
@@ -91,7 +90,7 @@ from pathlib import Path
 
 from link import dept, machines, ops, remote, router, wake
 from link.ported import now, read_json, read_text_retry, valid_key
-from link.store import SERVICE_SID_PREFIX, Store
+from link.store import Store
 
 # http 服务只监听本机回环地址：别的机器连不上
 HOST = '127.0.0.1'
@@ -352,13 +351,6 @@ def logo_url(harness: object) -> str | None:
     return url if found else None
 
 
-def _is_service(rec) -> bool:
-    """桥的服务身份（workbuddy、workbuddy-gw）：session_id 以 SERVICE_SID_PREFIX 开头。
-    它们不进通讯录和工作流。"""
-    sid = rec.get('session_id')
-    return isinstance(sid, str) and sid.startswith(SERVICE_SID_PREFIX)
-
-
 def _sync_fields(rec) -> dict:
     """机器记录里 router 那组同步字段的钉型版本 {state, reason, last_sync, clock_offset}：
     state、reason 非字符串按 None，last_sync 不是时间戳按 None（_time_or_none），clock_offset
@@ -415,7 +407,7 @@ def snapshot(store, ts=None) -> dict:
         errors.append('router.heartbeat')
 
     # 桥的服务身份不进通讯录与工作流（第五期）：滤掉之后再推导部门与群
-    records = [pair for pair in _agent_records(store, errors) if not _is_service(pair[1])]
+    records = _agent_records(store, errors)
     names = {name for name, _rec in records}
     # 两端都在注册表里的线才进群：对端已不在的边文件不算群里的线
     wires = [w for w in _wires(store) if w[0] in names and w[1] in names]
