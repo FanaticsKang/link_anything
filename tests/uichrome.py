@@ -56,6 +56,27 @@ def http_get(url, timeout=2.0):
     with opener.open(url, timeout=timeout) as resp:
         return resp.read()
 
+
+def seed_os_password_cache(user_data_dir):
+    """新 profile 落地前播种 Local State 的 OS 密码缓存，让 Chrome 免做"Windows 密码是否
+    为空"探测。Chrome 158 对全新 profile 首启会经 device_reauth 自检调
+    password_manager_util_win.cc 的 CheckBlankPasswordWithPrefs：用空密码 LogonUserW 探测，
+    本机账户有密码→必失败→4625 计入锁定策略（2026-12-09 根因，探针实锤）。这里写入 Chrome
+    自己查完会存的两个值让 need_recheck 判假，永不探测。形状照抄 Chrome 158 的落盘格式：
+    Local State 里嵌套在 "password_manager" 字典下，时间戳是十进制字符串（int64 pref 存成
+    string，JSON 数字会被当 double 读不回来，实测踩过）。Local State 已存在时不覆盖。"""
+    path = Path(user_data_dir) / 'Local State'
+    if path.exists():
+        return
+    # base::Time 内部值＝1601-01-01 起的微秒；种子永远新于"密码上次修改时间"，复查恒不触发
+    future = int((time.time() + 30 * 86400) * 1_000_000) + 11644473600000000
+    path.write_text(json.dumps({
+        'password_manager': {
+            'os_password_blank': False,
+            'os_password_last_changed': str(future),
+        },
+    }), encoding='utf-8')
+
 TOKEN = 'tok-page'
 # 页面拆分（2026-12-03）后脚本走 /static/ 外部文件异步加载：导航返回时脚本可能还没执行，原来的
 # "!#list.hidden" 会在脚本执行前瞬间为真（标记本来不带 hidden，首渲染才藏）。真等两件事：脚本执行完
@@ -70,6 +91,7 @@ class UiChromeCase(unittest.TestCase):
     def setUpClass(cls):
         cls.port = free_port()
         cls.user_data_dir = tempfile.mkdtemp(prefix='link-ui-chrome-')
+        seed_os_password_cache(cls.user_data_dir)
         cls.chrome = subprocess.Popen([
             CHROME, '--headless=new',
             '--remote-debugging-port=%d' % cls.port,
