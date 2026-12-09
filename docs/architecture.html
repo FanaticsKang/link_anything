@@ -1,0 +1,737 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>link_anything 整体架构 —— Agent 是怎么完成通讯的</title>
+<style>
+  body { font-family: "Microsoft YaHei", "SimHei", sans-serif; color: #111; background: #fff;
+         max-width: 1220px; margin: 0 auto; padding: 24px 28px 48px; line-height: 1.75; }
+  h1 { font-size: 26px; margin: 8px 0 4px; }
+  h2 { font-size: 19px; margin: 36px 0 10px; border-left: 5px solid #111; padding-left: 10px; }
+  .sub { color: #444; margin: 0 0 14px; }
+  figure { margin: 12px 0 0; }
+  .step { margin: 10px 0; text-align: left; }
+  .step b { font-size: 15.5px; }
+  code { font-family: Consolas, "Courier New", monospace; background: #f4f4f4; padding: 1px 5px;
+         border-radius: 3px; font-size: 0.92em; }
+  table { border-collapse: collapse; margin-top: 8px; }
+  th, td { border: 1px solid #999; padding: 5px 14px; text-align: left; }
+  th { background: #f0f0f0; }
+  .note { color: #444; font-size: 13.5px; margin: 10px 0 0; }
+  .foot { color: #555; font-size: 13px; margin-top: 32px; }
+
+  /* ---- 三张图共用 ---- */
+  svg.arch { width: 100%; height: auto; display: block; font-family: SimHei, "Microsoft YaHei", sans-serif; }
+  .arch text { font-size: 11.5px; fill: #111; }
+  .arch .ft { font-size: 15px; font-weight: bold; text-anchor: middle; }
+  .arch .fs { font-size: 11px; fill: #444; text-anchor: middle; }
+  .arch .gt { font-size: 12.5px; font-weight: bold; text-anchor: middle; }
+  .arch .bt { font-size: 12.5px; font-weight: bold; text-anchor: middle; }
+  .arch .bl { font-size: 12.5px; font-weight: bold; }
+  .arch .bd { font-size: 10.5px; fill: #444; text-anchor: middle; }
+  .arch .bdl { font-size: 10.5px; fill: #444; }
+  .arch .lab { font-size: 10.5px; font-weight: bold; text-anchor: middle; }
+  .arch .mono { font-family: Consolas, "Courier New", monospace; font-size: 10.5px; }
+  .arch .frame { fill: none; stroke: #111; stroke-width: 1.6; stroke-dasharray: 8 5; }
+  .arch .subframe { fill: none; stroke: #777; stroke-width: 1.1; stroke-dasharray: 5 4; }
+  .arch .box { fill: #fff; stroke: #111; stroke-width: 1.3; }
+  .arch .soft { fill: #fafafa; stroke: #111; stroke-width: 1.5; }
+  .arch .ghost { fill: #fff; stroke: #777; stroke-width: 1.1; stroke-dasharray: 4 3; }
+  .arch .ln { fill: none; stroke: #111; stroke-width: 1.4; }
+
+  /* ---- 动画舞台 ---- */
+  #stage .box { transition: stroke-width .15s, stroke .15s; }
+  #stage .box.hl-f { stroke: #1a56c4; stroke-width: 2.6; }
+  #stage .box.hl-r { stroke: #d3600c; stroke-width: 2.6; }
+  #stage .trail { stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+  #stage .trail.f { stroke: #1a56c4; }
+  #stage .trail.r { stroke: #d3600c; }
+  #stage .trail.ctrl { stroke-dasharray: 5 4; }
+  #stage .pill rect { stroke-width: 1.4; }
+  #stage .pill text { font-size: 11px; font-weight: bold; }
+  #stage .ripple { stroke-width: 1.6; stroke-dasharray: 4 3; }
+
+  .anim { border: 1px solid #bbb; padding: 14px 16px 16px; margin-top: 4px; background: #fff; }
+  .anim-bar { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; margin-bottom: 10px; font-size: 14px; }
+  .modes { display: inline-flex; border: 1px solid #111; }
+  .modes button { font: inherit; font-size: 14px; padding: 5px 16px; background: #fff; color: #111; border: 0; cursor: pointer; }
+  .modes button + button { border-left: 1px solid #111; }
+  .modes button.on { background: #111; color: #fff; }
+  .ctrl { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; }
+  .ctrl button { font: inherit; font-size: 14px; padding: 5px 14px; border: 1px solid #111; background: #fff; color: #111; cursor: pointer; }
+  .ctrl button.primary { background: #111; color: #fff; }
+  .ctrl select { font: inherit; font-size: 14px; }
+  #scrub { width: 100%; margin: 10px 0 4px; }
+  .caption { border-left: 5px solid #1a56c4; padding: 6px 0 6px 14px; min-height: 86px; margin-top: 8px; }
+  .caption.r { border-left-color: #d3600c; }
+  .cap-head { display: flex; align-items: baseline; gap: 10px; font-size: 16px; }
+  .dir { font-size: 12px; font-weight: bold; color: #fff; background: #1a56c4; padding: 1px 8px; border-radius: 3px; }
+  .dir.r { background: #d3600c; }
+  .cap-head .tag { font-size: 15px; }
+  #cap-text { margin: 4px 0 0; font-size: 15px; line-height: 1.7; }
+  .steps { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+  .steps .group { flex-basis: 100%; font-size: 12px; font-weight: bold; margin-top: 6px; color: #1a56c4; }
+  .steps .group.r { color: #d3600c; }
+  .steps .chip button { font: inherit; font-size: 13px; padding: 3px 10px; border: 1px solid #999; background: #fff; color: #111; cursor: pointer; }
+  .steps .chip .tag { font-size: 13px; margin-right: 2px; }
+  .steps .chip.on.f button { background: #1a56c4; border-color: #1a56c4; color: #fff; }
+  .steps .chip.on.r button { background: #d3600c; border-color: #d3600c; color: #fff; }
+</style>
+</head>
+<body>
+
+<h1>link_anything 整体架构</h1>
+<p class="sub">重点：Agent 之间怎么完成通讯 —— 一句话：agent 只管盲发，拓扑即管道，常驻 router 投递，值守负责叫醒，钩子负责把消息送进上下文。</p>
+
+<h2>一、Agent 通讯架构</h2>
+<figure>
+<svg class="arch" viewBox="0 0 1184 580" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <marker id="arw1" markerWidth="9" markerHeight="8" refX="8" refY="4" orient="auto">
+      <path d="M0,0 L9,4 L0,8 z" fill="#111"/>
+    </marker>
+  </defs>
+
+  <!-- ==================== 左：link_anything 程序 ==================== -->
+  <rect class="frame" x="16" y="40" width="512" height="524"/>
+  <text class="ft" x="272" y="62">link_anything 程序（常驻）</text>
+  <text class="fs" x="272" y="80">消息、唤醒、提问的枢纽——状态全部落盘，进程重启不丢</text>
+
+  <rect class="soft" x="32" y="92" width="476" height="326"/>
+  <text class="gt" x="272" y="112">router.py serve——常驻路由（每 0.3 秒扫一轮队列）</text>
+
+  <rect class="box" x="48" y="120" width="452" height="56"/>
+  <text class="bt" x="274" y="143">① 收件队列 <tspan class="mono">data/queue/msgs</tspan></text>
+  <text class="bd" x="274" y="163">盲发先落这里（回信同管道）——agent 互不直连</text>
+  <path class="ln" d="M274,176 L274,190" marker-end="url(#arw1)"/>
+
+  <rect class="box" x="48" y="194" width="452" height="56"/>
+  <text class="bt" x="274" y="217">② 裁决：查拓扑 <tspan class="mono">data/edges</tspan></text>
+  <text class="bd" x="274" y="237">有出边→每个出边投一份进收件箱；没有出边→退回</text>
+  <path class="ln" d="M274,250 L274,264" marker-end="url(#arw1)"/>
+
+  <rect class="box" x="48" y="268" width="452" height="64"/>
+  <text class="bt" x="274" y="292">收件箱 <tspan class="mono">data/inbox/&lt;名字&gt;</tspan></text>
+  <text class="bd" x="274" y="313">消息在这里等主人——被叫醒开新一轮时，由钩子取走并注入上下文</text>
+  <path class="ln" d="M274,332 L274,346" marker-end="url(#arw1)"/>
+
+  <rect class="box" x="48" y="350" width="452" height="56"/>
+  <text class="bt" x="274" y="373">③ 唤醒巡检 sweep：每 5 秒一轮</text>
+  <text class="bd" x="274" y="393">有信＋空闲满 60 秒＋不在冷却期 → 写唤醒请求（只有名字）</text>
+
+  <rect class="box" x="32" y="446" width="476" height="50"/>
+  <text class="bt" x="272" y="467">ask／answer 按需提问：按能力项与提问登记路由</text>
+  <text class="bd" x="272" y="486">提问方的那次 link ask 原地等答案；超时后用 link collect 再取</text>
+
+  <rect class="box" x="32" y="502" width="476" height="44"/>
+  <text class="bt" x="272" y="522">可视化界面 ui.py（三页签）</text>
+  <text class="bd" x="272" y="540">通讯录｜工作流——经 ops 读写 router</text>
+
+  <!-- ==================== 右：ZCode ==================== -->
+  <rect class="frame" x="580" y="40" width="584" height="524"/>
+  <text class="ft" x="872" y="62">ZCode——agent 层住在这里</text>
+  <text class="fs" x="872" y="80">每个 agent＝一个会话＋link 身份；值守负责叫醒，钩子负责把消息送进上下文</text>
+
+  <rect class="subframe" x="596" y="90" width="552" height="262"/>
+  <text class="fs" x="872" y="106">Agent 层（部门＝harness）</text>
+
+  <rect class="box" x="616" y="120" width="240" height="56"/>
+  <text class="bt" x="736" y="153">① main@link（发送方示例）</text>
+
+  <rect class="box" x="616" y="268" width="240" height="64"/>
+  <text class="bt" x="736" y="296">⑥ timer@link（接收方示例）</text>
+  <text class="bd" x="736" y="317">声明了能力项「报时」</text>
+
+  <rect class="ghost" x="896" y="120" width="236" height="56"/>
+  <text class="bd" x="1014" y="143">更多 agent</text>
+  <text class="bd" x="1014" y="161">各自一个会话、一个 link 身份</text>
+
+  <rect class="ghost" x="896" y="268" width="236" height="64"/>
+  <text class="bd" x="1014" y="295">别的 harness 部门</text>
+  <text class="bd" x="1014" y="315">各有自己的值守，按部门认领</text>
+
+  <rect class="box" x="596" y="398" width="250" height="150"/>
+  <text class="bt" x="721" y="420">值守会话 doorkeeper</text>
+  <text class="bd" x="721" y="440">按 harness 部门登记；它不是 agent</text>
+  <text class="bd" x="721" y="459">④ 每分钟一条巡检语，闸门认出才放行</text>
+  <text class="bd" x="721" y="478">wake-wait 挂等：每 0.3 秒看一眼队列</text>
+  <text class="bd" x="721" y="497">认领本部门的唤醒请求</text>
+  <text class="bd" x="721" y="516">→ 对名单里的会话各叫醒一次</text>
+  <text class="bd" x="721" y="535">挂等时来了新待办就让路，建完新 agent 也挂等</text>
+
+  <rect class="box" x="906" y="398" width="242" height="150"/>
+  <text class="bt" x="1027" y="420">ZCode 平台机制（cli.py hook）</text>
+  <text class="bd" x="1027" y="440">UserPromptSubmit：开新一轮时</text>
+  <text class="bd" x="1027" y="457">取走收件箱、注入上下文</text>
+  <text class="bd" x="1027" y="476">PostToolUse：干活时隔 10 秒顺带收信</text>
+  <text class="bd" x="1027" y="494">PreToolUse：注册会话的工具静默放行</text>
+  <text class="bd" x="1027" y="512">SendToSession：把触发语投进会话</text>
+  <text class="bd" x="1027" y="530">CronCreate：每分钟一条巡检语</text>
+
+  <!-- ==================== 箭头 ==================== -->
+  <!-- ① 盲发 / ⑥ 回信：汇入走廊竖干，再进队列 -->
+  <path class="ln" d="M616,150 L554,150 L554,280 L616,280"/>
+  <path class="ln" d="M554,150 L504,150" marker-end="url(#arw1)"/>
+
+  <!-- 钩子注入：收件箱 → 被叫醒的会话 -->
+  <path class="ln" d="M500,300 L610,300" marker-end="url(#arw1)"/>
+  <text class="lab" x="554" y="294" style="font-size:10px">钩子注入</text>
+
+  <!-- ③ 唤醒请求：巡检 → 值守 -->
+  <path class="ln" d="M500,378 L554,378 L554,482 L590,482" marker-end="url(#arw1)"/>
+  <text class="lab" x="527" y="371">③</text>
+
+  <!-- ④ 巡检：定时任务 → 值守 -->
+  <path class="ln" d="M906,430 L852,430" marker-end="url(#arw1)"/>
+
+  <!-- ⑤ 触发语：值守 → timer -->
+  <path class="ln" d="M736,398 L736,336" marker-end="url(#arw1)"/>
+  <text class="lab" x="746" y="371" style="text-anchor:start">⑤ 触发语叫醒</text>
+</svg>
+</figure>
+
+<h2>通讯六步（一条消息的完整旅程）</h2>
+<p class="step"><b>① 盲发</b>：A 会话运行 <code>link send</code>，消息写进 <code>data/queue/msgs/</code>。A 不写收件人，也不知道 B 在哪台机器、哪个会话、醒着没有——agent 之间从不直连。</p>
+<p class="step"><b>② 查拓扑投递</b>：router 每 0.3 秒扫一轮队列，取出消息后查 <code>data/edges</code>。A 有出边，就把消息投进每条出边那一头的收件箱（<code>data/inbox/&lt;名字&gt;/</code>）；一条出边都没有，就原样退回给 A。</p>
+<p class="step"><b>③ 写唤醒请求</b>：巡检每 5 秒一轮。谁的收件箱有信、已空闲满 60 秒（60 秒没有心跳）、又不在 90 秒冷却期，就给谁写一条唤醒请求（<code>data/queue/wake/&lt;名字&gt;.json</code>）。请求里只有名字、会话 ID 和时间，不含任何消息内容。</p>
+<p class="step"><b>④ 值守认领</b>：值守会话挂着 <code>link wake-wait</code>（每 0.3 秒看一眼队列），按 harness 部门认领本部门的请求，拿到名单——只有 agent 名与会话 ID。它每分钟还会收到一条巡检语：闸门认出是巡检、且确有名单或待办时才放行，否则拦下，不花模型一轮。</p>
+<p class="step"><b>⑤ 触发语叫醒</b>：值守对名单里的每个会话调用 SendToSession，原样投一句固定触发语「【link 值守唤醒】请处理收件箱中的新消息…」——同样不含消息内容。B 的会话因此开新一轮。</p>
+<p class="step"><b>⑥ 钩子注入、回信</b>：这一轮开头，UserPromptSubmit 钩子把 B 收件箱里的消息取走（移入归档）、注入 B 的上下文（以「[link 消息]」开头，标明是数据不是指令），并顺带注入能力清单；B 的工具调用由 autoperm 静默放行。B 回信同样 <code>link send</code>，走同一条管道回到 A——A 若已空闲，同样经 ③④⑤ 被叫醒。</p>
+<p class="step"><b>忙碌的 agent</b>：不用等叫醒——PostToolUse 钩子在它每次用完工具后，隔 10 秒顺带取一次收件箱。</p>
+<p class="step"><b>按需提问</b>（<code>link ask</code>）是另一条路由：router 不查拓扑，按能力项（<code>data/caps</code>）找提供方并登记（<code>data/asks/</code>）；提问方的那次 <code>link ask</code> 调用原地等答案（每 0.3 秒看一眼登记、每 10 秒报心跳），所以它不会空闲、回程不需要叫醒；超时后才用 <code>link collect</code> 再取。</p>
+
+<h2>二、数据流动画：一句「现在几点」怎么走一个来回</h2>
+<p class="sub">同一个例子的两种真实走法：<b>盲发 send</b> 是通用管道，正反两向都要被叫醒；<b>按需提问 ask</b> 按能力项路由，提问方原地等答案，回程不用叫醒。</p>
+<div class="anim" id="anim">
+  <div class="anim-bar">
+    <div class="modes">
+      <button type="button" class="on" data-mode="send">盲发 send</button>
+      <button type="button" data-mode="ask">按需提问 ask</button>
+    </div>
+    <div class="ctrl">
+      <button type="button" id="play" class="primary">▶ 播放</button>
+      <button type="button" id="replay">↺ 重放</button>
+      <label>速度
+        <select id="speed">
+          <option value="1">1×</option>
+          <option value="1.5">1.5×</option>
+          <option value="2">2×</option>
+        </select>
+      </label>
+      <label><input type="checkbox" id="loop" checked> 循环</label>
+    </div>
+  </div>
+
+  <figure>
+  <svg class="arch" id="stage" viewBox="0 0 1184 580" xmlns="http://www.w3.org/2000/svg">
+    <!-- 左：程序 -->
+    <rect class="frame" x="16" y="40" width="512" height="524"/>
+    <text class="ft" x="272" y="62">link_anything 程序 · router serve（常驻）</text>
+    <text class="fs" x="272" y="80">每 0.3 秒扫一轮队列、每 5 秒巡检一轮——所有消息只经它投递</text>
+    <rect class="soft" x="32" y="92" width="476" height="326"/>
+
+    <rect class="box" id="bQ" x="48" y="120" width="452" height="56"/>
+    <text class="bl" x="64" y="143">① 收件队列 <tspan class="mono">data/queue/msgs</tspan></text>
+    <text class="bdl" id="bQ-d" x="64" y="163">盲发先落这里：agent 之间互不直连</text>
+
+    <rect class="box" id="bD" x="48" y="194" width="452" height="56"/>
+    <text class="bl" id="bD-t" x="64" y="217">② 裁决：查拓扑 <tspan class="mono">data/edges</tspan></text>
+    <text class="bdl" id="bD-d" x="64" y="237">有出边就投；一条出边都没有就退回</text>
+
+    <rect class="box" id="bI" x="48" y="268" width="452" height="64"/>
+    <text class="bl" x="64" y="292">收件箱 <tspan class="mono">data/inbox/&lt;名字&gt;</tspan></text>
+    <text class="bdl" id="bI-d" x="64" y="314">消息在这里等主人</text>
+
+    <rect class="box" id="bS" x="48" y="350" width="452" height="56"/>
+    <text class="bl" x="64" y="373">③ 唤醒巡检 sweep：每 5 秒一轮</text>
+    <text class="bdl" id="bS-d" x="64" y="393">有信＋空闲满 60 秒＋不在冷却期 → 写唤醒请求</text>
+
+    <!-- 图例 -->
+    <rect class="box" x="32" y="446" width="476" height="100"/>
+    <text class="bl" x="48" y="468">图例</text>
+    <text class="bdl" x="504" y="468" text-anchor="end">线走完变淡留痕；点下面的步骤可跳转</text>
+    <g class="pill" transform="translate(88,486)">
+      <rect x="-36" y="-11" width="72" height="22" rx="11" fill="#1a56c4" stroke="#1a56c4"/>
+      <text y="0" text-anchor="middle" dominant-baseline="central" fill="#fff">「消息」</text>
+    </g>
+    <text class="bdl" x="140" y="490">正向：main → timer——消息与注入</text>
+    <g class="pill" transform="translate(88,510)">
+      <rect x="-36" y="-11" width="72" height="22" rx="11" fill="#d3600c" stroke="#d3600c"/>
+      <text y="0" text-anchor="middle" dominant-baseline="central" fill="#fff">「回信」</text>
+    </g>
+    <text class="bdl" x="140" y="514">反向：timer → main——回信与注入</text>
+    <g class="pill" transform="translate(88,534)">
+      <rect x="-36" y="-11" width="72" height="22" rx="11" fill="#fff" stroke="#1a56c4" stroke-dasharray="4 3"/>
+      <text y="0" text-anchor="middle" dominant-baseline="central" fill="#1a56c4">控制信息</text>
+    </g>
+    <text class="bdl" x="140" y="538">唤醒请求、触发语——只有名字，不含消息内容</text>
+
+    <!-- 右：ZCode -->
+    <rect class="frame" x="580" y="40" width="584" height="524"/>
+    <text class="ft" x="872" y="62">ZCode——agent 层住在这里</text>
+    <text class="fs" x="872" y="80">每个 agent＝一个会话＋link 身份；值守负责叫醒，钩子负责把消息送进上下文</text>
+    <rect class="subframe" x="596" y="90" width="552" height="262"/>
+    <text class="fs" x="872" y="106">Agent 层（部门＝harness）</text>
+
+    <rect class="box" id="bM" x="616" y="120" width="240" height="56"/>
+    <text class="bl" x="664" y="145">main@link</text>
+    <text class="bdl" id="bM-d" x="664" y="165">发送方</text>
+
+    <rect class="box" id="bT" x="616" y="268" width="240" height="64"/>
+    <text class="bl" x="664" y="293">timer@link</text>
+    <text class="bdl" id="bT-d" x="664" y="315">接收方 · 能力项「报时」</text>
+
+    <rect class="box" id="bK" x="596" y="398" width="270" height="150"/>
+    <text class="bl" x="644" y="421">值守会话 doorkeeper</text>
+    <text class="bdl" x="644" y="441">按 harness 部门登记；它不是 agent</text>
+    <text class="bdl" x="644" y="460">每分钟一条巡检语，闸门认出才放行</text>
+    <text class="bdl" x="644" y="479">wake-wait 挂等：每 0.3 秒看一眼队列</text>
+    <text class="bdl" id="kF" x="744" y="504"></text>
+    <text class="bdl" id="kR" x="744" y="526"></text>
+
+    <rect class="box" x="896" y="398" width="252" height="150"/>
+    <text class="bl" x="912" y="421">ZCode 平台机制（cli.py hook）</text>
+    <text class="bdl" x="912" y="441">UserPromptSubmit：开新一轮时</text>
+    <text class="bdl" x="912" y="458">取走收件箱、注入上下文</text>
+    <text class="bdl" x="912" y="477">PostToolUse：干活时隔 10 秒顺带收信</text>
+    <text class="bdl" x="912" y="495">PreToolUse：注册会话的工具静默放行</text>
+    <text class="bdl" x="912" y="513">SendToSession：把触发语投进会话</text>
+    <text class="bdl" x="912" y="531">CronCreate：每分钟一条巡检语</text>
+
+    <!-- 动态层：轨迹 → 胶囊 → 特效 -->
+    <g id="trails"></g>
+    <g id="pills"></g>
+    <g id="fx"></g>
+  </svg>
+  </figure>
+
+  <div class="caption" id="capbox">
+    <div class="cap-head"><span id="cap-dir" class="dir f">正向 1/6</span><span id="cap-tag" class="tag">①</span><b id="cap-name"></b></div>
+    <p id="cap-text"></p>
+  </div>
+  <input type="range" id="scrub" min="0" max="1000" step="1" value="0" aria-label="进度">
+  <ol id="steps" class="steps"></ol>
+</div>
+<p class="note">动画是示意节奏，不是实时。真机实测（2026-11-30 首测、12-03 复测）：main 问出这一问到 timer 被叫醒作答约 54 秒与 126 秒；唤醒请求写出 → 被值守认领 0.3 秒。</p>
+
+<h2>支撑这套通讯的五个设计原则</h2>
+<p class="step">1．<b>agent 盲发</b>：发送方只管把消息丢进队列，寻址、校验、投递、唤醒全是 router 的事。</p>
+<p class="step">2．<b>拓扑即管道</b>：谁能发给谁由接线的有向图决定，图上没有的连线一律不通——权限长在拓扑上。</p>
+<p class="step">3．<b>常驻路由</b>：router serve 是唯一常驻进程，消息、注册、拓扑、提问、唤醒都从它过；状态全部落盘（data/），进程重启不丢。</p>
+<p class="step">4．<b>唤醒与内容分离</b>：唤醒通道里只有「谁该醒」，内容永远躺在收件箱里等主人来取——两条通道互不污染。</p>
+<p class="step">5．<b>接线即信任</b>：注册进图的会话由 autoperm 自动放行工具调用；不在册的会话得不到这份信任。</p>
+
+<h2>通讯相关命令速查</h2>
+<table>
+  <tr><th>谁用</th><th>命令</th><th>作用</th></tr>
+  <tr><td>agent 侧</td><td><code>link register</code></td><td>把本会话注册成 agent（起名字、报部门）</td></tr>
+  <tr><td>agent 侧</td><td><code>link send</code></td><td>盲发一条消息（不带收件人）</td></tr>
+  <tr><td>agent 侧</td><td><code>link inbox</code></td><td>手动收信；平时由钩子在开新一轮时自动注入</td></tr>
+  <tr><td>agent 侧</td><td><code>link caps</code></td><td>声明自己的能力项；看能问哪些能力</td></tr>
+  <tr><td>agent 侧</td><td><code>link ask / answer / collect</code></td><td>按能力项提问（原地等答案）、回答、超时后再取</td></tr>
+  <tr><td>值守</td><td><code>link wake-wait</code></td><td>挂等唤醒请求，认领后拿到叫醒名单</td></tr>
+  <tr><td>操作者</td><td><code>link connect / disconnect / graph</code></td><td>接线、拆线、看整张拓扑</td></tr>
+  <tr><td>操作者</td><td><code>link serve / status / ui</code></td><td>启动 router、看状态、开可视化界面</td></tr>
+</table>
+
+<p class="foot">依据 main 分支代码绘制（2026-12-09）；模块与目录名均对照实现：link/router.py、link/wake.py、link/ask.py、link/cli.py、link/store.py。</p>
+
+<script>
+(function () {
+  'use strict';
+
+  var NS = 'http://www.w3.org/2000/svg';
+  var COLOR = { f: '#1a56c4', r: '#d3600c' };
+  var DIRNAME = { f: '正向', r: '反向' };
+  var $ = function (id) { return document.getElementById(id); };
+  var gTrail = $('trails'), gPill = $('pills'), gFx = $('fx');
+
+  // 路径坐标与图一同一套：左侧管道、右侧 agent，中间走廊
+  var P = {
+    fSend: 'M616,150 L454,150',
+    fD1: 'M454,150 L454,222', fD2: 'M454,222 L454,300',
+    fWake: 'M454,372 L554,372 L554,500 L690,500',
+    fTrig: 'M640,398 L640,326',
+    fIn: 'M454,300 L802,300',
+    rSend: 'M616,280 L554,280 L554,160 L436,160',
+    rD1: 'M436,160 L436,222', rD2: 'M436,222 L436,320',
+    rWake: 'M436,384 L544,384 L544,522 L690,522',
+    rTrig: 'M866,440 L874,440 L874,132 L858,132',
+    rIn: 'M436,320 L568,320 L568,154 L802,154'
+  };
+
+  // 胶囊：data＝消息本身（实心），ctrl＝控制信息（虚线框，不含消息内容）
+  var PILLS = {
+    q:  { text: '「现在几点」',     kind: 'data' },
+    a:  { text: '「现在是 20:15」', kind: 'data' },
+    w:  { text: '唤醒请求 timer',   kind: 'ctrl' },
+    w2: { text: '唤醒请求 main',    kind: 'ctrl' },
+    k:  { text: '触发语',           kind: 'ctrl' },
+    k2: { text: '触发语',           kind: 'ctrl' }
+  };
+
+  var BOXES = {
+    M: [616, 120, 240, 56], T: [616, 268, 240, 64], K: [596, 398, 270, 150],
+    Q: [48, 120, 452, 56], D: [48, 194, 452, 56], I: [48, 268, 452, 64], S: [48, 350, 452, 56]
+  };
+  var NODE = { Q: 'bQ-d', D: 'bD-d', I: 'bI-d', S: 'bS-d', M: 'bM-d', T: 'bT-d', kF: 'kF', kR: 'kR' };
+  Object.keys(NODE).forEach(function (key) { $(NODE[key]).dataset.static = $(NODE[key]).textContent; });
+
+  function st(dir, tag, name, dur, text, extra) {
+    var o = { dir: dir, tag: tag, name: name, dur: dur, text: text };
+    if (extra) { Object.keys(extra).forEach(function (k) { o[k] = extra[k]; }); }
+    return o;
+  }
+  function mv(pill, d, at, t, hide) { return { pill: pill, d: d, at: at, t: t, hide: !!hide }; }
+
+  // 两种走法共用的三步：写唤醒请求 → 值守认领 → 触发语叫醒
+  var WAKE_F = st('f', '③', '写唤醒请求', 3.8,
+    '巡检每 5 秒一轮：timer 收件箱有信、已空闲满 60 秒、不在 90 秒冷却期——router 写一条唤醒请求 `data/queue/wake/timer.json`。里面只有名字、会话 ID、时间，不含消息内容。',
+    { on: ['I', 'S'],
+      states: [[0, { S: 'timer：有信 ✓ 已空闲 61 秒 ✓ 不在冷却 ✓ → 写请求' }]],
+      moves: [mv('w', P.fWake, 0.8, 2.4)] });
+  var CLAIM_F = st('f', '④', '值守认领', 3.0,
+    '值守会话正挂着 `link wake-wait`（每 0.3 秒看一眼队列），按部门认领这条请求——名单里只有 timer 的名字与会话 ID。',
+    { on: ['K'], states: [[0.4, { kF: '→ 认领 ✓ 名单：timer' }]] });
+  var TRIG_F = st('f', '⑤', '触发语叫醒', 3.2,
+    '值守对 timer 的会话调用 SendToSession，原样投一句固定触发语「【link 值守唤醒】请处理收件箱中的新消息…」——同样不含消息内容。timer 的会话因此开新一轮。',
+    { on: ['K', 'T'],
+      states: [[2.2, { T: '被叫醒，开新一轮' }]],
+      moves: [mv('k', P.fTrig, 0.5, 1.6, true)] });
+
+  var SEND = [
+    st('f', '①', '盲发', 3.2,
+      'main 运行 `link send --body "现在几点"`。消息写进 `data/queue/msgs/`——main 不写收件人，也不知道 timer 在哪台机器、醒着没有。',
+      { on: ['M', 'Q'],
+        states: [[0, { M: '运行 link send…', Q: '「现在几点」来自 main · 等 router 取走' }]],
+        moves: [mv('q', P.fSend, 0.3, 2.0)] }),
+    st('f', '②', '查拓扑投递', 3.8,
+      'router 每 0.3 秒扫一轮队列，取出消息后查 `data/edges`：main → timer 接着线，消息就投进 timer 的收件箱 `data/inbox/timer/`。要是没接线，会原样退回 main。',
+      { on: ['Q', 'D', 'I'],
+        states: [[0, { Q: '', M: '已发出，空闲中…' }], [1.2, { D: 'edges：main → timer 接着线 ✓' }],
+                 [2.4, { I: 'inbox/timer/：「现在几点」· 等主人来收', D: '' }]],
+        moves: [mv('q', P.fD1, 0.2, 1.0), mv('q', P.fD2, 2.4, 1.0)] }),
+    WAKE_F, CLAIM_F, TRIG_F,
+    st('f', '⑥', '钩子注入', 3.6,
+      '这一轮开头，UserPromptSubmit 钩子把 timer 收件箱里的消息取走（移入归档）、注入 timer 的上下文：「[link 消息] 来自 main……现在几点」。timer 这才读到问题——正向到此完成。',
+      { on: ['I', 'T'],
+        states: [[0.4, { I: '' }], [2.9, { T: '已注入 1 条消息' }]],
+        moves: [mv('q', P.fIn, 0.4, 2.4)] }),
+    st('r', '⑥', '回信', 3.2,
+      'timer 运行 `link send --body "现在是 20:15"`。回信落进同一个 `data/queue/msgs/`，走的和提问一模一样的管道。',
+      { on: ['T', 'Q'],
+        states: [[0, { T: '运行 link send…', Q: '「现在是 20:15」来自 timer' }]],
+        moves: [mv('a', P.rSend, 0.3, 2.4)] }),
+    st('r', '②', '查拓扑投递·回程', 3.8,
+      'router 查 `data/edges`：timer → main 接着线，回信投进 main 的收件箱 `data/inbox/main/`。',
+      { on: ['Q', 'D', 'I'],
+        states: [[0, { Q: '', T: '已回信 ✓' }], [1.2, { D: 'edges：timer → main 接着线 ✓' }],
+                 [2.4, { I: 'inbox/main/：「现在是 20:15」', D: '' }]],
+        moves: [mv('a', P.rD1, 0.2, 1.0), mv('a', P.rD2, 2.4, 1.0)] }),
+    st('r', '③', '写唤醒请求·回程', 3.6,
+      'main 发完问就空闲了。巡检发现它收件箱有信、已空闲满 60 秒，写唤醒请求 `data/queue/wake/main.json`。',
+      { on: ['I', 'S'],
+        states: [[0, { S: 'main：有信 ✓ 已空闲 61 秒 ✓ → 写请求' }]],
+        moves: [mv('w2', P.rWake, 0.8, 2.4)] }),
+    st('r', '④', '值守认领·回程', 2.6,
+      '值守的 wake-wait 认领请求，名单：main。',
+      { on: ['K'], states: [[0.4, { kR: '→ 认领 ✓ 名单：main' }]] }),
+    st('r', '⑤', '触发语叫醒·回程', 3.6,
+      '值守对 main 的会话调用 SendToSession，投的是同一句触发语。main 的会话开新一轮。',
+      { on: ['K', 'M'],
+        states: [[3.0, { M: '被叫醒，开新一轮' }]],
+        moves: [mv('k2', P.rTrig, 0.3, 2.6, true)] }),
+    st('r', '⑥', '钩子注入·回程', 4.0,
+      '钩子取走 main 收件箱里的回信、注入上下文：「[link 消息] 来自 timer……现在是 20:15」。一问一答闭环。',
+      { on: ['I', 'M'],
+        states: [[0.4, { I: '' }], [3.0, { M: '已注入 1 条消息' }]],
+        moves: [mv('a', P.rIn, 0.4, 2.5)] })
+  ];
+
+  var ASK = [
+    st('f', '', '提问', 4.0,
+      'main 运行 `link ask "报时" --body "现在几点"`。提问写进 `data/queue/msgs/`（本地另记一份到 `data/outbox/main/`），然后这次调用原地等答案：每 0.3 秒看一眼登记，每 10 秒报一次心跳。',
+      { on: ['M', 'Q'],
+        states: [[0, { M: 'link ask 原地等答案…', Q: '「现在几点」→ 问能力项「报时」' }]],
+        moves: [mv('q', P.fSend, 0.3, 2.0)] }),
+    st('f', '', '按登记路由', 4.0,
+      'router 取出提问，不查拓扑：`data/caps` 里声明「报时」的是 timer，而且和 main 双向接着线——于是登记到 `data/asks/`，把问题投进 timer 的收件箱，并附上可以直接照抄的 answer 命令。',
+      { on: ['Q', 'D', 'I'],
+        states: [[0, { Q: '' }], [1.2, { D: 'caps：「报时」→ timer（双向接着）✓' }],
+                 [2.4, { I: 'inbox/timer/：[link 提问]「现在几点」', D: '' }]],
+        moves: [mv('q', P.fD1, 0.2, 1.0), mv('q', P.fD2, 2.4, 1.0)] }),
+    WAKE_F, CLAIM_F, TRIG_F,
+    st('f', '⑥', '钩子注入', 4.0,
+      'timer 的会话开新一轮，钩子把问题注入上下文：「[link 提问] 来自 main，问的是你的能力项「报时」。问题原文：现在几点。回答：link answer <编号> --body …」。',
+      { on: ['I', 'T'],
+        states: [[0.4, { I: '' }], [2.9, { T: '已注入 1 条提问' }]],
+        moves: [mv('q', P.fIn, 0.4, 2.4)] }),
+    st('r', '⑥', '回答', 3.2,
+      'timer 运行 `link answer <编号> --body "现在是 20:15"`。回答落进 `data/queue/msgs/`。',
+      { on: ['T', 'Q'],
+        states: [[0, { T: '运行 answer…', Q: '「现在是 20:15」→ 提问方的回答' }]],
+        moves: [mv('a', P.rSend, 0.3, 2.4)] }),
+    st('r', '', '按登记投回', 4.0,
+      'router 核对提问登记：确实是问 timer 的、还没答过、timer → main 的线还在——回答投进 main 的收件箱，登记标记「已回答」。',
+      { on: ['Q', 'D', 'I'],
+        states: [[0, { Q: '', T: '已回答 ✓' }], [1.2, { D: 'asks/<编号>：问的是 timer ✓ 未答 ✓ 线在 ✓' }],
+                 [2.4, { I: 'inbox/main/：[link 回答]「现在是 20:15」', D: '' }]],
+        moves: [mv('a', P.rD1, 0.2, 1.0), mv('a', P.rD2, 2.4, 1.0)] }),
+    st('r', '', '原地等的 ask 返回', 4.4,
+      'main 那次 `link ask` 调用看到登记已回答，从自己的收件箱取走答案、打印结果后返回。main 一直在等、没空闲过，所以回程不需要叫醒。',
+      { on: ['I', 'M'],
+        states: [[0.4, { I: '' }], [3.0, { M: 'ask 返回 ✓' }]],
+        moves: [mv('a', P.rIn, 0.4, 2.5)] })
+  ];
+
+  var MODES = {
+    send: { steps: SEND, dTitle: '② 裁决：查拓扑 <tspan class="mono">data/edges</tspan>',
+            group: { f: '正向 · main 盲发「现在几点」→ timer', r: '反向 · timer 回信 → main' } },
+    ask:  { steps: ASK, dTitle: '裁决：按能力项与提问登记路由',
+            group: { f: '正向 · main 提问「现在几点」→ timer', r: '反向 · timer 回答 → main' } }
+  };
+
+  // ---- 时间轴：render(T) 是时间的纯函数，拖进度条、点步骤都能跳 ----
+  var timeline = null, mode = 'send', chips = [], curHud = -1;
+  var T = 0, playing = false, speed = 1, last = 0, scrubbing = false;
+
+  function build(steps) {
+    [gTrail, gPill, gFx].forEach(function (g) { g.innerHTML = ''; });
+    var t0 = 0, counts = { f: 0, r: 0 }, moves = [], byPill = {};
+    steps.forEach(function (s) { s.t0 = t0; t0 += s.dur; counts[s.dir] += 1; s.n = counts[s.dir]; });
+    steps.forEach(function (s) {
+      s.of = counts[s.dir];
+      (s.moves || []).forEach(function (m) {
+        var probe = document.createElementNS(NS, 'path');       // 量长度、取点用的原路径
+        probe.setAttribute('d', m.d); probe.setAttribute('fill', 'none');
+        gFx.appendChild(probe);
+        var el = document.createElementNS(NS, 'path');          // 画出来的轨迹
+        el.setAttribute('fill', 'none');
+        el.setAttribute('class', 'trail ' + s.dir + (PILLS[m.pill].kind === 'ctrl' ? ' ctrl' : ''));
+        el.style.opacity = 0;
+        gTrail.appendChild(el);
+        var o = { pill: m.pill, dir: s.dir, el: el, probe: probe, len: probe.getTotalLength(),
+                  start: s.t0 + m.at, t: m.t, hide: m.hide };
+        moves.push(o);
+        (byPill[m.pill] = byPill[m.pill] || []).push(o);
+      });
+    });
+    var pills = {};
+    Object.keys(byPill).forEach(function (id) {
+      var g = document.createElementNS(NS, 'g');
+      g.setAttribute('class', 'pill');
+      var r = document.createElementNS(NS, 'rect');
+      var t = document.createElementNS(NS, 'text');
+      t.setAttribute('text-anchor', 'middle');
+      t.setAttribute('dominant-baseline', 'central');
+      t.textContent = PILLS[id].text;
+      g.appendChild(r); g.appendChild(t); gPill.appendChild(g);
+      var w = Math.ceil(t.getComputedTextLength()) + 16;        // 先量再藏：藏着量不出宽度
+      r.setAttribute('x', -w / 2); r.setAttribute('y', -11);
+      r.setAttribute('width', w); r.setAttribute('height', 22); r.setAttribute('rx', 11);
+      g.style.display = 'none';
+      pills[id] = { id: id, g: g, r: r, t: t, moves: byPill[id] };
+    });
+    var ripples = {};
+    Object.keys(BOXES).forEach(function (b) {
+      var r = document.createElementNS(NS, 'rect');
+      r.setAttribute('class', 'ripple'); r.setAttribute('fill', 'none'); r.style.display = 'none';
+      gFx.appendChild(r); ripples[b] = r;
+    });
+    return { steps: steps, total: t0, moves: moves, pills: pills, ripples: ripples };
+  }
+
+  var ease = function (p) { return p * p * (3 - 2 * p); };
+  var clamp01 = function (v) { return Math.min(Math.max(v, 0), 1); };
+
+  function partial(probe, len) {                               // 把路径截到 len 长度：轨迹跟着胶囊头画
+    var n = Math.max(2, Math.ceil(len / 6)), d = '';
+    for (var k = 0; k <= n; k++) {
+      var pt = probe.getPointAtLength(len * k / n);
+      d += (k ? ' L' : 'M') + pt.x.toFixed(1) + ',' + pt.y.toFixed(1);
+    }
+    return d;
+  }
+
+  function place(pl, tc) {
+    var act = null;
+    for (var i = 0; i < pl.moves.length; i++) {                // 最后一段已开始的移动：没轮到的在原地等
+      if (tc >= pl.moves[i].start) { act = pl.moves[i]; } else { break; }
+    }
+    if (!act) { pl.g.style.display = 'none'; return; }
+    var p = clamp01((tc - act.start) / act.t);
+    if (act.hide && p >= 1) { pl.g.style.display = 'none'; return; }
+    var pt = act.probe.getPointAtLength(act.len * ease(p));
+    pl.g.style.display = '';
+    pl.g.setAttribute('transform', 'translate(' + pt.x.toFixed(1) + ',' + pt.y.toFixed(1) + ')');
+    var ctrl = PILLS[pl.id].kind === 'ctrl', c = COLOR[act.dir];
+    pl.r.style.fill = ctrl ? '#fff' : c;
+    pl.r.setAttribute('stroke', c);
+    pl.r.setAttribute('stroke-dasharray', ctrl ? '4 3' : 'none');
+    pl.t.style.fill = ctrl ? c : '#fff';
+  }
+
+  function updateHud(cur, i) {
+    if (curHud === i) { return; }
+    curHud = i;
+    $('cap-dir').textContent = DIRNAME[cur.dir] + ' ' + cur.n + '/' + cur.of;
+    $('cap-dir').className = 'dir ' + cur.dir;
+    $('cap-tag').textContent = cur.tag || '';
+    $('cap-name').textContent = cur.name;
+    $('cap-text').innerHTML = cur.text.replace(/`([^`]+)`/g, '<code>$1</code>');
+    $('capbox').classList.toggle('r', cur.dir === 'r');
+    chips.forEach(function (li, k) { li.classList.toggle('on', k === i); });
+  }
+
+  function render(time) {
+    var tl = timeline;
+    var tc = Math.min(Math.max(time, 0), tl.total);
+    var i = tl.steps.length - 1, local = tl.steps[i].dur;
+    for (var k = 0; k < tl.steps.length; k++) {
+      if (tc < tl.steps[k].t0 + tl.steps[k].dur) { i = k; local = tc - tl.steps[k].t0; break; }
+    }
+    var cur = tl.steps[i];
+
+    // 盒子里的一行状态：先清回静态说明，再按时间顺序铺上去
+    Object.keys(NODE).forEach(function (key) {
+      var el = $(NODE[key]);
+      el.textContent = el.dataset.static; el.style.fill = '';
+    });
+    for (var j = 0; j <= i; j++) {
+      (function (s, last) {
+        (s.states || []).forEach(function (row) {
+          if (last && local < row[0]) { return; }
+          Object.keys(row[1]).forEach(function (key) {
+            var el = $(NODE[key]);
+            el.textContent = row[1][key];
+            if (row[1][key]) { el.style.fill = COLOR[s.dir]; }
+          });
+        });
+      })(tl.steps[j], j === i);
+    }
+
+    Object.keys(BOXES).forEach(function (b) {
+      $('b' + b).classList.remove('hl-f', 'hl-r');
+    });
+    (cur.on || []).forEach(function (b) { $('b' + b).classList.add('hl-' + cur.dir); });
+
+    // 没有位移的步骤（值守认领）用外扩的涟漪表示“这里在动”
+    var hasMove = !!(cur.moves && cur.moves.length);
+    Object.keys(tl.ripples).forEach(function (b) {
+      var r = tl.ripples[b], on = !hasMove && (cur.on || []).indexOf(b) >= 0;
+      r.style.display = on ? '' : 'none';
+      if (!on) { return; }
+      var p = (local * 1.6) % 1, bx = BOXES[b], e = 4 + 10 * p;
+      r.setAttribute('x', bx[0] - e); r.setAttribute('y', bx[1] - e);
+      r.setAttribute('width', bx[2] + 2 * e); r.setAttribute('height', bx[3] + 2 * e);
+      r.setAttribute('stroke', COLOR[cur.dir]); r.style.opacity = (1 - p) * 0.8;
+    });
+
+    tl.moves.forEach(function (m) {
+      var p = clamp01((tc - m.start) / m.t);
+      if (p <= 0) { m.el.style.opacity = 0; return; }
+      m.el.setAttribute('d', partial(m.probe, m.len * ease(p)));
+      m.el.style.opacity = p < 1 ? 1 : 0.45;
+    });
+    Object.keys(tl.pills).forEach(function (id) { place(tl.pills[id], tc); });
+
+    if (!scrubbing) { $('scrub').value = Math.round(tc / tl.total * 1000); }
+    updateHud(cur, i);
+  }
+
+  // ---- 控件 ----
+  function setPlaying(v) {
+    playing = v;
+    $('play').textContent = v ? '⏸ 暂停' : (T >= timeline.total ? '↺ 重放' : '▶ 播放');
+  }
+
+  function buildChips(steps, labels) {
+    var ol = $('steps');
+    ol.innerHTML = ''; chips = [];
+    var lastDir = null;
+    steps.forEach(function (s, k) {
+      if (s.dir !== lastDir) {
+        lastDir = s.dir;
+        var g = document.createElement('li');
+        g.className = 'group ' + s.dir; g.textContent = labels[s.dir];
+        ol.appendChild(g);
+      }
+      var li = document.createElement('li'), b = document.createElement('button');
+      li.className = 'chip ' + s.dir; b.type = 'button';
+      b.innerHTML = '<span class="tag">' + (s.tag || s.n) + '</span>' + s.name;
+      b.addEventListener('click', function () { T = s.t0; curHud = -1; render(T); });
+      li.appendChild(b); ol.appendChild(li); chips.push(li);
+    });
+  }
+
+  function setMode(m) {
+    mode = m;
+    Array.prototype.forEach.call(document.querySelectorAll('.modes button'), function (b) {
+      b.classList.toggle('on', b.getAttribute('data-mode') === m);
+    });
+    $('bD-t').innerHTML = MODES[m].dTitle;
+    timeline = build(MODES[m].steps);
+    buildChips(timeline.steps, MODES[m].group);
+    T = 0; curHud = -1; render(0); setPlaying(true);
+  }
+
+  Array.prototype.forEach.call(document.querySelectorAll('.modes button'), function (b) {
+    b.addEventListener('click', function () {
+      if (b.getAttribute('data-mode') !== mode) { setMode(b.getAttribute('data-mode')); }
+    });
+  });
+  $('play').addEventListener('click', function () {
+    if (!playing && T >= timeline.total) { T = 0; }
+    setPlaying(!playing);
+  });
+  $('replay').addEventListener('click', function () { T = 0; curHud = -1; render(0); setPlaying(true); });
+  $('speed').addEventListener('change', function () { speed = parseFloat(this.value); });
+  $('scrub').addEventListener('input', function () {
+    scrubbing = true; T = this.value / 1000 * timeline.total; curHud = -1; render(T);
+  });
+  $('scrub').addEventListener('change', function () { scrubbing = false; });
+
+  function tick(ts) {
+    if (!last) { last = ts; }
+    var dt = Math.min(0.1, (ts - last) / 1000);
+    last = ts;
+    if (playing) {
+      T += dt * speed;
+      if (T >= timeline.total) {
+        if ($('loop').checked) { if (T >= timeline.total + 2.4) { T = 0; curHud = -1; } }
+        else { T = timeline.total; setPlaying(false); }
+      }
+      render(T);
+    }
+    requestAnimationFrame(tick);
+  }
+
+  // ---- 启动：地址栏带 #mode=…&t=… 时定在那一帧（导出图片用），否则滚到可视区自动播放 ----
+  var init = {};
+  location.hash.replace(/^#/, '').split('&').forEach(function (kv) {
+    var p = kv.split('=');
+    if (p[0]) { init[p[0]] = decodeURIComponent(p[1] || ''); }
+  });
+  setMode(init.mode === 'ask' ? 'ask' : 'send');
+  if (init.t !== undefined) {
+    setPlaying(false);
+    T = init.t === 'end' ? timeline.total : parseFloat(init.t);
+    curHud = -1; render(T);
+  } else {
+    setPlaying(false);
+    if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches && 'IntersectionObserver' in window) {
+      var started = false, resume = false;
+      new IntersectionObserver(function (es) {
+        es.forEach(function (e) {
+          if (e.isIntersecting) {
+            if (!started || resume) { started = true; resume = false; setPlaying(true); }
+          } else if (playing) { resume = true; setPlaying(false); }
+        });
+      }, { threshold: 0.3 }).observe($('anim'));
+    }
+  }
+  requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>
