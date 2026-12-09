@@ -28,7 +28,7 @@ POLL = 2.0                               # 图标跟着 router 状态刷新的�
 DOUBLE_CLICK = 0.5                       # 两次开网页相隔不到这么久，第二次不算（Windows 双击间隔的缺省值）
 # run() 返回前等在途的后台动作收尾的上限（秒）：启停各要等心跳，最多 ops.START_WAIT 秒
 JOIN_WAIT = ops.START_WAIT + 2.0
-COLORS = {'on': (46, 160, 67), 'off': (125, 125, 125)}      # 绿＝router 在线；灰＝不在线
+COLORS = {'off': (125, 125, 125), 'on': (46, 160, 67), 'warn': (229, 83, 75)}   # 灰＝不在线；绿＝在线且跨机全通；红＝在线但有跨机断
 TOOLTIP = {'on': 'link：router 在线', 'off': 'link：router 不在线'}
 MENU_OPEN = '打开界面'
 MENU_START = '启动 router'
@@ -171,12 +171,15 @@ def _console_python():
 
 
 def make_icons(Image, ImageDraw):
-    """两种状态的图标：64×64 的圆点加白色描边（画法同参照工程 changan_chennel）。"""
+    """三种状态的图标：64×64 的圆角 L 加白色描边（大写 L＝link；白描边画法同参照工程
+    changan_chennel 的圆点——色块之下垫一圈放大两像素的白色同形）。"""
     icons = {}
     for state, (r, g, b) in COLORS.items():
         image = Image.new('RGBA', (64, 64), (0, 0, 0, 0))
-        ImageDraw.Draw(image).ellipse(
-            (5, 5, 59, 59), fill=(r, g, b, 255), outline=(255, 255, 255, 255), width=4)
+        draw = ImageDraw.Draw(image)
+        for grow, color in ((2, (255, 255, 255, 255)), (0, (r, g, b, 255))):
+            draw.rounded_rectangle((12 - grow, 6 - grow, 26 + grow, 58 + grow), radius=4 + grow, fill=color)
+            draw.rounded_rectangle((12 - grow, 44 - grow, 54 + grow, 58 + grow), radius=4 + grow, fill=color)
         icons[state] = image
     return icons
 

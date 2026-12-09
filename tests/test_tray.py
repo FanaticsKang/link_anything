@@ -24,6 +24,7 @@ TOKEN = 'test-token'
 URL = 'http://127.0.0.1:8787/#token=' + TOKEN       # 只搭图标这一层的单测用的地址（run 那一层用真服务给的地址）
 GREEN = (46, 160, 67, 255)
 GRAY = (125, 125, 125, 255)
+RED = (229, 83, 75, 255)
 
 
 def _real_libs():
@@ -137,6 +138,9 @@ class _FakeImageDraw:
         self.image = image
 
     def ellipse(self, bbox, fill=None, outline=None, width=1):
+        self.image.fill = fill
+
+    def rounded_rectangle(self, bbox, radius=0, fill=None, outline=None, width=1):
         self.image.fill = fill
 
 
@@ -470,6 +474,11 @@ class TestTrayIcon(_TrayCase):
         t.refresh()
         self.assertEqual((icon.icon.fill, icon.title, icon.icon_sets), (GRAY, 'link：router 不在线', 2))
 
+    def test_make_icons_draws_three_rounded_l_shapes(self):
+        icons = tray.make_icons(self.pil.Image, self.pil.ImageDraw)
+        self.assertEqual(set(icons), {'off', 'on', 'warn'})
+        self.assertEqual([icons[s].fill for s in ('off', 'on', 'warn')], [GRAY, GREEN, RED])
+
     def test_menu_is_four_items_and_open_is_the_default(self):
         menu = self.make_tray()._icon.menu
         self.assertEqual(menu_texts(self.fake, menu), ['打开界面', '启动 router', '停止 router', '退出'])
@@ -581,7 +590,7 @@ class TestTrayIcon(_TrayCase):
             self.skipTest('这台机器上没装 pystray／Pillow')
         pystray, Image, ImageDraw = self.real_libs
         t = tray.Tray(self.real_libs, alive=lambda: False, url=URL, start=mock.Mock(), stop=mock.Mock())
-        self.assertEqual([(i.mode, i.size) for i in t._icons.values()], [('RGBA', (64, 64))] * 2)
+        self.assertEqual([(i.mode, i.size) for i in t._icons.values()], [('RGBA', (64, 64))] * 3)
         self.assertEqual(menu_texts(pystray, t._icon.menu), ['打开界面', '启动 router', '停止 router', '退出'])
         self.assertEqual((t._icon.title, t._icon.visible), ('link：router 不在线', False))
         t._alive = lambda: True
