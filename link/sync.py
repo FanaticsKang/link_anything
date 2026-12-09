@@ -700,7 +700,7 @@ class SshTransport:
                 command = sync_command(self.rec['python'], self.rec['cli'],
                                        self.rec['machine'], url)
                 # 经模块属性取（remote.run_tunnel_ssh）：测试 patch link.remote 的
-                # 这个名字才拦得住——与 router 挂桥用 bridge.Bridge 同一个道理
+                # 这个名字才拦得住——用点取的是调用时刻的模块属性
                 rc, out, err = remote.run_tunnel_ssh(host=self.rec['host'],
                                                      port=self.rec.get('port'),
                                                      key=self.rec.get('key'),
@@ -810,8 +810,7 @@ def next_delay(state: dict, now: float, last_cycle, last_change) -> float:
     return max(0.0, interval - (now - last_cycle))
 
 
-# 对面要跑 link 的全部模块（sync-probe 逐个 import 的清单）：桥那一族（bridge/
-# bridgegw/wbcdp）不在对面跑，不列
+# 对面要跑 link 的全部模块（sync-probe 逐个 import 的清单）
 LINK_MODULES = ('ported', 'dept', 'store', 'wake', 'ask', 'ops', 'machines', 'remote',
                 'sync', 'router', 'cli', 'ui')
 

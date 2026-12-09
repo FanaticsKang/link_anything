@@ -36,7 +36,7 @@ from link.ported import (
 )
 
 MAX_BODY = 8000
-# answer 通道单独放宽（WorkBuddy 桥设计 §6.13）；send/ask 仍 MAX_BODY
+# answer 通道单独放宽（2026-12-01 桥接设计 §6.13 定的值，沿用）；send/ask 仍 MAX_BODY
 MAX_ANSWER_BODY = 32000
 RESERVED_NAME = 'link'
 QUEUE_KINDS = ('msgs', 'regs', 'topo', 'caps')

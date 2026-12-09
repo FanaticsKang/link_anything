@@ -649,7 +649,7 @@ class TestHarnessView(UiChromeCase):
         rid = self.seed_delete()
         self.open_ui()
         self.wait("!document.getElementById('modal').hidden")
-        # 挂住快照：404 之后对话框要靠 POST 自己关，不能等下一轮（同 TestBridgeView 的手法）
+        # 挂住快照：404 之后对话框要靠 POST 自己关，不能等下一轮
         self.js("(() => { const real = window.request; window.request = (path, options) => "
                 "path === '/api/state' ? new Promise(() => {}) : real(path, options); return 0; })()")
         time.sleep(2.6)

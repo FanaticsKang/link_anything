@@ -1,5 +1,5 @@
 """tests/cdp：通用 CDP 传输层（原 link/wbws.py 全文＋link/wbcdp.py 的 CDP 客户端层
-＋原 tests/wbhelpers.py 的 FakeWSServer），2026-12-09 WorkBuddy 桥移除时搬来此处。
+＋原 tests/wbhelpers.py 的 FakeWSServer），2026-12-09 桥移除时搬来此处。
 
 桥删后生产不再驱动 Chrome，本文件的唯一消费者是页面测试夹具（tests/uichrome.py 起
 无头 Chrome 驱动真页面）——所以落在 tests/ 而不是 link/：生产不留无消费者的代码。
