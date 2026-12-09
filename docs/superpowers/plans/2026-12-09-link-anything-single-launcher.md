@@ -15,7 +15,7 @@
 ## Global Constraints
 
 - **测试命令**：单模块 `"C:\Users\kang\AppData\Local\Programs\Python\Python312\python.exe" -m unittest tests.test_remote -v`；全量 `"C:\Users\kang\AppData\Local\Programs\Python\Python312\python.exe" -m unittest discover -s tests -t .`。都在仓库根目录执行。本机没有 pytest；PATH 上排第一的 python/pythonw 是 conda 的，**一律用 Python312 全路径**。
-- **基线**：`main@22bedb4` 全量 `Ran 909 tests`＋1 skip＋1 基线 warning（22bedb4 合并时实跑，约 285s）。开工先实跑确认；不是这个形状先停下报告，不要往下做。
+- **基线**：`main@22bedb4` 全量 `Ran 909 tests`＋1 skip＋1 基线 warning 是**无 pystray 的会话 python 口径**（22bedb4 合并时实跑）；**Python312（有 pystray）同树应为 910 跑、0 skip**（推算：本次删 2 测后 Python312 实测 908，加回 2 即 910）。开工实跑先分清自己用的解释器，再比对应口径的数字；1 基线 warning＝WinError 10038，两口径都有。
 - **不动的东西**：`link/cli.py`、`link/store.py`、`link/router.py`、`link/ops.py`、`link/sync.py`、`link/tray.py`、`link/ui.py`、`link/static/*` 一行不改；本次只动 `link/remote.py`、`start.cmd`、`tests/test_remote.py`。
 - **cmd 批处理只许 ASCII＋CRLF**；rem 行里不许出现 `<` `>` `|` 字符（cmd 连 rem 行都解析重定向）。D1 的六行内容是探针实测过的形状，**逐字照抄，不得改写**。
 - **提交**：功能分支 `single-launcher`（基点 `main@22bedb4`）；说明照仓库惯例 `类型(范围)：中文一句话`；**不推送**（推不推 origin 由用户定）。主检出里与本次无关的未跟踪文件（`.zcode/`、`bubble_sort.*`、另一份 peer-centers spec）不进任何提交——`git add` 只点名本任务的文件。
@@ -287,6 +287,11 @@ git -C "C:\Users\kang\Documents\project\link_anything" branch -d single-launcher
 ```
 
 Expected: main 快进到 Task 2 的 fix 提交。**不推送**——推不推 origin 由用户定。
+
+- [ ] **Step 2: 合并后复跑受影响模块（终审 I1 的教训：checkout/merge 会用 blob 重写工作树，绿跑验证的是磁盘而非提交）**
+
+Run: `"C:\Users\kang\AppData\Local\Programs\Python\Python312\python.exe" -m unittest tests.test_remote`（仓库根目录）
+Expected: 全绿 `OK`。红了停下报告，不要继续。
 
 ---
 
