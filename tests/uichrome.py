@@ -1,20 +1,60 @@
 """界面页面行为测试共用的无头 Chrome 夹具：类级起一个带调试端口的无头 Chrome（一个临时
 profile），每条用例自己起一个界面服务（临时数据根＋随机端口），把 Chrome 里那个标签导航到
 带令牌的地址，再经 CDP 在页面里执行 JS 读 DOM、点按钮。找不到 Chrome 的机器上整个用例类
-skip。只依赖标准库与 link.wbcdp（find_page／CDPPage）；复用 tests.wbchrome 的找 Chrome、
-拿空闲端口两样。不起 ui.run——它会打开操作者的默认浏览器。"""
+skip。只依赖标准库与 tests.cdp（find_page／CDPPage）；找 Chrome、拿空闲端口、直连 GET
+三样帮手在本文件自带（原 tests/wbchrome.py 的，2026-12-09 桥移除时搬入）。不起 ui.run——
+它会打开操作者的默认浏览器。"""
 import json
+import os
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
 import time
 import unittest
+import urllib.request
 from pathlib import Path
 
-from link import ui, wbcdp
+from link import ui
 from link.store import Store
-from tests.wbchrome import CHROME, free_port, http_get
+from tests import cdp
+
+
+def find_chrome():
+    """找本机 Chrome：PATH 里的 chrome 优先，再扫常见安装路径；找不到返回 None。"""
+    path = shutil.which('chrome')
+    if path:
+        return path
+    candidates = [
+        r'C:\Program Files\Google\Chrome\Application\chrome.exe',
+        r'C:\Program Files (x86)\Google\Chrome\application\chrome.exe',
+        os.path.join(os.environ.get('LOCALAPPDATA', ''),
+                     r'Google\Chrome\application\chrome.exe'),
+    ]
+    for candidate in candidates:
+        if candidate and os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+CHROME = find_chrome()
+
+
+def free_port():
+    """拿一个此刻没人监听的回环端口（bind 拿号后立刻关掉）。"""
+    s = socket.socket()
+    s.bind(('127.0.0.1', 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def http_get(url, timeout=2.0):
+    """直连 GET（空代理 opener，绕开常驻系统代理）；失败抛 OSError。"""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(url, timeout=timeout) as resp:
+        return resp.read()
 
 TOKEN = 'tok-page'
 # 页面拆分（2026-12-03）后脚本走 /static/ 外部文件异步加载：导航返回时脚本可能还没执行，原来的
@@ -71,7 +111,7 @@ class UiChromeCase(unittest.TestCase):
 
     def open_ui(self):
         """把 Chrome 的标签导航到界面地址，等第一份快照上屏。之后用 self.js 取 DOM、self.click 点。"""
-        self.page = wbcdp.CDPPage(wbcdp.find_page(self.port, '', timeout=10.0), timeout=10.0)
+        self.page = cdp.CDPPage(cdp.find_page(self.port, '', timeout=10.0), timeout=10.0)
         self.addCleanup(self.page.close)
         self.page.send('Page.navigate', {'url': self.server.url})
         self.wait(READY)
@@ -94,7 +134,7 @@ class UiChromeCase(unittest.TestCase):
             try:
                 if self.page.evaluate(cond):
                     return
-            except wbcdp.CDPError:
+            except cdp.CDPError:
                 pass
             time.sleep(0.1)
         raise AssertionError('页面没在 %s 秒内满足：%s' % (timeout, cond))

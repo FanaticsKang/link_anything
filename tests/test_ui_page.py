@@ -6,8 +6,7 @@ from unittest import mock
 
 from link import ops
 from link.ported import now, read_json, write_json
-from tests.uichrome import UiChromeCase
-from tests.wbchrome import free_port
+from tests.uichrome import UiChromeCase, free_port
 
 
 def msg(mid, sender, body, ts, **extra):

@@ -1,9 +1,9 @@
-"""wbws.py 测试：握手、echo、双向大帧（16 位/64 位长度档）、分片重组、
+"""tests/cdp.py 测试：握手、echo、双向大帧（16 位/64 位长度档）、分片重组、
 ping 回 pong 后照常收数、对端 close 抛 WSError、等待超时抛 TimeoutError。"""
 import unittest
 
-from link import wbws
-from tests.wbhelpers import FakeWSServer
+from tests import cdp as wbws
+from tests.cdp import FakeWSServer
 
 
 def echo_handler(server):
