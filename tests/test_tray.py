@@ -264,6 +264,64 @@ class TestHelpers(_TrayCase):
         store.write_heartbeat()
         self.assertIs(tray._alive(store), True)
 
+    def test_broken_reads_machine_records_with_the_page_judgment(self):
+        from link import machines
+        store = Store(self.tmp)
+        self.assertEqual(tray._broken(store), [])              # 没有机器：空
+        def ready(name, sync):
+            machines.new_machine_record(store, name, 'host')
+            machines.update_machine(store, name, phase='ready', hooks_installed=True)
+            machines.update_sync(store, name, sync=sync, reason=None)
+        ready('changan', 'online')
+        ready('nurec', 'offline')
+        self.assertEqual(tray._broken(store), ['nurec'])       # offline 算断；按 machines 文件名序
+        machines.update_sync(store, 'changan', sync='none', reason=None)
+        self.assertEqual(tray._broken(store), ['changan', 'nurec'])   # 建好了没通过第一轮也算断
+
+    def test_broken_counts_only_ready_hooked_machines(self):
+        from link import machines
+        store = Store(self.tmp)
+        machines.new_machine_record(store, 'building', 'host')         # 建到一半
+        machines.update_machine(store, 'building', phase='deploying')
+        machines.update_sync(store, 'building', sync='offline', reason=None)
+        machines.new_machine_record(store, 'nohook', 'host')           # 就绪但钩子没装
+        machines.update_machine(store, 'nohook', phase='ready')
+        machines.update_sync(store, 'nohook', sync='offline', reason=None)
+        machines.new_machine_record(store, 'gone', 'host')             # 删光回 idle：记录留着
+        machines.update_machine(store, 'gone', phase='idle', hooks_installed=True)
+        machines.update_sync(store, 'gone', sync='offline', reason=None)
+        self.assertEqual(tray._broken(store), [])
+
+    def test_broken_skips_handbroken_records_and_weird_sync_values(self):
+        from link import machines
+        store = Store(self.tmp)
+        (self.tmp / 'machines').mkdir()
+        (self.tmp / 'machines' / 'bad.json').write_text(
+            '{"phase": "ready", "sync": "online"}', encoding='utf-8')   # 缺 machine 名：跳过
+        self.assertEqual(tray._broken(store), [])
+        machines.new_machine_record(store, 'weird', 'host')
+        machines.update_machine(store, 'weird', phase='ready', hooks_installed=True)
+        machines.update_sync(store, 'weird', sync='unknown', reason=None)
+        self.assertEqual(tray._broken(store), ['weird'])               # 不认识的 sync 值按断算
+
+    def test_broken_tolerates_a_failing_machine_listing(self):
+        store = Store(self.tmp)
+        with mock.patch('link.tray.machines.list_machines', side_effect=OSError('盘没了')):
+            self.assertEqual(tray._broken(store), [])                  # 清单读不出：按没有机器算
+
+    def test_connection_states(self):
+        from link import machines
+        store = Store(self.tmp)
+        self.assertEqual(tray._connection(store), ('off', []))         # 心跳不在：灰
+        store.write_heartbeat()
+        self.assertEqual(tray._connection(store), ('on', []))          # 在线、没断的机器：绿
+        machines.new_machine_record(store, 'changan', 'host')
+        machines.update_machine(store, 'changan', phase='ready', hooks_installed=True)
+        machines.update_sync(store, 'changan', sync='offline', reason=None)
+        self.assertEqual(tray._connection(store), ('warn', ['changan']))
+        machines.update_sync(store, 'changan', sync='online', reason=None)
+        self.assertEqual(tray._connection(store), ('on', []))          # 恢复了：回绿，名字消失
+
     def test_open_log_appends_into_a_log_that_did_not_exist(self):
         for line in ('第一行', '第二行'):
             with tray._open_log(self.root) as stream:   # 目录没有就建；追加不覆盖

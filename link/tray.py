@@ -20,7 +20,7 @@ import traceback
 import webbrowser
 from pathlib import Path
 
-from link import ops, ui
+from link import machines, ops, ui
 
 APP_TITLE = 'link_anything'              # 托盘图标的名字；致命错弹窗的标题是"<它> 启动失败"
 LOG_NAME = 'log/tray.log'
@@ -129,6 +129,31 @@ def _alive(store):
         return store.router_alive()
     except (OSError, ValueError, TypeError, AttributeError):
         return False
+
+
+def _broken(store):
+    """跨机里「断」了的机器名（machines 文件名序）：只看建完（phase=ready）且钩子已装的
+    机器——sync 不是 online（offline，或建好了还没通过第一轮的 none、乃至不认识的值）都算
+    断，宁可误报不可漏报；建到一半与删光回 idle 的不算。记录里 machine 不是非空字符串的
+    跳过（悬停里写不出名字）。清单读不出按没有机器算，不让一个坏文件拖垮图标（同 _alive
+    的口径）。"""
+    try:
+        recs = machines.list_machines(store)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return []
+    return [rec.get('machine') for rec in recs
+            if rec.get('phase') == 'ready' and rec.get('hooks_installed')
+            and rec.get('sync') != 'online'
+            and isinstance(rec.get('machine'), str) and rec.get('machine')]
+
+
+def _connection(store):
+    """托盘图标的状态与断的机器名单：('off', [])＝router 不在线（心跳口径同 _alive）；
+    ('on', [])＝在线且跨机全通（包括没有跨机机器）；('warn', 名单)＝在线但有断的。"""
+    if not _alive(store):
+        return 'off', []
+    broken = _broken(store)
+    return ('warn', broken) if broken else ('on', [])
 
 
 def _load_tray_libs():
