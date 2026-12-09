@@ -490,6 +490,23 @@ class TestTrayIcon(_TrayCase):
         t.refresh()
         self.assertEqual((icon.icon.fill, icon.title, icon.icon_sets), (GREEN, 'link：router 在线', 2))
 
+    def test_warn_tooltip_is_clipped_when_the_names_do_not_fit(self):
+        # Windows 的悬停是 128 字定长缓冲，超长 pystray 是抛错不是截：写不下就从头贪心收名字、尾缀"…"
+        long_names = ['m' * 40 + str(i) for i in range(10)]    # 41 字的名字 10 个：全拼出来远超 TIP_LIMIT
+        conn = {'state': 'warn', 'broken': list(long_names)}
+        t = self.make_tray(connection=lambda: (conn['state'], conn['broken']))
+        t.refresh()
+        self.assertEqual((t._icon.icon.fill, t._icon.icon_sets), (RED, 1))     # 图标照常换
+        tip = t._icon.title
+        self.assertLessEqual(len(tip), tray.TIP_LIMIT)
+        self.assertTrue(tip.startswith(tray.WARN_TOOLTIP))
+        self.assertTrue(tip.endswith('…'))
+        self.assertEqual(tip, tray.WARN_TOOLTIP + '、'.join(long_names[:2]) + '…')   # 从头收：头两个放得下
+        conn['broken'] = ['n' * (tray.TIP_LIMIT - len(tray.WARN_TOOLTIP))]     # 恰好放得下：不带"…"
+        t.refresh()
+        self.assertEqual(t._icon.title, tray.WARN_TOOLTIP + conn['broken'][0])
+        self.assertEqual(t._icon.icon_sets, 1)                  # 还是 warn：只换文字不换图标
+
     def test_make_icons_draws_three_rounded_l_shapes(self):
         icons = tray.make_icons(self.pil.Image, self.pil.ImageDraw)
         self.assertEqual(set(icons), {'off', 'on', 'warn'})
@@ -501,7 +518,7 @@ class TestTrayIcon(_TrayCase):
         self.assertEqual([item.text for item in menu if item.default], ['打开界面'])
 
     def test_broken_heartbeat_counts_as_offline(self):
-        # 图标跟 connection() 走：心跳文件坏了算不在线（灰点），写出心跳就变绿
+        # 图标跟 connection() 走：心跳文件坏了算不在线（灰 L），写出心跳就变绿
         store = Store(self.tmp)
         (self.tmp / 'router.heartbeat').write_text('[1]', encoding='utf-8')
         t = self.make_tray(connection=lambda: tray._connection(store))

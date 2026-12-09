@@ -31,6 +31,7 @@ JOIN_WAIT = ops.START_WAIT + 2.0
 COLORS = {'off': (125, 125, 125), 'on': (46, 160, 67), 'warn': (229, 83, 75)}   # 灰＝不在线；绿＝在线且跨机全通；红＝在线但有跨机断
 TOOLTIP = {'off': 'link：router 不在线', 'on': 'link：router 在线'}
 WARN_TOOLTIP = 'link：router 在线；跨机断：'    # 悬停里接顿号隔开的机器名（_connection 只在非空名单时给 warn）
+TIP_LIMIT = 120                          # 悬停文字总长上限：Windows 的 szTip 是 128 字定长缓冲，pystray 塞超了是抛 ValueError 不是截断，留 8 字余量
 MENU_OPEN = '打开界面'
 MENU_START = '启动 router'
 MENU_STOP = '停止 router'
@@ -261,7 +262,8 @@ class Tray:
     def refresh(self) -> None:
         """按 connection() 的最新结果换图标与悬停文字：状态变了换图标，状态或断的名单变了
         都更新文字（warn 之下又断一台、或断的那台恢复了，"断的是哪几台"要跟着变）；
-        全都没变就不碰托盘。"""
+        全都没变就不碰托盘。断的机器太多、悬停写不下全部名字时（Windows 的悬停是定长缓冲，
+        超长 pystray 是抛错不是截断）按 TIP_LIMIT 从头贪心收名字，尾缀"…"。"""
         with self._refresh_lock:
             state, broken = self._connection()
             shown = (state, tuple(broken))
@@ -271,7 +273,20 @@ class Tray:
             self._shown = shown
             if changed:
                 self._icon.icon = self._icons[state]
-            self._icon.title = TOOLTIP[state] if state != 'warn' else WARN_TOOLTIP + '、'.join(broken)
+            if state == 'warn':
+                tip = WARN_TOOLTIP + '、'.join(broken)
+                if len(tip) > TIP_LIMIT:        # 写不下：从头贪心收名字，收到再加下一个会超为止，尾缀"…"
+                    taken, used = [], len(WARN_TOOLTIP)
+                    for name in broken:
+                        extra = len(name) + (1 if taken else 0)    # 名字前那一下顿号
+                        if used + extra + 1 > TIP_LIMIT:           # +1 留给"…"；名字有界，第一个总收得下
+                            break
+                        taken.append(name)
+                        used += extra
+                    tip = WARN_TOOLTIP + '、'.join(taken) + '…'
+                self._icon.title = tip
+            else:
+                self._icon.title = TOOLTIP[state]
 
     def _setup(self, icon) -> None:
         icon.visible = True
