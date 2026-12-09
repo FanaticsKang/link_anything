@@ -1,7 +1,7 @@
 """托盘常驻：`link tray` 的入口（run）。托盘进程里跑现有的界面服务（ui.make_server：端口自动挑、令牌只存内存），
-图标按 router 在不在线变色，点图标在默认浏览器里开界面，右键菜单四项——打开界面、启动 router、停止 router、退出。
+图标三态：灰＝router 不在线、绿＝在线且跨机全通、红＝在线但有跨机机器断，断的名单进悬停文字，点图标在默认浏览器里开界面，右键菜单四项——打开界面、启动 router、停止 router、退出。
 退出只收托盘和界面服务，router 不动（它本来就是独立的后台进程）。
-设计见 docs/superpowers/specs/2026-12-08-link-anything-tray-design.md。
+设计见 docs/superpowers/specs/2026-12-08-link-anything-tray-design.md；图标改 L 三态的补订见 docs/superpowers/specs/2026-12-09-link-anything-tray-l-icon-design.md。
 
 模块顶层只 import 标准库与 link 自己的模块；pystray、Pillow 只在 _load_tray_libs 里、确定要起托盘时才 import——
 link 的代码要保持纯标准库（要推到没外网的内网机，那边没有也不需要 pystray）。所以本模块不进 sync.LINK_MODULES，
@@ -29,7 +29,8 @@ DOUBLE_CLICK = 0.5                       # 两次开网页相隔不到这么久�
 # run() 返回前等在途的后台动作收尾的上限（秒）：启停各要等心跳，最多 ops.START_WAIT 秒
 JOIN_WAIT = ops.START_WAIT + 2.0
 COLORS = {'off': (125, 125, 125), 'on': (46, 160, 67), 'warn': (229, 83, 75)}   # 灰＝不在线；绿＝在线且跨机全通；红＝在线但有跨机断
-TOOLTIP = {'on': 'link：router 在线', 'off': 'link：router 不在线'}
+TOOLTIP = {'off': 'link：router 不在线', 'on': 'link：router 在线'}
+WARN_TOOLTIP = 'link：router 在线；跨机断：'    # 悬停里接顿号隔开的机器名（_connection 只在非空名单时给 warn）
 MENU_OPEN = '打开界面'
 MENU_START = '启动 router'
 MENU_STOP = '停止 router'
@@ -217,15 +218,16 @@ class RouterControl:
 
 
 class Tray:
-    """托盘的可见部分：一个图标（按 alive() 变色）、四项菜单（动作转给 start／stop，"退出"停图标）。
+    """托盘的可见部分：一个图标（三态：灰＝router 不在线、绿＝在线且跨机全通、红＝在线但有跨机机器断，
+    断的名单进悬停文字）、四项菜单（动作转给 start／stop，"退出"停图标）。
     怎么起服务、怎么启停 router 都不在这里——这里只管显示什么、点了调谁。"""
 
-    def __init__(self, libs, *, alive, url, start, stop, clock=time.monotonic, poll=POLL):
+    def __init__(self, libs, *, connection, url, start, stop, clock=time.monotonic, poll=POLL):
         pystray, Image, ImageDraw = libs
-        self._alive, self._url, self._start, self._stop = alive, url, start, stop
+        self._connection, self._url, self._start, self._stop = connection, url, start, stop
         self._clock, self._poll = clock, poll
         self._icons = make_icons(Image, ImageDraw)
-        self._state = 'off'             # 上一次刷出来的 router 状态：图标一出来就是灰的；没变不动图标
+        self._shown = ('off', ())       # 上一次刷出来的（状态，断的机器名单）：全都没变就不动托盘
         self._last_open = None          # 上一次开网页的时刻：连点只开一次
         self._refresh_lock = threading.Lock()   # 刷新循环与菜单动作都会 refresh：不许两个线程同时换图标
         self._workers = []              # 后台线程的句柄：run() 返回前等它们收尾
@@ -257,14 +259,19 @@ class Tray:
         worker.start()
 
     def refresh(self) -> None:
-        """按 alive() 的最新结果换图标与悬停文字；状态没变不动图标。"""
+        """按 connection() 的最新结果换图标与悬停文字：状态变了换图标，状态或断的名单变了
+        都更新文字（warn 之下又断一台、或断的那台恢复了，"断的是哪几台"要跟着变）；
+        全都没变就不碰托盘。"""
         with self._refresh_lock:
-            state = 'on' if self._alive() else 'off'
-            if state == self._state:
+            state, broken = self._connection()
+            shown = (state, tuple(broken))
+            if shown == self._shown:
                 return
-            self._state = state
-            self._icon.icon = self._icons[state]
-            self._icon.title = TOOLTIP[state]
+            changed = state != self._shown[0]
+            self._shown = shown
+            if changed:
+                self._icon.icon = self._icons[state]
+            self._icon.title = TOOLTIP[state] if state != 'warn' else WARN_TOOLTIP + '、'.join(broken)
 
     def _setup(self, icon) -> None:
         icon.visible = True
@@ -346,7 +353,7 @@ def _serve(root, port, log) -> int:
         _log('已启动：界面服务 http://%s:%d（令牌只在本进程内存里），数据根 %s%s' % (
             ui.HOST, server.server_address[1], root, '；续做：%s' % '，'.join(rids) if rids else ''))
         control = RouterControl(server)
-        tray = Tray(libs, alive=lambda: _alive(server.store), url=server.url,
+        tray = Tray(libs, connection=lambda: _connection(server.store), url=server.url,
                     start=control.start, stop=control.stop)
         tray.background(control.start)      # 启动时 router 不在线就拉起：放后台，不挡图标出现
     except Exception:  # noqa: BLE001  日志还开着：先把整段记进 tray.log，再交给 run() 的兜底弹窗

@@ -203,9 +203,9 @@ class _TrayCase(unittest.TestCase):
         event.set()
         return outcome
 
-    def make_tray(self, alive=lambda: False, **overrides):
+    def make_tray(self, connection=lambda: ('off', []), **overrides):
         """不经 run、直接搭一个托盘：图标与菜单这一层的单测用。start／stop 默认是 Mock，可以换掉。"""
-        kwargs = dict(alive=alive, url=URL, start=mock.Mock(), stop=mock.Mock())
+        kwargs = dict(connection=connection, url=URL, start=mock.Mock(), stop=mock.Mock())
         kwargs.update(overrides)
         return tray.Tray((self.fake, self.pil.Image, self.pil.ImageDraw), **kwargs)
 
@@ -458,21 +458,37 @@ class TestRouterControl(_TrayCase):
 class TestTrayIcon(_TrayCase):
 
     def test_icon_follows_router_and_only_changes_when_it_changes(self):
-        state = {'on': False}
-        t = self.make_tray(alive=lambda: state['on'])
+        state = {'conn': ('off', [])}
+        t = self.make_tray(connection=lambda: state['conn'])
         icon = t._icon
         self.assertIs(icon, self.fake.last)
         self.assertEqual((icon.icon.fill, icon.title, icon.icon_sets), (GRAY, 'link：router 不在线', 0))
         t.refresh()                                  # 还是不在线：没变不动图标
         self.assertEqual(icon.icon_sets, 0)
-        state['on'] = True
+        state['conn'] = ('on', [])
         t.refresh()
         self.assertEqual((icon.icon.fill, icon.title, icon.icon_sets), (GREEN, 'link：router 在线', 1))
         t.refresh()                                  # 还是在线：不重设
         self.assertEqual(icon.icon_sets, 1)
-        state['on'] = False
+        state['conn'] = ('off', [])
         t.refresh()
         self.assertEqual((icon.icon.fill, icon.title, icon.icon_sets), (GRAY, 'link：router 不在线', 2))
+
+    def test_warn_state_shows_red_and_names_the_broken_machines(self):
+        conn = {'state': 'warn', 'broken': ['changan', 'nurec']}
+        t = self.make_tray(connection=lambda: (conn['state'], conn['broken']))
+        icon = t._icon
+        self.assertEqual((icon.icon.fill, icon.title, icon.icon_sets), (GRAY, 'link：router 不在线', 0))
+        t.refresh()
+        self.assertEqual((icon.icon.fill, icon.title, icon.icon_sets),
+                         (RED, 'link：router 在线；跨机断：changan、nurec', 1))
+        conn['broken'] = ['changan']                 # 还是 warn 但名单变了：换文字、不换图标
+        t.refresh()
+        self.assertEqual((icon.icon.fill, icon.title, icon.icon_sets),
+                         (RED, 'link：router 在线；跨机断：changan', 1))
+        conn['state'], conn['broken'] = 'on', []
+        t.refresh()
+        self.assertEqual((icon.icon.fill, icon.title, icon.icon_sets), (GREEN, 'link：router 在线', 2))
 
     def test_make_icons_draws_three_rounded_l_shapes(self):
         icons = tray.make_icons(self.pil.Image, self.pil.ImageDraw)
@@ -485,10 +501,10 @@ class TestTrayIcon(_TrayCase):
         self.assertEqual([item.text for item in menu if item.default], ['打开界面'])
 
     def test_broken_heartbeat_counts_as_offline(self):
-        # 图标跟 alive() 走：心跳文件坏了算不在线（灰点），写出心跳就变绿
+        # 图标跟 connection() 走：心跳文件坏了算不在线（灰点），写出心跳就变绿
         store = Store(self.tmp)
         (self.tmp / 'router.heartbeat').write_text('[1]', encoding='utf-8')
-        t = self.make_tray(alive=lambda: tray._alive(store))
+        t = self.make_tray(connection=lambda: tray._connection(store))
         t.refresh()
         self.assertEqual(t._icon.icon_sets, 0)       # 还是灰的：没变不动图标
         store.write_heartbeat()
@@ -496,11 +512,11 @@ class TestTrayIcon(_TrayCase):
         self.assertEqual((t._icon.icon.fill, t._icon.title), (GREEN, 'link：router 在线'))
 
     def test_the_refresh_loop_follows_the_router_by_itself(self):
-        state = {'on': False}
-        t = self.make_tray(alive=lambda: state['on'], poll=0.02)
+        state = {'conn': ('off', [])}
+        t = self.make_tray(connection=lambda: state['conn'], poll=0.02)
         t._setup(t._icon)                              # pystray 起来之后调的那一段：图标显示出来、刷新循环开跑
         self.assertTrue(t._icon.visible)
-        state['on'] = True
+        state['conn'] = ('on', [])
         self.assertTrue(_wait(lambda: t._icon.icon.fill == GREEN))   # 没人调 refresh：循环自己换的图标
 
     def test_click_opens_the_page_once_per_double_click(self):
@@ -531,19 +547,19 @@ class TestTrayIcon(_TrayCase):
 
     def test_menu_actions_run_in_background_and_refresh_the_icon(self):
         gate, entered = threading.Event(), threading.Event()
-        state = {'on': False}
+        state = {'conn': ('off', [])}
 
         def start():
             entered.set()
             gate.wait(5)
-            state['on'] = True
+            state['conn'] = ('on', [])
 
         def stop():
             entered.set()
             gate.wait(5)
-            state['on'] = False
+            state['conn'] = ('off', [])
 
-        t = self.make_tray(alive=lambda: state['on'], start=start, stop=stop)
+        t = self.make_tray(connection=lambda: state['conn'], start=start, stop=stop)
         for text, color in (('启动 router', GREEN), ('停止 router', GRAY)):
             with self.subTest(text=text):
                 entered.clear()
@@ -589,11 +605,11 @@ class TestTrayIcon(_TrayCase):
         if self.real_libs is None:
             self.skipTest('这台机器上没装 pystray／Pillow')
         pystray, Image, ImageDraw = self.real_libs
-        t = tray.Tray(self.real_libs, alive=lambda: False, url=URL, start=mock.Mock(), stop=mock.Mock())
+        t = tray.Tray(self.real_libs, connection=lambda: ('off', []), url=URL, start=mock.Mock(), stop=mock.Mock())
         self.assertEqual([(i.mode, i.size) for i in t._icons.values()], [('RGBA', (64, 64))] * 3)
         self.assertEqual(menu_texts(pystray, t._icon.menu), ['打开界面', '启动 router', '停止 router', '退出'])
         self.assertEqual((t._icon.title, t._icon.visible), ('link：router 不在线', False))
-        t._alive = lambda: True
+        t._connection = lambda: ('on', [])
         t.refresh()                                   # 图标没显示：只换下图像，不碰托盘
         self.assertIs(t._icon.icon, t._icons['on'])
         self.assertEqual(t._icon.title, 'link：router 在线')
