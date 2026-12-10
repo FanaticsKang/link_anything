@@ -1,10 +1,11 @@
 """页面行为测试（第五期）：起真的界面服务，在无头 Chrome 里点页签、读 DOM、往收件箱里放消息——
 单文件页面里的逻辑没有别的办法验。一条用例验一处行为；断言只对着页面契约里的 id 与 class。"""
+import hashlib
 import json
 import time
 from unittest import mock
 
-from link import ops
+from link import blobs, ops
 from link.ported import now, read_json, write_json
 from tests.uichrome import UiChromeCase, free_port
 
@@ -707,3 +708,72 @@ class TestHarnessView(UiChromeCase):
         [rec] = self.store.pending_requests()
         self.assertEqual((rec['machine'], rec['harness'], rec['name']),
                          ('OFFICE-PC', 'zcode', 'newkid'))           # 请求体带上了部门的 machine
+
+
+def _sha_of(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class TestWorkflowFiles(UiChromeCase):
+    """工作流页的附件行、进度与失败芯片、左栏预览（设计 §5.11）。"""
+
+    PNG = b'\x89PNG\r\n\x1a\n' + bytes(16)
+
+    def setUp(self):
+        self.start_ui()
+        self.store.register('A', 'sid-A', 'local', '发送方')
+        self.store.register('C', 'sid-C', 'local', '接收方')
+        self.store.add_edge('A', 'C')
+
+    def open_workflow(self):
+        self.open_ui()
+        self.click('#tab-workflow')
+        self.wait("document.querySelectorAll('#flows .row').length === 1")
+        self.js("document.querySelector('#flows .row').click()")
+        self.wait("!document.getElementById('pane-workflow').hidden")
+
+    def hold(self, mid, targets, failed=None):
+        entry = {'sha': _sha_of(self.PNG), 'name': 'qr.png', 'size': 24, 'type': 'image/png'}
+        rec = {'msg': msg(mid, 'A', '给对面的', 100.0, files=[entry]),
+               'ts': 100.0, 'from_machine': 'local', 'targets': targets,
+               'failed': failed or {}, 'failed_ts': 100.0}
+        write_json(self.store.root / 'holding' / 'msgs' / (mid + '.json'), rec)
+        return rec
+
+    def test_attachment_rows_and_the_pending_chip(self):
+        self.store.deliver('C', msg('m1', 'A', '二维码在附件里', 100.0,
+                                    files=[{'sha': _sha_of(self.PNG), 'name': 'qr.png', 'size': 24,
+                                            'type': 'image/png'}]))
+        self.open_workflow()
+        rows = self.texts('#flow-messages .msg-file')
+        self.assertEqual(rows, ['📎 qr.png · 24 B · A → C'])
+        self.assertIn('待收', self.texts('#flow-messages .msg .chip'))
+
+    def test_transit_chip_shows_progress_then_the_failed_chip_shows_the_reason(self):
+        self.hold('m1', {'C': {'machine': 'local', 'got': []}})
+        write_json(self.store.root / 'holding' / 'progress.json',
+                   {'local/' + _sha_of(self.PNG): {'size': 24, 'done': 10, 'dir': 'push', 'since': 100.0}})
+        self.open_workflow()
+        self.assertIn('传输中 10 B / 24 B', self.texts('#flow-messages .msg .chip'))
+        # 进度退到 0：芯片跟着变（页面每 2 秒重画一次）
+        write_json(self.store.root / 'holding' / 'progress.json',
+                   {'local/' + _sha_of(self.PNG): {'size': 24, 'done': 0, 'dir': 'push', 'since': 100.0}})
+        self.wait("document.querySelector('#flow-messages .msg .chip').textContent.includes('传输中 0 B / 24 B')")
+        # 传失败：红色芯片加原因
+        rec = json.loads((self.store.root / 'holding' / 'msgs' / 'm1.json').read_text(encoding='utf-8'))
+        rec['targets'] = {}
+        rec['failed'] = {'C': '附件没送到 C：那台电脑的磁盘空间不够'}
+        rec['failed_ts'] = 100.0
+        (self.store.root / 'holding' / 'msgs' / 'm1.json').write_text(
+            json.dumps(rec, ensure_ascii=False), encoding='utf-8')
+        self.wait("document.querySelector('#flow-messages .msg .chip').textContent.includes('传送失败')")
+        self.assertIn('附件没送到 C：那台电脑的磁盘空间不够', self.texts('#flow-messages .msg-file'))
+
+    def test_bodyless_file_message_previews_its_name_in_the_left_list(self):
+        self.store.deliver('C', msg('m1', 'A', '', 100.0,
+                                    files=[{'sha': _sha_of(self.PNG), 'name': 'setup.exe', 'size': 204800000,
+                                            'type': 'application/octet-stream'}]))
+        self.open_ui()
+        self.click('#tab-workflow')
+        self.wait("document.querySelectorAll('#flows .row').length === 1")
+        self.assertIn('📎 setup.exe', self.texts('#flows .row')[0])

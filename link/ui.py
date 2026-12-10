@@ -88,7 +88,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from link import dept, machines, ops, remote, router, wake
+from link import blobs, dept, machines, ops, remote, router, transfer, wake
 from link.ported import now, read_json, read_text_retry, valid_key
 from link.store import Store
 
@@ -202,13 +202,66 @@ def _time_or_none(value):
     return value if _finite_number(value) and abs(value) < 1e15 else None
 
 
+def _files_of(rec) -> list:
+    """取件单钉成页面上安全的形状：[{name, size, type}]（名字与类型是字符串、大小是非负整数）；
+    不成形、不是列表给 []——一条手改坏的消息不能让整份快照失败。"""
+    files = rec.get('files')
+    if not isinstance(files, list):
+        return []
+    out = []
+    for f in files:
+        if not isinstance(f, dict):
+            continue
+        size = f.get('size')
+        out.append({'name': _text(f.get('name'), ''),
+                    'size': int(size) if _finite_number(size) and size >= 0 else 0,
+                    'type': _text(f.get('type'), 'application/octet-stream')})
+    return out
+
+
+def _transit_of(store, rec, progress):
+    """一条暂存记录的传输进度：还在等的目标各自欠的文件大小之和（同一台机器欠同一份文件只算一次）
+    与其中在途已传的字节。没有在等的目标（都投了、或全失败）给 None。"""
+    targets = rec.get('targets')
+    if not isinstance(targets, dict) or not targets:
+        return None
+    msg = rec.get('msg') or {}
+    # sha 只在原始取件单里有（_files_of 钉给页面的形状把它去掉了）：欠什么、欠多少按原始清单算
+    raw = msg.get('files') if isinstance(msg.get('files'), list) else []
+    sizes = {f['sha']: f.get('size') for f in raw
+             if isinstance(f, dict) and isinstance(f.get('sha'), str)}
+    pairs = {}
+    for info in targets.values():
+        if not isinstance(info, dict):
+            continue
+        machine = info.get('machine')
+        got = info.get('got') or []
+        for sha, size in sizes.items():
+            if sha in got or (machine == dept.LOCAL and blobs.has(store, sha)):
+                continue
+            pairs.setdefault((machine, sha), size)
+    if not pairs:
+        return None
+    done = 0
+    for (machine, sha) in pairs:
+        item = progress.get('%s/%s' % (machine, sha))
+        if isinstance(item, dict):
+            value = item.get('done')
+            if _finite_number(value) and value > 0:
+                done += int(value)
+    return {'done': done, 'total': sum(size for size in pairs.values() if isinstance(size, int))}
+
+
 def _messages(store, members) -> tuple[list[dict], bool]:
-    """一个群的聊天记录 (消息, truncated)：逐个成员读它的收件箱与归档里的 *.json，按 id 去重。
+    """一个群的聊天记录 (消息, truncated)：逐个成员读它的收件箱与归档里的 *.json，按 id 去重；
+    中心的暂存记录（holding/msgs，等文件的消息）也进来——它的 to 是「已经持有它的成员 ∪ 还在等它的目标 ∪ 已传送失败的目标」。
 
     一条消息发给几个人，每人那里一份：to 是持有它的成员，unread 是它还在收件箱里的成员（都排序）。
     读不出、不是字典、id 不是字符串的跳过。from、body、kind 一定是字符串（_text：缺失或为 None 时
     前两个为 ''、kind 为 'msg'，别的类型转成字符串）；ts 不是时间戳（NaN、Infinity、别的类型，或大到浏览器
     会读成 Infinity 的数，见 _time_or_none）按 0.0——字段类型固定，整份快照也才能按合法 JSON 发出去。
+    每条消息另有三样（带附件那期）：files 是取件单 [{name, size, type}]（没有是 []）、transit 是
+    {"done", "total"}（不在传是 None）、failed 是一句失败原因（没有是 None）。
     按 (ts, id) 升序，只留最后 MAX_MESSAGES 条；原总数超过 MAX_MESSAGES 时 truncated 为 True。"""
     found = {}  # id → (记录, 持有它的成员, 它还在收件箱里的成员)
     for member in members:
@@ -226,12 +279,36 @@ def _messages(store, members) -> tuple[list[dict], bool]:
                 to.add(member)
                 if in_inbox:
                     unread.add(member)
+    # 暂存中（等文件）的消息：把「还在等它的目标 ∪ 已传送失败的目标」并进 to，进度与失败原因单独记
+    progress = transfer.progress(store)
+    transit, failed = {}, {}
+    holding = store.root / 'holding' / 'msgs'
+    for f in sorted(holding.glob('*.json')) if holding.is_dir() else []:
+        try:
+            rec = json.loads(read_text_retry(f))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(rec, dict) or not isinstance(rec.get('msg'), dict):
+            continue
+        msg = rec['msg']
+        mid = msg.get('id')
+        if not isinstance(mid, str):
+            continue
+        waiting = {t for t in rec.get('targets', {}) if t in members}
+        lost = rec.get('failed')                       # 已作废的目标也算在 to 里：失败要让人看见
+        if isinstance(lost, dict):
+            waiting |= {t for t in lost if t in members}
+        _rec, to, _unread = found.setdefault(mid, (msg, set(), set()))
+        to |= waiting
+        transit[mid] = _transit_of(store, rec, progress)
+        failed[mid] = transfer.failed_text(rec) or None
     msgs = []
     for mid, (rec, to, unread) in found.items():
         ts = _time_or_none(rec.get('ts'))
         msgs.append({'id': mid, 'ts': 0.0 if ts is None else ts,
                      'from': _text(rec.get('from'), ''), 'kind': _text(rec.get('kind'), 'msg') or 'msg',
-                     'body': _text(rec.get('body'), ''), 'to': sorted(to), 'unread': sorted(unread)})
+                     'body': _text(rec.get('body'), ''), 'to': sorted(to), 'unread': sorted(unread),
+                     'files': _files_of(rec), 'transit': transit.get(mid), 'failed': failed.get(mid)})
     msgs.sort(key=lambda m: (m['ts'], m['id']))
     return msgs[-MAX_MESSAGES:], len(msgs) > MAX_MESSAGES
 

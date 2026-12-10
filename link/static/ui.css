@@ -273,6 +273,7 @@ span.dept-logo.fallback {
 .msg-from { margin-right: 10px; font-size: 13px; font-weight: 600; color: var(--text); }
 .msg-body { white-space: pre-wrap; overflow-wrap: anywhere; }
 .msg.system { color: #999; }
+.msg-file { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .msg.system .msg-from { color: #999; font-weight: normal; }
 .msg.system .msg-body { margin-right: 8px; }
 .msg.system .msg-time { font-size: 12px; color: #bbb; }

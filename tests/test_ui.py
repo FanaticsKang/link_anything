@@ -1,5 +1,6 @@
 """ui 测试：快照导出（只读）、http 服务与防线、页面静态约束。"""
 import contextlib
+import hashlib
 import http.client
 import io
 import json
@@ -15,7 +16,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
-from link import ops, remote, sync, ui, wake
+from link import blobs, ops, remote, sync, ui, wake
 from link.ported import now, read_json, valid_key, write_json
 from link.store import Store
 
@@ -1789,6 +1790,93 @@ class TestLogoAsset(unittest.TestCase):
         self.assertEqual(data[:8], b'\x89PNG\r\n\x1a\n')
         self.assertEqual(struct.unpack('>II', data[16:24]), (64, 64))
         self.assertLess(len(data), 16384)
+
+
+def _sha_of(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class TestMessagesFiles(_SnapshotTest):
+    """快照里的取件单、进度与失败原因（设计 §5.11）：坏类型钉成安全形状，一条坏消息不拖垮整份快照。"""
+
+    PNG = b'\x89PNG\r\n\x1a\n' + bytes(16)
+
+    def entry(self, sha, **override):
+        item = {'sha': sha, 'name': 'qr.png', 'size': 24, 'type': 'image/png'}
+        item.update(override)
+        return item
+
+    def snap_msgs(self, ts=1000.0):
+        snap = ui.snapshot(self.store, ts=ts)
+        [group] = snap['groups']
+        return {m['id']: m for m in group['messages']}
+
+    def test_delivered_message_carries_the_manifest(self):
+        sha = _sha_of(self.PNG)
+        self.store.deliver('C', msg('m1', 'A', '二维码在附件里', 100.0,
+                                    files=[self.entry(sha)]))
+        got = self.snap_msgs()['m1']
+        self.assertEqual(got['files'], [{'name': 'qr.png', 'size': 24, 'type': 'image/png'}])
+        self.assertIsNone(got['transit'])
+        self.assertIsNone(got['failed'])
+
+    def test_bad_manifests_are_pinned_to_safe_shapes(self):
+        sha = _sha_of(self.PNG)
+        self.store.deliver('C', msg('m1', 'A', 'x', 100.0, files=[self.entry(sha, size='24')]))
+        self.store.deliver('C', msg('m2', 'A', 'x', 101.0, files='junk'))
+        self.store.deliver('C', msg('m3', 'A', 'x', 102.0))
+        got = self.snap_msgs()
+        self.assertEqual(got['m1']['files'], [{'name': 'qr.png', 'size': 0, 'type': 'image/png'}])
+        self.assertEqual(got['m2']['files'], [])
+        self.assertEqual(got['m3']['files'], [])
+
+    def test_held_message_shows_the_waiting_target_and_progress(self):
+        self.store.register('R', 'sid-R', 'OFFICE-PC', '在对面')          # 等文件的目标得是群成员
+        self.store.add_edge('A', 'R')
+        sha = _sha_of(self.PNG)
+        held = {'msg': msg('m1', 'A', '给对面的', 100.0, files=[self.entry(sha)]),
+                'ts': 100.0, 'from_machine': 'local', 'targets': {},
+                'failed': {}, 'failed_ts': 100.0}
+        self.store.deliver('C', dict(held['msg'], id='copy'))   # 让 A、C 成群（暂存的目标在对面）
+        held['targets']['R'] = {'machine': 'OFFICE-PC', 'got': []}
+        write_json(self.store.root / 'holding' / 'msgs' / 'm1.json', held)
+        write_json(self.store.root / 'holding' / 'progress.json',
+                   {'OFFICE-PC/' + sha: {'size': 24, 'done': 10, 'dir': 'push', 'since': 100.0}})
+        got = self.snap_msgs()['m1']
+        self.assertEqual(got['to'], ['R'])
+        self.assertEqual(got['transit'], {'done': 10, 'total': 24})
+        self.assertIsNone(got['failed'])
+
+    def test_failed_message_shows_the_reason_and_no_progress(self):
+        self.store.register('R', 'sid-R', 'OFFICE-PC', '在对面')          # 失败也要让人看见：R 得在群里
+        self.store.add_edge('A', 'R')
+        held = {'msg': msg('m1', 'A', '给对面的', 100.0, files=[self.entry(_sha_of(self.PNG))]),
+                'ts': 100.0, 'from_machine': 'local', 'targets': {}, 'failed': {},
+                'failed_ts': 100.0}
+        held['targets'] = {}
+        held['failed'] = {'R': '附件没送到 R：那台电脑的磁盘空间不够'}
+        write_json(self.store.root / 'holding' / 'msgs' / 'm1.json', held)
+        self.store.deliver('C', msg('copy', 'A', '给本机的', 101.0))
+        got = self.snap_msgs()['m1']
+        self.assertEqual(got['failed'], '附件没送到 R：那台电脑的磁盘空间不够')
+        self.assertIsNone(got['transit'])
+        self.assertEqual(got['to'], ['R'])
+
+    def test_local_targets_that_already_have_the_file_do_not_count(self):
+        sha = self.put_blob()
+        held = {'msg': msg('m1', 'A', '给本机的', 100.0, files=[self.entry(sha)]),
+                'ts': 100.0, 'from_machine': 'local', 'targets': {'C': {'machine': 'local', 'got': []}},
+                'failed': {}}
+        write_json(self.store.root / 'holding' / 'msgs' / 'm1.json', held)
+        got = self.snap_msgs()['m1']
+        self.assertIsNone(got['transit'])       # 本机文件库里就有：不欠传送
+
+    def put_blob(self):
+        from link import blobs
+        folder = blobs.dir_of(self.store)
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / _sha_of(self.PNG)).write_bytes(self.PNG)
+        return _sha_of(self.PNG)
 
 
 if __name__ == '__main__':

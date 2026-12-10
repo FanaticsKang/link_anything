@@ -10,6 +10,12 @@ function previewOf(body) {
   return chars.length > 20 ? chars.slice(0, 20).join('') + '…' : flat;
 }
 
+// 正文为空的带附件消息：左栏的预览是第一个文件名
+function filePreview(m) {
+  const files = m.files || [];
+  return files.length ? '📎 ' + files[0].name + (files.length > 1 ? ' …' : '') : '';
+}
+
 // 最后一条消息是几天前：不到一天算今天
 function daysAgo(seconds) {
   const days = Math.floor(Math.max(0, seconds) / 86400);
@@ -44,7 +50,16 @@ function buildFlowRow(entry, preview, when) {
   return row;
 }
 
-// 一条消息：发送者、时间（MM-DD HH:MM）、正文；还在收件箱里的标“待收”。
+// 附件大小的人话（与 link/blobs.py 的 human 同一规则）
+function humanSize(n) {
+  if (n < 1024) return n + ' B';
+  if (n < 1048576) return Math.max(1, Math.floor((n + 512) / 1024)) + ' KB';
+  if (n < 1073741824) return (Math.round(n / 1048576 * 10) / 10).toFixed(1) + ' MB';
+  return (Math.round(n / 1073741824 * 10) / 10).toFixed(1) + ' GB';
+}
+
+// 一条消息：发送者、时间（MM-DD HH:MM）、正文；还在收件箱里的标“待收”，带附件还在传的标进度，
+// 传失败的标「传送失败」（原因跟在附件行后面）。正文下面每个文件一行：📎 名字 · 大小 · 从谁到谁。
 // link 发来的（退回、拒绝、没人能答的代答）是灰色的系统消息：一行“系统消息（发给 C）：正文”，时间跟在后面。
 // from、body 先 String(...)：一条类型不对的消息不能让工作流这一页失效
 function buildMessage(m) {
@@ -52,7 +67,9 @@ function buildMessage(m) {
   const body = String(m.body);
   const system = from === 'link';
   const row = el('div', system ? 'msg system' : 'msg');
-  const unread = m.unread.length > 0 ? chip('pending', '待收') : null;
+  const unread = m.transit ? chip('pending', '传输中 ' + humanSize(m.transit.done) + ' / ' + humanSize(m.transit.total))
+              : (m.failed ? chip('stuck', '传送失败')
+              : (m.unread.length > 0 ? chip('pending', '待收') : null));
   if (system) {
     const to = m.to.length ? '（发给 ' + m.to.join('、') + '）' : '';
     row.append(el('span', 'msg-from', '系统消息' + to + '：'), el('span', 'msg-body', body),
@@ -63,6 +80,11 @@ function buildMessage(m) {
     head.append(el('span', 'msg-from', from), el('span', 'msg-time', clock(m.ts)));
     if (unread) head.append(unread);
     row.append(head, el('div', 'msg-body', body));
+    for (const f of m.files || []) {
+      const to = m.to.length ? ' · ' + from + ' → ' + m.to.join('、') : '';
+      row.append(el('div', 'msg-file', '📎 ' + f.name + ' · ' + humanSize(f.size) + to));
+    }
+    if (m.failed) row.append(el('div', 'msg-file', m.failed));
   }
   return row;
 }
@@ -76,7 +98,9 @@ function renderFlows() {
   const rows = flowEntries().map((entry) => {
     const shown = visibleMessages(entry.messages);
     const last = shown[shown.length - 1];
-    const preview = last ? previewOf(last.body) : (entry.lone ? '未接线' : '还没有消息');
+    // 正文为空的带附件消息：左栏预览显示第一个文件名
+    const preview = last ? (last.body ? previewOf(last.body) : filePreview(last))
+                   : (entry.lone ? '未接线' : '还没有消息');
     const when = last ? daysAgo(state.now - last.ts) : '';
     return [entry.id, JSON.stringify([entry.members, preview, when]), () => buildFlowRow(entry, preview, when)];
   });
