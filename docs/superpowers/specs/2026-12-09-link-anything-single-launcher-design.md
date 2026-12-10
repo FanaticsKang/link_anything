@@ -80,6 +80,8 @@ start "" "C:\Users\kang\AppData\Local\Programs\Python\Python312\pythonw.exe" "%~
 3. 仓库旁的空壳 `data/` 保留：它是开发数据根（`cli.py:28` 机制如此），删了下次开发还会生成；启动器钉了 LINK_DATA 后不再被它误伤；
 4. 装好份代码在此后某次 install 前保持旧版——托盘从此跑检出代码，装好份只剩钩子职责。
 
+> **真机验收（2026-12-10 早，四点核对全过）**：用户双击项目根 start.cmd 起真系统——tray.log「数据根 C:\Users\kang\.link_anything\data」✓、安装根无 start.cmd ✓、agents 三注册记录在 ✓、界面实际使用 ✓；随后 ask→answer 全链真机复通（timer 答北京时间，5 条积压提问全部作答）。提交 e8552fb／acb440a 在 main，未推送。
+
 ## §6 留给将来的
 
 - 纯安装机器（内网机）无双击启动器：多人版 spec（2026-12-07，待批准）设计它自己的拉起方式时一并解决；
