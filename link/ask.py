@@ -358,16 +358,17 @@ def clamp_timeout(value) -> float:
     return min(max(t, 0.0), ASK_TIMEOUT_MAX)
 
 
-def start_ask(store: Store, name: str, caps: list[str], body: str) -> dict:
+def start_ask(store: Store, name: str, caps: list[str], body: str, files=None) -> dict:
     """发起一次提问，返回本地记录。提问编号与每项一条的提问编号都取 new_id()。
-    本地记录先落盘、再入队：入队之后回答随时可能到，等待的一方必须已经找得到这份记录。"""
+    本地记录先落盘、再入队：入队之后回答随时可能到，等待的一方必须已经找得到这份记录。
+    files 是取件单（带附件的提问）：每条提问消息各带一份。"""
     ask_id = new_id()
     rec = {'ask': ask_id, 'from': name,
            'items': [{'id': new_id(), 'cap': cap, 'given': None} for cap in caps],
            'body': body, 'ts': now()}
     store.save_outbox(name, rec)
     for item in rec['items']:
-        store.enqueue_ask(name, ask_id, item['cap'], body, item['id'])
+        store.enqueue_ask(name, ask_id, item['cap'], body, item['id'], files)
     return rec
 
 

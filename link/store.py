@@ -279,8 +279,10 @@ class Store:
 
     # ---- 队列（msgs 数据消息 / regs 注册请求 / topo 接线变更事件 / caps 能力变更请求） ----
 
-    def enqueue_msg(self, sender, body):
+    def enqueue_msg(self, sender, body, files=None):
         msg = {'id': new_id(), 'from': sender, 'body': str(body)[:MAX_BODY], 'ts': now()}
+        if files:
+            msg['files'] = [dict(f) for f in files]   # 取件单：[{sha, name, size, type}]，不带内容
         write_json(self.queue_dir / 'msgs' / (msg['id'] + '.json'), msg)
         return msg
 
@@ -673,19 +675,23 @@ class Store:
 
     # ---- 提问与回答（asks/<编号>.json 是提问登记，router 是唯一的写者） ----
 
-    def enqueue_ask(self, sender: str, ask: str, cap: str, body: str, mid: str) -> dict:
+    def enqueue_ask(self, sender: str, ask: str, cap: str, body: str, mid: str, files=None) -> dict:
         """一条提问进 msgs 队列：一次提问选了几项就有几条，共用提问编号 ask，各有各的消息编号 mid。
-        正文超过 MAX_BODY 的部分截掉，与 send 相同。"""
+        正文超过 MAX_BODY 的部分截掉，与 send 相同。files 是取件单（每条提问各带一份，内容不在这里）。"""
         msg = {'id': mid, 'kind': 'ask', 'ask': ask, 'cap': cap, 'from': sender,
                'body': str(body)[:MAX_BODY], 'ts': now()}
+        if files:
+            msg['files'] = [dict(f) for f in files]
         write_json(self.queue_dir / 'msgs' / (mid + '.json'), msg)
         return msg
 
-    def enqueue_answer(self, sender: str, reply_to: str, body: str, mid: str) -> dict:
+    def enqueue_answer(self, sender: str, reply_to: str, body: str, mid: str, files=None) -> dict:
         """一条回答进 msgs 队列：reply_to 是它回答的那条提问的编号。正文截到 MAX_ANSWER_BODY
-        （answer 通道单独放宽；send/ask 的正文仍截到 MAX_BODY）。"""
+        （answer 通道单独放宽；send/ask 的正文仍截到 MAX_BODY）。files 是取件单（内容不在这里）。"""
         msg = {'id': mid, 'kind': 'answer', 'reply_to': reply_to, 'from': sender,
                'body': str(body)[:MAX_ANSWER_BODY], 'ts': now()}
+        if files:
+            msg['files'] = [dict(f) for f in files]
         write_json(self.queue_dir / 'msgs' / (mid + '.json'), msg)
         return msg
 

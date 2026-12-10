@@ -4,6 +4,7 @@
 本进程可能自带 ZCODE_SESSION_ID（在 zcode 会话里跑测试），必须清掉才能测"无会话"分支。
 """
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -15,7 +16,7 @@ import urllib.error
 from pathlib import Path
 from unittest import mock
 
-from link import cli, ops, wake
+from link import blobs, cli, ops, wake
 from link.cli import hook, main
 from link.ported import now, replace_retry, write_json
 from link.store import Store
@@ -1240,3 +1241,99 @@ class TestCliSync(_CliTestBase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+# tests/test_cli.py　追加（文件末尾，空两行接上；文件头补 import hashlib、from link import 里补 blobs）
+def _sha_of(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class TestSendFile(_CliTestBase):
+    """send 带文件（设计文档《2026-12-10-link-anything-file-transfer-design.md》§5.4）。"""
+
+    PNG = b'\x89PNG\r\n\x1a\n' + bytes(16)
+
+    def setUp(self):
+        super().setUp()
+        self.store.register('A', 'sid-A', 'local', '')
+        self.src = self.tmp / 'src'
+        self.src.mkdir()
+        (self.src / 'qr.png').write_bytes(self.PNG)
+        (self.src / 'copy.png').write_bytes(self.PNG)
+
+    def queued(self):
+        return [json.loads(p.read_text(encoding='utf-8')) for p in self.store.pending('msgs')]
+
+    def test_file_rides_on_the_record_as_a_manifest(self):
+        rc, out, err = self._run(['send', '--body', '二维码在附件里', '--file', str(self.src / 'qr.png')], sid='sid-A')
+        self.assertEqual(rc, 0, err)
+        [msg] = self.queued()
+        self.assertEqual(msg['body'], '二维码在附件里')
+        self.assertEqual(msg['files'], [{'sha': _sha_of(self.PNG), 'name': 'qr.png', 'size': 24, 'type': 'image/png'}])
+        self.assertTrue(blobs.has(self.store, _sha_of(self.PNG)))
+        self.assertIn('已入队（编号 %s，附件 1 个共 24 B）。' % msg['id'], out)
+        self.assertIn('带附件的消息要等文件送到对方那台电脑才投递', out)
+
+    def test_file_without_body_does_not_read_stdin_and_gets_a_default_body(self):
+        with mock.patch('sys.stdin', side_effect=AssertionError('读了标准输入')):
+            rc, out, err = self._run(['send', '--file', str(self.src / 'qr.png'), '--file', str(self.src / 'copy.png')],
+                                     sid='sid-A')
+        self.assertEqual(rc, 0, err)
+        [msg] = self.queued()
+        self.assertEqual(msg['body'], '发送了 2 个文件：qr.png、copy.png')
+        self.assertEqual([f['name'] for f in msg['files']], ['qr.png', 'copy.png'])
+
+    def test_bad_file_sends_nothing(self):
+        rc, out, err = self._run(['send', '--body', 'x', '--file', str(self.src / 'qr.png'),
+                                  '--file', str(self.src / 'nope.png')], sid='sid-A')
+        self.assertEqual(rc, 1)
+        self.assertIn('读不到文件', err)
+        self.assertEqual(self.queued(), [])
+
+    def test_too_many_files_sends_nothing(self):
+        with mock.patch.object(blobs, 'MAX_FILES', 1):
+            rc, out, err = self._run(['send', '--file', str(self.src / 'qr.png'), '--file', str(self.src / 'copy.png')],
+                                     sid='sid-A')
+        self.assertEqual(rc, 1)
+        self.assertIn('最多带 1 个文件（现在是 2 个）', err)
+        self.assertEqual(self.queued(), [])
+
+    def test_oversized_file_sends_nothing(self):
+        with mock.patch.object(blobs, 'MAX_FILE_BYTES', 10):
+            rc, out, err = self._run(['send', '--file', str(self.src / 'qr.png')], sid='sid-A')
+        self.assertEqual(rc, 1)
+        self.assertIn('文件超过上限', err)
+        self.assertEqual(self.queued(), [])
+        self.assertEqual(blobs.usage(self.store), 0)
+
+    def test_full_store_rejects_the_send(self):
+        with mock.patch.object(blobs, 'BLOB_CAP', 1):
+            rc, out, err = self._run(['send', '--file', str(self.src / 'qr.png')], sid='sid-A')
+        self.assertEqual(rc, 1)
+        self.assertIn('文件库已满（上限 1 B），发送被拒：请操作者清理', err)
+        self.assertEqual(self.queued(), [])
+
+    def test_without_file_behaves_as_before(self):
+        rc, out, _ = self._run(['send', '--body', '你好'], sid='sid-A')
+        self.assertEqual(rc, 0)
+        [msg] = self.queued()
+        self.assertNotIn('files', msg)
+        self.assertTrue(out.startswith('已入队（编号 %s）。\n' % msg['id']), out)
+        self.assertNotIn('附件', out)
+
+    def test_stdin_body_still_works_without_file(self):
+        with mock.patch('sys.stdin', io.TextIOWrapper(io.BytesIO('从标准输入来'.encode('utf-8')))):
+            rc, out, _ = self._run(['send'], sid='sid-A')
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.queued()[0]['body'], '从标准输入来')
+
+    def test_real_invocation_by_absolute_path(self):
+        # 真实调用形状：agent 的 Bash 工具按绝对路径直调 cli.py
+        cli = Path(__file__).resolve().parent.parent / 'link' / 'cli.py'
+        env = {k: v for k, v in os.environ.items() if k != 'ZCODE_SESSION_ID'}
+        env.update(LINK_DATA=str(self.tmp), ZCODE_SESSION_ID='sid-A', PYTHONUTF8='1')
+        done = subprocess.run([sys.executable, str(cli), 'send', '--body', '真实调用',
+                               '--file', str(self.src / 'qr.png')], capture_output=True, env=env, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        [msg] = self.queued()
+        self.assertEqual([f['name'] for f in msg['files']], ['qr.png'])

@@ -1,4 +1,5 @@
 """ask.py 测试：能力项、清单、提问与回答的路由、等待与再取；对照《2026-11-30-link-anything-on-demand-ask-design.md》第 9 节单元测试 1–10。"""
+import hashlib
 import json
 import os
 import subprocess
@@ -9,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from link import ask, store, wake
+from link import ask, blobs, store, wake
 from link.cli import render
 from link.ported import now, write_json
 from link.router import maybe_sweep, run_once
@@ -1067,3 +1068,57 @@ class TestAskStuckNotify(_AskTest):
         self._stuck()
         self.assertEqual(ask.notify_stuck(self.store, ts=rec9['ts'] + ask.ASK_TIMEOUT + 1), 1)
         self.assertEqual(len(self.store.inbox_answers('A', 'q9')), 1)
+
+
+# tests/test_ask.py　追加（文件末尾，空两行接上；文件头补 import hashlib、from link import 里补 blobs）
+def _sha_of(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class TestAskWithFile(_AskTest):
+    """ask／answer 带文件（设计文档《2026-12-10-link-anything-file-transfer-design.md》§5.4、§5.10）。"""
+
+    PNG = b'\x89PNG\r\n\x1a\n' + bytes(16)
+
+    def setUp(self):
+        super().setUp()
+        self.src = self.tmp / 'qr.png'
+        self.src.write_bytes(self.PNG)
+        self.entry = {'sha': _sha_of(self.PNG), 'name': 'qr.png', 'size': 24, 'type': 'image/png'}
+
+    def queued(self):
+        return [json.loads(p.read_text(encoding='utf-8')) for p in self.store.pending('msgs')]
+
+    def test_ask_puts_the_manifest_on_every_ask_record(self):
+        self.store.write_heartbeat()                      # router 在线
+        rc, out, err = self._run(['ask', '查合同,翻译', '--body', '帮我扫这个码', '--file', str(self.src),
+                                  '--timeout', '0'], sid='sid-A')
+        self.assertEqual(rc, 0, err)
+        recs = self.queued()
+        # 两条提问的文件名落在同一毫秒：按文件名排序的先后是随机的，按能力项的集合断言
+        self.assertEqual(sorted((r['cap'], len(r['files'])) for r in recs),
+                         [('查合同', 1), ('翻译', 1)])
+        for r in recs:
+            self.assertEqual(r['files'], [self.entry])
+        self.assertIn('已入队（提问编号 %s，附件 1 个共 24 B）。' % recs[0]['ask'], out)
+
+    def test_answer_puts_the_manifest_on_the_record(self):
+        rc, out, err = self._run(['answer', 's0', '--body', '扫好了', '--file', str(self.src)], sid='sid-B')
+        self.assertEqual(rc, 0, err)
+        [msg] = self.queued()
+        self.assertEqual((msg['kind'], msg['reply_to'], msg['files']), ('answer', 's0', [self.entry]))
+        self.assertIn('回答已入队（编号 %s，附件 1 个共 24 B）。' % msg['id'], out)
+
+    def test_ask_still_requires_a_body_and_does_not_read_stdin(self):
+        with mock.patch('sys.stdin', side_effect=AssertionError('读了标准输入')):
+            rc, out, err = self._run(['ask', '查合同', '--file', str(self.src)], sid='sid-A')
+        self.assertEqual(rc, 1)
+        self.assertIn('问题不能为空', err)
+        self.assertEqual(self.queued(), [])
+
+    def test_answer_still_requires_a_body(self):
+        with mock.patch('sys.stdin', side_effect=AssertionError('读了标准输入')):
+            rc, out, err = self._run(['answer', 's0', '--file', str(self.src)], sid='sid-B')
+        self.assertEqual(rc, 1)
+        self.assertIn('回答内容为空', err)
+        self.assertEqual(self.queued(), [])

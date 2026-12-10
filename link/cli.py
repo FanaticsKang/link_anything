@@ -20,7 +20,7 @@ _PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
 if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
-from link import ask, dept, remote, wake
+from link import ask, blobs, dept, remote, wake
 from link.ported import new_id, now, read_text_retry, replace_retry, valid_key, write_json
 from link.router import CHANNEL_CN
 from link.store import DEFAULT_HARNESS, Store
@@ -331,6 +331,48 @@ def _cmd_register(args):
     return 0
 
 
+def _body_of(args) -> str:
+    """--body 的内容：- 读标准输入；没给 --body 时，带了 --file 就当空串（不去读标准输入——发个文件不该卡在等输入上），
+    否则照旧读标准输入。"""
+    if args.body is None:
+        return '' if args.file else sys.stdin.read()
+    return sys.stdin.read() if args.body == '-' else args.body
+
+
+def _attach(paths):
+    """把 --file 的每个文件放进文件库，返回取件单（[{sha, name, size, type}]）。
+    超个数、任一个入不了库：打印中文原因、返回 None——调用方什么都不入队。"""
+    if len(paths) > blobs.MAX_FILES:
+        print('错误：一条消息最多带 %d 个文件（现在是 %d 个），这条消息没有发出。'
+              % (blobs.MAX_FILES, len(paths)), file=sys.stderr)
+        return None
+    store = _store()
+    files = []
+    for raw in paths:
+        try:
+            files.append(blobs.add(store, raw))
+        except blobs.BlobError as e:
+            if e.code == 'storefull':
+                print('错误：文件库已满（上限 %s），发送被拒：请操作者清理。'
+                      % blobs.human(blobs.BLOB_CAP), file=sys.stderr)
+            else:
+                print('错误：%s，这条消息没有发出。' % e, file=sys.stderr)
+            return None
+    return files
+
+
+def _attached(files) -> str:
+    """入队回执里附件的那半句：「，附件 2 个共 204.8 MB」；没有附件是空串。"""
+    if not files:
+        return ''
+    return '，附件 %d 个共 %s' % (len(files), blobs.human(sum(f['size'] for f in files)))
+
+
+def _note_files(files) -> None:
+    if files:
+        print('带附件的消息要等文件送到对方那台电脑才投递，大文件会慢一些。')
+
+
 def _cmd_send(args):
     sid = require_session()
     if not sid:
@@ -340,9 +382,15 @@ def _cmd_send(args):
     if rec is None:
         print('错误：本会话尚未注册（先执行 register）。', file=sys.stderr)
         return 1
-    body = sys.stdin.read() if args.body == '-' else args.body
-    msg = store.enqueue_msg(rec['name'], body.strip())
-    print('已入队（编号 %s）。' % msg['id'])
+    files = _attach(args.file)
+    if files is None:
+        return 1
+    body = _body_of(args)
+    if files and not body.strip():
+        body = '发送了 %d 个文件：%s' % (len(files), '、'.join(f['name'] for f in files))
+    msg = store.enqueue_msg(rec['name'], body.strip(), files)
+    print('已入队（编号 %s%s）。' % (msg['id'], _attached(files)))
+    _note_files(files)
     _warn_router(store)
     return 0
 
@@ -575,13 +623,16 @@ def _cmd_answer(args) -> int:
         print('错误：提问编号不合法（只允许字母、数字、下划线、连字符，长度不超过 80）：%r' % (sub_id,),
               file=sys.stderr)
         return 1
-    body = sys.stdin.read() if args.body == '-' else args.body
-    body = body.strip()
+    body = _body_of(args).strip()
     if not body:
         print('错误：回答内容为空。', file=sys.stderr)
         return 1
-    msg = store.enqueue_answer(rec['name'], sub_id, body, new_id())
-    print('回答已入队（编号 %s）。' % msg['id'])
+    files = _attach(args.file)
+    if files is None:
+        return 1
+    msg = store.enqueue_answer(rec['name'], sub_id, body, new_id(), files)
+    print('回答已入队（编号 %s%s）。' % (msg['id'], _attached(files)))
+    _note_files(files)
     _warn_router(store)
     return 0
 
@@ -597,7 +648,7 @@ def _cmd_ask(args) -> int:
     if rec is None:
         print('错误：本会话尚未注册（先执行 register）。', file=sys.stderr)
         return 1
-    body = sys.stdin.read() if args.body == '-' else args.body
+    body = _body_of(args)
     try:
         caps, body = ask.parse_ask_args(args.caps, body)
     except ValueError as e:
@@ -610,7 +661,13 @@ def _cmd_ask(args) -> int:
         ask.prune(store)
     except Exception:  # noqa: BLE001  清理过期记录出错不影响这次提问，只记日志
         _log_error('prune')
-    ask_id = ask.start_ask(store, rec['name'], caps, body)['ask']
+    files = _attach(args.file)
+    if files is None:
+        return 1
+    ask_id = ask.start_ask(store, rec['name'], caps, body, files)['ask']
+    if files:
+        print('已入队（提问编号 %s%s）。' % (ask_id, _attached(files)))
+        _note_files(files)
     result = ask.wait_answers(store, rec['name'], ask_id, timeout=args.timeout)
     print(ask.render_result(result, PY, SELF))
     return 0
@@ -1034,8 +1091,11 @@ def main(argv):
     r.add_argument('--harness', default=None)
     r.add_argument('--request', default=None,
                    help='按已交值守的创建请求注册（编号见值守注入的待办段，不能与 --name/--desc/--harness 同给）')
-    s = sub.add_parser('send', help='盲发一条消息')
-    s.add_argument('--body', default='-', help='消息内容，- 表示从 stdin 读')
+    s = sub.add_parser('send', help='盲发一条消息；--file 可带文件（可重复）')
+    s.add_argument('--body', default=None,
+                   help='消息内容，- 表示从 stdin 读；带了 --file 而没给时正文自动写「发送了 N 个文件」')
+    s.add_argument('--file', action='append', default=[], metavar='路径',
+                   help='随消息带上的本机文件，可重复（单个最大 1 GB）')
     sub.add_parser('inbox', help='收取并打印发给自己的消息')
     sub.add_parser('me', help='查自己的名字与通道方向')
     sub.add_parser('whoami', help='打印本会话的 ID（任何会话可用）')
@@ -1065,10 +1125,12 @@ def main(argv):
     p.add_argument('--remove', action='append', default=[], help='移除一项能力，可重复')
     a = sub.add_parser('answer', help='回答一条提问（编号与命令见注入的 [link 提问]）')
     a.add_argument('id', help='要回答的那条提问的编号')
-    a.add_argument('--body', default='-', help='回答内容，- 表示从 stdin 读')
+    a.add_argument('--body', default=None, help='回答内容，- 表示从 stdin 读')
+    a.add_argument('--file', action='append', default=[], metavar='路径', help='随回答带上的本机文件，可重复')
     q = sub.add_parser('ask', help='问别的 agent 的能力项，等到答案到齐或超时（超时也会返回，并说明怎么再取）')
     q.add_argument('caps', help='要问的能力项，多项用半角逗号隔开')
-    q.add_argument('--body', default='-', help='问题，- 表示从 stdin 读')
+    q.add_argument('--body', default=None, help='问题，- 表示从 stdin 读')
+    q.add_argument('--file', action='append', default=[], metavar='路径', help='随提问带上的本机文件，可重复')
     q.add_argument('--timeout', type=float, default=ask.ASK_TIMEOUT,
                    help='最多等多少秒（默认 %.0f；最长 %.0f；负数按 0，NaN 按默认值）'
                         % (ask.ASK_TIMEOUT, ask.ASK_TIMEOUT_MAX))
