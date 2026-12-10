@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from link import ask, blobs, store, wake
+from link import ask, blobs, store, transfer, wake
 from link.cli import render
 from link.ported import now, write_json
 from link.router import maybe_sweep, run_once
@@ -1122,3 +1122,44 @@ class TestAskWithFile(_AskTest):
         self.assertEqual(rc, 1)
         self.assertIn('回答内容为空', err)
         self.assertEqual(self.queued(), [])
+
+
+class TestAskResultAttachments(_AskTest):
+    """ask／collect 的结果带附件路径与「附件还在传送」一句（设计 §5.9、§5.10）。"""
+
+    PNG = b'\x89PNG\r\n\x1a\n' + bytes(16)
+
+    def setUp(self):
+        super().setUp()
+        self.src = self.tmp / 'qr.png'
+        self.src.write_bytes(self.PNG)
+        folder = blobs.dir_of(self.store)
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / _sha_of(self.PNG)).write_bytes(self.PNG)
+
+    def test_collect_shows_the_answer_attachment_path(self):
+        self._asked(caps=('查合同',), body='问题', ask_id='q1', subs=['s0'])
+        run_once(self.store)                                              # 提问进了 B 的收件箱
+        self.store.enqueue_answer('B', 's0', '扫好了', 'a0',
+                                  [{'sha': _sha_of(self.PNG), 'name': 'qr.png', 'size': 24, 'type': 'image/png'}])
+        run_once(self.store)                                              # 回答进了 A 的收件箱
+        rc, out, err = self._run(['collect', 'q1'], sid='sid-A')
+        self.assertEqual(rc, 0, err)
+        path = self.tmp / 'files' / 'A' / 'a0' / '1-qr.png'
+        self.assertIn('附件 1 个（已放到本机', out)
+        self.assertIn('1. qr.png  24 B  图片 —— %s（用 Read 工具读这个路径就能看到画面）' % path, out)
+        self.assertTrue(path.is_file())
+
+    def test_the_ask_waiting_for_its_file_says_so(self):
+        self.store.register('E', 'sid-E', 'OFFICE-PC', '在对面')
+        self.store.add_edge('A', 'E')
+        self.store.set_caps('E', [{'name': '扫码', 'desc': '能扫二维码'}])
+        with mock.patch.object(ask, 'new_id', side_effect=['q1', 's0']):
+            ask.start_ask(self.store, 'A', ['扫码'], '帮我扫这个码',
+                          [{'sha': _sha_of(self.PNG), 'name': 'qr.png', 'size': 24, 'type': 'image/png'}])
+        run_once(self.store)                                              # 提问进了暂存（E 在对面）
+        rc, out, err = self._run(['collect', 'q1'], sid='sid-A')
+        self.assertEqual(rc, 0, err)
+        self.assertIn('还没回：扫码', out)
+        self.assertIn('这条提问带着附件，还在往对方那台电脑传送；送到了才会投给对方。', out)
+        self.assertEqual(transfer.records(self.store)[0][1]['targets'], {'E': {'machine': 'OFFICE-PC', 'got': []}})

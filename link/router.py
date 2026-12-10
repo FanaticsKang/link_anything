@@ -76,6 +76,8 @@ def _welcome_body(name, machine='', store=None):
         '当前通道状态：未接线，发送会被退回。请操作者为你接线后才能发送。',
         '发消息（盲发，不带收件人，由中心按接线分发）：',
         '%s "%s" send --body "<内容>"' % (py, cli),
+        '带文件发（截图、二维码、安装包都行；--file 可重复，单个最大 1 GB）：',
+        '%s "%s" send --body "<内容>" --file <路径>' % (py, cli),
         '收取并查看：%s "%s" inbox' % (py, cli),
         '声明能力项（接着你的 agent 才能问你；说明里不要写路径、会话 ID 之类）：',
         '%s "%s" caps --add "查合同=能查合同台账"' % (py, cli),

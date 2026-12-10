@@ -13,7 +13,7 @@ id 由请求编号决定，崩溃重放不产生第二条；路由处理器（pr
 import math
 import time
 
-from link import wake
+from link import blobs, wake
 from link.wake import MAX_ATTEMPTS
 from link.ported import new_id, now, read_json
 from link.store import MAX_BODY, Store
@@ -206,6 +206,7 @@ def render_catalog(items: list[dict], py: str, cli: str) -> str:
     if len(items) > 1:
         lines.append('问几项："%s" "%s" ask "%s","%s" --body "<问题>"（同一个问题同时发给每一项的提供方）。'
                      % (py, cli, items[0]['name'], items[1]['name']))
+    lines.append('要带文件（截图、二维码、安装包都行）：命令里加 --file <路径>，可重复，单个最大 1 GB。')
     lines.append('调用时把 Bash 的 timeout 设为 360000 毫秒：对方空闲时要先被叫醒，通常要等一两分钟。'
                  '提问前用一句话告诉操作者你要问什么。')
     lines.append('清单会变，每次你开口都会带上最新的；拿不准可以先运行 "%s" "%s" caps。' % (py, cli))
@@ -484,7 +485,14 @@ def wait_answers(store: Store, name: str, ask_id: str, timeout: float = ASK_TIME
                                  'answer': old.get(it.get('given'))}
     items = [got[it['id']] for it in rec['items']]
     return {'ask': ask_id, 'body': rec['body'], 'waited': waited, 'complete': not rest,
-            'pending_in_queue': _queued(store, rest), 'items': items}
+            'pending_in_queue': _queued(store, rest), 'held': _held(store, rest), 'items': items}
+
+
+def _held(store: Store, rest: list[dict]) -> list[str]:
+    """还没交还的项里，提问消息还在中心暂存等文件的编号（render_result 拿它提一句「附件还在传送」）。
+    提问方在对面上时读不到中心的 holding/，这里恒为空——它那边看不到，也不乱说。"""
+    from link import transfer   # 函数内 import：ask 在钩子热路径上
+    return [i['id'] for i in rest if transfer.is_held(store, i['id'])]
 
 
 def _queued(store: Store, rest: list[dict]) -> list[str]:
@@ -502,7 +510,8 @@ def collect(store: Store, name: str, ask_id: str, timeout: float = 0.0,
     rec, waited = _wait(store, name, ask_id, timeout, sleep, clock)
     fresh, rest = _gather(store, name, rec)
     return {'ask': ask_id, 'body': rec['body'], 'waited': waited, 'complete': not rest,
-            'pending_in_queue': _queued(store, rest), 'items': fresh, 'missing': [i['cap'] for i in rest]}
+            'pending_in_queue': _queued(store, rest), 'held': _held(store, rest), 'items': fresh,
+            'missing': [i['cap'] for i in rest]}
 
 
 def list_outstanding(store: Store, name: str) -> list[dict]:
@@ -547,7 +556,7 @@ def prune(store: Store, ts: float | None = None) -> int:
     return count
 
 
-def render_result(result: dict, py: str, cli: str) -> str:
+def render_result(result: dict, py: str, cli: str, store: Store = None, name: str = None) -> str:
     """ask / collect 的结果给模型读的文字（设计 6.3）：每条答案标明是哪一项、等了多久、来自谁；
     中心代答标明“问不到”；被本会话的钩子先认领走的注明已经随上下文注入过。
     没到齐时列出还没回的、可能的原因与再取的命令；提问还没被中心处理时说明这一点。
@@ -581,11 +590,16 @@ def render_result(result: dict, py: str, cli: str) -> str:
             head = '--- %s（来自 %s%s）---' % (cap, answer.get('from', '?'),
                                               '' if waited is None else '，等了 %.0f 秒' % waited)
         lines += ['', head, answer.get('body', '')]
+        extra = blobs.render_lines(store, name, answer) if store is not None and name else None
+        if extra is not None:
+            lines += [extra]
         if item.get('via_archive'):
             lines.append('（这一条之前已经随上下文注入过）')
     if not complete:
         lines += ['', '还没回：%s。对方空闲时要先被叫醒，会慢一些；也可能它用普通消息回了，可以看看 link inbox。'
                   % '、'.join(missing)]
+        if result.get('held'):
+            lines.append('这条提问带着附件，还在往对方那台电脑传送；送到了才会投给对方。')
         if result.get('pending_in_queue'):
             lines.append('中心还没处理这条提问（router 不在线？）。')
         lines.append('再取回答："%s" "%s" collect %s --timeout 240' % (py, cli, result.get('ask')))
