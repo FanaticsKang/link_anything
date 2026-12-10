@@ -220,6 +220,21 @@ def maybe_sweep(store, state, ts=None):
         return 0
 
 
+def maybe_notify(store, state, ts=None):
+    """投递卡死检查：距上次满 wake.SWEEP_INTERVAL 秒才做一轮，返回本次代答条数；间隔内直接返回 0。
+    节流与异常护栏同 maybe_sweep：检查出问题只记 log/router-errors.log，不拖垮消息路由。"""
+    ts = now() if ts is None else ts
+    last = state.get('last_notify')
+    if last is not None and 0 <= ts - last < wake.SWEEP_INTERVAL:
+        return 0
+    state['last_notify'] = ts
+    try:
+        return ask.notify_stuck(store, ts)
+    except Exception:  # noqa: BLE001  检查异常只记日志，不拖垮消息路由
+        _log_router_error(store, '投递卡死检查异常（已跳过本轮）')
+        return 0
+
+
 def serve():
     """常驻路由循环。开局清掉残留的停止标记、恢复 processing/ 残留；每轮开头看到
     停止标记就删掉并退出，Ctrl+C 同样干净退出——两条退出路径都走 finally 收尾：
@@ -234,6 +249,7 @@ def serve():
     syncer.start()
     last_hb = 0.0
     sweep_state = {}
+    notify_state = {}
     try:
         try:
             while True:
@@ -246,6 +262,7 @@ def serve():
                         last_hb = now()
                     run_once(store)
                     maybe_sweep(store, sweep_state)
+                    maybe_notify(store, notify_state)
                 except Exception:  # noqa: BLE001  serve 不因单轮异常退出
                     _log_router_error(store, 'serve 循环异常（已继续）')
                 time.sleep(SCAN_INTERVAL)

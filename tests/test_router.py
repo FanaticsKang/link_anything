@@ -10,9 +10,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from link import cli, machines, router, sync, wake
+from link import ask, cli, machines, router, sync, wake
 from link.router import (
     decision,
+    maybe_notify,
     maybe_sweep,
     process_msg,
     process_reg,
@@ -383,6 +384,7 @@ class TestRouter(unittest.TestCase):
         with mock.patch.object(router, 'Store', return_value=store), \
                 mock.patch.object(router, 'run_once', side_effect=lambda st: calls.append('route')), \
                 mock.patch.object(router, 'maybe_sweep', side_effect=lambda st, state: calls.append('sweep')), \
+                mock.patch.object(router, 'maybe_notify'), \
                 mock.patch.object(router.time, 'sleep', side_effect=stop):
             router.serve()
         self.assertEqual(calls, ['route', 'sweep'] * 2)   # 每轮各一次，巡检排在路由之后
@@ -408,6 +410,7 @@ class TestRouter(unittest.TestCase):
         with mock.patch.object(router, 'Store', return_value=store), \
                 mock.patch.object(router, 'run_once', side_effect=lambda s: rounds.append(1)), \
                 mock.patch.object(router, 'maybe_sweep'), \
+                mock.patch.object(router, 'maybe_notify'), \
                 mock.patch.object(router.time, 'sleep', side_effect=[None, None, KeyboardInterrupt]):
             router.serve()
         self.assertEqual(len(rounds), 2)                   # 第三轮开头看到标记，不再路由
@@ -455,9 +458,32 @@ class TestRouter(unittest.TestCase):
                 mock.patch('link.sync.Supervisor', _FakeSupervisor), \
                 mock.patch.object(router, 'run_once'), \
                 mock.patch.object(router, 'maybe_sweep'), \
+                mock.patch.object(router, 'maybe_notify'), \
                 mock.patch.object(router.time, 'sleep', side_effect=[None, KeyboardInterrupt]):
             router.serve()
         self.assertEqual(calls, [('init', store), 'start', 'stop'])
+
+
+class TestMaybeNotify(unittest.TestCase):
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.store = Store(Path(self._tmp.name))
+
+    def test_maybe_notify_throttles_to_interval(self):
+        with mock.patch.object(ask, 'notify_stuck', return_value=2) as n:
+            state = {}
+            self.assertEqual(maybe_notify(self.store, state, ts=100.0), 2)
+            self.assertEqual(n.call_count, 1)
+            maybe_notify(self.store, state, ts=104.9)
+            self.assertEqual(n.call_count, 1)
+            maybe_notify(self.store, state, ts=105.0)
+            self.assertEqual(n.call_count, 2)
+
+    def test_maybe_notify_survives_internal_error(self):
+        with mock.patch.object(ask, 'notify_stuck', side_effect=OSError('盘满了')):
+            self.assertEqual(maybe_notify(self.store, {}, ts=100.0), 0)  # 不抛异常
 
 
 if __name__ == '__main__':
