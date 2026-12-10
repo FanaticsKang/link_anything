@@ -382,6 +382,7 @@ class TestRouter(unittest.TestCase):
         store.stop_requested.return_value = False
         store.root = Path(self._tmp.name)
         with mock.patch.object(router, 'Store', return_value=store), \
+            mock.patch.object(router.transfer, 'Scheduler'), \
                 mock.patch.object(router, 'run_once', side_effect=lambda st: calls.append('route')), \
                 mock.patch.object(router, 'maybe_sweep', side_effect=lambda st, state: calls.append('sweep')), \
                 mock.patch.object(router, 'maybe_notify'), \
@@ -394,6 +395,7 @@ class TestRouter(unittest.TestCase):
         self.store.write_heartbeat()
         write_json(self.store.root / STOP_FILE, {})
         with mock.patch.object(router, 'Store', return_value=self.store), \
+            mock.patch.object(router.transfer, 'Scheduler'), \
                 mock.patch.object(router, 'run_once'), \
                 mock.patch.object(router, 'maybe_sweep'), \
                 mock.patch.object(router.time, 'sleep', side_effect=KeyboardInterrupt):
@@ -408,6 +410,7 @@ class TestRouter(unittest.TestCase):
         rounds = []
         # sleep 只睡得着两次：停止检查坏掉时要失败，不能挂死
         with mock.patch.object(router, 'Store', return_value=store), \
+            mock.patch.object(router.transfer, 'Scheduler'), \
                 mock.patch.object(router, 'run_once', side_effect=lambda s: rounds.append(1)), \
                 mock.patch.object(router, 'maybe_sweep'), \
                 mock.patch.object(router, 'maybe_notify'), \
@@ -425,6 +428,7 @@ class TestRouter(unittest.TestCase):
         store.stop_requested.side_effect = PermissionError('看不了目录')
         store.root = Path(self._tmp.name)
         with mock.patch.object(router, 'Store', return_value=store), \
+            mock.patch.object(router.transfer, 'Scheduler'), \
                 mock.patch('link.sync.Supervisor', mock.Mock()), \
                 mock.patch.object(router, 'run_once'), \
                 mock.patch.object(router, 'maybe_sweep'), \
@@ -451,17 +455,29 @@ class TestRouter(unittest.TestCase):
             def stop(self):
                 calls.append('stop')
 
+        class _FakeScheduler:
+            def __init__(self, store):
+                calls.append(('xfer-init', store))
+
+            def start(self):
+                calls.append('xfer-start')
+
+            def stop(self):
+                calls.append('xfer-stop')
+
         store = mock.Mock()
         store.stop_requested.side_effect = [False, True]
         store.root = Path(self._tmp.name)
         with mock.patch.object(router, 'Store', return_value=store), \
+            mock.patch.object(router.transfer, 'Scheduler', _FakeScheduler), \
                 mock.patch('link.sync.Supervisor', _FakeSupervisor), \
                 mock.patch.object(router, 'run_once'), \
                 mock.patch.object(router, 'maybe_sweep'), \
                 mock.patch.object(router, 'maybe_notify'), \
                 mock.patch.object(router.time, 'sleep', side_effect=[None, KeyboardInterrupt]):
             router.serve()
-        self.assertEqual(calls, [('init', store), 'start', 'stop'])
+        self.assertEqual(calls, [('init', store), 'start', ('xfer-init', store), 'xfer-start',
+                                 'xfer-stop', 'stop'])
 
 
 class TestMaybeNotify(unittest.TestCase):

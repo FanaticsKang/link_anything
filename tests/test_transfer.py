@@ -294,3 +294,448 @@ class TestStuckAndDelete(_XferTest):
         ops.delete_agent(self.store, 'R', archive=False)
         self.assertEqual(transfer.records(self.store), [])
         self.assertFalse((self.tmp / 'files' / 'R').exists())
+
+
+class _FakeChannel:
+    """测试用的专线：把两个数据根之间的传送真的做掉（拷文件），不走 ssh。
+    fail：{(方向, 机器, 指纹): 异常}——每次都抛；once：同一形状的键，只抛第一次；
+    gate：键 → threading.Event，先报一点进度、等它被放行（验「一台机器一次只传一个」）。"""
+
+    def __init__(self, stores):
+        self.stores = stores
+        self.calls = []
+        self.fail = {}
+        self.once = set()
+        self.gate = {}
+
+    def run(self, rec, job, report):
+        self.calls.append(job)
+        key = (job.direction, job.machine, job.sha)
+        gate = self.gate.get(key)
+        if gate is not None:
+            report(3)
+            gate.wait(5)
+        if key in self.once:
+            self.once.discard(key)
+            raise transfer.TransferError('对面的命令退出码 1')
+        if key in self.fail:
+            raise self.fail[key]
+        src, dst = ((self.stores['local'], self.stores[job.machine]) if job.direction == 'push'
+                   else (self.stores[job.machine], self.stores['local']))
+        data = (src.root / 'blobs' / job.sha).read_bytes()
+        folder = dst.root / 'blobs'
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / job.sha).write_bytes(data)
+        report(len(data))
+
+
+class _SchedTest(_XferTest):
+    """两台对面各有一个自己的数据根；中心里两台机器都已就绪。transfer.now 换成可拨的钟。"""
+
+    def setUp(self):
+        super().setUp()
+        self.now = [now()]
+        patcher = mock.patch.object(transfer, 'now', side_effect=lambda: self.now[0])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.remote = self._side('OFFICE-PC')
+        self.other = self._side('OTHER-PC')
+        for machine in ('OFFICE-PC', 'OTHER-PC'):
+            machines.new_machine_record(self.store, machine, 'kang@' + machine.lower())
+            machines.update_machine(self.store, machine, phase='ready', hooks_installed=True,
+                                    python='py.exe', cli='cli.py')
+        self.store.remove_edge('A', 'Q')      # 调度测试只按 A–R 这条线算账；要用 Q 的测试自己接回来
+        self.channel = _FakeChannel({'local': self.store, 'OFFICE-PC': self.remote, 'OTHER-PC': self.other})
+        self.sched = transfer.Scheduler(self.store, channel=self.channel)
+
+    def tearDown(self):
+        for gate in self.channel.gate.values():      # 堵在闸门上的传送别拖住临时目录的清理
+            gate.set()
+        self.sched.wait_idle()                       # 传送线程收干净，临时目录才删得掉
+        super().tearDown()
+
+    def _side(self, machine):
+        side = Store(self.tmp / machine)
+        write_json(side.root / 'machine.json', {'machine': machine, 'installed_at': 1.0})
+        return side
+
+    def put_on(self, side, data=PNG):
+        folder = side.root / 'blobs'
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / _sha_of(data)).write_bytes(data)
+        return _sha_of(data)
+
+    def pump(self, rounds=8):
+        """推进到没有新活可派为止。"""
+        for _ in range(rounds):
+            if not self.sched.step():
+                return
+            self.sched.wait_idle()
+        raise AssertionError('推了 %d 轮还有活' % rounds)
+
+    def tick(self, seconds):
+        self.now[0] += seconds
+
+
+class TestScheduler(_SchedTest):
+
+    def test_center_to_remote_pushes_then_releases(self):
+        self.put()
+        msg = self.store.enqueue_msg('A', '带文件的消息', [self.entry()])
+        run_once(self.store)
+        self.assertEqual(self.inbox('R'), [])
+        self.pump()
+        self.assertEqual([(j.direction, j.machine, j.sha) for j in self.channel.calls],
+                         [('push', 'OFFICE-PC', _sha_of(PNG))])
+        self.assertEqual(self.inbox('R'), [msg['id'] + '.json'])
+        self.assertTrue(blobs.has(self.remote, _sha_of(PNG)))
+        self.assertEqual(transfer.records(self.store), [])
+        self.assertEqual(transfer.progress(self.store), {})
+
+    def test_remote_to_local_pulls_then_releases(self):
+        self.put_on(self.remote)
+        msg = self.store.enqueue_msg('R', '从对面发来的', [self.entry()])      # 对面队列的记录经同步到了中心
+        run_once(self.store)
+        self.assertEqual(self.inbox('A'), [])
+        self.pump()
+        self.assertEqual([(j.direction, j.machine) for j in self.channel.calls], [('pull', 'OFFICE-PC')])
+        self.assertTrue(blobs.has(self.store, _sha_of(PNG)))
+        self.assertEqual(self.inbox('A'), [msg['id'] + '.json'])
+
+    def test_between_two_remotes_pulls_then_pushes(self):
+        self.put_on(self.remote)
+        self.store.add_edge('A', 'Q')                 # Q 要收到：把线接回来
+        self.store.add_edge('R', 'Q')
+        msg = self.store.enqueue_msg('R', '给另一台对面', [self.entry()])
+        run_once(self.store)
+        self.pump()
+        self.assertEqual([(j.direction, j.machine) for j in self.channel.calls],
+                         [('pull', 'OFFICE-PC'), ('push', 'OTHER-PC')])
+        self.assertEqual((self.inbox('A'), self.inbox('Q')), ([msg['id'] + '.json'], [msg['id'] + '.json']))
+
+    def test_a_message_waits_for_all_of_its_files(self):
+        zip_sha = self.put_on(self.store, ZIP)
+        png_sha = self.put()
+        files = [dict(self.entry(PNG), sha=png_sha), dict(self.entry(ZIP, 'pack.zip'), sha=zip_sha)]
+        msg = self.store.enqueue_msg('A', '两个文件', files)
+        self.channel.once.add(('push', 'OFFICE-PC', zip_sha))              # 第二个文件第一次没送到
+        run_once(self.store)
+        self.pump()
+        self.assertEqual(self.inbox('R'), [])                              # 第一个到了，第二个还在重试
+        [(_mid, rec)] = transfer.records(self.store)
+        self.assertEqual(rec['targets']['R']['got'], [png_sha])
+        self.tick(transfer.BACKOFF[0])
+        self.pump()
+        self.assertEqual(self.inbox('R'), [msg['id'] + '.json'])
+        self.assertEqual(transfer.records(self.store), [])
+
+    def test_retry_backoff_then_give_up_with_one_bounce(self):
+        self.put()
+        key = ('push', 'OFFICE-PC', _sha_of(PNG))
+        self.channel.fail[key] = transfer.TransferError(transfer.CAUSE_DISK)
+        msg = self.store.enqueue_msg('A', '带文件的消息', [self.entry()])
+        run_once(self.store)
+        self.pump()
+        self.assertEqual(len(self.channel.calls), 1)
+        self.assertEqual(self.inbox('A'), [])                              # 还没放弃：不退回
+        for wait in transfer.BACKOFF:
+            self.tick(wait)
+            self.pump()
+        self.assertEqual(len(self.channel.calls), transfer.MAX_TRIES)
+        reason = '附件没送到 R：那台电脑的磁盘空间不够'
+        self.assertEqual(self.bounce_body('A', msg['id']), '退回：%s（原消息编号 %s）' % (reason, msg['id']))
+        self.assertEqual(len(self.messages('A')), 1)                       # 一条消息一条退回
+        [(_mid, rec)] = transfer.records(self.store)
+        self.assertEqual((rec['targets'], rec['failed']), ({}, {'R': reason}))
+
+    def test_success_clears_the_failure_count(self):
+        self.put()
+        key = ('push', 'OFFICE-PC', _sha_of(PNG))
+        self.channel.fail[key] = transfer.TransferError('connect failed')
+        self.store.enqueue_msg('A', '带文件的消息', [self.entry()])
+        run_once(self.store)
+        self.pump()
+        attempts = self.store.root / 'holding' / 'attempts.json'
+        self.assertEqual(json.loads(attempts.read_text(encoding='utf-8'))['OFFICE-PC/' + _sha_of(PNG)]['tries'], 1)
+        self.tick(transfer.BACKOFF[0])
+        del self.channel.fail[key]
+        self.pump()
+        self.assertEqual(len(self.inbox('R')), 1)
+        self.assertEqual(json.loads(attempts.read_text(encoding='utf-8')), {})
+
+    def test_a_permanent_failure_is_not_retried(self):
+        self.put_on(self.remote)
+        self.channel.fail[('pull', 'OFFICE-PC', _sha_of(PNG))] = transfer.Permanent(transfer.CAUSE_SENDER_LOST)
+        msg = self.store.enqueue_msg('R', '从对面发来的', [self.entry()])
+        run_once(self.store)
+        self.pump()
+        self.assertEqual(len(self.channel.calls), 1)
+        self.assertEqual(self.bounce_body('R', msg['id']),    # 退回发给发件人（在对面）
+                         '退回：附件没能取回：发件人那台电脑的文件库里已经没有它（原消息编号 %s）' % msg['id'])
+
+    def test_one_transfer_at_a_time_per_machine_parallel_across_machines(self):
+        self.store.add_edge('A', 'Q')                                      # 两台对面都有份：看并行与串行
+        zip_sha, png_sha = self.put_on(self.store, ZIP), self.put()
+        files = [dict(self.entry(PNG), sha=png_sha), dict(self.entry(ZIP, 'pack.zip'), sha=zip_sha)]
+        msg = self.store.enqueue_msg('A', '两个文件', files)
+        run_once(self.store)                                               # B 本机当时就收到；R、Q 各欠两段
+        release = threading.Event()
+        self.channel.gate[('push', 'OFFICE-PC', png_sha)] = release
+        self.assertEqual(self.sched.step(), 2)                             # R 一段、Q 一段：同时出发
+        self._until(lambda: 'OFFICE-PC/' + png_sha in transfer.progress(self.store))
+        self._until(lambda: blobs.has(self.other, png_sha))                # Q 的第一段真的到了
+        self._until(lambda: 'OTHER-PC' not in self.sched.busy_machines())
+        self.assertEqual(self.sched.step(), 1)                             # Q 的第二段派得出；R 的还堵着
+        self._until(lambda: blobs.has(self.other, zip_sha))                # Q 的两段都到了
+        self.assertEqual([j.sha for j in self.channel.calls if j.machine == 'OFFICE-PC'], [png_sha])
+        self.assertEqual(self.sched.step(), 0)                             # R 的那段还在堵着：R 不派第二段
+        self.assertEqual({k: (v['size'], v['done'], v['dir']) for k, v in transfer.progress(self.store).items()},
+                         {'OFFICE-PC/' + png_sha: (24, 3, 'push')})
+        release.set()
+        self.sched.wait_idle()
+        self.pump()                                                        # 剩下的三段
+        self.assertEqual((self.inbox('R'), self.inbox('Q')),
+                         ([msg['id'] + '.json'], [msg['id'] + '.json']))
+        self.assertEqual(transfer.progress(self.store), {})
+
+    def _until(self, cond, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while not cond():
+            if time.monotonic() > deadline:
+                self.fail('等的事情没有发生')
+            time.sleep(0.01)
+
+    def test_a_machine_that_is_not_ready_waits(self):
+        self.put()
+        msg = self.store.enqueue_msg('A', '带文件的消息', [self.entry()])
+        run_once(self.store)
+        machines.update_machine(self.store, 'OFFICE-PC', phase='deploying')
+        self.pump()
+        self.assertEqual(self.channel.calls, [])
+        machines.update_machine(self.store, 'OFFICE-PC', phase='ready', hooks_installed=True)
+        self.pump()
+        self.assertEqual(self.inbox('R'), [msg['id'] + '.json'])
+
+    def test_machine_record_gone_gives_up_at_once(self):
+        self.put()
+        msg = self.store.enqueue_msg('A', '带文件的消息', [self.entry()])
+        run_once(self.store)
+        machines.delete_machine(self.store, 'OFFICE-PC')
+        self.pump()
+        self.assertEqual(self.channel.calls, [])
+        self.assertIn('那台电脑的机器记录已经不在了', self.bounce_body('A', msg['id']))
+
+    def test_restart_resumes_what_was_left_waiting(self):
+        self.put()
+        msg = self.store.enqueue_msg('A', '带文件的消息', [self.entry()])
+        run_once(self.store)
+        self.sched = transfer.Scheduler(self.store, channel=self.channel)   # router 重启：新的调度，账都在盘上
+        self.pump()
+        self.assertEqual(self.inbox('R'), [msg['id'] + '.json'])
+
+    def test_center_store_full_refuses_the_pull(self):
+        self.put_on(self.remote)
+        msg = self.store.enqueue_msg('R', '从对面发来的', [self.entry()])
+        run_once(self.store)
+        with mock.patch.object(blobs, 'BLOB_CAP', 1):
+            self.pump()
+        self.assertEqual(self.channel.calls, [])
+        self.assertEqual(self.bounce_body('R', msg['id']),    # 退回发给发件人（在对面）
+                         '退回：附件没能取回：本机的文件库已满（上限 1 B）（原消息编号 %s）' % msg['id'])
+
+    def test_local_sender_whose_blob_vanished_fails_at_once(self):
+        self.put()
+        msg = self.store.enqueue_msg('A', '带文件的消息', [self.entry()])
+        run_once(self.store)
+        blobs.path_of(self.store, _sha_of(PNG)).unlink()                   # 手工删掉了中心的那份
+        self.pump()
+        self.assertEqual(self.channel.calls, [])
+        self.assertIn('发件人那台电脑的文件库里已经没有它', self.bounce_body('A', msg['id']))
+
+    def test_a_stalled_attempt_is_retried_and_then_summarised(self):
+        self.put()
+        msg = self.store.enqueue_msg('A', '带文件的消息', [self.entry()])
+        run_once(self.store)
+        self.channel.fail[('push', 'OFFICE-PC', _sha_of(PNG))] = transfer.TransferError('传送卡住（120 秒没有进度）')
+        for wait in transfer.BACKOFF:
+            self.pump()
+            self.tick(wait)
+        self.pump()
+        self.assertEqual(len(self.channel.calls), transfer.MAX_TRIES)
+        self.assertEqual(self.bounce_body('A', msg['id']),
+                         '退回：附件没送到 R：传送反复卡住（120 秒没有进度），已重试 5 次（原消息编号 %s）' % msg['id'])
+
+
+class _Proc:
+    """假的 ssh 子进程：polls_left 大于 0 时前几次 communicate 假装还没结束。"""
+
+    def __init__(self, out=b'', err=b'', rc=0, polls=0):
+        self.out, self.err, self.returncode = out, err, rc
+        self.polls_left = polls
+        self.killed = False
+
+    def communicate(self, timeout=None):
+        if self.killed:
+            return b'', b''
+        if self.polls_left > 0:
+            self.polls_left -= 1
+            raise subprocess.TimeoutExpired('ssh', timeout)
+        return self.out, self.err
+
+    def kill(self):
+        self.killed = True
+
+
+class TestSshChannel(unittest.TestCase):
+    """真的 SshChannel＋真的对面子命令＋真的 FileServer；只有 ssh 那一条被换成一个进程内的调用。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.center = Store(self.tmp / 'center')
+        self.side = Store(self.tmp / 'OFFICE-PC')
+        write_json(self.side.root / 'machine.json', {'machine': 'OFFICE-PC', 'installed_at': 1.0})
+        self.reports = []
+
+    @staticmethod
+    def rec():
+        return {'machine': 'OFFICE-PC', 'host': 'kang@office-pc', 'python': 'py.exe', 'cli': 'cli.py'}
+
+    def put(self, store, data=PNG):
+        folder = store.root / 'blobs'
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / _sha_of(data)
+        path.write_bytes(data)
+        return path
+
+    def run_channel(self, job, runner, clock=time.monotonic):
+        channel = transfer.SshChannel(self.center, runner=runner, poll=0, clock=clock)
+        channel.run(self.rec(), job, self.reports.append)
+
+    def side_cli(self, argv):
+        env = {k: v for k, v in os.environ.items() if k != 'ZCODE_SESSION_ID'}
+        env['LINK_DATA'] = str(self.side.root)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                rc = cli.main(argv)
+            except SystemExit as e:
+                rc = e.code if isinstance(e.code, int) else 1
+        return rc, out.getvalue(), err.getvalue()
+
+    def runner_that_really_runs_the_side(self, seen):
+        """对面的子命令真的跑：命令行里的 --url 指的是对面的上端口（隧道口），测试里隧道不存在，
+        换成中心的端口直连。"""
+        def runner(host, port, key, *, remote_port, center_port, command):
+            seen.update(host=host, remote_port=remote_port, command=command)
+            words = command.split(' --url ')
+            argv = [w.strip('"') for w in shlex.split(words[0], posix=False)][2:]
+            url = words[1].replace('127.0.0.1:%d' % remote_port, '127.0.0.1:%d' % center_port)
+            argv.append('--url')
+            argv.append(url)
+            rc, out, err = self.side_cli(argv)
+            return _Proc(out=out.encode('utf-8'), err=err.encode('utf-8'), rc=rc)
+        return runner
+
+    def test_push_serves_the_blob_and_waits_for_the_ok_line(self):
+        self.put(self.center)
+        seen = {}
+        job = transfer.Job('push', 'OFFICE-PC', _sha_of(PNG), 24)
+        self.run_channel(job, self.runner_that_really_runs_the_side(seen))
+        self.assertEqual(seen['host'], 'kang@office-pc')
+        self.assertEqual(seen['remote_port'], 48206)                      # 40000 + crc32('OFFICE-PC') % 20000
+        self.assertIn('"py.exe" "cli.py" blob-fetch --machine OFFICE-PC --sha %s --size 24 --url '
+                      'http://127.0.0.1:48206/' % _sha_of(PNG), seen['command'])
+
+        self.assertTrue(blobs.has(self.side, _sha_of(PNG)))
+
+    def test_pull_uploads_and_the_center_verifies(self):
+        self.put(self.side)
+        seen = {}
+        job = transfer.Job('pull', 'OFFICE-PC', _sha_of(PNG), 24)
+        self.run_channel(job, self.runner_that_really_runs_the_side(seen))
+        self.assertIn('blob-send --machine OFFICE-PC --sha %s --url http://' % _sha_of(PNG), seen['command'])
+        self.assertEqual(blobs.path_of(self.center, _sha_of(PNG)).read_bytes(), PNG)
+        self.assertEqual(sorted(p.name for p in blobs.dir_of(self.center).iterdir()), [_sha_of(PNG)])
+
+    def test_pull_with_the_wrong_content_is_rejected_and_nothing_lands(self):
+        path = self.put(self.side, PNG)
+        path.write_bytes(b'x' * 24)                                        # 对面文件库里那份被改坏了
+        job = transfer.Job('pull', 'OFFICE-PC', _sha_of(PNG), 24)
+        with self.assertRaises(transfer.TransferError) as ctx:
+            self.run_channel(job, self.runner_that_really_runs_the_side({}))
+        self.assertEqual(str(ctx.exception), transfer.CAUSE_MISMATCH)
+        self.assertEqual(blobs.usage(self.center), 0)
+        self.assertEqual(sorted(p.name for p in blobs.dir_of(self.center).iterdir()), [])
+
+    def test_classify_reads_the_markers_before_the_exit_code(self):
+        full = transfer.CAUSE_STORE_FULL % '10.0 GB'
+        cases = [(0, 'LINK_BLOB_OK %s\n' % _sha_of(PNG), '', (None, False)),
+                 (1, 'LINK_BLOB_ERR nospace\n', '错误：磁盘空间不够', (transfer.CAUSE_DISK, False)),
+                 (1, 'LINK_BLOB_ERR storefull\n', '', (full, False)),
+                 (1, 'LINK_BLOB_ERR missing\n', '', (transfer.CAUSE_SENDER_LOST, True)),
+                 (1, 'LINK_BLOB_ERR mismatch\n', '', (transfer.CAUSE_MISMATCH, False)),
+                 (1, 'LINK_BLOB_ERR fetch\n', 'ssh: connect to host failed', ('ssh: connect to host failed', False)),
+                 (2, '', "link.py: error: argument command: invalid choice: 'blob-fetch'", (transfer.CAUSE_OLD, False)),
+                 (255, '', 'kang@office-pc: Permission denied', ('kang@office-pc: Permission denied', False)),
+                 (0, '', '', (transfer.CAUSE_NO_REPLY, False))]
+        for rc, out, err, want in cases:
+            with self.subTest(out=out, rc=rc):
+                self.assertEqual(transfer.classify(rc, out, err), want)
+
+    def test_port_is_bumped_once_when_the_tunnel_cannot_be_opened(self):
+        self.put(self.center)
+        ports = []
+
+        def runner(host, port, key, *, remote_port, center_port, command):
+            ports.append(remote_port)
+            if len(ports) == 1:
+                return _Proc(err=b'forwarding failed for listen 48206\r\n', rc=255)
+            return self.runner_that_really_runs_the_side({})(host, port, key, remote_port=remote_port,
+                                                            center_port=center_port, command=command)
+        self.run_channel(transfer.Job('push', 'OFFICE-PC', _sha_of(PNG), 24), runner)
+        self.assertEqual(ports, [48206, 48207])
+        self.assertTrue(blobs.has(self.side, _sha_of(PNG)))
+
+    def test_stall_without_progress_kills_the_process(self):
+        self.put(self.center)
+        proc = _Proc(polls=1000)
+        tick = [0.0]
+
+        def clock():
+            tick[0] += 30.0
+            return tick[0]
+        with self.assertRaises(transfer.TransferError) as ctx:
+            self.run_channel(transfer.Job('push', 'OFFICE-PC', _sha_of(PNG), 24),
+                             lambda *a, **k: proc, clock=clock)
+        self.assertEqual(str(ctx.exception), '传送卡住（120 秒没有进度）')
+        self.assertTrue(proc.killed)
+
+    def test_watch_reports_progress_as_it_grows(self):
+        counter = remote._Progress()
+        step = [0]
+
+        class _Growing(_Proc):
+            def communicate(self, timeout=None):
+                step[0] += 1
+                counter.done = 10 * step[0]
+                return super().communicate(timeout)
+
+        seen = []
+        channel = transfer.SshChannel(self.center, poll=0)
+        result = channel._watch(_Growing(polls=2, out=b'LINK_BLOB_OK x\n'), counter, seen.append)
+        self.assertEqual(result, (0, 'LINK_BLOB_OK x\n', ''))
+        self.assertEqual(seen, [10, 20])
+
+    def test_stop_kills_in_flight_processes(self):
+        proc = _Proc(polls=1000)
+        channel = transfer.SshChannel(self.center)
+        channel.procs.append(proc)
+        transfer.Scheduler(self.center, channel=channel).stop()
+        self.assertTrue(proc.killed)
+
+
+if __name__ == '__main__':
+    unittest.main()

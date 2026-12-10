@@ -239,7 +239,8 @@ def maybe_notify(store, state, ts=None):
 def serve():
     """常驻路由循环。开局清掉残留的停止标记、恢复 processing/ 残留；每轮开头看到
     停止标记就删掉并退出，Ctrl+C 同样干净退出——两条退出路径都走 finally 收尾：
-    同步总管最先收（不再起新的对账线程、手上的也停）；循环内异常记日志继续，不退出。
+    专线传送的调度最先收（杀掉在途的 ssh，暂存的记录留在盘上、下次启动接着传），然后是同步总管
+    （不再起新的对账线程、手上的也停）；循环内异常记日志继续，不退出。
     每轮路由之后做一次唤醒巡检（maybe_sweep 自带间隔节流）。"""
     root = Path(os.environ.get('LINK_DATA') or DATA_ROOT)
     store = Store(root)
@@ -248,6 +249,8 @@ def serve():
     from link import sync as sync_mod   # 懒加载：钩子热路径不付重链（见模块头）
     syncer = sync_mod.Supervisor(store)   # 同步总管：每台 ready 的对面机器一个对账线程
     syncer.start()
+    xfer = transfer.Scheduler(store)      # 专线传送的调度：带附件的消息等它把文件送到目标那台电脑
+    xfer.start()
     last_hb = 0.0
     sweep_state = {}
     notify_state = {}
@@ -270,4 +273,5 @@ def serve():
         except KeyboardInterrupt:
             pass
     finally:
-        syncer.stop()   # 总管最先收：不再起新的对账线程、手上的也停
+        xfer.stop()     # 专线最先收：杀掉在途的 ssh，暂存的记录留在盘上、下次启动接着传
+        syncer.stop()   # 然后是总管：不再起新的对账线程、手上的也停

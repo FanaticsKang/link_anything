@@ -343,3 +343,499 @@ def blocks_stuck(store, ask_id) -> bool:
         if msg.get('id') == ask_id or (msg.get('kind') == 'answer' and msg.get('reply_to') == ask_id):
             return True
     return False
+
+
+# ---- 进度与重试的账（holding/progress.json、holding/attempts.json；都持 holding/ 目录锁读改写）----
+
+def _read_state(store, name) -> dict:
+    try:
+        rec = read_json(holding_dir(store) / name)
+    except (ValueError, OSError):
+        rec = None
+    return dict(rec) if isinstance(rec, dict) else {}
+
+
+def _write_state(store, name, state) -> None:
+    write_json(holding_dir(store) / name, state)
+
+
+def progress(store) -> dict:
+    """在途的传送 {「机器/指纹」: {"size": 总字节, "done": 已过字节, "dir": "push"|"pull", "since": 起始时刻}}。
+    文件读不出、不成形都当没有（界面算进度用）。"""
+    return _read_state(store, 'progress.json')
+
+
+def set_progress(store, key, size, done, direction) -> None:
+    with locked(holding_dir(store)):
+        state = _read_state(store, 'progress.json')
+        state[key] = {'size': int(size), 'done': int(done), 'dir': direction, 'since': now()}
+        _write_state(store, 'progress.json', state)
+
+
+def clear_progress(store, key) -> None:
+    with locked(holding_dir(store)):
+        state = _read_state(store, 'progress.json')
+        state.pop(key, None)
+        _write_state(store, 'progress.json', state)
+
+
+def reset_progress(store) -> None:
+    """router 启动时清空：上一回的进度是上一个进程的。"""
+    try:
+        (holding_dir(store) / 'progress.json').unlink()
+    except OSError:
+        pass
+
+
+def due(store, key, ts=None) -> bool:
+    """这一段现在能不能试：没失败过，或者上次失败后的等待已经过去。"""
+    item = _read_state(store, 'attempts.json').get(key)
+    next_at = item.get('next') if isinstance(item, dict) else None
+    ts = now() if ts is None else ts
+    return not isinstance(next_at, (int, float)) or ts >= next_at
+
+
+def record_failure(store, key, cause, ts=None) -> bool:
+    """记一次失败。返回 True＝还会再试；False＝次数用完了（一共试 MAX_TRIES 次）。"""
+    with locked(holding_dir(store)):
+        state = _read_state(store, 'attempts.json')
+        item = state.get(key) if isinstance(state.get(key), dict) else {}
+        tries = int(item.get('tries') or 0) + 1
+        wait = BACKOFF[tries - 1] if tries <= len(BACKOFF) else 0.0
+        state[key] = {'tries': tries, 'next': (now() if ts is None else ts) + wait, 'error': cause}
+        _write_state(store, 'attempts.json', state)
+        return tries < MAX_TRIES
+
+
+def forget_failure(store, key) -> None:
+    with locked(holding_dir(store)):
+        state = _read_state(store, 'attempts.json')
+        state.pop(key, None)
+        _write_state(store, 'attempts.json', state)
+
+
+# ---- 推送什么：还欠的「一段传送」----
+
+Job = namedtuple('Job', 'direction machine sha size')
+
+
+def plan(store) -> tuple:
+    """从全部暂存记录推出还欠的传送。返回 (按先后排的 Job 列表, 永久失败的 [(消息编号, 目标, 退回原因)])。
+
+    每条记录、每个还在等的目标、每个还没到的指纹：
+    - 文件在中心 → 送（到目标那台机器）；目标就在本机的不欠传送（本机看实存，release 已经放行了）；
+    - 中心没有、发件人那台是对面 → 取（从发件人那台取回中心）——目标在哪台机器都适用，两台对面之间先取再送；
+    - 中心没有、发件人也在本机 → 谁都取不回来，永久失败。
+    同一段传送欠多处时只列一次。"""
+    jobs, doomed, seen = [], [], set()
+    for mid, rec in records(store):
+        msg = rec['msg']
+        sm = norm_machine(rec.get('from_machine'))
+        sizes = {f['sha']: f['size'] for f in blobs.manifest(msg) or []}
+        for target, info in sorted(rec['targets'].items()):
+            if not isinstance(info, dict):
+                continue
+            tm = norm_machine(info.get('machine'))
+            got = info.get('got') or []
+            for sha in blobs.shas(msg):
+                if sha in got or (tm == LOCAL and blobs.has(store, sha)):
+                    continue
+                if blobs.has(store, sha):
+                    if tm == LOCAL:
+                        continue
+                    job = Job('push', tm, sha, sizes[sha])
+                elif sm != LOCAL:
+                    job = Job('pull', sm, sha, sizes[sha])
+                else:
+                    doomed.append((mid, target, pulled(CAUSE_SENDER_LOST)))
+                    continue
+                if job.machine + '/' + job.sha not in seen:
+                    seen.add(job.machine + '/' + job.sha)
+                    jobs.append(job)
+    return jobs, doomed
+
+
+def fail(store, mid, target, reason) -> None:
+    """一条暂存记录里的一个目标永久作废：记下原因、退回发件人、销掉这个目标。"""
+    with locked(holding_dir(store)):
+        rec = _load(store, mid)
+        if rec is None or target not in rec['targets']:
+            return
+        del rec['targets'][target]
+        rec.setdefault('failed', {})[target] = reason
+        rec.setdefault('failed_ts', now())
+        _bounce(store, rec['msg'], reason)
+        _finish(store, rec)
+
+
+def give_up(store, job, cause) -> None:
+    """一段传送放弃了：欠它的目标全部作废，同一条消息里的合成一条退回。cause 是失败原因的半句。"""
+    with locked(holding_dir(store)):
+        for mid, _rec in records(store):
+            rec = _load(store, mid)
+            if rec is None:
+                continue
+            shas_ = blobs.shas(rec['msg'])
+            reasons = []
+            for target in sorted(rec['targets']):
+                info = rec['targets'][target]
+                if not isinstance(info, dict) or job.sha not in shas_:
+                    continue
+                if job.direction == 'push':
+                    hit = (norm_machine(info.get('machine')) == job.machine
+                           and job.sha not in (info.get('got') or []))
+                    reason = sent_to(target, cause)
+                else:
+                    hit = (norm_machine(rec.get('from_machine')) == job.machine
+                           and job.sha not in (info.get('got') or [])
+                           and not blobs.has(store, job.sha))
+                    reason = pulled(cause)
+                if not hit:
+                    continue
+                del rec['targets'][target]
+                rec.setdefault('failed', {})[target] = reason
+                rec.setdefault('failed_ts', now())
+                reasons.append(reason)
+            if reasons:
+                _bounce(store, rec['msg'], '；'.join(reasons))
+                _finish(store, rec)
+
+
+# ---- 专线（真机）：一段传送＝中心起 FileServer、开一条带反向隧道的 ssh、对面跑一条子命令 ----
+
+# 对面子命令的 LINK_BLOB_ERR 代码 → 原因的半句；不在这张表里的（fetch／send）拿 stderr 首行
+_CODE_CAUSES = {'nospace': CAUSE_DISK, 'storefull': CAUSE_STORE_FULL % blobs.human(blobs.BLOB_CAP),
+                'mismatch': CAUSE_MISMATCH, 'write': '对面写文件库失败', 'missing': CAUSE_SENDER_LOST}
+# 这些代码再试也不会有
+_PERMANENT_CODES = ('missing',)
+CAUSE_GONE = '那台电脑的机器记录已经不在了'
+CAUSE_NO_REPLY = '对面没有回应成功'
+
+
+def classify(rc, out, err) -> tuple:
+    """对面子命令的结局 → (原因的半句或 None, 是不是永久失败)。成功给 (None, False)。
+    先看标准输出的 LINK_BLOB_ERR <代码>（对面自己打的标记，不依赖 stderr 的编码）；再看命令行
+    不认识子命令（旧版命令行：退出码 2、stderr 含 invalid choice）；再看退出码；最后看有没有成功行。"""
+    from link import remote
+    for line in out.splitlines():
+        if line.startswith('LINK_BLOB_ERR '):
+            code = line[len('LINK_BLOB_ERR '):].strip()
+            if code in _CODE_CAUSES:
+                return _CODE_CAUSES[code], code in _PERMANENT_CODES
+            return (remote.clean_stderr(err) or '对面的 link 出错（%s）' % code), code in _PERMANENT_CODES
+    if rc == 2 and 'invalid choice' in err:
+        return CAUSE_OLD, False
+    if rc != 0:
+        return remote.clean_stderr(err) or '对面的命令退出码 %d' % rc, False
+    if 'LINK_BLOB_OK' not in out:
+        return CAUSE_NO_REPLY, False
+    return None, False
+
+
+def _file_sha(path) -> str:
+    digest = hashlib.sha256()
+    with open(path, 'rb') as fin:
+        while True:
+            chunk = fin.read(blobs.CHUNK)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+class SshChannel:
+    """专线（真机）。run(rec, job, report)：rec 是那台对面机器的记录，report(已过字节) 在传送中被调。
+    失败抛 Permanent（不再试）或 TransferError（记一次失败、按退避重试）。
+    runner 缺省 remote.popen_tunnel_ssh；测试注入假的，绝不连真机。"""
+
+    def __init__(self, store, runner=None, poll=1.0, clock=time.monotonic):
+        self.store = store
+        self._runner = runner
+        self._poll = poll
+        self._clock = clock
+        self.procs = []            # 在途的 ssh 子进程：调度停的时候杀
+
+    def kill_all(self) -> None:
+        for proc in list(self.procs):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+    def run(self, rec, job, report) -> None:
+        from link import remote
+        machine = rec['machine']
+        base = remote.blob_port(machine)
+        rc, out, err, part = None, '', '', None
+        for port in (base, base + 1):
+            with remote.FileServer() as fs:
+                if job.direction == 'push':
+                    counter = fs.add_file('blob', blobs.path_of(self.store, job.sha))
+                    command = remote.blob_fetch_command(rec['python'], rec['cli'], machine, job.sha,
+                                                        job.size, self._url(port, fs))
+                else:
+                    counter, part = fs.receive('blob', blobs.dir_of(self.store), expected_size=job.size)
+                    command = remote.blob_send_command(rec['python'], rec['cli'], machine, job.sha,
+                                                       self._url(port, fs))
+                proc = self._popen(rec, port, fs.port, command)
+                try:
+                    rc, out, err = self._watch(proc, counter, report)
+                finally:
+                    self.procs.remove(proc)
+                if 'forwarding failed' not in err.lower():
+                    break   # 对面的上端口被占（stderr 含 forwarding failed）：换下一个端口重来
+        cause, permanent = classify(rc, out, err)
+        if cause is not None:
+            if permanent:
+                raise Permanent(cause)
+            raise TransferError(cause)
+        if job.direction == 'pull':
+            self._verify(part, job)
+
+    def _url(self, port, fs) -> str:
+        return 'http://127.0.0.1:%d%s' % (port, fs.url_path('blob'))
+
+    def _verify(self, part, job) -> None:
+        """取回来的 .part 核对大小与指纹才成正名；不过就不算，半截文件删掉。"""
+        try:
+            if os.path.getsize(part) != job.size or _file_sha(part) != job.sha:
+                raise TransferError(CAUSE_MISMATCH)
+            os.replace(part, blobs.path_of(self.store, job.sha))
+        except OSError as e:
+            raise TransferError('写文件库失败：%s' % e) from e
+        finally:
+            if part.exists():
+                try:
+                    part.unlink()
+                except OSError:
+                    pass
+
+    def _popen(self, rec, port, center_port, command):
+        from link import remote
+        runner = self._runner if self._runner is not None else remote.popen_tunnel_ssh
+        proc = runner(rec['host'], rec.get('port'), rec.get('key'), remote_port=port,
+                      center_port=center_port, command=command)
+        self.procs.append(proc)
+        return proc
+
+    def _watch(self, proc, counter, report):
+        """盯着一条 ssh 跑到结束：每隔 poll 秒看一眼进度——动了就报；STALL_SECONDS 不动就杀掉它（卡死）；
+        超过 MAX_TRANSFER_SECONDS 也杀。返回 (退出码, 标准输出, 标准错误)，两段输出按对面的编码解成文字。"""
+        import subprocess
+        from link import remote
+        started = last = self._clock()
+        done = 0
+        while True:
+            try:
+                out, err = proc.communicate(timeout=self._poll)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            tick = self._clock()
+            if counter.done != done:
+                done, last = counter.done, tick
+                report(done)
+            elif tick - last > STALL_SECONDS:
+                self._kill(proc)
+                raise TransferError('传送卡住（%d 秒没有进度）' % int(STALL_SECONDS))
+            elif tick - started > MAX_TRANSFER_SECONDS:
+                self._kill(proc)
+                raise TransferError('传送超过 %d 小时的硬上限' % int(MAX_TRANSFER_SECONDS // 3600))
+        text_out = remote._decode_remote(out) if isinstance(out, bytes) else (out or '')
+        text_err = remote._decode_remote(err) if isinstance(err, bytes) else (err or '')
+        return proc.returncode, text_out, text_err
+
+    def _kill(self, proc) -> None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.communicate(timeout=5)
+        except Exception:  # noqa: BLE001  收尸失败不影响「这一段算失败」
+            pass
+
+
+# ---- 调度：router 进程里的一个线程 ----
+
+def _final_cause(cause) -> str:
+    """放弃时的原因：某一次「卡住」换成「反复卡住、已重试 N 次」那句。"""
+    return CAUSE_STALLED if '卡住' in cause else cause
+
+
+class Scheduler(threading.Thread):
+    """专线传送的调度。每一步：清到期的失败记录 → 放行（release）→ 推出欠账（plan）→ 给每台就绪的
+    对面机器派一段传送。一台机器同一时刻只传一个文件（每个在途的传送是一个短命线程），不同机器之间并行。
+    channel 缺省 SshChannel（真 ssh）；测试注入假的，绝不连真机。sleep 也是给测试注入的。"""
+
+    def __init__(self, store, channel=None, sleep=time.sleep):
+        super().__init__(name='transfer', daemon=True)
+        self.store = store
+        self._chan = channel
+        self._sleep = sleep
+        self._stop_evt = threading.Event()
+        self._wake = threading.Event()
+        self._lock = threading.Lock()
+        self._busy = {}            # 机器名 → 正在跑的那条线程
+
+    # 生命周期
+
+    def start(self):
+        reset_progress(self.store)                      # 上一回的进度是上一个进程的
+        blobs.sweep_parts(self.store, older_than=PART_STALE)
+        super().start()
+
+    def stop(self):
+        """router 要停了：不再派活、杀掉在途的 ssh。暂存的记录都在盘上，下次启动接着传。"""
+        self._stop_evt.set()
+        self._wake.set()
+        if isinstance(self._chan, SshChannel):
+            self._chan.kill_all()
+
+    def run(self):
+        while not self._stop_evt.is_set():
+            try:
+                self.step()
+            except Exception:  # noqa: BLE001  一步出错不能让调度死掉：记日志，下一步再来
+                self._log_error('专线调度的一步出错（已继续）')
+            self._wake.wait(SCAN_SECONDS)
+            self._wake.clear()
+
+    # 一步
+
+    def step(self) -> int:
+        """推进一步，返回这一步新派出的传送数。测试直接调它，不起线程。"""
+        self._expire_failed()
+        release(self.store)
+        jobs, doomed = plan(self.store)
+        for mid, target, reason in doomed:
+            fail(self.store, mid, target, reason)
+        from link import machines   # 函数内 import：只有调度用得到
+        recs = machines.list_machines(self.store)
+        ready = {rec.get('machine') for rec in recs
+                 if rec.get('phase') == 'ready' and rec.get('hooks_installed')}
+        existing = {rec.get('machine') for rec in recs}
+        started = 0
+        with self._lock:
+            busy = set(self._busy)
+        for job in jobs:
+            key = job.machine + '/' + job.sha
+            if job.machine not in existing:
+                # 机器记录都没了（harness 删了）：这段再也不会有，当场放弃
+                self._give_up(job, CAUSE_GONE)
+                continue
+            if job.machine in busy or job.machine not in ready or not due(self.store, key):
+                continue
+            worker = threading.Thread(target=self._worker, args=(job,), daemon=True,
+                                      name='transfer-' + job.machine)
+            with self._lock:
+                self._busy[job.machine] = worker
+            worker.start()
+            busy.add(job.machine)
+            started += 1
+        return started
+
+    def busy_machines(self) -> set:
+        """此刻有传送在跑的机器。"""
+        with self._lock:
+            return set(self._busy)
+
+    def wait_idle(self, timeout=10.0) -> None:
+        """等所有在途的传送线程结束（测试用）。"""
+        deadline = time.monotonic() + timeout
+        while True:
+            with self._lock:
+                workers = [w for w in self._busy.values() if w.is_alive()]
+            if not workers:
+                return
+            if time.monotonic() > deadline:
+                raise AssertionError('传送线程没有按时结束')
+            time.sleep(0.01)
+
+    def _expire_failed(self) -> None:
+        """到期的失败记录删掉（每一步看一眼，不用另起定时器）。"""
+        with locked(holding_dir(self.store)):
+            for mid, rec in records(self.store):
+                if not rec['targets'] and rec.get('failed') and not _kept(rec):
+                    try:
+                        _record_path(self.store, mid).unlink()
+                    except OSError:
+                        pass
+
+    def _log_error(self, note) -> None:
+        try:
+            from link import router
+            router._log_router_error(self.store, note)
+        except Exception:  # noqa: BLE001  写不出日志就放弃这一条：记账不能反过来把调度打死
+            pass
+
+    # 一段传送
+
+    def _worker(self, job) -> None:
+        try:
+            self._run(job)
+        finally:
+            with self._lock:
+                self._busy.pop(job.machine, None)
+            self._wake.set()        # 一个传送结束了：调度再看一眼（比如取完了该送了）
+
+    def _run(self, job) -> None:
+        store = self.store
+        key = job.machine + '/' + job.sha
+        from link import machines
+        rec = machines.get_machine(store, job.machine)
+        if not isinstance(rec, dict) or not rec.get('host'):
+            self._give_up(job, CAUSE_GONE)
+            return
+        if job.direction == 'pull':
+            # 中心先腾出自己的地方：腾不出、磁盘不够，再试也不会有
+            try:
+                blobs.make_room(store, job.size)
+            except blobs.BlobError:
+                self._give_up(job, CAUSE_CENTER_FULL % blobs.human(blobs.BLOB_CAP))
+                return
+            if not blobs.disk_ok(blobs.dir_of(store), job.size):
+                self._give_up(job, CAUSE_CENTER_DISK)
+                return
+        last = 0
+
+        def report(done):
+            nonlocal last
+            if done != last:
+                last = done
+                set_progress(store, key, job.size, done, job.direction)
+
+        set_progress(store, key, job.size, 0, job.direction)
+        try:
+            self._channel().run(rec, job, report)
+        except Permanent as e:
+            clear_progress(store, key)
+            self._log_error('传送 %s 放弃：%s' % (key, e))
+            self._give_up(job, _final_cause(str(e)))
+            return
+        except TransferError as e:
+            clear_progress(store, key)
+            self._log_error('传送 %s 失败：%s' % (key, e))
+            if not record_failure(store, key, str(e)):
+                self._give_up(job, _final_cause(str(e)))
+            return
+        except Exception as e:  # noqa: BLE001  没料到的错也按一次失败记，不让这段永远卡住
+            clear_progress(store, key)
+            self._log_error('传送 %s 出错：%s' % (key, e))
+            if not record_failure(store, key, '传送出错：%s' % e):
+                self._give_up(job, '传送出错：%s' % e)
+            return
+        clear_progress(store, key)
+        forget_failure(store, key)
+        if job.direction == 'push':
+            note_got(store, job.machine, job.sha)
+        release(store)
+
+    def _give_up(self, job, cause) -> None:
+        forget_failure(self.store, job.machine + '/' + job.sha)
+        give_up(self.store, job, cause)
+
+    def _channel(self):
+        if self._chan is None:
+            self._chan = SshChannel(self.store)
+        return self._chan
