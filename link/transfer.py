@@ -31,6 +31,7 @@ MAX_TRIES = len(BACKOFF) + 1       # 一共试这么多次
 SCAN_SECONDS = 2.0                 # 调度的兜底间隔
 FAILED_TTL = 86400.0               # 失败的暂存记录留这么久
 PART_STALE = 86400.0               # .part 超过这么久没人动就清
+PART_SWEEP = 86400.0               # .part 残留的清理间隔：每天一次
 
 # 放行前的重核对说「这个目标悄悄划掉」
 _DROP = 'drop'
@@ -671,12 +672,15 @@ class Scheduler(threading.Thread):
     def __init__(self, store, channel=None, sleep=time.sleep):
         super().__init__(name='transfer', daemon=True)
         self.store = store
-        self._chan = channel
+        # 专线急切构造（构造不做 I/O）：懒建是没上锁的 check-then-set，两台机器并行派工时
+        # 两个工作线程会各建一个，后赋值者胜——先头通道在途的 ssh 就漏出 stop() 的 kill_all 了
+        self._chan = SshChannel(store) if channel is None else channel
         self._sleep = sleep
         self._stop_evt = threading.Event()
         self._wake = threading.Event()
         self._lock = threading.Lock()
         self._busy = {}            # 机器名 → 正在跑的那条线程
+        self._last_parts = now()   # 上次清 .part 的时刻：之后每天清一次的基准
 
     # 生命周期
 
@@ -705,6 +709,10 @@ class Scheduler(threading.Thread):
 
     def step(self) -> int:
         """推进一步，返回这一步新派出的传送数。测试直接调它，不起线程。"""
+        ts = now()
+        if ts - self._last_parts >= PART_SWEEP:   # .part 残留每天清一次；启动那回 start() 已清过头一回
+            self._last_parts = ts
+            blobs.sweep_parts(self.store, older_than=PART_STALE)
         self._expire_failed()
         release(self.store)
         jobs, doomed = plan(self.store)
@@ -807,7 +815,7 @@ class Scheduler(threading.Thread):
 
         set_progress(store, key, job.size, 0, job.direction)
         try:
-            self._channel().run(rec, job, report)
+            self._chan.run(rec, job, report)
         except Permanent as e:
             clear_progress(store, key)
             self._log_error('传送 %s 放弃：%s' % (key, e))
@@ -834,8 +842,3 @@ class Scheduler(threading.Thread):
     def _give_up(self, job, cause) -> None:
         forget_failure(self.store, job.machine + '/' + job.sha)
         give_up(self.store, job, cause)
-
-    def _channel(self):
-        if self._chan is None:
-            self._chan = SshChannel(self.store)
-        return self._chan

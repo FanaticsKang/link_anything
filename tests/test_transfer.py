@@ -487,6 +487,7 @@ class TestScheduler(_SchedTest):
         self._until(lambda: 'OTHER-PC' not in self.sched.busy_machines())
         self.assertEqual(self.sched.step(), 1)                             # Q 的第二段派得出；R 的还堵着
         self._until(lambda: blobs.has(self.other, zip_sha))                # Q 的两段都到了
+        self._until(lambda: 'OTHER-PC' not in self.sched.busy_machines())  # 工作线程的记账（清进度）也收了尾
         self.assertEqual([j.sha for j in self.channel.calls if j.machine == 'OFFICE-PC'], [png_sha])
         self.assertEqual(self.sched.step(), 0)                             # R 的那段还在堵着：R 不派第二段
         self.assertEqual({k: (v['size'], v['done'], v['dir']) for k, v in transfer.progress(self.store).items()},
@@ -564,6 +565,23 @@ class TestScheduler(_SchedTest):
         self.assertEqual(len(self.channel.calls), transfer.MAX_TRIES)
         self.assertEqual(self.bounce_body('A', msg['id']),
                          '退回：附件没送到 R：传送反复卡住（120 秒没有进度），已重试 5 次（原消息编号 %s）' % msg['id'])
+
+    def test_part_residue_is_swept_once_a_day(self):
+        folder = blobs.dir_of(self.store)
+        folder.mkdir(parents=True, exist_ok=True)
+        stale = folder / 'stale.part'
+        stale.write_bytes(b'x')
+        fresh = folder / 'fresh.part'
+        fresh.write_bytes(b'y')
+        born = time.time() - transfer.PART_STALE - 60
+        os.utime(stale, (born, born))                                      # mtime 拨到一天多以前
+        self.pump()                                                        # 还没到每天的清理点：都不动
+        self.assertTrue(stale.exists())
+        self.assertTrue(fresh.exists())
+        self.tick(transfer.PART_SWEEP)
+        self.pump()
+        self.assertFalse(stale.exists())                                   # 到点清掉：只清超龄的
+        self.assertTrue(fresh.exists())
 
 
 class _Proc:
