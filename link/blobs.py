@@ -243,16 +243,31 @@ def add(store, src) -> dict:
     head = b''
     try:
         d.mkdir(parents=True, exist_ok=True)
-        with open(src, 'rb') as fin:
-            head = fin.read(16)
-        with open(src, 'rb') as fin, open(tmp, 'wb') as fout:
-            while True:
-                chunk = fin.read(CHUNK)
-                if not chunk:
-                    break
-                digest.update(chunk)
-                fout.write(chunk)
-                size += len(chunk)
+        try:
+            with open(src, 'rb') as fin:
+                head = fin.read(16)
+        except OSError as e:
+            raise BlobError('read', '读不到文件：%s' % e) from e
+        try:
+            fin = open(src, 'rb')
+        except OSError as e:
+            raise BlobError('read', '读不到文件：%s' % e) from e
+        try:
+            with fin, open(tmp, 'wb') as fout:
+                while True:
+                    try:
+                        chunk = fin.read(CHUNK)
+                    except OSError as e:
+                        _drop(tmp)
+                        raise BlobError('read', '读不到文件：%s' % e) from e
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    fout.write(chunk)
+                    size += len(chunk)
+        except OSError as e:
+            _drop(tmp)
+            raise BlobError('write', '写文件库失败：%s' % e) from e
         sha = digest.hexdigest()
         target = d / sha
         if target.is_file():

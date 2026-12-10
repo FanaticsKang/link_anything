@@ -457,6 +457,19 @@ class TestScheduler(_SchedTest):
         [(_mid, rec)] = transfer.records(self.store)
         self.assertEqual((rec['targets'], rec['failed']), ({}, {'R': reason}))
 
+    def test_give_up_on_a_pull_bounces_the_reason_once(self):
+        # 取（pull）方向的退回原因不含目标名：两个目标欠同一份，退回正文里同句只说一次
+        msg = self.msg(sender='R', mid='m1')
+        transfer.deliver(self.store, 'A', msg)                             # 文件没到：两处都暂存
+        transfer.deliver(self.store, 'B', msg)
+        transfer.give_up(self.store, transfer.Job('pull', 'OFFICE-PC', _sha_of(PNG), len(PNG)),
+                         '对面没有回应成功')
+        body = self.bounce_body('R', 'm1')                                 # 退回发给件人
+        self.assertEqual(body, '退回：附件没能取回：对面没有回应成功（原消息编号 m1）')
+        [(_mid, rec)] = transfer.records(self.store)
+        self.assertEqual(rec['targets'], {})
+        self.assertEqual(sorted(rec['failed']), ['A', 'B'])
+
     def test_success_clears_the_failure_count(self):
         self.put()
         key = ('push', 'OFFICE-PC', _sha_of(PNG))

@@ -1883,6 +1883,35 @@ class TestMessagesFiles(_SnapshotTest):
         got = self.snap_msgs()['m1']
         self.assertIsNone(got['transit'])       # 本机文件库里就有：不欠传送
 
+    def test_pull_progress_is_counted_under_the_sender_machine(self):
+        self.store.register('R', 'sid-R', 'OFFICE-PC', '在对面')
+        self.store.add_edge('A', 'R')
+        # 取（pull）那段记在发件人机器名下（plan 的 Job('pull', 发件人机器, …)）：对面发文件给本机时
+        # 目标的 machine 是 local，进度得按发件人那台查——不然界面上永远「传输中 0 B」
+        held = {'msg': msg('m1', 'A', '给对面的', 100.0, files=[self.entry(_sha_of(self.PNG))]),
+                'ts': 100.0, 'from_machine': 'OFFICE-PC',
+                'targets': {'C': {'machine': 'local', 'got': []}}, 'failed': {}}
+        write_json(self.store.root / 'holding' / 'msgs' / 'm1.json', held)
+        write_json(self.store.root / 'holding' / 'progress.json',
+                   {'OFFICE-PC/' + _sha_of(self.PNG): {'size': 24, 'done': 10, 'dir': 'pull', 'since': 100.0}})
+        got = self.snap_msgs()['m1']
+        self.assertEqual(got['transit'], {'done': 10, 'total': 24})
+
+    def test_pull_progress_also_for_a_remote_target(self):
+        self.store.register('R', 'sid-R', 'OFFICE-PC', '在对面')
+        self.store.register('Q', 'sid-Q', 'OTHER-PC', '在另一台')
+        self.store.add_edge('A', 'R')
+        self.store.add_edge('A', 'Q')
+        # 两台对面之间先取再送：取的那段同样记在发件人机器名下
+        held = {'msg': msg('m1', 'A', '转交', 100.0, files=[self.entry(_sha_of(self.PNG))]),
+                'ts': 100.0, 'from_machine': 'OFFICE-PC',
+                'targets': {'Q': {'machine': 'OTHER-PC', 'got': []}}, 'failed': {}}
+        write_json(self.store.root / 'holding' / 'msgs' / 'm1.json', held)
+        write_json(self.store.root / 'holding' / 'progress.json',
+                   {'OFFICE-PC/' + _sha_of(self.PNG): {'size': 24, 'done': 10, 'dir': 'pull', 'since': 100.0}})
+        got = self.snap_msgs()['m1']
+        self.assertEqual(got['transit'], {'done': 10, 'total': 24})
+
     def put_blob(self):
         from link import blobs
         folder = blobs.dir_of(self.store)

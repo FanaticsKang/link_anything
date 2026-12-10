@@ -88,6 +88,25 @@ class TestAdd(_BlobTest):
         self.assertEqual(self.parts(), [])
         self.assertEqual(blobs.usage(self.store), 0)
 
+    def test_source_read_failure_in_the_copy_loop_is_reported_as_read(self):
+        # 复制循环里读源文件读不出：归 'read'（读不到文件），不是误导的 'write'
+        src = self.file('qr.png', PNG)
+        real_open = open
+        calls = {'n': 0}
+
+        def flaky(path, *args, **kwargs):
+            if Path(path) == src:
+                calls['n'] += 1
+                if calls['n'] == 2:          # 第二次打开源文件（复制循环）：读不出
+                    raise OSError('盘抽风了')
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch('builtins.open', flaky):
+            with self.assertRaises(blobs.BlobError) as ctx:
+                blobs.add(self.store, src)
+        self.assertEqual(ctx.exception.code, 'read')
+        self.assertEqual(self.parts(), [])   # 失败不留 .part
+
     def test_store_full_rejects_when_everything_is_referenced(self):
         self.put(PNG)
         write_json(self.store.inbox_dir('A') / 'm1.json',

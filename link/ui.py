@@ -221,7 +221,8 @@ def _files_of(rec) -> list:
 
 def _transit_of(store, rec, progress):
     """一条暂存记录的传输进度：还在等的目标各自欠的文件大小之和（同一台机器欠同一份文件只算一次）
-    与其中在途已传的字节。没有在等的目标（都投了、或全失败）给 None。"""
+    与其中在途已传的字节（送的那段记在目标机器名下、取的那段记在发件人机器名下——transfer.plan 的
+    Job 就是这么拼进度键的）。没有在等的目标（都投了、或全失败）给 None。"""
     targets = rec.get('targets')
     if not isinstance(targets, dict) or not targets:
         return None
@@ -242,9 +243,19 @@ def _transit_of(store, rec, progress):
             pairs.setdefault((machine, sha), size)
     if not pairs:
         return None
+    sender = dept.norm_machine(rec.get('from_machine'))
     done = 0
+    counted = set()
     for (machine, sha) in pairs:
-        item = progress.get('%s/%s' % (machine, sha))
+        key = '%s/%s' % (machine, sha)
+        if machine != sender and not isinstance(progress.get(key), dict):
+            # 目标键上没有在途项：欠的那段多半是取（pull，中心还没有这份文件），记在发件人机器名下——
+            # 不补查的话，对面发文件给本机在界面上永远「传输中 0 B」
+            key = '%s/%s' % (sender, sha)
+        if key in counted:      # 几台目标欠同一份、中心还没有：取的是同一段，已传的字节只数一次
+            continue
+        counted.add(key)
+        item = progress.get(key)
         if isinstance(item, dict):
             value = item.get('done')
             if _finite_number(value) and value > 0:

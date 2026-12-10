@@ -443,8 +443,6 @@ def plan(store) -> tuple:
                 if sha in got or (tm == LOCAL and blobs.has(store, sha)):
                     continue
                 if blobs.has(store, sha):
-                    if tm == LOCAL:
-                        continue
                     job = Job('push', tm, sha, sizes[sha])
                 elif sm != LOCAL:
                     job = Job('pull', sm, sha, sizes[sha])
@@ -497,7 +495,8 @@ def give_up(store, job, cause) -> None:
                 del rec['targets'][target]
                 rec.setdefault('failed', {})[target] = reason
                 rec.setdefault('failed_ts', now())
-                reasons.append(reason)
+                if reason not in reasons:   # 取（pull）的原因不含目标名：几个目标同欠只说一次
+                    reasons.append(reason)
             if reasons:
                 _bounce(store, rec['msg'], '；'.join(reasons))
                 _finish(store, rec)
@@ -668,15 +667,14 @@ def _final_cause(cause) -> str:
 class Scheduler(threading.Thread):
     """专线传送的调度。每一步：清到期的失败记录 → 放行（release）→ 推出欠账（plan）→ 给每台就绪的
     对面机器派一段传送。一台机器同一时刻只传一个文件（每个在途的传送是一个短命线程），不同机器之间并行。
-    channel 缺省 SshChannel（真 ssh）；测试注入假的，绝不连真机。sleep 也是给测试注入的。"""
+    channel 缺省 SshChannel（真 ssh）；测试注入假的，绝不连真机。"""
 
-    def __init__(self, store, channel=None, sleep=time.sleep):
+    def __init__(self, store, channel=None):
         super().__init__(name='transfer', daemon=True)
         self.store = store
         # 专线急切构造（构造不做 I/O）：懒建是没上锁的 check-then-set，两台机器并行派工时
         # 两个工作线程会各建一个，后赋值者胜——先头通道在途的 ssh 就漏出 stop() 的 kill_all 了
         self._chan = SshChannel(store) if channel is None else channel
-        self._sleep = sleep
         self._stop_evt = threading.Event()
         self._wake = threading.Event()
         self._lock = threading.Lock()

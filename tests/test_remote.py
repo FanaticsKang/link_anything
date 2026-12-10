@@ -454,6 +454,15 @@ class TestFileServer(unittest.TestCase):
         self.assertRaises(OSError, s.connect, ('127.0.0.1', port))
         s.close()
 
+    def test_get_on_a_receive_only_name_is_404(self):
+        # 只在收（_recvs，PUT 还没到）的名下 GET：404，而不是 KeyError 炸出 500／断连
+        with remote.FileServer() as fs:
+            with tempfile.TemporaryDirectory() as dest:
+                fs.receive('upload.bin', dest, expected_size=None)
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    _OPENER.open('http://127.0.0.1:%s%s' % (fs.port, fs.url_path('upload.bin')), timeout=5)
+                self.assertEqual(ctx.exception.code, 404)
+
 
 class TestTunnel(unittest.TestCase):
     """反向隧道：tunnel_argv 的形状与 fetch_file 的几条路。远端一律 mock，

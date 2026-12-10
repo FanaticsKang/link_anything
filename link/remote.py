@@ -409,6 +409,9 @@ class FileServer:
                     self._head(200, len(data))
                     self.wfile.write(data)
                     return
+                if name not in server._sends:
+                    self.send_error(404)   # 只在收（_recvs，PUT 还没到）的名下 GET：没有可发的
+                    return
                 path, progress = server._sends[name]
                 try:
                     size = os.path.getsize(path)

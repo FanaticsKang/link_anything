@@ -1239,10 +1239,6 @@ class TestCliSync(_CliTestBase):
         self.assertIn('没有这个模块', err)                 # 报出是什么错
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 # tests/test_cli.py　追加（文件末尾，空两行接上；文件头补 import hashlib、from link import 里补 blobs）
 def _sha_of(data):
     return hashlib.sha256(data).hexdigest()
@@ -1289,6 +1285,7 @@ class TestSendFile(_CliTestBase):
         self.assertEqual(rc, 1)
         self.assertIn('读不到文件', err)
         self.assertEqual(self.queued(), [])
+        self.assertEqual(blobs.usage(self.store), 0)   # 没发出去：排在前面的文件也不留在库里
 
     def test_too_many_files_sends_nothing(self):
         with mock.patch.object(blobs, 'MAX_FILES', 1):
@@ -1387,3 +1384,7 @@ class TestRenderAttachments(_CliTestBase):
         text = cli.render([dict(self.msg, id='m2')], self.store, 'A')
         self.assertIn('  1. qr.png  24 B  图片 —— 不在本机（已被清理或没送到），需要的话请发件人重发', text)
         self.assertNotIn('（用 Read 工具', text)
+
+
+if __name__ == '__main__':
+    unittest.main()

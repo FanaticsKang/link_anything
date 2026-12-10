@@ -346,7 +346,8 @@ def _body_of(args) -> str:
 
 def _attach(paths):
     """把 --file 的每个文件放进文件库，返回取件单（[{sha, name, size, type}]）。
-    超个数、任一个入不了库：打印中文原因、返回 None——调用方什么都不入队。"""
+    超个数、任一个入不了库：打印中文原因、回收已经入库的（这条消息发不出，不留孤儿文件）、
+    返回 None——调用方什么都不入队。"""
     if len(paths) > blobs.MAX_FILES:
         print('错误：一条消息最多带 %d 个文件（现在是 %d 个），这条消息没有发出。'
               % (blobs.MAX_FILES, len(paths)), file=sys.stderr)
@@ -362,6 +363,11 @@ def _attach(paths):
                       % blobs.human(blobs.BLOB_CAP), file=sys.stderr)
             else:
                 print('错误：%s，这条消息没有发出。' % e, file=sys.stderr)
+            for f in files:                     # 已经入库的回收：消息没发出去，不占库也不留孤儿
+                try:
+                    blobs.path_of(store, f['sha']).unlink()
+                except OSError:
+                    pass
             return None
     return files
 
@@ -1108,6 +1114,7 @@ def _cmd_blob_fetch(args):
     否则先清残留、腾地方、查磁盘空闲，再按 --url 禁代理 GET——对面的系统代理不放 127.* 例外，
     不禁会被发去代理（跨机器那期真机实测）——边收边写 .part，核对大小与指纹后成正名。
     成功：标准输出一行 LINK_BLOB_OK <指纹>；失败见 _blob_fail；不留 .part。"""
+    import http.client
     import urllib.request
     from link import blobs
     if not _blob_machine_ok(args):
@@ -1131,7 +1138,7 @@ def _cmd_blob_fetch(args):
             try:
                 try:
                     resp = opener.open(args.url, timeout=60)
-                except OSError as e:
+                except (OSError, http.client.HTTPException) as e:
                     raise blobs.BlobError('fetch', '取不到文件：%s' % e) from e
                 try:
                     with resp, open(part, 'wb') as out:
@@ -1142,7 +1149,7 @@ def _cmd_blob_fetch(args):
                             digest.update(chunk)
                             out.write(chunk)
                             size += len(chunk)
-                except OSError as e:
+                except (OSError, http.client.HTTPException) as e:
                     raise blobs.BlobError('fetch', '取不到文件：%s' % e) from e
                 try:
                     if size != args.size:
@@ -1198,7 +1205,7 @@ def _cmd_blob_send(args):
             resp.read()
             if resp.status != 200:
                 raise blobs.BlobError('send', '中心没收下（回 %d）' % resp.status)
-        except OSError as e:
+        except (OSError, http.client.HTTPException) as e:
             raise blobs.BlobError('send', '送不出文件：%s' % e) from e
         finally:
             conn.close()

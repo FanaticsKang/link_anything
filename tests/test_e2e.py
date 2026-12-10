@@ -18,12 +18,13 @@ import io
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from link import blobs, cli, flows, machines, ops, transfer, wake
+from link import blobs, cli, flows, machines, ops, transfer, ui, wake
 from link.ported import now, read_json, write_json
 from link.router import maybe_sweep, run_once
 from link.store import Store
@@ -722,7 +723,21 @@ class TestFileTransferFlow(_CliTestBase):
         [(_mid, rec)] = transfer.records(self.store)
         self.assertEqual((rec['from_machine'], list(rec['targets'])), ('OFFICE-PC', ['main']))
         self.assertEqual(self.inbox('main'), [])
-        self.pump()                                                     # 专线：把图取回中心
+        # 中间态：取（pull）的那段先报一点进度就停在闸门前——界面 transit 的 done 要在涨
+        #（进度记在发件人机器名下，plan 的 Job('pull', 发件人机器, …)；缺口曾让界面永远「传输中 0 B」）
+        gate = threading.Event()
+        self.channel.gate[('pull', 'OFFICE-PC', _sha_of(self.PNG))] = gate
+        self.sched.step()                                               # 派出取的那段
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            [m] = ui.snapshot(self.store)['groups'][0]['messages']
+            if m['transit'] == {'done': 3, 'total': 24}:
+                break
+            time.sleep(0.05)
+        gate.set()                                                      # 先放行：失败也不留悬着的传送线程
+        self.assertEqual(m['transit'], {'done': 3, 'total': 24})
+        self.sched.wait_idle()                                          # 在途的那段收了尾（送完会自己放行）
+        self.pump()                                                     # 取完、放行、送达
         self.assertEqual([(j.direction, j.machine) for j in self.channel.calls], [('pull', 'OFFICE-PC')])
         text = self.hook_of('sid-main', self.store.root)                # main 开口：注入里有路径
         self.assertIn('附件 1 个（已放到本机', text)
