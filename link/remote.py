@@ -23,6 +23,7 @@ import os
 import re
 import sys
 import time
+import uuid
 from pathlib import Path
 
 from link.ported import now, read_text_retry, write_json
@@ -341,48 +342,150 @@ def sync_command(py, cli, machine, url=None) -> str:
     return command
 
 
+class _Progress:
+    """一段传送过了多少字节（中心这边数）：传送线程每秒读一次判卡死、写进度；界面拿它算百分比。"""
+
+    def __init__(self):
+        self.done = 0
+
+
+# Content-Length 只能恰好是一串 ASCII 数字（\A…\Z：$ 会放过尾随换行；不拿 int() 判——它接受 '5_0' 与全角数字）
+_LENGTH_RE = re.compile(r'\A[0-9]+\Z')
+# 大文件传送的读写块：1 MiB——内存占用与文件大小无关
+XFER_CHUNK = 1 << 20
+
+
 class FileServer:
-    """临时 HTTP 文件服务（中心的 127.0.0.1 随机端口）：只给 add() 进来的文件，
-    路径形如 /<令牌>/<文件名>（令牌每次实例都换），别的一律 404、不列目录、不记
-    访问日志。with FileServer() as fs: 用，退出 with 停服务、端口放掉。与 fetch_file
-    配套：中心起它，对面的 PowerShell 经 ssh 反向隧道来下载。"""
+    """临时 HTTP 文件服务（中心的 127.0.0.1 随机端口）：只给 add／add_file／receive 进来的名字，
+    路径形如 /<令牌>/<文件名>（令牌每次实例都换），别的一律 404、不列目录、不记访问日志。
+    with FileServer() as fs: 用，退出 with 停服务、端口放掉。三种条目：
+    - add(name, bytes)：整份在内存，GET 一次发完（同步请求、送代码包——原有的形状，一个字没变）；
+    - add_file(name, 路径)：GET 时从磁盘一块一块发（专线「送」，文件可以到 1 GB）；
+    - receive(name, 目录, 期望大小)：PUT 时把请求体一块一块写进 <目录>/<随机>.part（专线「取」）。
+    与 sync.SshTransport、fetch_file、transfer.SshChannel 配套：对面经 ssh 反向隧道来访问。"""
 
     def __init__(self):
         import http.server  # 重件在方法里 import：钩子热路径不经这里（模块头注明的纪律）
         import secrets
         import threading
-        self._files = {}
-        self._token = secrets.token_urlsafe(16)
         server = self
+        self._files = {}        # 名字 → bytes：整份在内存
+        self._sends = {}        # 名字 → (路径, _Progress)：GET 时流式发
+        self._recvs = {}        # 名字 → (.part 路径, 期望大小或 None, _Progress)：PUT 时流式收
+        self._token = secrets.token_urlsafe(16)
+
+        def _drop(path):
+            try:
+                Path(path).unlink()
+            except OSError:
+                pass
 
         class _Handler(http.server.BaseHTTPRequestHandler):
 
             def log_message(self, *_args):
                 pass  # 不记访问日志
 
-            def do_GET(self):
-                data = None
-                for name, blob in list(server._files.items()):
-                    # list(...)：遍历时另一个线程可能 add() 进新文件——照旧迭代整份快照
+            def _name(self):
+                """这个请求要的名字：路径恰好是某个条目的 /<令牌>/<名字>；找不到给 None。"""
+                for name in list(server._files) + list(server._sends) + list(server._recvs):
+                    # list(...)：遍历时另一个线程可能加条目——照旧迭代整份快照
                     if self.path == server.url_path(name):
-                        data = blob
-                        break
-                if data is None:
+                        return name
+                return None
+
+            def _head(self, status, length):
+                self.send_response(status)
+                self.send_header('Content-Type', 'application/octet-stream')
+                self.send_header('Content-Length', str(length))
+                self.end_headers()
+
+            def do_GET(self):
+                name = self._name()
+                if name is None:
                     self.send_error(404)
                     return
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/octet-stream')
-                self.send_header('Content-Length', str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
+                if name in server._files:
+                    data = server._files[name]
+                    self._head(200, len(data))
+                    self.wfile.write(data)
+                    return
+                path, progress = server._sends[name]
+                try:
+                    size = os.path.getsize(path)
+                except OSError:
+                    self.send_error(404)
+                    return
+                self._head(200, size)
+                try:
+                    with open(path, 'rb') as fin:
+                        while True:
+                            chunk = fin.read(XFER_CHUNK)
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            progress.done += len(chunk)
+                except OSError:
+                    pass  # 对面半路断了：传送线程按退出码与进度判，这里只管收摊
 
-        self._httpd = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _Handler)
+            def do_PUT(self):
+                self.close_connection = True
+                name = self._name()
+                if name is None or name not in server._recvs:
+                    self.send_error(404)
+                    return
+                part, expected, progress = server._recvs[name]
+                length = self.headers.get('Content-Length')
+                if (length is None or not _LENGTH_RE.match(length)
+                        or (expected is not None and int(length) != expected)):
+                    self.send_error(400, 'bad length')
+                    return
+                need = int(length)
+                try:
+                    part.parent.mkdir(parents=True, exist_ok=True)
+                    with open(part, 'wb') as out:
+                        while need > 0:
+                            chunk = self.rfile.read(min(need, XFER_CHUNK))
+                            if not chunk:
+                                raise ConnectionError('body ended early')
+                            out.write(chunk)
+                            need -= len(chunk)
+                            progress.done += len(chunk)
+                except OSError:
+                    _drop(part)   # 半路断了：这份不算，回应也多半送不到；传送线程按进度与退出码判
+                    return
+                self._head(200, 2)
+                self.wfile.write(b'OK')
+
+        class _Server(http.server.ThreadingHTTPServer):
+
+            def handle_error(self, request, client_address):
+                exc = sys.exc_info()[1]
+                if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+                    return  # 对面半路断开不是服务的错，不打 traceback
+                super().handle_error(request, client_address)
+
+        self._httpd = _Server(('127.0.0.1', 0), _Handler)
         self.port = self._httpd.server_address[1]
         threading.Thread(target=self._httpd.serve_forever, daemon=True).start()
 
     def add(self, name, data):
-        """放一个可下载的文件（bytes）。"""
+        """放一个可下载的文件（bytes）——整份在内存，原有的形状。"""
         self._files[name] = data
+
+    def add_file(self, name, path):
+        """放一个从磁盘流式发的大文件：GET 时一块一块读。返回进度对象（.done 是已发字节）。"""
+        progress = _Progress()
+        self._sends[name] = (Path(path), progress)
+        return progress
+
+    def receive(self, name, dest_dir, expected_size=None):
+        """收一个对面 PUT 上来的大文件：流式写进 dest_dir 下的 <随机>.part。
+        expected_size 给了就对 Content-Length，不等就拒收。返回（进度对象, 那个 .part 的路径）；
+        调用方核对后自己改名。"""
+        progress = _Progress()
+        part = Path(dest_dir) / ('%s.part' % uuid.uuid4().hex)
+        self._recvs[name] = (part, expected_size, progress)
+        return progress, part
 
     def url_path(self, name):
         """这个文件的下载路径：/<令牌>/<文件名>。"""
@@ -393,6 +496,9 @@ class FileServer:
             self._httpd.shutdown()
             self._httpd.server_close()
             self._httpd = None
+        self._files.clear()
+        self._sends.clear()
+        self._recvs.clear()
 
     def __enter__(self):
         return self
@@ -400,6 +506,35 @@ class FileServer:
     def __exit__(self, *exc):
         self.close()
         return False
+
+
+def popen_tunnel_ssh(host, port=None, key=None, *, remote_port, center_port, command=None):
+    """起一条带反向隧道的 ssh 但不等它结束（专线传送用）：返回 Popen，标准输出与标准错误都进管道。
+    传送线程自己盯进度、按时杀它（run_tunnel_ssh 是等它结束的那一个）。同样不带标准输入、无窗口。"""
+    import subprocess
+    argv = tunnel_argv(host, port, key, remote_port=remote_port, center_port=center_port,
+                       command=command)
+    return subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            creationflags=_no_window())
+
+
+def blob_port(machine) -> int:
+    """专线在对面上的上端口：40000 + crc32(机器名) % 20000——与同步用的 20000–39999 错开，
+    传送与对账各走各的隧道，互不抢端口。"""
+    import zlib
+    return 40000 + zlib.crc32(machine.encode('ascii')) % 20000
+
+
+def blob_fetch_command(py, cli, machine, sha, size, url) -> str:
+    """对面取一个文件的命令行（中心→对面）：<py> <cli> blob-fetch --machine M --sha S --size N --url U。
+    形状同 sync_command：quote_cmd 之后接 --url；机器名、指纹、大小、URL 全是 ASCII，裸拼即可。"""
+    return quote_cmd([py, cli, 'blob-fetch', '--machine', machine, '--sha', sha,
+                      '--size', str(int(size))]) + ' --url ' + url
+
+
+def blob_send_command(py, cli, machine, sha, url) -> str:
+    """对面回传一个文件的命令行（对面→中心）：<py> <cli> blob-send --machine M --sha S --url U。"""
+    return quote_cmd([py, cli, 'blob-send', '--machine', machine, '--sha', sha]) + ' --url ' + url
 
 
 def tunnel_argv(host, port=None, key=None, *, remote_port, center_port, command=None):
