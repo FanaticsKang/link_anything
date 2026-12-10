@@ -304,12 +304,13 @@ class TestMaybeNotify(unittest.TestCase):
         self.store = Store(Path(self._tmp.name))
 
     def test_maybe_notify_throttles_to_interval(self):
+        state = {}                             # 三次调用必须共享同一份 state，节流才看得见
         with mock.patch.object(ask, 'notify_stuck', return_value=2) as n:
-            self.assertEqual(maybe_notify(self.store, {}, ts=100.0), 2)
+            self.assertEqual(maybe_notify(self.store, state, ts=100.0), 2)
             self.assertEqual(n.call_count, 1)
-            maybe_notify(self.store, {}, ts=104.9)
+            maybe_notify(self.store, state, ts=104.9)
             self.assertEqual(n.call_count, 1)
-            maybe_notify(self.store, {}, ts=105.0)
+            maybe_notify(self.store, state, ts=105.0)
             self.assertEqual(n.call_count, 2)
 
     def test_maybe_notify_survives_internal_error(self):
@@ -322,7 +323,7 @@ class TestMaybeNotify(unittest.TestCase):
 - [ ] **Step 2: 跑模块确认先红**
 
 Run: `"C:\Users\kang\AppData\Local\Programs\Python\Python312\python.exe" -m unittest tests.test_router`（仓库根目录）
-Expected: `FAILED`——2 条 `ImportError/AttributeError`（`maybe_notify` 不存在），其余全过。
+Expected: 模块导入期即红——`tests/test_router.py` 头部新增的 `maybe_notify` import 让整模块 `ImportError`，既有测试一并被遮蔽（2026-12-10 实测口径；T1 先例：照实记录，不改测试凑）。
 
 - [ ] **Step 3: 实现 maybe_notify**
 
