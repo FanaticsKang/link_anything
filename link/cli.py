@@ -898,6 +898,10 @@ def _cmd_status(_args):
     print('队列：msgs=%d regs=%d topo=%d' % (
         len(store.pending('msgs')), len(store.pending('regs')),
         len(store.pending('topo'))))
+    from link import transfer   # 函数内 import（模块头纪律：不加重顶层依赖）
+    print('文件库：已用 %s / 上限 %s；等文件的消息：%d 条' % (
+        blobs.human(blobs.usage(store)), blobs.human(blobs.BLOB_CAP),
+        len(transfer.held_ids(store))))
     # 唤醒状态：以下几行格式固定，测试与手动验收按它核对
     print('唤醒队列=%d' % len(store.pending_wake()))
     recs = store.list_doorkeepers()
