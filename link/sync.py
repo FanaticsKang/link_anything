@@ -811,7 +811,7 @@ def next_delay(state: dict, now: float, last_cycle, last_change) -> float:
 
 
 # 对面要跑 link 的全部模块（sync-probe 逐个 import 的清单）
-LINK_MODULES = ('ported', 'dept', 'store', 'wake', 'ask', 'ops', 'machines', 'remote',
+LINK_MODULES = ('ported', 'dept', 'store', 'wake', 'ask', 'blobs', 'ops', 'machines', 'remote',
                 'sync', 'router', 'cli', 'ui')
 
 

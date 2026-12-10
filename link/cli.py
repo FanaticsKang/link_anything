@@ -7,12 +7,14 @@ PreToolUse 分支例外地往 stdout 打 allow JSON（autoperm）：link 会话�
 数据根：环境变量 LINK_DATA 覆盖，默认 <项目>/data（测试与第二步远端复用同一份代码）。
 """
 import argparse
+import hashlib
 import json
 import math
 import os
 import sys
 import time
 import traceback
+import uuid
 from pathlib import Path
 
 # hooks 配置按绝对路径直调本脚本：sys.path[0] 是 link/ 而非项目根，先补上根目录
@@ -1073,6 +1075,128 @@ def _cmd_hook(args):
     return 0
 
 
+# ---- 对面机器侧：专线的两个子命令（中心经 ssh 下发；不进 operator_cmds，也不要求会话）----
+
+def _blob_machine_ok(args) -> bool:
+    """专线的子命令只认 --machine 是本机（同 sync）：不是就打印一句、给 False（退出 2）。"""
+    if _store().machine_token() != args.machine:
+        print('只有那台机器能跑 %s' % args.cmd, file=sys.stderr)
+        return False
+    return True
+
+
+def _blob_fail(exc) -> int:
+    """专线子命令失败的固定形状：标准输出一行 LINK_BLOB_ERR <代码>（给中心认），stderr 一句中文（给人看），退出 1。"""
+    print('LINK_BLOB_ERR %s' % exc.code)
+    print('错误：%s' % exc, file=sys.stderr)
+    return 1
+
+
+def _cmd_blob_fetch(args):
+    """blob-fetch（对面跑，中心→对面）：把一个文件取进文件库。文件库里已有这份文件：直接回成功。
+    否则先清残留、腾地方、查磁盘空闲，再按 --url 禁代理 GET——对面的系统代理不放 127.* 例外，
+    不禁会被发去代理（跨机器那期真机实测）——边收边写 .part，核对大小与指纹后成正名。
+    成功：标准输出一行 LINK_BLOB_OK <指纹>；失败见 _blob_fail；不留 .part。"""
+    import urllib.request
+    from link import blobs
+    if not _blob_machine_ok(args):
+        return 2
+    store = _store()
+    try:
+        sha = args.sha.strip()
+        if not blobs.valid_sha(sha):
+            raise blobs.BlobError('mismatch', '指纹不是 64 位十六进制')
+        if not blobs.has(store, sha):
+            blobs.sweep_parts(store, older_than=3600.0)      # 上一回半路死掉留下的
+            blobs.make_room(store, args.size)
+            folder = blobs.dir_of(store)
+            if not blobs.disk_ok(folder, args.size):
+                raise blobs.BlobError('nospace', '磁盘空间不够（要放 %s）' % blobs.human(args.size))
+            part = folder / ('%s.part' % uuid.uuid4().hex)
+            digest = hashlib.sha256()
+            size = 0
+            # 禁系统代理的 opener；套接字超时 60 秒
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            try:
+                try:
+                    resp = opener.open(args.url, timeout=60)
+                except OSError as e:
+                    raise blobs.BlobError('fetch', '取不到文件：%s' % e) from e
+                try:
+                    with resp, open(part, 'wb') as out:
+                        while True:
+                            chunk = resp.read(blobs.CHUNK)
+                            if not chunk:
+                                break
+                            digest.update(chunk)
+                            out.write(chunk)
+                            size += len(chunk)
+                except OSError as e:
+                    raise blobs.BlobError('fetch', '取不到文件：%s' % e) from e
+                try:
+                    if size != args.size:
+                        raise blobs.BlobError('mismatch', '收到的文件不完整（%s，应为 %s）'
+                                               % (blobs.human(size), blobs.human(args.size)))
+                    if digest.hexdigest() != sha:
+                        raise blobs.BlobError('mismatch', '收到的内容与指纹不符')
+                    os.replace(part, blobs.path_of(store, sha))
+                except OSError as e:
+                    raise blobs.BlobError('write', '写文件库失败：%s' % e) from e
+            finally:
+                if part.exists():   # 成功后它已经改名不在了；失败就删掉，不留半截文件
+                    try:
+                        part.unlink()
+                    except OSError:
+                        pass
+    except blobs.BlobError as e:
+        return _blob_fail(e)
+    print('LINK_BLOB_OK %s' % sha)
+    return 0
+
+
+def _cmd_blob_send(args):
+    """blob-send（对面跑，对面→中心）：把文件库里的一个文件回传给中心。按 --url 直接用 http.client PUT
+    （不经 urllib 的 opener，也就不读系统代理），边读边发，发完等中心回 200。
+    文件库里没有这份文件：LINK_BLOB_ERR missing——中心据此当场放弃、不重试。
+    成功：标准输出一行 LINK_BLOB_OK <指纹>。"""
+    import http.client
+    import urllib.parse
+    from link import blobs
+    if not _blob_machine_ok(args):
+        return 2
+    try:
+        sha = args.sha.strip()
+        if not blobs.valid_sha(sha):
+            raise blobs.BlobError('missing', '指纹不是 64 位十六进制')
+        src = blobs.path_of(_store(), sha)
+        if not src.is_file():
+            raise blobs.BlobError('missing', '文件库里没有这份文件')
+        target = urllib.parse.urlsplit(args.url)
+        conn = http.client.HTTPConnection(target.hostname, target.port, timeout=60)
+        try:
+            with open(src, 'rb') as fin:
+                conn.putrequest('PUT', target.path)
+                conn.putheader('Content-Length', str(os.path.getsize(src)))
+                conn.endheaders()
+                while True:
+                    chunk = fin.read(blobs.CHUNK)
+                    if not chunk:
+                        break
+                    conn.send(chunk)
+            resp = conn.getresponse()
+            resp.read()
+            if resp.status != 200:
+                raise blobs.BlobError('send', '中心没收下（回 %d）' % resp.status)
+        except OSError as e:
+            raise blobs.BlobError('send', '送不出文件：%s' % e) from e
+        finally:
+            conn.close()
+    except blobs.BlobError as e:
+        return _blob_fail(e)
+    print('LINK_BLOB_OK %s' % sha)
+    return 0
+
+
 def main(argv):
     try:
         sys.stdout.reconfigure(encoding='utf-8')
@@ -1172,6 +1296,18 @@ def main(argv):
                     help='请求的地址（http://127.0.0.1:端口/令牌/req.json，经反向隧道）')
     sub.add_parser('sync-probe', help='（对面机器上跑）自检：逐个 import link 的模块，'
                                       '全部成功打印一行 LINK_SYNC_PROBE')
+    bf = sub.add_parser('blob-fetch',
+                        help='（对面机器上跑）取一个文件进文件库：按 --url 经反向隧道从中心下载')
+    bf.add_argument('--machine', required=True, help='本机的机器名（machine.json 里的）')
+    bf.add_argument('--sha', required=True, help='文件的指纹（64 位十六进制）')
+    bf.add_argument('--size', type=int, required=True, help='文件的大小（字节）')
+    bf.add_argument('--url', required=True,
+                    help='下载地址（经反向隧道，形如 http://127.0.0.1:端口/令牌/名字）')
+    bs = sub.add_parser('blob-send',
+                        help='（对面机器上跑）把文件库里的一个文件回传给中心：按 --url 经反向隧道 PUT')
+    bs.add_argument('--machine', required=True, help='本机的机器名（machine.json 里的）')
+    bs.add_argument('--sha', required=True, help='文件的指纹（64 位十六进制）')
+    bs.add_argument('--url', required=True, help='上传地址（经反向隧道）')
     args = parser.parse_args(argv)
 
     operator_cmds = ('agents', 'connect', 'disconnect', 'graph',
@@ -1237,6 +1373,10 @@ def main(argv):
         return _cmd_sync(args)
     if args.cmd == 'sync-probe':
         return _cmd_sync_probe(args)
+    if args.cmd == 'blob-fetch':
+        return _cmd_blob_fetch(args)
+    if args.cmd == 'blob-send':
+        return _cmd_blob_send(args)
     return 0
 
 

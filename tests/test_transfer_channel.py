@@ -130,3 +130,138 @@ class TestChannelCommands(unittest.TestCase):
         self.assertEqual((popen.call_args.kwargs['stdout'], popen.call_args.kwargs['stderr']),
                          (subprocess.PIPE, subprocess.PIPE))
         self.assertIs(proc, popen.return_value)
+
+
+class TestBlobCommands(_ChannelTest):
+    """对面的两个子命令（设计 §5.8）：临时数据根里放一份 machine.json，这个数据根就是「对面」。"""
+
+    def setUp(self):
+        super().setUp()
+        write_json(self.tmp / 'machine.json', {'machine': 'OFFICE-PC', 'installed_at': 1.0})
+
+    def run_cmd(self, argv):
+        env = {k: v for k, v in os.environ.items() if k != 'ZCODE_SESSION_ID'}
+        env['LINK_DATA'] = str(self.tmp)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                rc = cli.main(argv)
+            except SystemExit as e:
+                rc = e.code if isinstance(e.code, int) else 1
+        return rc, out.getvalue(), err.getvalue()
+
+    def put(self, data):
+        d = blobs.dir_of(self.store)
+        d.mkdir(parents=True, exist_ok=True)
+        path = d / _sha_of(data)
+        path.write_bytes(data)
+        return path
+
+    def fetch(self, url, data=PAYLOAD, size=None):
+        return self.run_cmd(['blob-fetch', '--machine', 'OFFICE-PC', '--sha', _sha_of(data),
+                             '--size', str(len(data) if size is None else size), '--url', url])
+
+    def send(self, url, data=PAYLOAD):
+        return self.run_cmd(['blob-send', '--machine', 'OFFICE-PC', '--sha', _sha_of(data), '--url', url])
+
+    def parts(self):
+        d = blobs.dir_of(self.store)
+        return sorted(p.name for p in d.glob('*.part')) if d.is_dir() else []
+
+    def test_fetch_downloads_verifies_and_renames(self):
+        with remote.FileServer() as fs:
+            fs.add('blob', PAYLOAD)
+            rc, out, err = self.fetch(_url(fs, 'blob'))
+        self.assertEqual((rc, out, err), (0, 'LINK_BLOB_OK %s\n' % _sha_of(PAYLOAD), ''))
+        self.assertEqual(blobs.path_of(self.store, _sha_of(PAYLOAD)).read_bytes(), PAYLOAD)
+        self.assertEqual(self.parts(), [])
+
+    def test_fetch_with_blob_already_present_answers_ok_without_downloading(self):
+        self.put(PAYLOAD)
+        rc, out, _ = self.fetch('http://127.0.0.1:9/nothing')     # 中心那边根本没人听：不去取
+        self.assertEqual((rc, out), (0, 'LINK_BLOB_OK %s\n' % _sha_of(PAYLOAD)))
+
+    def test_fetch_refuses_another_machine(self):
+        rc, out, err = self.run_cmd(['blob-fetch', '--machine', 'OTHER-PC', '--sha', 'a' * 64,
+                                     '--size', '1', '--url', 'http://127.0.0.1:9/x'])
+        self.assertEqual((rc, out), (2, ''))
+        self.assertIn('只有那台机器能跑 blob-fetch', err)
+
+    def test_fetch_reports_content_mismatch_and_keeps_nothing(self):
+        other = bytes(reversed(range(256))) * 1024
+        with remote.FileServer() as fs:
+            fs.add('blob', other)
+            rc, out, err = self.fetch(_url(fs, 'blob'))
+        self.assertEqual(rc, 1)
+        self.assertEqual(out, 'LINK_BLOB_ERR mismatch\n')
+        self.assertIn('指纹不符', err)
+        self.assertFalse(blobs.dir_of(self.store).exists() and list(blobs.dir_of(self.store).iterdir()))
+
+    def test_fetch_reports_size_mismatch(self):
+        with remote.FileServer() as fs:
+            fs.add('blob', PAYLOAD)
+            rc, out, _ = self.fetch(_url(fs, 'blob'), size=len(PAYLOAD) + 1)
+        self.assertEqual((rc, out), (1, 'LINK_BLOB_ERR mismatch\n'))
+
+    def test_fetch_reports_unreachable_center(self):
+        probe = socket.socket()
+        probe.bind(('127.0.0.1', 0))
+        dead_port = probe.getsockname()[1]
+        probe.close()
+        rc, out, err = self.fetch('http://127.0.0.1:%d/x' % dead_port)
+        self.assertEqual((rc, out), (1, 'LINK_BLOB_ERR fetch\n'))
+        self.assertIn('取不到文件', err)
+        self.assertEqual(self.parts(), [])
+
+    def test_fetch_reports_full_store(self):
+        self.put(PAYLOAD)                                     # 没人引用的旧文件也腾不出这么多
+        with mock.patch.object(blobs, 'BLOB_CAP', 10), remote.FileServer() as fs:
+            fs.add('blob', PAYLOAD + b'!')
+            rc, out, err = self.fetch(_url(fs, 'blob'), data=PAYLOAD + b'!')
+        self.assertEqual((rc, out), (1, 'LINK_BLOB_ERR storefull\n'))
+
+    def test_fetch_reports_no_disk_space(self):
+        with mock.patch.object(blobs, 'FREE_MARGIN', 1 << 62), remote.FileServer() as fs:
+            fs.add('blob', PAYLOAD)
+            rc, out, err = self.fetch(_url(fs, 'blob'))
+        self.assertEqual((rc, out), (1, 'LINK_BLOB_ERR nospace\n'))
+
+    def test_send_uploads_the_blob(self):
+        self.put(PAYLOAD)
+        with remote.FileServer() as fs:
+            progress, part = fs.receive('blob', self.tmp / 'recv', expected_size=len(PAYLOAD))
+            rc, out, err = self.send(_url(fs, 'blob'))
+        self.assertEqual((rc, out, err), (0, 'LINK_BLOB_OK %s\n' % _sha_of(PAYLOAD), ''))
+        self.assertEqual(part.read_bytes(), PAYLOAD)
+        self.assertEqual(progress.done, len(PAYLOAD))
+
+    def test_send_reports_missing_blob(self):
+        with remote.FileServer() as fs:
+            rc, out, err = self.send(_url(fs, 'blob'), data=b'never stored')
+        self.assertEqual((rc, out), (1, 'LINK_BLOB_ERR missing\n'))
+        self.assertIn('文件库里没有这份文件', err)
+
+    def test_send_reports_center_refusal(self):
+        self.put(PAYLOAD)
+        with remote.FileServer() as fs:
+            rc, out, err = self.send(_url(fs, 'blob'))          # 中心没收这个条目：404
+        self.assertEqual((rc, out), (1, 'LINK_BLOB_ERR send\n'))
+
+    def test_send_refuses_another_machine(self):
+        rc, out, err = self.run_cmd(['blob-send', '--machine', 'OTHER-PC', '--sha', 'a' * 64,
+                                     '--url', 'http://127.0.0.1:9/x'])
+        self.assertEqual((rc, out), (2, ''))
+        self.assertIn('只有那台机器能跑 blob-send', err)
+
+    def test_old_cli_rejects_unknown_subcommand_the_way_the_center_expects(self):
+        # 「版本旧」的判别靠的就是这个形状：argparse 对不认识的子命令退出 2、stderr 含 invalid choice
+        rc, out, err = self.run_cmd(['no-such-command', '--machine', 'x'])
+        self.assertEqual(rc, 2)
+        self.assertIn('invalid choice', err)
+
+    def test_sync_probe_lists_the_new_module(self):
+        self.assertIn('blobs', sync.LINK_MODULES)
+        rc, out, err = self.run_cmd(['sync-probe'])
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(out.startswith('LINK_SYNC_PROBE machine=OFFICE-PC '), out)
