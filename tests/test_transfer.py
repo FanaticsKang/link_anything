@@ -296,6 +296,15 @@ class TestStuckAndDelete(_XferTest):
         self.assertFalse((self.tmp / 'files' / 'R').exists())
 
 
+class TestFailedText(_XferTest):
+    """failed_text 的钉型：非字符串的原因值跳过（手改坏的记录不能炸读快照的界面）。"""
+
+    def test_non_string_reasons_are_skipped(self):
+        rec = {'targets': {}, 'failed': {'R': 5, 'Q': None, 'B': '那台电脑的磁盘空间不够'}}
+        self.assertEqual(transfer.failed_text(rec), '那台电脑的磁盘空间不够')
+        self.assertEqual(transfer.failed_text({'targets': {}, 'failed': {'R': ['x']}}), '')
+
+
 class _FakeChannel:
     """测试用的专线：把两个数据根之间的传送真的做掉（拷文件），不走 ssh。
     fail：{(方向, 机器, 指纹): 异常}——每次都抛；once：同一形状的键，只抛第一次；

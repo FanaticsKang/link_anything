@@ -149,13 +149,14 @@ def held_ids(store) -> set:
 
 
 def failed_text(rec) -> str:
-    """一条暂存记录的失败原因（给界面）：几个目标的去重后用「；」连起来；没有失败给 ''。"""
+    """一条暂存记录的失败原因（给界面）：几个目标的去重后用「；」连起来；没有失败给 ''。
+    不是字符串的原因值跳过——手改坏的记录不能把读快照的界面炸掉。"""
     failed = rec.get('failed')
     if not isinstance(failed, dict):
         return ''
     out = []
     for reason in failed.values():
-        if reason not in out:
+        if isinstance(reason, str) and reason not in out:
             out.append(reason)
     return '；'.join(out)
 

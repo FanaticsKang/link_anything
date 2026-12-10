@@ -294,12 +294,16 @@ def _messages(store, members) -> tuple[list[dict], bool]:
         mid = msg.get('id')
         if not isinstance(mid, str):
             continue
-        waiting = {t for t in rec.get('targets', {}) if t in members}
-        lost = rec.get('failed')                       # 已作废的目标也算在 to 里：失败要让人看见
-        if isinstance(lost, dict):
-            waiting |= {t for t in lost if t in members}
+        targets = rec.get('targets')
+        if not isinstance(targets, dict):
+            targets = {}                               # 手改坏的记录按没有：一条坏记录不能 500 整份快照
+        lost = rec.get('failed')
+        if not isinstance(lost, dict):
+            lost = {}                                  # 同上；已作废的目标也算在 to 里：失败要让人看见
+        waiting = {t for t in targets if t in members}
+        failed_to = {t for t in lost if t in members}
         _rec, to, _unread = found.setdefault(mid, (msg, set(), set()))
-        to |= waiting
+        to |= waiting | failed_to
         transit[mid] = _transit_of(store, rec, progress)
         failed[mid] = transfer.failed_text(rec) or None
     msgs = []

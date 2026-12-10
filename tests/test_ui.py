@@ -1862,6 +1862,18 @@ class TestMessagesFiles(_SnapshotTest):
         self.assertIsNone(got['transit'])
         self.assertEqual(got['to'], ['R'])
 
+    def test_corrupted_holding_record_does_not_take_down_the_snapshot(self):
+        self.store.register('R', 'sid-R', 'OFFICE-PC', '在对面')          # 失败也要让人看见：R 得在群里
+        self.store.add_edge('A', 'R')
+        held = {'msg': msg('m1', 'A', '给对面的', 100.0, files=[self.entry(_sha_of(self.PNG))]),
+                'ts': 100.0, 'from_machine': 'local', 'targets': 5,       # 手改坏：targets 不是字典
+                'failed': {'R': 5}, 'failed_ts': 100.0}
+        write_json(self.store.root / 'holding' / 'msgs' / 'm1.json', held)
+        got = self.snap_msgs()['m1']
+        self.assertEqual(got['to'], ['R'])          # 坏 targets 按没有算，失败的目标仍在 to 里
+        self.assertIsNone(got['transit'])
+        self.assertIsNone(got['failed'])            # 非字符串的原因跳过：不炸整份快照
+
     def test_local_targets_that_already_have_the_file_do_not_count(self):
         sha = self.put_blob()
         held = {'msg': msg('m1', 'A', '给本机的', 100.0, files=[self.entry(sha)]),
