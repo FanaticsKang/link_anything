@@ -241,7 +241,7 @@ def process_ask(msg: dict, store: Store) -> int:
     if provider is not None:
         store.register_ask(dict(rec, to=provider, answered=False,
                                 answer_id=None, answered_ts=None))
-        store.deliver(provider, msg)
+        _deliver(store, provider, msg)   # 带附件时可能暂存：文件到了才投
         return 1
     # 问不到的原因三选一；原因里不点任何 agent 的名字
     all_caps = store.all_caps()
@@ -266,6 +266,43 @@ def process_ask(msg: dict, store: Store) -> int:
     return 1
 
 
+def answer_problem(msg: dict, store: Store, rec: dict) -> str | None:
+    """这条回答还能不能投给提问方：能给 None，不能给退回回答的人的原因。process_answer 与暂存回答的
+    放行（parked_answer_problem）共用这一份判据与文案。"""
+    if rec.get('answered'):
+        if str(rec.get('answer_id') or '').startswith(SURROGATE_ID_PREFIXES):
+            return '这个提问已因「未能送达」由中心代答结案，你的这条回答未投递；对方若还需要会重新提问'
+        return '这个提问已经回答过了'
+    if rec.get('to') != msg['from']:
+        return '这个提问不是问你的'
+    if rec['from'] not in store.out_edges(msg['from']):
+        return '你的回信无处投递：到提问方的通道已经拆了'
+    return None
+
+
+def parked_answer_problem(msg: dict, store: Store) -> str | None:
+    """暂存中的回答放行之前重做 process_answer 的核对（link/transfer 的 release 调）：可以投给 None；
+    登记已经不在也要退回——与 process_answer 同一句话。"""
+    rec = store.ask_record(msg['reply_to'])
+    if rec is None:
+        return '这条回答对不上任何提问（编号不对，或提问登记已过期清理）'
+    return answer_problem(msg, store, rec)
+
+
+def _deliver(store: Store, target: str, msg: dict) -> bool:
+    """带附件的消息经投递闸（link/transfer）：目标那台电脑上文件没齐就暂存，到了才投。
+    返回 True＝已经投了（或处理完了），False＝暂存了。函数里 import：ask 在钩子热路径上，
+    transfer 只在 router 里用得到。"""
+    from link import transfer
+    return transfer.deliver(store, target, msg)
+
+
+def _blocks_stuck(store: Store, ask_id: str) -> bool:
+    """这条提问、或回答它的回答，还在暂存等文件（卡死代答据此不碰它）。"""
+    from link import transfer
+    return transfer.blocks_stuck(store, ask_id)
+
+
 def process_answer(msg: dict, store: Store) -> int:
     """router 调用：处理一条回答，返回投出的消息数（设计 6.4）。
     登记在、回答的人就是登记里的提供方、提供方到提问方的管还在、这一项还没被回答过：
@@ -281,17 +318,13 @@ def process_answer(msg: dict, store: Store) -> int:
     if rec.get('to') != msg['from']:
         store.bounce(msg['from'], '这个提问不是问你的', msg['id'])
         return 0
-    if rec.get('answered'):
-        if str(rec.get('answer_id') or '').startswith(SURROGATE_ID_PREFIXES):
-            store.bounce(msg['from'], '这个提问已因「未能送达」由中心代答结案，你的这条回答未投递；对方若还需要会重新提问', msg['id'])
-        else:
-            store.bounce(msg['from'], '这个提问已经回答过了', msg['id'])
+    problem = answer_problem(msg, store, rec)
+    if problem is not None:
+        store.bounce(msg['from'], problem, msg['id'])
         return 0
-    if rec['from'] not in store.out_edges(msg['from']):
-        store.bounce(msg['from'], '你的回信无处投递：到提问方的通道已经拆了', msg['id'])
-        return 0
-    store.deliver(rec['from'], dict(msg, ask=rec['ask'], cap=rec['cap'], question=rec['body'], ok=True))
-    store.mark_answered(msg['reply_to'], msg['id'])
+    answer = dict(msg, ask=rec['ask'], cap=rec['cap'], question=rec['body'], ok=True)
+    if _deliver(store, rec['from'], answer):   # 带附件时可能暂存：投出了才标已回答（放行时标）
+        store.mark_answered(msg['reply_to'], msg['id'])
     return 1
 
 
@@ -599,6 +632,8 @@ def notify_stuck(store, ts=None):
             provider, asker = rec.get('to'), rec.get('from')
             if not provider or not asker:
                 continue
+            if _blocks_stuck(store, f.name[:-5]):
+                continue  # 这条提问、或回答它的回答，还在暂存等文件：不是卡死（file-transfer §5.5）
             if ts - rec.get('ts', ts) <= ASK_TIMEOUT:
                 continue  # 还在提问者的等待预算内：不代答
             if provider in stuck_names:

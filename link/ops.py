@@ -551,6 +551,19 @@ def _rmtree_retry(folder, leftovers) -> None:
         leftovers.append(str(folder))
 
 
+def _rmtree_deep(folder, leftovers) -> None:
+    """整删一棵目录树（files/<名>/：下面按消息编号还有子目录，_rmtree_retry 只删得动一层）：
+    子目录先递归清空，再按 _rmtree_retry 删本层的文件、rmdir 本层。删不掉的照旧收进
+    leftovers，不让删除面断在半路；目录不在时静默。"""
+    folder = Path(folder)
+    if not folder.is_dir():
+        return
+    for f in sorted(folder.iterdir()):
+        if f.is_dir():
+            _rmtree_deep(f, leftovers)
+    _rmtree_retry(folder, leftovers)
+
+
 def delete_agent(store, name, archive=True) -> dict:
     """删掉一个 agent 的全部身份文件（spec §5.3 的删除面），返回 {'name', 'session_id',
     'leftovers'}。未注册（含名字不合法——合法的名字才注册得进来）抛 NotFound。
@@ -561,8 +574,8 @@ def delete_agent(store, name, archive=True) -> dict:
     删除面，按序：agents/<名>.json（持 agents 锁）→ 两方向的全部边（edges 锁）→
     caps/<名>.json（caps 锁）→ wakestate/<名>.json（wakestate 锁）→ wake/<名>.json
     （不锁，认领互斥靠改名）→ queue/regs 里 name 相同的请求、queue/msgs 里 from 是它的
-    消息（逐个读内容比对，都不锁）→ inbox/<名>/、archive/<名>/、outbox/<名>/ 三个目录
-    整删。删前从记录取 session_id 与部门的两个字段（dept_of_record＋dept_split：harness 没写
+    消息（逐个读内容比对，都不锁）→ inbox/<名>/、archive/<名>/、outbox/<名>/、files/<名>/
+    四个目录整删（files/ 是落盘给它的附件）→ 中心的暂存记录里划掉它这个目标。删前从记录取 session_id 与部门的两个字段（dept_of_record＋dept_split：harness 没写
     按 DEFAULT_HARNESS、machine 没写按本机，与认领判据同一条规则）。asks/ 不动：按编号归属、
     router 是唯一写者、24 小时 TTL 自己清。
     agent 的机器不是本机（对面部门的成员）时另做两件事：整删名单排给那台机器的同步
@@ -597,6 +610,10 @@ def delete_agent(store, name, archive=True) -> dict:
     _sweep_queue(store, 'msgs', 'from', name, leftovers)
     for folder in (store.inbox_dir(name), store.archive_dir(name), store.outbox_root / name):
         _rmtree_retry(folder, leftovers)
+    # 带附件那期：落盘给它的附件整删；中心的暂存记录里划掉它这个目标（文件没到齐的那部分等不到人了）
+    _rmtree_deep(store.root / 'files' / name, leftovers)
+    from link import transfer   # 函数内 import：ops 在钩子热路径上被 cli 顶层 import
+    transfer.drop_target(store, name)
     if machine != LOCAL_MACHINE:
         from link import machines   # 函数内 import：不加重 ops 的顶层依赖（与 request_harness 同纪律）
         prefixes = (['archive/%s/' % name] if not archive else []) \

@@ -3,7 +3,8 @@
 扫中心队列 → decision()（v1 = 查出边 fan-out）→ 投递或退回；提问与回答交给 ask.py 的路由处理器；
 处理注册请求、能力变更（caps 队列）与接线变更事件；崩溃后从 processing/ 恢复。
 serve() 每轮开头认停止标记（数据根下的 router.stop），看到就删掉并退出。
-投递只发生在本模块与 ask.py 的路由处理器里，且都只由 router 调用。
+投递只发生在本模块与 ask.py 的路由处理器里（agent 发出的消息经 link/transfer 的投递闸 transfer.deliver），
+且都只由 router 调用。
 
 sync 只在 serve() 里懒加载：cli 顶层 import 本模块，而 cli 又被 UserPromptSubmit/PostToolUse
 钩子每次冷导入——顶层拉起 sync 会多付一截冷导入时间；挪进用点后钩子链回落到 ask/wake 的旧重量。
@@ -13,7 +14,7 @@ import time
 import traceback
 from pathlib import Path
 
-from link import ask, wake
+from link import ask, transfer, wake
 from link.ported import now, replace_retry
 from link.store import Store
 
@@ -51,7 +52,7 @@ def process_msg(msg, store):
         store.bounce(msg['from'], BOUNCE_REASON, msg['id'])
         return 0
     for t in targets:
-        store.deliver(t, msg)
+        transfer.deliver(store, t, msg)   # 投递闸：带附件而文件还没到的那台机器，先暂存
     return len(targets)
 
 
