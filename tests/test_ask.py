@@ -1040,3 +1040,17 @@ class TestAskStuckNotify(_AskTest):
                   for p in sorted(self.store.inbox_dir('B').glob('*.json'))]
         self.assertTrue(any('已经回答过了' in b for b in bodies), bodies)
         self.assertFalse(any('代答结案' in b for b in bodies), bodies)
+
+    def test_malformed_record_skipped_not_blocking(self):
+        # 终审锁定：字段级畸形（ts 非数值）只跳过该记录，不中止整轮代答（对齐 wake.sweep 纪律）
+        rec9 = self._asked(caps=('查合同',), body='问题', ask_id='q9', subs=['s9'])
+        run_once(self.store)
+        bad = self.store.asks_dir / 'zz-bad.json'
+        bad_rec = {'to': 'B', 'from': 'A', 'ts': '不是数'}   # id/ask 缺、ts 是字符串
+        write_json(bad, bad_rec)
+        self._stuck()
+        self.assertEqual(ask.notify_stuck(self.store, ts=rec9['ts'] + ask.ASK_TIMEOUT + 1), 1)
+        got = self.store.inbox_answers('A', 'q9')
+        self.assertEqual(len(got), 1)
+        self.assertTrue(self.store.ask_record('s9')['answered'])
+        self.assertEqual(json.loads(bad.read_text(encoding='utf-8')), bad_rec)

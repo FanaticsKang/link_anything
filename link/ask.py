@@ -578,7 +578,7 @@ def notify_stuck(store, ts=None):
     唤醒请求 pending 未被认领超过 ASK_TIMEOUT（信号 (b)，值守彻底不干活的形态）。
     只看信号不看慢——正常耗时（实测 54~139 秒）绝不误伤。代答形状与「问不到」同款：
     先 deliver 后 register_ask（崩溃重放安全），正文点提供方名与原因。
-    坏记录（读不出、不是对象）跳过：一个坏文件不能拖垮路由循环。"""
+    坏记录（读不出、不成形、字段缺失或类型不对）跳过：不让一个坏文件拖垮路由循环。"""
     ts = now() if ts is None else ts
     stuck_names = set(wake.stuck(store))
     pending = {r['name']: r for r in store.pending_wake()}
@@ -588,25 +588,28 @@ def notify_stuck(store, ts=None):
             rec = read_json(f)
         except (ValueError, OSError):
             continue  # 读不出：跳过这个坏文件
-        if not isinstance(rec, dict) or rec.get('answered'):
-            continue
-        provider, asker = rec.get('to'), rec.get('from')
-        if not provider or not asker:
-            continue
-        if ts - rec.get('ts', ts) <= ASK_TIMEOUT:
-            continue  # 还在提问者的等待预算内：不代答
-        if provider in stuck_names:
-            reason = '叫不醒（连续 %d 次投递未送达）' % MAX_ATTEMPTS
-        elif provider in pending and ts - pending[provider].get('ts', ts) > ASK_TIMEOUT:
-            reason = '唤醒请求一直无人取件'
-        else:
-            continue  # 在途冷却中，或提供方只是慢：不动
-        answer = {'id': STUCK_ID_PREFIX + rec['id'], 'kind': 'answer', 'from': 'link',
-                  'ask': rec['ask'], 'reply_to': rec['id'], 'cap': rec.get('cap'),
-                  'question': rec.get('body'), 'ok': False,
-                  'body': '「%s」未能送达 %s：%s。提问保留，可稍后重问。' % (rec.get('cap'), provider, reason),
-                  'ts': now()}
-        store.deliver(asker, answer)
-        store.register_ask(dict(rec, answered=True, answer_id=answer['id'], answered_ts=answer['ts']))
-        count += 1
+        try:
+            if not isinstance(rec, dict) or rec.get('answered'):
+                continue
+            provider, asker = rec.get('to'), rec.get('from')
+            if not provider or not asker:
+                continue
+            if ts - rec.get('ts', ts) <= ASK_TIMEOUT:
+                continue  # 还在提问者的等待预算内：不代答
+            if provider in stuck_names:
+                reason = '叫不醒（连续 %d 次投递未送达）' % MAX_ATTEMPTS
+            elif provider in pending and ts - pending[provider].get('ts', ts) > ASK_TIMEOUT:
+                reason = '唤醒请求一直无人取件'
+            else:
+                continue  # 在途冷却中，或提供方只是慢：不动
+            answer = {'id': STUCK_ID_PREFIX + rec['id'], 'kind': 'answer', 'from': 'link',
+                      'ask': rec['ask'], 'reply_to': rec['id'], 'cap': rec.get('cap'),
+                      'question': rec.get('body'), 'ok': False,
+                      'body': '「%s」未能送达 %s：%s。提问保留，可稍后重问。' % (rec.get('cap'), provider, reason),
+                      'ts': now()}
+            store.deliver(asker, answer)
+            store.register_ask(dict(rec, answered=True, answer_id=answer['id'], answered_ts=answer['ts']))
+            count += 1
+        except (KeyError, TypeError, OSError, ValueError):
+            continue  # 坏记录跳过：读不出、不成形、字段缺失或类型不对，都不拖垮路由循环
     return count

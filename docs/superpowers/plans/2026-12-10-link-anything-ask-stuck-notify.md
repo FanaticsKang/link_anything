@@ -28,7 +28,7 @@
 ## Review Focus
 
 1. **asks/ 里的坏文件与手改文件** → `notify_stuck` 逐文件 `read_json`＋`except (ValueError, OSError): continue`，一个坏记录不能拖垮路由循环（`store._answers_in` 同款宽容）。
-2. **ask 记录缺 ts 或 ts 非数** → `rec.get('ts', ts)` 兜底：按未超时跳过，不炸、不误答。
+2. **ask 记录缺 ts 或 ts 非数** → 缺 ts 兜底按未超时跳过；**ts 为非数值等类型错误同样按坏记录跳过**（单记录 try，`except (KeyError, TypeError, OSError, ValueError): continue`），不炸、不误答。（终审修正：原措辞只覆盖缺键，探针证明非数值 ts 会 TypeError 中止整轮——已按 wake.sweep 纪律补单记录 try）
 3. **pending 唤醒请求缺 ts 字段** → `pending[provider].get('ts', ts)` 兜底：当作不满足信号 (b)，不误代答。
 4. **deliver 与 register_ask 之间崩溃** → 重放幂等：deliver 按编号覆盖写、register_ask 对已答登记不覆盖（预检场景 1 实测：重跑 0 条、收件箱仍 1 份）。
 5. **慢而正常绝不误伤**：测试 3／4 钉（认领后在途冷却、预算内都不代答）。
