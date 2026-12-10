@@ -944,3 +944,99 @@ class TestRealShape(_AskTest):
         self.assertEqual(r.returncode, 0, r.stderr)
         msg = json.loads(self.store.pending('msgs')[0].read_text(encoding='utf-8'))
         self.assertEqual((msg['kind'], msg['reply_to'], msg['body']), ('answer', 's1', '第一行\n\n第三行 "引号" $变量'))
+
+
+# tests/test_ask.py　追加（文件末尾，空两行接上）
+class TestAskStuckNotify(_AskTest):
+    """投递卡死的 ask 由中心代答回话（2026-12-10 spec D1–D6）；六场景已在 %TEMP% 副本实跑校形。"""
+
+    def _stuck(self, name='B'):
+        self.store.set_wake_state(name, {'claims': wake.MAX_ATTEMPTS, 'claimed_at': now()})
+
+    def _notify(self, rec, extra=0.0):
+        return ask.notify_stuck(self.store, ts=rec['ts'] + ask.ASK_TIMEOUT + 1 + extra)
+
+    def test_timeout_and_stuck_sends_surrogate(self):
+        rec = self._asked(caps=('查合同',), body='现在几点', ask_id='q1', subs=['s1'])
+        run_once(self.store)
+        self._stuck()
+        self.assertEqual(self._notify(rec), 1)
+        got = self.store.inbox_answers('A', 'q1')
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]['from'], 'link')
+        self.assertFalse(got[0]['ok'])
+        self.assertTrue(got[0]['id'].startswith('stuck-'))
+        self.assertIn('叫不醒', got[0]['body'])
+        self.assertIn('B', got[0]['body'])
+        after = self.store.ask_record('s1')
+        self.assertTrue(after['answered'])
+        self.assertEqual(after['answer_id'], got[0]['id'])
+
+    def test_notify_is_idempotent_on_replay(self):
+        rec = self._asked(caps=('查合同',), body='问题', ask_id='q1', subs=['s1'])
+        run_once(self.store)
+        self._stuck()
+        self._notify(rec)
+        self.assertEqual(self._notify(rec, extra=1), 0)
+        self.assertEqual(len(self.store.inbox_answers('A', 'q1')), 1)
+
+    def test_timeout_and_unclaimed_request_sends_surrogate(self):
+        rec = self._asked(caps=('查合同',), body='问题', ask_id='q2', subs=['s2'])
+        run_once(self.store)
+        self.store.request_wake('B', 'sid-B')
+        self.assertEqual(self._notify(rec), 1)
+        got = self.store.inbox_answers('A', 'q2')
+        self.assertIn('无人取件', got[0]['body'])
+
+    def test_in_flight_wake_is_not_surrogated(self):
+        rec = self._asked(caps=('查合同',), body='问题', ask_id='q3', subs=['s3'])
+        run_once(self.store)
+        self.store.set_wake_state('B', {'claims': 1, 'claimed_at': rec['ts'] + 50})
+        self.assertEqual(self._notify(rec), 0)
+        self.assertEqual(self.store.inbox_answers('A', 'q3'), [])
+
+    def test_within_budget_is_not_surrogated_even_if_stuck(self):
+        rec = self._asked(caps=('查合同',), body='问题', ask_id='q4', subs=['s4'])
+        run_once(self.store)
+        self._stuck()
+        self.assertEqual(ask.notify_stuck(self.store, ts=rec['ts'] + 10), 0)
+
+    def test_answered_records_are_never_revisited(self):
+        rec = self._asked(caps=('查合同',), body='问题', ask_id='q5', subs=['s5'])
+        run_once(self.store)
+        good = {'id': 'g1', 'kind': 'answer', 'reply_to': 's5', 'from': 'B', 'body': '真回答', 'ts': now()}
+        ask.process_answer(good, self.store)
+        self._stuck()
+        self.assertEqual(self._notify(rec), 0)
+
+    def test_both_signals_present_stuck_wins(self):
+        rec = self._asked(caps=('查合同',), body='问题', ask_id='q6', subs=['s6'])
+        run_once(self.store)
+        self._stuck()
+        self.store.request_wake('B', 'sid-B')
+        self._notify(rec)
+        got = self.store.inbox_answers('A', 'q6')
+        self.assertIn('叫不醒', got[0]['body'])
+
+    def test_late_answer_after_surrogate_bounces_with_truth(self):
+        rec = self._asked(caps=('查合同',), body='问题', ask_id='q7', subs=['s7'])
+        run_once(self.store)
+        self._stuck()
+        self._notify(rec)
+        late = {'id': 'late1', 'kind': 'answer', 'reply_to': 's7', 'from': 'B', 'body': '迟到的回答', 'ts': now()}
+        ask.process_answer(late, self.store)
+        bodies = [json.loads(p.read_text(encoding='utf-8')).get('body', '')
+                  for p in sorted(self.store.inbox_dir('B').glob('*.json'))]
+        self.assertTrue(any('代答结案' in b for b in bodies), bodies)
+
+    def test_late_duplicate_after_real_answer_keeps_old_text(self):
+        rec = self._asked(caps=('查合同',), body='问题', ask_id='q8', subs=['s8'])
+        run_once(self.store)
+        good = {'id': 'g1', 'kind': 'answer', 'reply_to': 's8', 'from': 'B', 'body': '真回答', 'ts': now()}
+        ask.process_answer(good, self.store)
+        dup = {'id': 'g2', 'kind': 'answer', 'reply_to': 's8', 'from': 'B', 'body': '再答一次', 'ts': now()}
+        ask.process_answer(dup, self.store)
+        bodies = [json.loads(p.read_text(encoding='utf-8')).get('body', '')
+                  for p in sorted(self.store.inbox_dir('B').glob('*.json'))]
+        self.assertTrue(any('已经回答过了' in b for b in bodies), bodies)
+        self.assertFalse(any('代答结案' in b for b in bodies), bodies)

@@ -10,9 +10,12 @@ id 由请求编号决定，崩溃重放不产生第二条；路由处理器（pr
 哪几项已经交还过，只认提问方自己的本地记录（outbox/）里的 given。
 本模块不 import router 与 cli（是它们 import 本模块）。
 """
+import json
 import math
 import time
 
+from link import wake
+from link.wake import MAX_ATTEMPTS
 from link.ported import new_id, now, read_json
 from link.store import MAX_BODY, Store
 
@@ -21,6 +24,9 @@ CAP_NAME_MAX = 40       # 能力项的名字最多多少个字
 CAP_DESC_MAX = 200      # 说明最多多少个字
 ASK_MAX_CAPS = 5        # 一次提问最多问几项
 ASK_TIMEOUT = 300.0     # ask 默认最多等多少秒
+STUCK_ID_PREFIX = 'stuck-'   # 投递卡死代答的回答编号前缀；process_answer 靠它认出「代答结案」
+NOANS_ID_PREFIX = 'noans-'   # 问不到代答的回答编号前缀（既有形状收编成常量）
+SURROGATE_ID_PREFIXES = (NOANS_ID_PREFIX, STUCK_ID_PREFIX)
 ASK_TIMEOUT_MAX = 540.0 # --timeout 的上限
 ASK_POLL = 0.3          # 等待时多久看一眼登记
 ASK_HEARTBEAT = 10.0    # 等待期间多久给自己报一次心跳
@@ -250,7 +256,7 @@ def process_ask(msg: dict, store: Store) -> int:
         reason = '提供这项能力的 agent 没有和你双向接着线（单向的管只能发、等不到答案）'
     else:
         reason = '没有人声明这项能力'
-    answer = {'id': 'noans-%s' % msg['id'], 'kind': 'answer', 'from': 'link', 'ask': msg['ask'],
+    answer = {'id': NOANS_ID_PREFIX + msg['id'], 'kind': 'answer', 'from': 'link', 'ask': msg['ask'],
               'reply_to': msg['id'], 'cap': cap, 'question': msg['body'], 'ok': False,
               'body': '「%s」现在问不到：%s。用 link caps 看当前清单。' % (cap, reason), 'ts': now()}
     # 中心代答就是这一项的答案：登记直接是已回答。先投递、后登记（与回答的路由同一个次序）——
@@ -277,7 +283,10 @@ def process_answer(msg: dict, store: Store) -> int:
         store.bounce(msg['from'], '这个提问不是问你的', msg['id'])
         return 0
     if rec.get('answered'):
-        store.bounce(msg['from'], '这个提问已经回答过了', msg['id'])
+        if str(rec.get('answer_id') or '').startswith(SURROGATE_ID_PREFIXES):
+            store.bounce(msg['from'], '这个提问已因「未能送达」由中心代答结案，你的这条回答未投递；对方若还需要会重新提问', msg['id'])
+        else:
+            store.bounce(msg['from'], '这个提问已经回答过了', msg['id'])
         return 0
     if rec['from'] not in store.out_edges(msg['from']):
         store.bounce(msg['from'], '你的回信无处投递：到提问方的通道已经拆了', msg['id'])
@@ -561,3 +570,44 @@ def render_listing(listing: list[dict], py: str, cli: str) -> str:
     lines.append('取回答："%s" "%s" collect <提问编号>（加 --timeout <秒> 就等着它回，最长 %.0f 秒）。'
                  % (py, cli, ASK_TIMEOUT_MAX))
     return '\n'.join(lines)
+
+
+def notify_stuck(store, ts=None):
+    """router 每轮调用：给「投递卡死」的未答 ask 写中心代答并结案，返回本次代答条数。
+
+    强信号二选一（spec D1）：提供方叫不醒（claims ≥ MAX_ATTEMPTS，信号 (a)）；
+    唤醒请求 pending 未被认领超过 ASK_TIMEOUT（信号 (b)，值守彻底不干活的形态）。
+    只看信号不看慢——正常耗时（实测 54~139 秒）绝不误伤。代答形状与「问不到」同款：
+    先 deliver 后 register_ask（崩溃重放安全），正文点提供方名与原因。
+    坏记录（读不出、不是对象）跳过：一个坏文件不能拖垮路由循环。"""
+    ts = now() if ts is None else ts
+    stuck_names = set(wake.stuck(store))
+    pending = {r['name']: r for r in store.pending_wake()}
+    count = 0
+    for f in sorted(store.asks_dir.glob('*.json')):
+        try:
+            rec = read_json(f)
+        except (ValueError, OSError):
+            continue  # 读不出：跳过这个坏文件
+        if not isinstance(rec, dict) or rec.get('answered'):
+            continue
+        provider, asker = rec.get('to'), rec.get('from')
+        if not provider or not asker:
+            continue
+        if ts - rec.get('ts', ts) <= ASK_TIMEOUT:
+            continue  # 还在提问者的等待预算内：不代答
+        if provider in stuck_names:
+            reason = '叫不醒（连续 %d 次投递未送达）' % MAX_ATTEMPTS
+        elif provider in pending and ts - pending[provider].get('ts', ts) > ASK_TIMEOUT:
+            reason = '唤醒请求一直无人取件'
+        else:
+            continue  # 在途冷却中，或提供方只是慢：不动
+        answer = {'id': STUCK_ID_PREFIX + rec['id'], 'kind': 'answer', 'from': 'link',
+                  'ask': rec['ask'], 'reply_to': rec['id'], 'cap': rec.get('cap'),
+                  'question': rec.get('body'), 'ok': False,
+                  'body': '「%s」未能送达 %s：%s。提问保留，可稍后重问。' % (rec.get('cap'), provider, reason),
+                  'ts': now()}
+        store.deliver(asker, answer)
+        store.register_ask(dict(rec, answered=True, answer_id=answer['id'], answered_ts=answer['ts']))
+        count += 1
+    return count
