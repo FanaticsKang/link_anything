@@ -578,10 +578,14 @@ def notify_stuck(store, ts=None):
     唤醒请求 pending 未被认领超过 ASK_TIMEOUT（信号 (b)，值守彻底不干活的形态）。
     只看信号不看慢——正常耗时（实测 54~139 秒）绝不误伤。代答形状与「问不到」同款：
     先 deliver 后 register_ask（崩溃重放安全），正文点提供方名与原因。
-    坏记录（读不出、不成形、字段缺失或类型不对）跳过：不让一个坏文件拖垮路由循环。"""
+    坏记录（读不出、不成形、字段缺失或类型不对）跳过：不让一个坏文件拖垮路由循环。
+    pending 唤醒文件坏（缺 name 等）：按空处理，只降级信号 (b)。"""
     ts = now() if ts is None else ts
     stuck_names = set(wake.stuck(store))
-    pending = {r['name']: r for r in store.pending_wake()}
+    try:
+        pending = {r['name']: r for r in store.pending_wake()}
+    except (KeyError, TypeError, OSError, ValueError):
+        pending = {}  # pending 文件坏：只降级信号 (b)，不影响信号 (a) 与记录扫描
     count = 0
     for f in sorted(store.asks_dir.glob('*.json')):
         try:

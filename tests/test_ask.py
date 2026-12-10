@@ -1054,3 +1054,16 @@ class TestAskStuckNotify(_AskTest):
         self.assertEqual(len(got), 1)
         self.assertTrue(self.store.ask_record('s9')['answered'])
         self.assertEqual(json.loads(bad.read_text(encoding='utf-8')), bad_rec)
+
+    def test_pending_wake_missing_name_skipped(self):
+        # 终审补全：pending 唤醒文件缺 name 同样按坏记录跳过，不中止整轮代答
+        rec9 = self._asked(caps=('查合同',), body='问题', ask_id='q9', subs=['s9'])
+        run_once(self.store)
+        wake_file = self.store.wake_dir / 'B.json'
+        self.store.request_wake('B', 'sid-B')
+        bad = json.loads(wake_file.read_text(encoding='utf-8'))
+        del bad['name']
+        write_json(wake_file, bad)
+        self._stuck()
+        self.assertEqual(ask.notify_stuck(self.store, ts=rec9['ts'] + ask.ASK_TIMEOUT + 1), 1)
+        self.assertEqual(len(self.store.inbox_answers('A', 'q9')), 1)
