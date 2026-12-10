@@ -174,21 +174,6 @@ Expected: `FAILED`——7 条 `AttributeError`（`notify_stuck` 还不存在）�
 原文：
 
 ```python
-# link/ask.py　改成（模块 import 区）
-import math
-import time
-```
-
-```python
-# link/ask.py　改成后
-import json
-import math
-import time
-```
-
-原文：
-
-```python
 # link/ask.py　改成（ASK_TIMEOUT 那一行）
 ASK_TIMEOUT = 300.0     # ask 默认最多等多少秒
 ```

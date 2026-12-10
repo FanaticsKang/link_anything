@@ -10,7 +10,6 @@ id 由请求编号决定，崩溃重放不产生第二条；路由处理器（pr
 哪几项已经交还过，只认提问方自己的本地记录（outbox/）里的 given。
 本模块不 import router 与 cli（是它们 import 本模块）。
 """
-import json
 import math
 import time
 
