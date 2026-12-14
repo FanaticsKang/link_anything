@@ -951,6 +951,7 @@ class TestDiagramWire(UiChromeCase):
         self.click_box('A')
         self.assertEqual(self.box_class('A'), 'dg-box')
         self.click_box('A')
+        self.assertEqual(self.box_class('A'), 'dg-box pick')      # 先确认这第三次真的选上了，再点空白
         self.js("document.querySelector('#flow-canvas svg')"
                 ".dispatchEvent(new MouseEvent('click', {bubbles: true}))")
         self.assertEqual(self.box_class('A'), 'dg-box')
@@ -968,6 +969,26 @@ class TestDiagramWire(UiChromeCase):
         self.assertEqual(sorted(self.store.out_edges('B')), ['C'])
         # 选中留在第一个框那边（拆散之后 A 成了"一个人的工作流"）
         self.wait("document.getElementById('flow-title').textContent === 'A 未接线'")
+
+    def test_unwiring_a_ring_keeps_the_flow_together_and_the_selection(self):
+        self.store.add_edge('A', 'C')                        # A–B、B–C 之外再加 A–C：三个框绕成一圈
+        self.wait("document.querySelectorAll('#flow-canvas .dg-arrow').length === 6")   # 3 对 × 两个方向
+        self.assertEqual(self.js("document.querySelectorAll('#flows .row').length"), 1)
+        self.click_box('A')
+        self.click_box('B')
+        self.wait("!document.getElementById('modal').hidden")
+        self.assertEqual(self.js("document.querySelector('#modal h2').textContent"), '拆掉 A 与 B 的直连')
+        # 拆掉 A–B 之后 A–C–B 还通着：还是同一个工作流，说明里不写"分成两块"
+        self.assertEqual(self.js("document.querySelector('#modal .form-sub').textContent"),
+                         '拆完这些人还在同一个工作流里（其余成员没动）')
+        self.click_modal_button('拆线')
+        self.wait("document.getElementById('modal').hidden")
+        self.wait("document.querySelectorAll('#flow-canvas .dg-arrow').length === 4")
+        self.assertEqual(self.js("document.querySelectorAll('#flows .row').length"), 1)   # 没拆散
+        # 选中没丢：右栏的工作流编号是多成员用","连起来的那串，跟左边这一行对得上
+        self.wait("document.getElementById('flow-title').textContent === 'A、B、C'")
+        self.assertEqual(sorted(p.name for p in self.store.edges_dir.glob('*.json')),
+                         ['A__C.json', 'B__C.json', 'C__A.json', 'C__B.json'])
 
     def test_a_lone_box_does_nothing(self):
         self.store.register('L', 'sid-L', 'local', '')

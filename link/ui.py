@@ -878,7 +878,7 @@ class _Handler(BaseHTTPRequestHandler):
         self._reply(status, json.dumps(obj, ensure_ascii=False).encode('utf-8'), 'application/json; charset=utf-8')
 
     def _read_json_body(self) -> tuple[dict | None, int | None]:
-        """读并解析一个 JSON 请求体（改名、六条写接口与桥的开关共用，这段原先内联在 _rename 里）。
+        """读并解析一个 JSON 请求体（改名与六条写接口共用，这段原先内联在 _rename 里）。
         返回 (解析好的对象, None)；出了问题把固定的一句回出去、返回 (None, 状态码)——调用方见第二项
         不是 None 就直接 return，回应已经发过。各道防线（头的判法见 _read_body 与 _declared）：
         长度不明或没声明 Content-Length：400 '请求体不合法'；声明的超过 MAX_BODY：413 '请求体太大'；
@@ -1371,7 +1371,7 @@ class UiServer(ThreadingHTTPServer):
 
     def report_state_error(self, exc):
         """处理请求出错（/api/state 读快照、POST /api/department/name 保存改名、POST /api/router/start 与
-        /api/router/stop 启停 router、六个写接口与桥的开关调 ops/store 出错）：往 stderr 留一行原因，响应正文里不带，
+        /api/router/stop 启停 router、六个写接口调 ops/store 出错）：往 stderr 留一行原因，响应正文里不带，
         页面只看到固定的一句。
         连续相同的只打一次——页面每 2 秒轮询一次，同一个故障（比如数据目录指错了）不该每轮刷一行；
         请求成功一次后 _Handler 把 last_state_error 清空，这个错再出现时重新打。"""

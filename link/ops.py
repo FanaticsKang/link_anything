@@ -502,8 +502,8 @@ def create_group(store, members) -> dict:
 def _check_pair(store, a, b) -> None:
     """连线（wire）与拆线（unwire）共用的校验：两个名字都是非空字符串、不相同，且都合法、已注册。
     类型不对或同一个名字（自己接自己）抛 Invalid；没注册（含名字过不了 valid_key）抛 NotFound——
-    与 create_group 同款：名字先过 valid_key 再查注册，'../x' 这类名字不先拦，store.agent 会读到
-    agents/ 之外、add_edge 会写到 edges/ 之外。"""
+    与 create_group 同款：名字先过 valid_key 再查注册，若不先用 valid_key 拦下 '../x' 这类名字，
+    store.agent 会读到 agents/ 之外、add_edge 会写到 edges/ 之外。"""
     if not (isinstance(a, str) and isinstance(b, str)) or not a or not b:
         raise Invalid('两个名字都要是非空字符串')
     if a == b:

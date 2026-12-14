@@ -599,7 +599,7 @@ class _ServerTest(unittest.TestCase):
         for path in ('/index.html', '/static/index.html', '/data/agents/A.json',
                      '/api/', '/api/state/x', '//'):
             self.assertEqual(self._get(path, auth)[0], 404, msg=path)
-        for path in ui.POST_ROUTES:                      # 九条 POST 路径都不是 GET 路径：GET 一律 404
+        for path in ui.POST_ROUTES:                      # 十五条 POST 路径都不是 GET 路径：GET 一律 404
             self.assertEqual(self._get(path, auth)[0], 404, msg=path)
 
     def test_no_access_log_noise(self):
@@ -1318,19 +1318,21 @@ class _ServerTest(unittest.TestCase):
         for path in ('/api/harness/create', '/api/group/create', '/api/agent/delete',
                      '/api/request/cancel', '/api/request/resend',
                      '/api/harness/delete', '/api/harness/delete/force',
-                     '/api/harness/cancel', '/api/harness/retry'):
+                     '/api/harness/cancel', '/api/harness/retry',
+                     '/api/wire/create', '/api/wire/delete'):
             with self.subTest(path=path):
                 self.assertEqual(self._write(path, {}), (400, {'error': '请求体不是 JSON 对象'}))
         self.assertEqual(self.server.store.pending_requests(), [])
 
     def test_write_routes_share_the_defense_lines(self):
-        # 写接口（旧的六条加跨机器那期的四条 harness 流程路由）与改名同一条防线：
+        # 写接口（旧的六条加跨机器那期的四条 harness 流程路由，连线那期再加两条）与改名同一条防线：
         # 错令牌 403、错 Host 403、超大体 413、非 JSON 415、体不是对象 400
         raw = json.dumps({'harness': 'wb'}).encode('utf-8')
         for path in ('/api/agent/create', '/api/harness/create', '/api/group/create',
                      '/api/agent/delete', '/api/request/cancel', '/api/request/resend',
                      '/api/harness/delete', '/api/harness/delete/force',
-                     '/api/harness/cancel', '/api/harness/retry'):
+                     '/api/harness/cancel', '/api/harness/retry',
+                     '/api/wire/create', '/api/wire/delete'):
             with self.subTest(path=path):
                 self.assertEqual(self._post(path, raw)[0], 403)                          # 没带令牌
                 self.assertEqual(self._post(path, raw, {'Authorization': 'Bearer wrong'})[0], 403)
