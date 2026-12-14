@@ -107,8 +107,10 @@ function formError(parts, text) {
   parts.error.hidden = false;
 }
 
-// 提交一张表单：POST 成了关弹层、立刻刷一轮快照；败了（非 2xx 的 error 正文）把那句留在错误行里
-function sendForm(path, body, parts) {
+// 提交一张表单：POST 成了关弹层、立刻刷一轮快照；败了（非 2xx 的 error 正文）把那句留在错误行里。
+// onOk 是可选的：成功那条路上在刷快照之前调一次——排布图的提交靠它换掉右栏选中的工作流编号，得赶在
+// 这一轮 render() 之前
+function sendForm(path, body, parts, onOk) {
   if (modalBusy) return;
   modalBusy = true;
   parts.submit.disabled = true;
@@ -118,6 +120,7 @@ function sendForm(path, body, parts) {
     parts.submit.disabled = false;
     if (res.ok) {
       closeModal();
+      if (onOk) onOk();
       poll();
     } else {
       formError(parts, res.data && res.data.error ? res.data.error : '提交失败，稍后再试');

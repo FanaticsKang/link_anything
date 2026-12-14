@@ -39,7 +39,7 @@ const $ = (id) => document.getElementById(id);
 const listEl = $('list'), noteEl = $('list-note'), contactsEl = $('contacts'), flowsEl = $('flows');
 const emptyEl = $('pane-empty'), agentPaneEl = $('pane-agent'), workflowPaneEl = $('pane-workflow');
 const flowTitleEl = $('flow-title'), flowAreaEl = $('flow-area'), truncatedEl = $('flow-truncated'), flowMsgsEl = $('flow-messages');
-const flowCanvasEl = $('flow-canvas');
+const flowCanvasEl = $('flow-canvas'), diagramHintEl = $('diagram-hint');
 const failureEl = $('failure'), routerEl = $('router'), routerTextEl = $('router-text'), refreshEl = $('refresh');
 const errorsEl = $('errors');
 const newDeptEl = $('new-dept'), newFlowEl = $('new-flow'), opsEl = $('ops'), opsRowsEl = $('ops-rows');

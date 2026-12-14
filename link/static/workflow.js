@@ -134,10 +134,11 @@ function renderFlowDetail() {
   renderDiagram(entry, shown);
 }
 
-// ---- 排布图：一个成员一个框，一根接线一根箭头。只看，不响应点击 ----
+// ---- 排布图：一个成员一个框，一根接线一根箭头。点两个框连线／拆线；再点同一个框、或点图上的空白取消选中 ----
 
 let diagram = null;          // 画着的那张图 {sig, arrows, boxes, svg, entry, shown}
 let seenIds = null;          // 上一份快照里这个工作流会显示的消息编号；刚换到一个工作流时是 null（不闪）
+let pickedBox = null;        // 图上点中的那个框（先点的那个）；没点中时是 null
 const litUntil = new Map();  // 箭头编号 → 亮到什么时候（浏览器时钟，毫秒）
 
 // 框心：一个居中；两个左右各一（名字小的在左）；三个及以上按名字排序、从正上方起顺时针围一圈
@@ -190,9 +191,78 @@ function shortName(name) {
   return chars.length > 12 ? chars.slice(0, 11).join('') + '…' : name;
 }
 
+// ---- 点框：选中一个、再点一个，按两个框之间现在的接线补一条线或拆一条线 ----
+
+// 提示行：选中一个框之后提示再点一个；取消选中、动作成功时收起来
+function showHint(text) {
+  setText(diagramHintEl, text);
+  diagramHintEl.hidden = false;
+}
+
+// 清空选中：提示行收起来、画上的框去掉描边（本地状态与画着的图一起清）
+function clearPick() {
+  pickedBox = null;
+  diagramHintEl.hidden = true;
+  if (diagram) for (const box of diagram.boxes.values()) box.classList.remove('pick');
+}
+
+// 点一个框：没选中的时候选中它；已经选中时点同一个＝清空、点另一个＝开确认弹层。
+// 成员不足两个的图（单飞的 agent）没有别人可连、可拆，点框不做任何事
+function clickBox(entry, name) {
+  if (entry.members.length < 2) return;
+  if (pickedBox === name) { clearPick(); return; }
+  if (pickedBox !== null) { openBoxWireForm(entry, pickedBox, name); return; }
+  pickedBox = name;
+  const box = diagram.boxes.get(name);
+  if (box) box.classList.add('pick');
+  showHint('再点一个框：和 ' + name + ' 连线／拆线');
+}
+
+// 两个框之间已有的那一条边（只有一条时才问）：说明里按实际方向写成“C → D”
+function soleWire(a, b) {
+  return wiresOf(a).find((w) => (w.from === a && w.to === b) || (w.from === b && w.to === a));
+}
+
+// 点中第二个框：按两个框之间的接线开确认弹层——都没线就补一条直连、只有一条（终端留下的单向）就
+// 补成双向、两个方向都在就拆掉。标题与说明里的两个名字按点击顺序拼（先点的在前）；取消留着先点的
+// 那个框不动（buildForm 的取消只关弹层）
+function openBoxWireForm(entry, first, second) {
+  if (modalBusy) return;
+  const direct = isDirect(first, second);            // 两个方向都在：这一对算「已直连」
+  const any = !direct && hasAnyWire(first, second);  // 只有一条：终端留下的单向边
+  const wire = any ? soleWire(first, second) : null;
+  // 拆线会把工作流拆散：先算好拆完分成哪几块——说明里要写，动作成功后右栏选中的编号也要按它换
+  const blocks = direct ? blocksAfterDrop(entry.members, entry.wires, first, second) : null;
+  const mine = blocks ? blocks.find((block) => block.includes(first)) : null;
+  const title = direct ? '拆掉 ' + first + ' 与 ' + second + ' 的直连'
+              : any ? '把 ' + first + ' 和 ' + second + ' 补成双向'
+              : '给 ' + first + ' 和 ' + second + ' 补一条直连';
+  const sub = direct ? (blocks.length > 1
+        ? '拆完这个工作流会分成两块：' + blocks.map((block) => block.join('、')).join(' ／ ')
+        : '拆完这些人还在同一个工作流里（其余成员没动）')
+    : any ? '现在只有 ' + wire.from + ' → ' + wire.to + ' 这一条（终端接的单向线），补上反方向那条'
+    : '两个方向都能发消息（双向）';
+  const label = direct ? '拆线' : (any ? '补成双向' : '连线');
+  const parts = buildForm(title, sub, [], label, doSubmit);
+  function doSubmit() {
+    if (modalBusy) return;
+    sendForm(direct ? '/api/wire/delete' : '/api/wire/create', { a: first, b: second }, parts, onOk);
+  }
+  // 成功了才动选中：拆散的要把右栏选中的编号换成第一个框所在的那个新工作流（块里只剩它就是它自己，
+  // 否则是块成员用“,”连起来的编号）——不然右栏掉回“点左边的一个工作流”。放在 onOk 里是因为它得赶在
+  // poll() 的 render() 之前
+  function onOk() {
+    clearPick();
+    if (mine) picked.workflow = mine.length === 1 ? first : mine.join(',');
+  }
+  openModal(parts.form);
+}
+
 // 画一张图：箭头在下、框在上。返回箭头与框各按名字查的表
 function buildDiagram(entry) {
   flowCanvasEl.textContent = '';
+  // 选中的框不在这一张图里（换了工作流、或它已经不在这一组了）：选中作废——别留着一个图上点不到的框
+  if (pickedBox !== null && !entry.members.includes(pickedBox)) clearPick();
   const svg = svgEl('svg');
   svg.setAttribute('viewBox', '0 0 ' + DG.W + ' ' + DG.H);
   const positions = diagramLayout(entry.members);
@@ -221,6 +291,9 @@ function buildDiagram(entry) {
   for (const p of positions) {
     const box = svgEl('g', 'dg-box');
     box.dataset.name = p.name;
+    // 重建（每 2 秒一次的轮询、或接线变了之后的重画）也要把选中那个框的描边补回来
+    if (pickedBox === p.name) box.classList.add('pick');
+    box.addEventListener('click', () => clickBox(entry, p.name));
     const rect = svgEl('rect');
     for (const [k, v] of [['x', p.x - DG.BW / 2], ['y', p.y - DG.BH / 2], ['width', DG.BW], ['height', DG.BH], ['rx', 8]]) {
       rect.setAttribute(k, v);
@@ -244,6 +317,8 @@ function buildDiagram(entry) {
   }
   for (const g of arrows.values()) svg.append(g);
   for (const box of boxNodes.values()) svg.append(box);
+  // 点图上的空白＝取消选中。从框上冒泡上来的点击 target 还在框里（closest 找得到 .dg-box），不算空白
+  svg.addEventListener('click', (event) => { if (!event.target.closest('.dg-box')) clearPick(); });
   flowCanvasEl.append(svg);
   return { arrows: arrows, boxes: boxNodes, svg: svg };
 }
@@ -319,9 +394,10 @@ function lightArrow(from, to) {
   }, LIT_MS + 50);
 }
 
-// 不看这张图了：连亮的计时一起清
+// 不看这张图了：连亮的计时、选中的框一起清
 function forgetDiagram() {
   flowCanvasEl.textContent = '';
+  clearPick();
   diagram = null;
   seenIds = null;
   litUntil.clear();
