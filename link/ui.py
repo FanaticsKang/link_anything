@@ -88,7 +88,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from link import blobs, dept, machines, ops, remote, router, transfer, wake
+from link import anomaly, blobs, dept, machines, ops, remote, router, transfer, wake
 from link.ported import now, read_json, read_text_retry, valid_key
 from link.store import Store
 
@@ -488,9 +488,20 @@ def snapshot(store, ts=None) -> dict:
     （在建与在删的 harness，flows.flow_views——flows 在函数里 import，与 run() 同一条
     纪律）、clock_warn（sync.CLOCK_WARN，页面判「请校时」），部门的 machine_id、sync
     （对面的同步健康）与 projects（那台机器注册表里的项目）；R36 又加 pubkeys（本机
-    ~/.ssh 里公钥的名字，新建表单的密钥下拉用——remote 已在顶层 import）。"""
+    ~/.ssh 里公钥的名字，新建表单的密钥下拉用——remote 已在顶层 import）。异常那期再加：
+    每个 agent 的 anomaly（部门账里「这个 agent 跑不动了」的那条，没有就是 None）与每行请求的
+    failed／failed_ts（创建请求失败的原因与时刻，没有就是 None）——两样都取自 anomaly.detect。"""
     ts = now() if ts is None else ts
     errors = []
+    # 部门账读一次就够（页面约每 2 秒轮询一次，别每行重算）：detect 已把各部门的账并成按
+    # 名字／编号索引的两只映射，这里只取用。读侧的过滤（过期、agent 又动了、请求没了、跨部门
+    # 取新 ts）都在 detect 里，不在这里重复判。它自己已逐文件兜坏记录；外面这层是最后的保险：
+    # 账读崩了只当作没有账（报 'anomaly' 进 errors），页面照常出，绝不因一本账 500
+    try:
+        led = anomaly.detect(store, ts)
+    except Exception:  # noqa: BLE001  接任何异常：账读不出来只是少显示，不能让整页 500
+        led = {'agent': {}, 'request': {}}
+        errors.append('anomaly')
     try:
         router_alive = store.router_alive()
     except (OSError, ValueError, TypeError, AttributeError):
@@ -516,6 +527,13 @@ def snapshot(store, ts=None) -> dict:
         errors.append('wakestate')
 
     requests = _requests(store, errors)   # 进行中的操作：pending 与 claimed 里的请求
+    # 账里记过的请求行带上原因与时刻（前端据此显示「创建失败」并解禁重发）：detect 的映射已按
+    # 编号索引，取不到就是 None。两列每行都写——前端不必先判键在不在；_requests 本身不动，
+    # 它只管把两个目录读成行
+    for row in requests:
+        entry = led['request'].get(row['id'])
+        row['failed'] = entry['text'] if entry is not None else None
+        row['failed_ts'] = entry['ts'] if entry is not None else None
 
     dept_names = ops.load_departments(store, errors)   # {harness: {machine: 名字}}：读不出时已报进 errors、当作没有
     by_department = {}
@@ -535,6 +553,9 @@ def snapshot(store, ts=None) -> dict:
             # 第四期：agent 所属项目——记录里带的是非空字符串才有，老记录/手改坏的按 None
             'project': rec.get('project') if isinstance(rec.get('project'), str)
                        and rec.get('project') else None,
+            # 异常那期：这个 agent 跑不动的账（没有就是 None，前端据此显示红芯片与原因行）。
+            # 按名字取——detect 已把各部门的账合成一只映射，快照这边不算部门 ID
+            'anomaly': led['agent'].get(name),
         })
 
     # 门部门∪值守：只有值守登记、还没有 agent 的部门也出一块（agents 空数组）——值守在哪个

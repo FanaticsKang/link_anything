@@ -16,7 +16,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
-from link import blobs, ops, remote, sync, ui, wake
+from link import anomaly, blobs, ops, remote, sync, ui, wake
 from link.ported import now, read_json, valid_key, write_json
 from link.store import Store
 
@@ -82,10 +82,12 @@ class _SnapshotTest(unittest.TestCase):
         self.assertEqual(sorted(by_id), sorted([agent['id'], arch['id']]))    # 恰好两项
         self.assertEqual(by_id[agent['id']],
                          {'id': agent['id'], 'kind': 'agent', 'harness': 'zcode', 'name': '张三',
-                          'state': 'pending', 'ts': agent['ts']})
+                          'state': 'pending', 'ts': agent['ts'],
+                          'failed': None, 'failed_ts': None})
         self.assertEqual(by_id[arch['id']],
                          {'id': arch['id'], 'kind': 'archive', 'harness': 'zcode', 'name': 'A',
-                          'state': 'claimed', 'ts': arch['ts']})
+                          'state': 'claimed', 'ts': arch['ts'],
+                          'failed': None, 'failed_ts': None})
         self.assertEqual([r['id'] for r in snap['requests']], sorted(by_id))  # 按 id 排序
 
     def test_requests_without_optional_fields_keep_page_tolerance(self):
@@ -96,8 +98,10 @@ class _SnapshotTest(unittest.TestCase):
         write_json(self.store.requests_dir / 'pending' / 'b.json', {'kind': 'agent', 'ts': 5.0})
         snap = ui.snapshot(self.store, ts=1000.0)
         self.assertEqual(snap['requests'],
-                         [{'id': 'a', 'kind': 'agent', 'harness': '', 'state': 'pending', 'ts': None},
-                          {'id': 'b', 'kind': 'agent', 'harness': '', 'state': 'pending', 'ts': 5.0}])
+                         [{'id': 'a', 'kind': 'agent', 'harness': '', 'state': 'pending', 'ts': None,
+                           'failed': None, 'failed_ts': None},
+                          {'id': 'b', 'kind': 'agent', 'harness': '', 'state': 'pending', 'ts': 5.0,
+                           'failed': None, 'failed_ts': None}])
 
     def test_requests_name_field_is_coerced_to_a_string(self):
         # 手改的请求文件里 name 不是字符串（JSON 的 NaN 读成 float）：照 _text 转成字符串再下发，
@@ -107,7 +111,8 @@ class _SnapshotTest(unittest.TestCase):
         snap = ui.snapshot(self.store, ts=1000.0)
         self.assertEqual(snap['requests'],
                          [{'id': 'nan', 'kind': 'agent', 'harness': '', 'name': 'nan',
-                           'state': 'pending', 'ts': None}])
+                           'state': 'pending', 'ts': None,
+                           'failed': None, 'failed_ts': None}])
         json.dumps(snap, allow_nan=False)               # 合法 JSON，不会 500
 
     def test_corrupt_request_files_are_reported_not_fatal(self):
@@ -1709,6 +1714,54 @@ class TestHarnessSnapshot(_SnapshotTest):
         [d] = [d for d in ui.snapshot(self.store, ts=1000.0)['departments']
                if d['machine_id'] == 'OFFICE-PC']
         self.assertTrue(d['doorkeeper']['stale'])
+
+
+class TestAnomalySnapshot(_SnapshotTest):
+    """快照把部门账带出来（Task 6）：agent 多一个 anomaly 键（没有就是 None），requests 每行
+    多 failed／failed_ts（没有就是 None）——前端据此显示红芯片与原因行。"""
+
+    def test_agent_anomaly_reaches_the_snapshot(self):
+        dept = anomaly.dept_of(self.store.agent('A'))       # 不要手写部门名：本机/对外算法在 dept.py
+        self.store.set_harness_doorkeeper(dept, 'sess_dk')
+        anomaly.record(self.store, dept, 'A', 'agent', 'applog', '套餐／额度用尽：额度用尽', 1000.0)
+        state = ui.snapshot(self.store, ts=1001.0)
+        agent = [a for d in state['departments'] for a in d['agents'] if a['name'] == 'A'][0]
+        self.assertEqual(agent['anomaly']['text'], '套餐／额度用尽：额度用尽')
+        self.assertEqual(agent['anomaly']['source'], 'applog')
+
+    def test_agent_without_anomaly_is_null(self):
+        state = ui.snapshot(self.store, ts=1001.0)
+        agent = [a for d in state['departments'] for a in d['agents'] if a['name'] == 'A'][0]
+        self.assertIsNone(agent['anomaly'])
+
+    def test_request_failure_reaches_the_snapshot(self):
+        rec = {'kind': 'agent', 'harness': 'zcode', 'machine': 'local',
+               'name': 'n', 'id': 'r9', 'ts': 900.0}
+        write_json(self.store.requests_dir / 'claimed' / 'r9.json', rec)
+        dept = anomaly.dept_of(rec)
+        self.store.set_harness_doorkeeper(dept, 'sess_dk')
+        anomaly.record(self.store, dept, 'r9', 'request', 'applog', '套餐／额度用尽：x', 1000.0)
+        state = ui.snapshot(self.store, ts=1001.0)
+        self.assertEqual([r for r in state['requests'] if r['id'] == 'r9'][0]['failed'],
+                         '套餐／额度用尽：x')
+        self.assertEqual([r for r in state['requests'] if r['id'] == 'r9'][0]['failed_ts'], 1000.0)
+
+    def test_request_without_failure_has_null_failed(self):
+        # 同一份快照里既有记了账的请求行、也有没记账的：没记账的那两列都是 None
+        write_json(self.store.requests_dir / 'claimed' / 'r0.json',
+                   {'kind': 'agent', 'harness': 'zcode', 'machine': 'local',
+                    'name': 'n', 'id': 'r0', 'ts': 900.0})
+        rec = {'kind': 'agent', 'harness': 'zcode', 'machine': 'local',
+               'name': 'n', 'id': 'r9', 'ts': 900.0}
+        write_json(self.store.requests_dir / 'claimed' / 'r9.json', rec)
+        dept = anomaly.dept_of(rec)
+        self.store.set_harness_doorkeeper(dept, 'sess_dk')
+        anomaly.record(self.store, dept, 'r9', 'request', 'applog', '套餐／额度用尽：x', 1000.0)
+        state = ui.snapshot(self.store, ts=1001.0)
+        by_id = {r['id']: r for r in state['requests']}
+        self.assertIsNone(by_id['r0']['failed'])
+        self.assertIsNone(by_id['r0']['failed_ts'])
+        self.assertEqual(by_id['r9']['failed'], '套餐／额度用尽：x')
 
 
 class TestHarnessRoutes(_ServerTest):
