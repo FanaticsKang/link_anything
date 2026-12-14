@@ -350,7 +350,7 @@ class TestCancelRequest(_NamesFileTest):
         self.assertIsNone(ops.cancel_request(self.store, 5))
 ```
 
-（第二条断言行是我写歪了——实现者照**这一条**写：`[areq] = self.store.pending_requests()`，因为归档请求是新写进 pending 的；上面那行 `if False else` 只是提醒本任务不认领、不搬目录。跑之前把那行改成 `[areq] = self.store.pending_requests()`。）
+（这一批用例全都用 `self.store`：本类沿用 `_NamesFileTest` 的临时数据根；归档请求是新写进 **pending** 的——本任务不认领、不搬目录。）
 
 - [ ] **Step 6: 跑测试确认失败**
 
@@ -831,19 +831,24 @@ let cancelAfterSend = false;
 ```
 
 ```javascript
-// link/static/forms.js　原文（closeModal 的最后一行与 buildForm 的返回）
+// link/static/forms.js　原文（closeModal 的最后一行）
   document.removeEventListener('keydown', onModalKey);
 }
-...
+```
+```javascript
+// link/static/forms.js　改成（关弹层时把收回的意图一起作废）
+  document.removeEventListener('keydown', onModalKey);
+  cancelAfterSend = false;      // 弹层一关，收回的意图跟着作废
+}
+```
+
+```javascript
+// link/static/forms.js　原文（buildForm 的最后一行）
   return { form, error, submit };
 }
 ```
 ```javascript
-// link/static/forms.js　改成
-  document.removeEventListener('keydown', onModalKey);
-  cancelAfterSend = false;      // 弹层一关，收回的意图跟着作废
-}
-...
+// link/static/forms.js　改成（把取消按钮也交出去：只有「添加成员」那张表单要用它做在途收回）
   return { form, error, submit, cancel };
 }
 ```
