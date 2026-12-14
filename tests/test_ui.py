@@ -1763,6 +1763,58 @@ class TestAnomalySnapshot(_SnapshotTest):
         self.assertIsNone(by_id['r0']['failed_ts'])
         self.assertEqual(by_id['r9']['failed'], '套餐／额度用尽：x')
 
+    def test_non_finite_ledger_ts_never_breaks_the_page(self):
+        # 手改坏的账里 ts 是 NaN／Infinity：快照必须照常组装、照常发得成严格 JSON——/api/state
+        # 用 allow_nan=False，一个坏账把 ValueError 抛出来就是整页 500（本任务绑定约束禁止的事）。
+        # 这样的账不是可用时刻，按不成形丢掉（anomaly 侧已收紧；即便漏过来，下面还有第二道）
+        rec = {'kind': 'agent', 'harness': 'zcode', 'machine': 'local',
+               'name': 'n', 'id': 'r9', 'ts': 900.0}
+        write_json(self.store.requests_dir / 'claimed' / 'r9.json', rec)
+        dept = anomaly.dept_of(rec)
+        self.store.set_harness_doorkeeper(dept, 'sess_dk')
+        write_json(self.store.doorkeepers_dir / (dept + '.json'),
+                   {'session_id': 'sess_dk', 'failed': {
+                       'A': {'kind': 'agent', 'source': 'applog', 'reason': 'x', 'ts': float('nan')},
+                       'C': {'kind': 'agent', 'source': 'applog', 'reason': 'y', 'ts': float('inf')},
+                       'r9': {'kind': 'request', 'source': 'applog', 'reason': 'z', 'ts': float('nan')}}})
+        state = ui.snapshot(self.store, ts=1001.0)
+        json.dumps(state, allow_nan=False)              # 核心断言：这一句抛了就是整页 500
+        agent = [a for d in state['departments'] for a in d['agents'] if a['name'] == 'A'][0]
+        self.assertIsNone(agent['anomaly'])             # 不成形的账不显示
+        self.assertIsNone([r for r in state['requests'] if r['id'] == 'r9'][0]['failed'])
+
+    def test_ledger_ts_is_pinned_before_it_reaches_the_page(self):
+        # 第二道：账的 ts 到了快照这一层也照本文件自己的规矩走 _time_or_none——即便上游哪天把
+        # 非有限的时刻放进来（这里直接塞给 detect 模拟），下发出去的也是 None，不是 NaN
+        rec = {'kind': 'agent', 'harness': 'zcode', 'machine': 'local',
+               'name': 'n', 'id': 'r9', 'ts': 900.0}
+        write_json(self.store.requests_dir / 'claimed' / 'r9.json', rec)
+        led = {'agent': {'A': {'text': 'x', 'ts': float('nan'), 'kind': 'agent', 'source': 'applog'}},
+               'request': {'r9': {'text': 'y', 'ts': float('inf'), 'kind': 'request',
+                                  'source': 'applog'}}}
+        with mock.patch('link.ui.anomaly.detect', return_value=led):
+            state = ui.snapshot(self.store, ts=1001.0)
+        agent = [a for d in state['departments'] for a in d['agents'] if a['name'] == 'A'][0]
+        self.assertIsNone(agent['anomaly']['ts'])       # 形状不变（text 还在），只有时刻被钉住
+        self.assertEqual(agent['anomaly']['text'], 'x')
+        self.assertIsNone([r for r in state['requests'] if r['id'] == 'r9'][0]['failed_ts'])
+        self.assertEqual([r for r in state['requests'] if r['id'] == 'r9'][0]['failed'], 'y')
+        json.dumps(state, allow_nan=False)
+
+    def test_broken_ledger_read_keeps_the_page_alive(self):
+        # 账读崩了（detect 外抛）：只报 'anomaly' 进 errors，agent 的 anomaly 与请求的 failed
+        # 按"没有账"下发，整份快照照常出、照常发得成严格 JSON
+        rec = {'kind': 'agent', 'harness': 'zcode', 'machine': 'local',
+               'name': 'n', 'id': 'r9', 'ts': 900.0}
+        write_json(self.store.requests_dir / 'claimed' / 'r9.json', rec)
+        with mock.patch('link.ui.anomaly.detect', side_effect=RuntimeError('boom')):
+            state = ui.snapshot(self.store, ts=1001.0)
+        self.assertIn('anomaly', state['errors'])
+        agent = [a for d in state['departments'] for a in d['agents'] if a['name'] == 'A'][0]
+        self.assertIsNone(agent['anomaly'])
+        self.assertIsNone([r for r in state['requests'] if r['id'] == 'r9'][0]['failed'])
+        json.dumps(state, allow_nan=False)
+
 
 class TestHarnessRoutes(_ServerTest):
     """五条 harness 路由（Task 12）：新建（重写）、删除、强删、取消、重试——错误约定是

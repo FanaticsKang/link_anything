@@ -71,6 +71,18 @@ class TestRecordAndDetect(unittest.TestCase):
                    {'session_id': 'sess_dk', 'failed': 'not a dict'})
         self.assertEqual(anomaly.detect(self.store, 1001.0), {'agent': {}, 'request': {}})
 
+    def test_non_finite_ts_entries_are_not_reported(self):
+        # 手改坏的账里 ts 是 NaN／Infinity（写进去是这些字面量，读回来就是 float）。它看着像数字，
+        # 却对任何 TTL 比较都不成立（`nan > TTL` 为假）——这样的条目永不过期，还会带着 NaN 一路
+        # 走到页面的 allow_nan=False 序列化上。它不是可用时刻，整条按不成形丢掉
+        self._pending_request('r1')     # 请求在，所以"没报"只可能是 ts 这一条判出来的
+        write_json(self.store.doorkeepers_dir / 'zcode.json',
+                   {'session_id': 'sess_dk', 'failed': {
+                       'A': {'kind': 'agent', 'source': 'applog', 'reason': 'x', 'ts': float('nan')},
+                       'r1': {'kind': 'request', 'source': 'applog', 'reason': 'y',
+                              'ts': float('inf')}}})
+        self.assertEqual(anomaly.detect(self.store, 1001.0), {'agent': {}, 'request': {}})
+
     def test_missing_doorkeeper_record_writes_nothing(self):
         anomaly.record(self.store, 'nosuch', 'A', 'agent', 'applog', 'x', 1000.0)
         self.assertFalse((self.store.doorkeepers_dir / 'nosuch.json').exists())

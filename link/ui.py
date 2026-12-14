@@ -529,16 +529,23 @@ def snapshot(store, ts=None) -> dict:
     requests = _requests(store, errors)   # 进行中的操作：pending 与 claimed 里的请求
     # 账里记过的请求行带上原因与时刻（前端据此显示「创建失败」并解禁重发）：detect 的映射已按
     # 编号索引，取不到就是 None。两列每行都写——前端不必先判键在不在；_requests 本身不动，
-    # 它只管把两个目录读成行
+    # 它只管把两个目录读成行。时刻照本文件的规矩过一道 _time_or_none：账是盘上会被人手改的
+    # 文件，NaN／Infinity 若漏到这里，allow_nan=False 会把整页打成 500
     for row in requests:
         entry = led['request'].get(row['id'])
         row['failed'] = entry['text'] if entry is not None else None
-        row['failed_ts'] = entry['ts'] if entry is not None else None
+        row['failed_ts'] = _time_or_none(entry.get('ts')) if entry is not None else None
 
     dept_names = ops.load_departments(store, errors)   # {harness: {machine: 名字}}：读不出时已报进 errors、当作没有
     by_department = {}
     for name, rec in records:
         harness, machine = ops.department_of(rec)
+        # 这个 agent 的账（没有就是 None，前端据此显示红芯片与原因行）：按名字取——detect 已把
+        # 各部门的账合成一只映射，快照这边不算部门 ID。账是盘上会被人手改的文件，时刻照本文件
+        # 的规矩过一道 _time_or_none（非有限的按 None 下发），不能让 NaN 混进 allow_nan=False
+        anomaly_entry = led['agent'].get(name)
+        if anomaly_entry is not None:
+            anomaly_entry = {**anomaly_entry, 'ts': _time_or_none(anomaly_entry.get('ts'))}
         by_department.setdefault((harness, machine), []).append({
             'name': name,
             'harness': harness,
@@ -553,9 +560,8 @@ def snapshot(store, ts=None) -> dict:
             # 第四期：agent 所属项目——记录里带的是非空字符串才有，老记录/手改坏的按 None
             'project': rec.get('project') if isinstance(rec.get('project'), str)
                        and rec.get('project') else None,
-            # 异常那期：这个 agent 跑不动的账（没有就是 None，前端据此显示红芯片与原因行）。
-            # 按名字取——detect 已把各部门的账合成一只映射，快照这边不算部门 ID
-            'anomaly': led['agent'].get(name),
+            # 异常那期：这个 agent 跑不动的账（上面已算好；没有就是 None）
+            'anomaly': anomaly_entry,
         })
 
     # 门部门∪值守：只有值守登记、还没有 agent 的部门也出一块（agents 空数组）——值守在哪个

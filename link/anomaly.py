@@ -13,6 +13,8 @@
 坏记录一律跳过继续：手改坏的、写一半的、类型不对的账，只能让这一条不显示，不能把整轮观察或
 整个页面拖垮（仓库通用纪律）。本模块不自己写目录，只借 store 的锁与文件原语。
 """
+import math
+
 from link import dept
 from link.ported import read_json
 
@@ -145,8 +147,18 @@ def _live(store, key: str, entry, ts: float) -> dict | None:
 
 
 def _is_num(v) -> bool:
-    """是不是可用的时刻：数值、且不是布尔（`isinstance(True, int)` 为真，但布尔不是时刻）。"""
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
+    """是不是可用的时刻：数值、有限，且不是布尔（布尔不算时刻，页面那边 `_time_or_none` 也是这条）。
+
+    要比原来多挡一样：非有限值（NaN／Infinity）看着像数字，其实两处都真的坏事——TTL 判不掉它
+    （`nan > ANOMALY_TTL` 为假、`ts - inf` 又是负的），这种条目永不过期；而且它会一路走到页面的
+    序列化上，那边是 `allow_nan=False` 发严格 JSON，抛出来就是整页 500。所以"有限"是页面能用一条
+    账的前提，不是额外的洁癖。
+
+    有限性只对 float 问（`math.isfinite`）：int 不可能是 NaN／Infinity，而拿一个手改出来的超大整数
+    去问 isfinite，反而在转换时抛 OverflowError——一条坏账不该让整本账读不出来。`type(v) is` 而不是
+    `isinstance`：布尔是 int 的子类，`type(True) is int` 为假，正好不用再单判一次。
+    """
+    return type(v) is int or (type(v) is float and math.isfinite(v))
 
 
 def _agent_moved(store, name: str, ts: float) -> bool:
