@@ -299,24 +299,30 @@ function renderOps() {
            })));
 }
 
-// 横带里的一行（请求）：取消对两态都可用；重发只对已交值守的（pending 的本来就在等值守，挑不动）
+// 横带里的一行（请求）：两排摆——上排种类与名字，下排状态芯片与动作。名字自己占满一排：
+// 挤在同排里 280 像素的左栏只剩三十几个像素，「QRcode_sender」被断成一列三四个字。
+// 取消对两态都可用；重发只对已交值守的（pending 的本来就在等值守，挑不动）
 function buildOpRow(req) {
-  const row = el('div', 'op-row');
-  row.append(el('span', 'op-kind', REQ_KIND.get(req.kind) || String(req.kind)));
-  row.append(el('span', 'op-name',
+  const row = el('div', 'op-row op-req');
+  const top = el('div', 'op-top');
+  top.append(el('span', 'op-kind', REQ_KIND.get(req.kind) || String(req.kind)),
+             el('span', 'op-name',
                 String(req.kind === 'harness' ? (req.harness || '') : (req.name || req.harness || ''))));
-  row.append(chip(req.state === 'pending' ? 'pending' : '', REQ_STATE.get(req.state) || String(req.state)));
+  row.append(top);
+  const acts = el('div', 'op-acts');
+  acts.append(chip(req.state === 'pending' ? 'pending' : '', REQ_STATE.get(req.state) || String(req.state)));
   const cancel = el('button', 'op-btn', '取消');
   cancel.type = 'button';
   cancel.title = '删掉这条请求';
   cancel.addEventListener('click', () => requestAction('/api/request/cancel', req.id, row));
-  row.append(cancel);
+  acts.append(cancel);
   const resend = el('button', 'op-btn', '重发');
   resend.type = 'button';
   resend.title = '挑回 pending，等值守重做';
   resend.disabled = req.state !== 'claimed';
   resend.addEventListener('click', () => requestAction('/api/request/resend', req.id, row));
-  row.append(resend);
+  acts.append(resend);
+  row.append(acts);
   return row;
 }
 

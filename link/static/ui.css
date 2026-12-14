@@ -207,6 +207,12 @@ span.dept-logo.fallback {
 .ops-title, .row-group { padding: 8px 14px 2px; color: var(--muted); font-size: 12px; font-weight: 600; }
 .op-row { display: flex; align-items: center; gap: 8px; padding: 5px 14px; }
 .op-row:hover { background: var(--hover); }
+/* 请求行两排：上排种类与名字（名字占满余下的宽度，不被挤成一列几个字），下排芯片与动作。
+   流程行没有动作、照旧一排（.op-row 的 flex） */
+.op-req { display: block; }
+.op-top { display: flex; align-items: baseline; gap: 8px; }
+.op-acts { display: flex; align-items: center; gap: 8px; margin-top: 3px; }
+.op-acts .op-btn:first-of-type { margin-left: auto; }   /* 动作靠右：各行的取消／重发对齐成一列 */
 .op-kind { flex: none; font-size: 12px; color: var(--muted); white-space: nowrap; }
 .op-name { flex: 1; min-width: 0; font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
 .op-row .chip { margin-left: 0; }
