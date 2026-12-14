@@ -45,6 +45,9 @@ STOP_FILE = 'router.stop'
 # 值守记录按部门存之后 store 也要用（旧 doorkeeper.json 迁给这个部门），于是搬到本模块，
 # ops 经 import 转发导出（老引用 ops.DEFAULT_HARNESS 不动）
 DEFAULT_HARNESS = 'zcode'
+# 预登记标记（preagents/<会话>.json）的有效期（秒）：兜新会话从开场白到注册落库的窗口，
+# 也是"这份标记还算不算数"的判据（原在 cli.py；preagent_sessions 要用，搬到这里一份）
+MARKER_TTL = 600.0
 
 # 项目注册表（projects.json）的三个时间常数与标题上限：
 # 正本过期阈（超过就该重新同步）、同步退避窗（两次尝试至少隔这么久，值守失败也不空烧）、
@@ -931,6 +934,43 @@ class Store:
                 (self.requests_dir / 'claimed' / (rid + '.json')).unlink()
             except (FileNotFoundError, PermissionError):
                 pass  # 没有文件时静默；被别的进程占着删不掉也不抛，留给下一次清理
+
+    def preagent_sessions(self, rid: str) -> list[str]:
+        """预登记标记里指着这条请求的会话 ID（按会话 ID 排序、去重）：扫 preagents/*.json，
+        取 request == rid 且新鲜的（MARKER_TTL 内）那些。读不出、手改坏、过期的跳过；rid 不合法
+        给空表（不拿去拼路径）。过期的不认是有意的：既有的标记随时会被 _write_marker 懒清理删掉，
+        而"会话建出来十几分钟才被取消"的窗口极窄——宁可不动作，也不据一份陈迹去归档别人的会话。"""
+        if not isinstance(rid, str) or not valid_key(rid):
+            return []
+        d = self.root / 'preagents'
+        if not d.is_dir():
+            return []
+        ts = now()
+        sids = set()
+        for f in d.glob('*.json'):
+            try:
+                rec = json.loads(read_text_retry(f))
+            except (OSError, ValueError):
+                continue                      # 读不出、手改坏
+            if not isinstance(rec, dict) or rec.get('request') != rid:
+                continue
+            seen = rec.get('ts')
+            if not isinstance(seen, (int, float)) or ts - seen > MARKER_TTL:
+                continue                      # 过期（或没有可用的时间戳）
+            sid = f.stem
+            if valid_key(sid):
+                sids.add(sid)
+        return sorted(sids)
+
+    def drop_preagent_marker(self, sid: str) -> None:
+        """删掉某个会话的预登记标记（会话已被判定为死胡同、或已在取消那一刻交给值守归档）：
+        没有这个文件、被别的进程占着都静默——与 _write_marker 的懒清理同一个纪律。"""
+        if not isinstance(sid, str) or not valid_key(sid):
+            return
+        try:
+            (self.root / 'preagents' / (sid + '.json')).unlink()
+        except (FileNotFoundError, PermissionError):
+            pass
 
     def request_any(self, rid: str) -> dict | None:
         """编号为 rid 的请求，pending 与 claimed 两处都找（先 pending）：两处都没有、编号

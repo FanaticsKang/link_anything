@@ -26,7 +26,7 @@ if _PROJECT_ROOT not in sys.path:
 from link import ask, blobs, dept, remote, wake
 from link.ported import new_id, now, read_text_retry, replace_retry, valid_key, write_json
 from link.router import CHANNEL_CN
-from link.store import DEFAULT_HARNESS, Store
+from link.store import DEFAULT_HARNESS, MARKER_TTL, Store
 
 DATA_ROOT = Path(__file__).resolve().parent.parent / 'data'
 POLL_INTERVAL = 10.0
@@ -39,7 +39,6 @@ HOOK_EVENTS = ('UserPromptSubmit', 'PostToolUse', 'PreToolUse')
 # 放行决策的 stdout JSON：逐字固定（钩子运行器 schema 严格，多一个键都会失败）
 PRETOOL_ALLOW_JSON = ('{"hookSpecificOutput": {"hookEventName": "PreToolUse", '
                       '"permissionDecision": "allow"}}')
-MARKER_TTL = 600.0          # 预登记标记有效期（秒）：兜新会话从开场白到注册落库的窗口
 # 四版固定开场白的字面前缀（不 import wake 的模板函数：模板是 % 拼接的，前缀取字面更直白；
 # 两处字面若日后漂移，tests/test_cli.py 钉四版真前缀的用例会红）
 OPENING_AGENT_PREFIX = '你是 link_anything 的 agent。'            # manual/auto 两版共用

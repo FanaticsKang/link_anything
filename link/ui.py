@@ -1233,9 +1233,10 @@ class _Handler(BaseHTTPRequestHandler):
                          'leftovers': result['leftovers']})
 
     def _request_cancel(self) -> None:
-        """POST /api/request/cancel：取消一条进行中的请求（store.cancel_request：pending、claimed 里各找
-        一遍，删到哪个都算取消成功），200 回 {'ok': True}。请求体 {id}；编号不是字符串的按没有这条请求回
-        404（不拿去拼路径），两处都没有也回 404 '没有这个请求'。没有 ops 包装，处理函数直接调 store。"""
+        """POST /api/request/cancel：取消一条进行中的请求（ops.cancel_request：删请求，并把这次创建
+        已经建出来的 ZCode 会话写成一条归档请求交给值守），200 回 {'ok': True, 'archived': 会话 ID 或
+        None}。请求体 {id}；编号不是字符串的按没有这条请求回 404（不拿去拼路径），pending/claimed 里都
+        没有也回 404 '没有这个请求'。"""
         req, problem = self._read_json_body()
         if problem is not None:
             return
@@ -1243,16 +1244,16 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(400, {'error': '请求体不是 JSON 对象'})
             return
         try:
-            done = isinstance(req['id'], str) and self.server.store.cancel_request(req['id'])
+            res = ops.cancel_request(self.server.store, req['id']) if isinstance(req['id'], str) else None
         except Exception as e:  # noqa: BLE001  接任何异常，同六条写接口的其余五条（不枚举异常类型）
             self.server.report_state_error(e)
             self._json(500, {'error': '处理失败，稍后重试'})
             return
-        if not done:
+        if res is None:
             self._json(404, {'error': '没有这个请求'})
             return
         self.server.last_state_error = None   # 成功：同一个错下次再出现要重新打
-        self._json(200, {'ok': True})
+        self._json(200, {'ok': True, 'archived': res['archived_session']})
 
     def _request_resend(self) -> None:
         """POST /api/request/resend：把已交值守的请求挑回 pending（store.resend_request，值守迟迟不执行时

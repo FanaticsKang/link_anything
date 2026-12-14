@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 from link import machines, ops
-from link.ported import read_json, replace_retry, valid_key, write_json
+from link.ported import now, read_json, replace_retry, valid_key, write_json
 from link.store import STOP_FILE, Store
 
 
@@ -551,6 +551,50 @@ class TestCreateGroup(_NamesFileTest):
         self.assertEqual(list(self.store.edges_dir.iterdir()), [])   # 连子目录也没造出来
         self.assertFalse((self.store.root / 'x__A.json').exists())   # edges/ 之外的界外落盘没有
         self.assertEqual(self.store.pending('topo'), [])
+
+
+class TestCancelRequest(_NamesFileTest):
+    """ops.cancel_request：删请求，并把这次创建已经建出来的会话交给值守归档。"""
+
+    def _marker(self, sid, rid, ts=None):
+        d = self.store.root / 'preagents'
+        d.mkdir(parents=True, exist_ok=True)
+        write_json(d / (sid + '.json'), {'ts': now() if ts is None else ts, 'request': rid})
+
+    def test_cancel_with_a_created_session_writes_the_archive_request(self):
+        rec = self.store.write_request({'kind': 'agent', 'machine': 'OFFICE-PC', 'harness': 'zcode',
+                                        'name': 'newkid', 'desc': '', 'caps_mode': 'manual', 'caps': []})
+        self._marker('sess-new', rec['id'])
+        out = ops.cancel_request(self.store, rec['id'])
+        self.assertEqual(out, {'id': rec['id'], 'archived_session': 'sess-new'})
+        self.assertIsNone(self.store.request_any(rec['id']))          # 原请求删了
+        [areq] = self.store.pending_requests()                        # 归档请求刚写进 pending
+        self.assertEqual((areq['kind'], areq['session_id'], areq['machine'], areq['harness']),
+                         ('archive', 'sess-new', 'OFFICE-PC', 'zcode'))   # 部门跟原请求一致
+        self.assertFalse((self.store.root / 'preagents' / 'sess-new.json').exists())   # 标记也收了
+
+    def test_cancel_without_a_session_only_deletes_the_request(self):
+        rec = self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': 'newkid'})
+        self.assertEqual(ops.cancel_request(self.store, rec['id']),
+                         {'id': rec['id'], 'archived_session': None})
+        self.assertEqual(self.store.pending_requests(), [])
+
+    def test_cancel_a_stale_marker_only_deletes_the_request(self):
+        # 过期的标记不据以动别人的会话（宁可不动作）
+        rec = self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': 'newkid'})
+        self._marker('sess-old', rec['id'], ts=now() - 700)
+        self.assertEqual(ops.cancel_request(self.store, rec['id'])['archived_session'], None)
+        self.assertTrue((self.store.root / 'preagents' / 'sess-old.json').exists())
+
+    def test_cancel_an_archive_request_just_deletes_it(self):
+        # 别的 kind（归档请求、建 harness 的请求）行为与 store.cancel_request 逐字相同
+        rec = self.store.write_request({'kind': 'archive', 'session_id': 'sess-x', 'harness': 'zcode'})
+        self.assertEqual(ops.cancel_request(self.store, rec['id'])['archived_session'], None)
+        self.assertEqual(self.store.pending_requests(), [])
+
+    def test_cancel_a_missing_request_is_none(self):
+        self.assertIsNone(ops.cancel_request(self.store, 'nope'))
+        self.assertIsNone(ops.cancel_request(self.store, 5))
 
 
 class TestDeleteAgent(_NamesFileTest):

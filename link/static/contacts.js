@@ -345,6 +345,7 @@ async function requestAction(path, id, row) {
   try {
     const res = await post(path, { id: id });
     if (!res.ok) setNotice(res.data && res.data.error ? res.data.error : '没成功，稍后再试');
+    else if (res.data && res.data.archived) setNotice('已取消：它的会话已交给值守归档');
     poll();
   } finally {
     if (row) delete row.dataset.busy;

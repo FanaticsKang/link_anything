@@ -1243,16 +1243,31 @@ class _ServerTest(unittest.TestCase):
         self.assertEqual(self._write('/api/request/cancel', {'id': 'nope'}),
                          (404, {'error': '没有这个请求'}))
         # pending 里的一条：取消成功，文件没了
-        self.assertEqual(self._write('/api/request/cancel', {'id': rec['id']}), (200, {'ok': True}))
+        self.assertEqual(self._write('/api/request/cancel', {'id': rec['id']}),
+                         (200, {'ok': True, 'archived': None}))
         self.assertEqual(self.server.store.pending_requests(), [])
         # claimed 里的一条同样取消得掉（值守已认领、还没执行）
         other = self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': '李四'})
         self.store.claim_requests('zcode')
-        self.assertEqual(self._write('/api/request/cancel', {'id': other['id']}), (200, {'ok': True}))
+        self.assertEqual(self._write('/api/request/cancel', {'id': other['id']}),
+                         (200, {'ok': True, 'archived': None}))
         self.assertEqual(self.server.store.claimed_requests(), [])
         # 编号不是字符串：按没有这条请求回 404，不拿去拼路径
         self.assertEqual(self._write('/api/request/cancel', {'id': 5}),
                          (404, {'error': '没有这个请求'}))
+        # 已经建出来的会话：取消时顺手写一条归档请求，回执里带会话 ID
+        third = self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': '王五'})
+        d = self.store.root / 'preagents'
+        d.mkdir(parents=True, exist_ok=True)
+        write_json(d / 'sess-new.json', {'ts': now(), 'request': third['id']})
+        self.assertEqual(self._write('/api/request/cancel', {'id': third['id']}),
+                         (200, {'ok': True, 'archived': 'sess-new'}))
+        [areq] = self.store.pending_requests()
+        self.assertEqual((areq['kind'], areq['session_id']), ('archive', 'sess-new'))
+        # 没有建出来的会话：回执里 archived 是 None
+        fourth = self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': '赵六'})
+        self.assertEqual(self._write('/api/request/cancel', {'id': fourth['id']}),
+                         (200, {'ok': True, 'archived': None}))
 
     def test_request_resend_route(self):
         rec = self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': '张三'})

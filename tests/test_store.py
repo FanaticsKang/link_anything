@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from link import machines, ops
-from link.ported import locked, read_json, valid_key, write_json
+from link.ported import locked, now, read_json, valid_key, write_json
 from link.store import DEFAULT_HARNESS, MAX_BODY, STOP_FILE, Store
 
 
@@ -584,6 +584,35 @@ class TestRequests(unittest.TestCase):
         self.store.claim_requests('zcode')
         self.store.claim_requests('wb')                         # 四条都搬走之后：空（坏文件不算）
         self.assertEqual(self.store.claimable_requests('zcode'), [])
+
+    def test_preagent_sessions_finds_fresh_markers_by_request(self):
+        d = self.store.root / 'preagents'
+        d.mkdir(parents=True, exist_ok=True)
+        write_json(d / 'sess-a.json', {'ts': now(), 'request': 'r1'})
+        write_json(d / 'sess-b.json', {'ts': now(), 'request': 'r2'})       # 别的请求
+        write_json(d / 'sess-c.json', {'ts': now()})                        # 没编号（值守版）
+        write_json(d / 'sess-d.json', {'ts': now() - 700, 'request': 'r1'})  # 过期
+        (d / 'sess-bad.json').write_text('不是 JSON', encoding='utf-8')      # 手改坏
+        self.assertEqual(self.store.preagent_sessions('r1'), ['sess-a'])
+        self.assertEqual(self.store.preagent_sessions('r2'), ['sess-b'])
+        self.assertEqual(self.store.preagent_sessions('nope'), [])
+
+    def test_preagent_sessions_is_sorted_and_deduped(self):
+        d = self.store.root / 'preagents'
+        d.mkdir(parents=True, exist_ok=True)
+        write_json(d / 'sess-b.json', {'ts': now(), 'request': 'r1'})
+        write_json(d / 'sess-a.json', {'ts': now(), 'request': 'r1'})
+        write_json(d / 'sess-c.json', {'ts': now(), 'request': 'r1'})
+        self.assertEqual(self.store.preagent_sessions('r1'), ['sess-a', 'sess-b', 'sess-c'])
+
+    def test_drop_preagent_marker_is_silent_when_missing(self):
+        d = self.store.root / 'preagents'
+        d.mkdir(parents=True, exist_ok=True)
+        write_json(d / 'sess-a.json', {'ts': now(), 'request': 'r1'})
+        self.store.drop_preagent_marker('sess-a')
+        self.assertFalse((d / 'sess-a.json').exists())
+        self.store.drop_preagent_marker('sess-a')        # 再删一次不抛
+        self.store.drop_preagent_marker('../../etc/passwd')   # 非法会话 ID：不拼路径、不抛
 
 
 class TestDoorkeepers(unittest.TestCase):
