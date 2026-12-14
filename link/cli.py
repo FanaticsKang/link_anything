@@ -140,12 +140,40 @@ def _auto_allow(store, sid):
     ② 新鲜的预登记标记（preagents/<sid>.json，MARKER_TTL 内算新鲜）。读不出/手改坏＝不新鲜。"""
     if store.agent_by_session(sid) is not None or store.doorkeeper_by_session(sid) is not None:
         return True
+    return _fresh_marker(sid)
+
+
+def _fresh_marker(sid):
+    """本会话身上那份预登记标记在且新鲜（MARKER_TTL 内）：没有、读不出/手改坏、过期都 False。"""
     try:
         rec = json.loads(read_text_retry(_preagents_dir() / (sid + '.json')))
     except (OSError, ValueError):
         return False
     ts = rec.get('ts') if isinstance(rec, dict) else None
     return isinstance(ts, (int, float)) and now() - ts <= MARKER_TTL
+
+
+def _drop_marker(sid):
+    """删掉本会话的预登记标记（本会话已被判定为死胡同）：删不掉不抛，与 _write_marker 的懒清理同纪律。"""
+    try:
+        (_preagents_dir() / (sid + '.json')).unlink()
+    except OSError:
+        pass
+
+
+def _archive_self(store, sid, require_marker=True):
+    """把本会话交给值守归档：写一条 kind=archive 的请求。归档请求不带 harness——新会话无从知道
+    自己该算哪个部门（请求已经不在了），靠 write_request 的缺省：machine='local'、harness 缺省
+    zcode。新会话一定和建它的值守同机，而同机的本地部门就是 zcode（HARNESS_TYPES 只有它）。
+    返回 True＝写了；三种情况返回 False、一个字都不写：本会话已经注册（绝不动有身份的会话）、
+    require_marker 时身上没有新鲜标记（不是 CreateSession 建出来的会话，别误伤手敲命令的人）、
+    session_id 不合法。"""
+    if not valid_key(sid) or store.agent_by_session(sid) is not None:
+        return False
+    if require_marker and not _fresh_marker(sid):
+        return False
+    store.write_request({'kind': 'archive', 'session_id': sid})
+    return True
 
 
 def _is_opening_prompt(prompt):
@@ -188,12 +216,27 @@ def _write_marker(sid, request=None):
 
 def _pre_register(payload):
     """UserPromptSubmit 的独立副作用：prompt 命中四版固定开场白 → 写预登记标记。
-    开场白不撞巡检前缀也不撞触发语，与闸门/注入互不相干；出错由调用方吞掉。"""
-    if not _is_opening_prompt(payload.get('prompt')):
-        return
+    开场白不撞巡检前缀也不撞触发语，与闸门/注入互不相干；出错由调用方吞掉。
+    agent 版开场白还多一步"这次创建还算数吗"：请求编号在 pending/claimed 里都找不到（被取消，
+    或同编号已有别的会话注册完）＝本会话是死胡同——不写标记，写一条自归档请求，返回 wake.Blocked
+    由调用方拦下这一轮（模型不白跑）。开场白本身是"本会话刚被 CreateSession 建出来"的证据，
+    同 autoperm 第二段取的是同一个信物。"""
+    prompt = payload.get('prompt')
+    if not _is_opening_prompt(prompt):
+        return None
     sid = _hook_sid(payload)
-    if valid_key(sid):          # 文件名拼自会话 ID：不合法的不写
-        _write_marker(sid, _request_in_prompt(payload.get('prompt')))
+    if not valid_key(sid):      # 文件名拼自会话 ID：不合法的不写、不判
+        return None
+    rid = _request_in_prompt(prompt)
+    if rid is not None:
+        store = _store()
+        if store.request_any(rid) is None:          # 请求不在了：本会话是死胡同
+            if _archive_self(store, sid, require_marker=False):
+                _drop_marker(sid)                   # 上一次投递留下的标记一起收掉
+                return wake.Blocked('[link] 这次创建已被取消：本会话已交给值守归档，本轮拦下。')
+            return None                             # 已注册的会话不归档：放行判定走它已注册那一支
+    _write_marker(sid, rid)
+    return None
 
 
 def hook(event, payload):
@@ -217,11 +260,15 @@ def hook(event, payload):
         return None
     if event == 'UserPromptSubmit':
         # autoperm：固定开场白 → 预登记标记。独立副作用，放在闸门与会话早退之前：
-        # 开场白不撞闸门/触发语，现有行为零改动，只是多一个写文件的副作用
+        # 开场白不撞闸门/触发语；唯一例外是"死胡同会话"（创建请求已被取消）——那时返回 Blocked，
+        # 拦下这一轮，下面的闸门与注入都不必再走
         try:
-            _pre_register(payload)
+            verdict = _pre_register(payload)
         except Exception:  # noqa: BLE001  写不了标记不影响下面的闸门与注入
             _log_error(event)
+        else:
+            if isinstance(verdict, wake.Blocked):
+                return verdict
     sid = payload.get('session_id') or ''
     if not valid_key(sid):
         return None
@@ -305,6 +352,13 @@ def _register_from_request(store, sid, rid):
     ui4：请求带的 project（注册表标题，非字符串按没有）随注册入队，由 router 落进 agent 记录。"""
     rec = store.request(rid)
     if rec is None or rec.get('kind') != 'agent':
+        # 请求不在了：被取消（或同编号已由别的会话注册完）。本会话若是被 CreateSession 建出来的
+        # （身上有新鲜标记）、且还没注册，就自己写归档请求收尾；手敲错编号的人一个字都不写，
+        # 维持今天的报错退出。标记在这里删掉：本会话已经是死胡同，不必再被 autoperm 放行。
+        if _archive_self(store, sid):
+            _drop_marker(sid)
+            print('这条创建已被取消：本会话已交给值守归档（归档由值守下一轮巡检执行）。')
+            return 0
         print('错误：没有这个待创建请求', file=sys.stderr)
         return 1
     name = rec.get('name') or ''
