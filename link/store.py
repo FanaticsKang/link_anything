@@ -230,7 +230,8 @@ class Store:
             write_json(path, hb)
             return
         rec = self.agent(name)
-        if rec:
+        # 记录是合法 JSON 但不是对象（手改成 [1]）时当没有：钩子每个事件都走这里，不得被掀翻
+        if isinstance(rec, dict) and rec:
             rec['last_seen'] = stamp
             if tool:
                 rec['last_tool'] = stamp

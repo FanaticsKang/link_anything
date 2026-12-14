@@ -362,6 +362,15 @@ class TestStore(unittest.TestCase):
         self.store.heartbeat('A')
         self.assertEqual(self.store.agent('A')['last_tool'], first)
 
+    def test_heartbeat_survives_a_non_dict_agent_record(self):
+        # agents/<名字>.json 是合法 JSON 但不是对象（手改成 [1]）：钩子每个事件都会走到 heartbeat，
+        # 必须当"没有这条记录"处理，不能 TypeError 掀翻钩子（对面那支已有同款兜底，本机这条要对齐）
+        self.store.register('A', 'sess_a')
+        write_json(self.store.agents_dir / 'A.json', [1])
+        self.store.heartbeat('A', tool=True)          # 不抛
+        self.store.heartbeat('A')                     # 不抛
+        self.assertEqual(read_json(self.store.agents_dir / 'A.json'), [1])   # 也没被改成别的形状
+
     def test_heartbeat_with_tool_on_remote_writes_hb_file(self):
         # 对面支：两个时刻都写进 hb/<名字>.json（agent 记录归中心管，对面不碰）
         write_json(self.store.root / 'machine.json', {'machine': 'OFFICE-PC'})
