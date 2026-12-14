@@ -207,8 +207,34 @@ class Store:
             return []
         return [rec for rec in (read_json(f) for f in sorted(self.agents_dir.glob('*.json'))) if rec]
 
-    def heartbeat(self, name):
-        self._touch(name, 'last_seen')
+    def heartbeat(self, name, tool=False):
+        """钩子还活着（last_seen）与模型真出活（last_tool）分两个时刻记：last_seen 每个钩子
+        事件都刷，last_tool 只在 PostToolUse 刷——拿到提示的那一刻 last_seen 就新鲜了，静默
+        死亡时它恰恰是新鲜的，只认 last_tool 才判得出「钩子在报、模型没动」（见 anomaly）。
+        一次读改写写两个键：这是钩子每个事件都走的热路径，来回写两遍没必要。tool=False 不碰
+        已有的 last_tool，否则「最后一次工具调用」会被后续事件抹掉。"""
+        stamp = now()
+        if self.is_remote():
+            # 对面：活跃字段写 hb/<名字>.json，不动 agent 记录（记录归中心管）；坏 JSON
+            # （写一半、手改坏）按空对象处理，不抛——_touch 同款容错
+            path = self.hb_dir / (name + '.json')
+            try:
+                hb = read_json(path)
+            except (OSError, ValueError):
+                hb = {}
+            if not isinstance(hb, dict):
+                hb = {}
+            hb['last_seen'] = stamp
+            if tool:
+                hb['last_tool'] = stamp
+            write_json(path, hb)
+            return
+        rec = self.agent(name)
+        if rec:
+            rec['last_seen'] = stamp
+            if tool:
+                rec['last_tool'] = stamp
+            write_json(self.agents_dir / (name + '.json'), rec)
 
     def touch_poll(self, name):
         self._touch(name, 'last_poll')

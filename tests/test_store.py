@@ -337,6 +337,39 @@ class TestStore(unittest.TestCase):
         self.store.touch_poll('bob')                   # 不抛
         self.assertIn('last_poll', read_json(self.store.root / 'hb' / 'bob.json'))
 
+    def test_heartbeat_with_tool_writes_both_fields_in_one_go(self):
+        # tool=True（PostToolUse）时 last_seen 与 last_tool 一次写盘都落；
+        # 「钩子活着」与「模型出活」两个时刻分开记，是异常判定只认后者（见 anomaly.py）
+        self.store.register('A', 'sess_a')
+        self.store.heartbeat('A', tool=True)
+        rec = self.store.agent('A')
+        self.assertIsInstance(rec['last_seen'], float)
+        self.assertIsInstance(rec['last_tool'], float)
+
+    def test_heartbeat_writes_once(self):
+        # 钩子每个事件都走这里（热路径）：读改写只做一次，别写两遍
+        self.store.register('A', 'sess_a')
+        with mock.patch('link.store.write_json') as w:
+            self.store.heartbeat('A', tool=True)
+        self.assertEqual(w.call_count, 1)
+
+    def test_heartbeat_without_tool_leaves_last_tool_alone(self):
+        # 其余事件（UserPromptSubmit 等）只刷 last_seen，不能把「最后一次工具调用」
+        # 抹掉或刷新，否则判不出「钩子在报、模型没动」
+        self.store.register('A', 'sess_a')
+        self.store.heartbeat('A', tool=True)
+        first = self.store.agent('A')['last_tool']
+        self.store.heartbeat('A')
+        self.assertEqual(self.store.agent('A')['last_tool'], first)
+
+    def test_heartbeat_with_tool_on_remote_writes_hb_file(self):
+        # 对面支：两个时刻都写进 hb/<名字>.json（agent 记录归中心管，对面不碰）
+        write_json(self.store.root / 'machine.json', {'machine': 'OFFICE-PC'})
+        self.store.heartbeat('bob', tool=True)
+        rec = read_json(self.store.root / 'hb' / 'bob.json')
+        self.assertIsInstance(rec['last_seen'], float)
+        self.assertIsInstance(rec['last_tool'], float)
+
     def test_doorkeeper_registration(self):
         self.assertIsNone(self.store.doorkeeper_of('zcode'))
         self.store.update_harness_doorkeeper('zcode', last_patrol=5.0)  # 没有记录时静默

@@ -288,6 +288,20 @@ class TestCliAgent(_CliTestBase):
         text = self._hook('PostToolUse', {'session_id': 'sid-A'})
         self.assertIn('第二封', text)
 
+    def test_post_tool_use_hook_records_last_tool(self):
+        # 只有 PostToolUse 才写 last_tool；随后的 UserPromptSubmit（拿到提示那一刻）只刷
+        # last_seen，last_tool 保持不变——异常判定拿它区分「钩子活着」和「模型出活」
+        self.store.register('A', 'sess_a', 'local', '')
+        env = {k: v for k, v in os.environ.items() if k != 'ZCODE_SESSION_ID'}
+        env.update(LINK_DATA=str(self.tmp), ZCODE_SESSION_ID='sess_a')
+        with mock.patch.dict(os.environ, env, clear=True):
+            cli.hook('PostToolUse', {'session_id': 'sess_a'})
+        first = self.store.agent('A')['last_tool']
+        self.assertIsInstance(first, float)
+        with mock.patch.dict(os.environ, env, clear=True):
+            cli.hook('UserPromptSubmit', {'session_id': 'sess_a'})
+        self.assertEqual(self.store.agent('A')['last_tool'], first)
+
 
 class TestCliOperator(_CliTestBase):
 

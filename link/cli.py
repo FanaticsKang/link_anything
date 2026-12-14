@@ -243,7 +243,7 @@ def hook(event, payload):
     if rec is None:
         msgs = store.poll_spool(sid)
         return render(msgs) if msgs else None
-    store.heartbeat(rec['name'])
+    store.heartbeat(rec['name'], tool=(event == 'PostToolUse'))
     if event == 'UserPromptSubmit':
         store.touch_poll(rec['name'])
         msgs = store.poll_inbox(rec['name'])
