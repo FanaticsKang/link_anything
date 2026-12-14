@@ -1,0 +1,76 @@
+"""anomaly.py 的测试：部门账（doorkeepers/<部门 ID>.json 里的 failed 映射）写入一笔、
+读的时候决定它还活不活着——过期、agent 又动了、请求没了，账就不再显示。"""
+import tempfile
+import unittest
+from pathlib import Path
+
+from link import anomaly
+from link.ported import write_json
+from link.store import Store
+
+
+class TestRecordAndDetect(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)      # 仓库惯例：临时目录自己清（Windows 上留到 GC 会刷 ResourceWarning）
+        self.store = Store(Path(self._tmp.name))
+        self.store.register('A', 'sess_a', machine='local')
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+
+    def _pending_request(self, rid):
+        """直接落请求文件，而不是走 store.write_request：后者会自己 new_id() 换掉编号，
+        而这里要的正是能按名字查到的固定编号。"""
+        write_json(self.store.requests_dir / 'pending' / (rid + '.json'),
+                   {'kind': 'agent', 'harness': 'zcode', 'machine': 'local',
+                    'name': 'n', 'id': rid, 'ts': 1.0})
+
+    def test_record_then_detect_for_agent(self):
+        anomaly.record(self.store, 'zcode', 'A', 'agent', 'applog', '套餐／额度用尽：x', 1000.0)
+        got = anomaly.detect(self.store, 1001.0)
+        self.assertEqual(got['agent']['A']['text'], '套餐／额度用尽：x')
+        self.assertEqual(got['agent']['A']['source'], 'applog')
+
+    def test_expired_entry_is_not_reported(self):
+        anomaly.record(self.store, 'zcode', 'A', 'agent', 'applog', 'x', 1000.0)
+        self.assertNotIn('A', anomaly.detect(self.store, 1000.0 + anomaly.ANOMALY_TTL + 1)['agent'])
+
+    def test_agent_activity_after_the_failure_clears_it(self):
+        anomaly.record(self.store, 'zcode', 'A', 'agent', 'applog', 'x', 1000.0)
+        rec = self.store.agent('A')
+        rec['last_tool'] = 1005.0
+        write_json(self.store.agents_dir / 'A.json', rec)
+        self.assertNotIn('A', anomaly.detect(self.store, 1010.0)['agent'])
+
+    def test_request_entry_clears_when_the_request_is_gone(self):
+        anomaly.record(self.store, 'zcode', 'r1', 'request', 'applog', 'x', 1000.0)
+        self.assertNotIn('r1', anomaly.detect(self.store, 1001.0)['request'])
+        self._pending_request('r1')
+        self.assertIn('r1', anomaly.detect(self.store, 1001.0)['request'])
+
+    def test_same_reason_is_not_rewritten_with_a_newer_ts(self):
+        anomaly.record(self.store, 'zcode', 'A', 'agent', 'applog', 'same', 1000.0)
+        anomaly.record(self.store, 'zcode', 'A', 'agent', 'applog', 'same', 1030.0)
+        self.assertEqual(anomaly.detect(self.store, 1031.0)['agent']['A']['ts'], 1000.0)
+
+    def test_different_reason_replaces_the_entry(self):
+        anomaly.record(self.store, 'zcode', 'A', 'agent', 'applog', 'first', 1000.0)
+        anomaly.record(self.store, 'zcode', 'A', 'agent', 'applog', 'second', 1030.0)
+        got = anomaly.detect(self.store, 1031.0)['agent']['A']
+        self.assertEqual((got['text'], got['ts']), ('second', 1030.0))
+
+    def test_stale_entries_are_dropped_on_write(self):
+        anomaly.record(self.store, 'zcode', 'A', 'agent', 'applog', 'old', 1000.0)
+        anomaly.record(self.store, 'zcode', 'B', 'agent', 'applog', 'new',
+                       1000.0 + anomaly.ANOMALY_TTL + 10)
+        failed = self.store.doorkeeper_of('zcode')['failed']
+        self.assertNotIn('A', failed)
+        self.assertIn('B', failed)
+
+    def test_bad_ledger_record_is_ignored(self):
+        write_json(self.store.doorkeepers_dir / 'zcode.json',
+                   {'session_id': 'sess_dk', 'failed': 'not a dict'})
+        self.assertEqual(anomaly.detect(self.store, 1001.0), {'agent': {}, 'request': {}})
+
+    def test_missing_doorkeeper_record_writes_nothing(self):
+        anomaly.record(self.store, 'nosuch', 'A', 'agent', 'applog', 'x', 1000.0)
+        self.assertFalse((self.store.doorkeepers_dir / 'nosuch.json').exists())
