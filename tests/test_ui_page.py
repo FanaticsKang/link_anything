@@ -709,6 +709,55 @@ class TestHarnessView(UiChromeCase):
         self.assertEqual((rec['machine'], rec['harness'], rec['name']),
                          ('OFFICE-PC', 'zcode', 'newkid'))           # 请求体带上了部门的 machine
 
+    def test_agent_form_cancel_while_submit_is_in_flight_recalls_the_request(self):
+        # 提交在途时点「取消」＝建好就收回：请求从盘上消失、弹层关掉、提示一句
+        self.seed_local()
+        self.open_ui()
+        self.watch_fetches()
+        self.js("document.querySelectorAll('.harness-head .dept-add')[0].click()")
+        self.wait("!document.getElementById('modal').hidden")
+        self.js("(() => { const real = window.post; window.post = (p, b) => "
+                "new Promise((ok) => setTimeout(() => ok(real(p, b)), 400)); return 0; })()")
+        self.type_text(0, 'newkid')
+        self.click('#modal .btn.primary')
+        self.click_modal_button('取消')                 # 这一下落在 POST 在途里
+        self.wait("document.getElementById('modal').hidden")
+        self.wait("window.__fetches.filter((p) => p === '/api/request/cancel').length === 1")
+        self.assertEqual(self.store.pending_requests(), [])            # 收回去了
+        self.assertTrue(self.js("document.getElementById('notice').textContent"
+                                ".includes('已取消')"))
+
+    def test_agent_form_cancel_outside_submit_only_closes_the_dialog(self):
+        # 不在途时点「取消」：只关弹层，既不发建请求也不取消任何东西
+        self.seed_local()
+        self.open_ui()
+        self.watch_fetches()
+        self.js("document.querySelectorAll('.harness-head .dept-add')[0].click()")
+        self.wait("!document.getElementById('modal').hidden")
+        self.click_modal_button('取消')
+        self.wait("document.getElementById('modal').hidden")
+        self.assertEqual(self.fetch_hits('/api/agent/create'), 0)
+        self.assertEqual(self.fetch_hits('/api/request/cancel'), 0)
+
+    def test_strip_cancel_archives_the_session_it_already_created(self):
+        # 横带的取消：会话已经建出来（请求编号写在预登记标记里）→ 通的是一条「归档会话」
+        self.seed_local()
+        rec = self.store.write_request({'kind': 'agent', 'machine': 'local', 'harness': 'zcode',
+                                        'name': 'newkid', 'desc': '', 'caps_mode': 'manual', 'caps': []})
+        d = self.store.root / 'preagents'
+        d.mkdir(parents=True, exist_ok=True)
+        write_json(d / 'sess-new.json', {'ts': now(), 'request': rec['id']})
+        self.open_ui()
+        self.watch_fetches()
+        self.wait("document.querySelectorAll('#ops-rows .op-req').length === 1")
+        self.js("[...document.querySelectorAll('#ops-rows .op-btn')]"
+                ".find((b) => b.textContent === '取消').click()")
+        self.wait("document.querySelectorAll('#ops-rows .op-kind').length === 1"
+                  " && document.querySelector('#ops-rows .op-kind').textContent === '归档会话'")
+        self.assertEqual(self.fetch_hits('/api/request/cancel'), 1)
+        [areq] = self.store.pending_requests()
+        self.assertEqual((areq['kind'], areq['session_id']), ('archive', 'sess-new'))
+
 
 def _sha_of(data):
     return hashlib.sha256(data).hexdigest()
