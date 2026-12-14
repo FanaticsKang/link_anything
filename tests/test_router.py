@@ -10,10 +10,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from link import ask, cli, machines, router, sync, wake
+from link import applog, ask, cli, machines, router, sync, wake
 from link.router import (
     decision,
     maybe_notify,
+    maybe_scan,
     maybe_sweep,
     process_msg,
     process_reg,
@@ -375,10 +376,13 @@ class TestRouter(unittest.TestCase):
     # ---- serve 循环 ----
 
     def test_serve_sweeps_after_routing_every_round(self):
+        # 每轮的顺序：路由 → 巡检 → 投递卡死检查 → 应用日志扫描（睡两次＝跑满两轮）
         calls = []
+        sleeps = []
 
         def stop(_s):
-            if len(calls) >= 4:
+            sleeps.append(1)
+            if len(sleeps) >= 2:
                 raise KeyboardInterrupt
         store = mock.Mock()
         store.stop_requested.return_value = False
@@ -387,10 +391,11 @@ class TestRouter(unittest.TestCase):
             mock.patch.object(router.transfer, 'Scheduler'), \
                 mock.patch.object(router, 'run_once', side_effect=lambda st: calls.append('route')), \
                 mock.patch.object(router, 'maybe_sweep', side_effect=lambda st, state: calls.append('sweep')), \
-                mock.patch.object(router, 'maybe_notify'), \
+                mock.patch.object(router, 'maybe_notify', side_effect=lambda st, state: calls.append('notify')), \
+                mock.patch.object(router, 'maybe_scan', side_effect=lambda st, state: calls.append('scan')), \
                 mock.patch.object(router.time, 'sleep', side_effect=stop):
             router.serve()
-        self.assertEqual(calls, ['route', 'sweep'] * 2)   # 每轮各一次，巡检排在路由之后
+        self.assertEqual(calls, ['route', 'sweep', 'notify', 'scan'] * 2)   # 每轮各一次，巡检排在路由之后
 
     def test_serve_clears_stale_stop_flag_on_start(self):
         # 上一次没被消费的停止标记：新进程开局就清掉，不会一启动就退出
@@ -400,6 +405,7 @@ class TestRouter(unittest.TestCase):
             mock.patch.object(router.transfer, 'Scheduler'), \
                 mock.patch.object(router, 'run_once'), \
                 mock.patch.object(router, 'maybe_sweep'), \
+                mock.patch.object(router, 'maybe_scan'), \
                 mock.patch.object(router.time, 'sleep', side_effect=KeyboardInterrupt):
             router.serve()
             self.assertEqual(router.run_once.call_count, 1)     # 路由了一轮：标记没让它退出
@@ -416,6 +422,7 @@ class TestRouter(unittest.TestCase):
                 mock.patch.object(router, 'run_once', side_effect=lambda s: rounds.append(1)), \
                 mock.patch.object(router, 'maybe_sweep'), \
                 mock.patch.object(router, 'maybe_notify'), \
+                mock.patch.object(router, 'maybe_scan'), \
                 mock.patch.object(router.time, 'sleep', side_effect=[None, None, KeyboardInterrupt]):
             router.serve()
         self.assertEqual(len(rounds), 2)                   # 第三轮开头看到标记，不再路由
@@ -476,6 +483,7 @@ class TestRouter(unittest.TestCase):
                 mock.patch.object(router, 'run_once'), \
                 mock.patch.object(router, 'maybe_sweep'), \
                 mock.patch.object(router, 'maybe_notify'), \
+                mock.patch.object(router, 'maybe_scan'), \
                 mock.patch.object(router.time, 'sleep', side_effect=[None, KeyboardInterrupt]):
             router.serve()
         self.assertEqual(calls, [('init', store), 'start', ('xfer-init', store), 'xfer-start',
@@ -502,6 +510,29 @@ class TestMaybeNotify(unittest.TestCase):
     def test_maybe_notify_survives_internal_error(self):
         with mock.patch.object(ask, 'notify_stuck', side_effect=OSError('盘满了')):
             self.assertEqual(maybe_notify(self.store, {}, ts=100.0), 0)  # 不抛异常
+
+
+class TestMaybeScan(unittest.TestCase):
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.store = Store(Path(self._tmp.name))
+
+    def test_maybe_scan_throttles_to_interval(self):
+        with mock.patch.object(applog, 'scan', return_value=3) as s:
+            state = {}
+            self.assertEqual(maybe_scan(self.store, state, ts=100.0), 3)
+            self.assertEqual(maybe_scan(self.store, state, ts=104.9), 0)   # 还没到 SWEEP_INTERVAL
+            self.assertEqual(s.call_count, 1)
+            self.assertEqual(maybe_scan(self.store, state, ts=105.0), 3)
+            self.assertEqual(s.call_count, 2)
+
+    def test_maybe_scan_survives_internal_error(self):
+        with mock.patch.object(applog, 'scan', side_effect=OSError('盘满了')):
+            self.assertEqual(maybe_scan(self.store, {}, ts=100.0), 0)     # 不抛异常
+        log = (self.store.log_dir / 'router-errors.log').read_text(encoding='utf-8')
+        self.assertIn('应用日志扫描异常', log)
 
 
 if __name__ == '__main__':

@@ -2,24 +2,28 @@
 
 界面要显示"某个 agent 跑不动了"，最可信的原料是应用自己写的日志：里面按 `sessionId` 记着
 失败的 `reason`／`statusCode`／`statusMessage`（提供方那句原话），比从外面猜"它好像不干活"确定得多。
-本模块三件事都只读：按字节增量 tail 日志、把一条失败记录归一成一句给人看的话、把日志里的
-`sessionId` 对回我们自己的 actor（`targets`——它要读 store 的注册表 `agents/` 与本地预登记标记）。
-只读，所以不需要事务／锁：调用方每轮跑一次，跨零点换文件、日志被清空，都只是 offset 对不上、重来一遍；
+本模块四件事：按字节增量 tail 日志（`read_new`）、把一条失败记录归一成一句给人看的话（`reason_text`）、
+把日志里的 `sessionId` 对回我们自己的 actor（`targets`——它要读 store 的注册表 `agents/` 与本地预登记标记），
+以及扫一轮把认出来的失败记进部门账（`scan`）。日志本身只读；写账一律转交 `anomaly.record`（借 store 的锁），
+所以这里没有自己的事务／锁：调用方每轮跑一次，跨零点换文件、日志被清空，都只是 offset 对不上、重来一遍；
 store 那边被人并发改写，最坏也只是这一轮看到旧映射。
 """
 import json
 import os
 import re
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from link import dept
-from link.ported import read_json, valid_key
+from link import anomaly, dept
+from link.ported import read_json, valid_key, write_json
 
 # 照 cli.py 的 CONFIG_PATH 写法：优先环境变量（测试与多机场景要指到别处），否则 Windows 用户目录下的 ZCode 日志。
 LOG_DIR = Path(os.environ.get('LINK_ZCODE_LOG_DIR') or
                (Path(os.environ.get('USERPROFILE') or Path.home()) / '.zcode' / 'cli' / 'log'))
 REASON_MAX = 200                # 原因截断长度：提供方原话可能很长，页面上只留一行能读完的一截
 LOG_NAME_FMT = 'zcode-%s.jsonl'  # %s 是 %Y-%m-%d：应用一天换一个文件，读的时候要同时看昨天
+# 已消费字节的游标文件（`{日志文件名: 字节数}`），放数据根：跨重启接着读，日志里的老失败不重记
+OFFSETS_NAME = 'applog.state.json'
 
 _FAILED_EVENT = 'model.request.failed'      # 只有它带 reason／statusCode／statusMessage；turn.failed 不带原因，归别的任务管
 _QUOTA_PREFIX = '套餐／额度用尽：'
@@ -88,7 +92,9 @@ def reason_text(rec: dict) -> str | None:
     if reason == 'rate_limited' or code == 429:
         if msg:
             return _QUOTA_PREFIX + msg
-        return '套餐／额度用尽（HTTP %d）' % (code if code is not None else 429)
+        if code is not None:
+            return '套餐／额度用尽（HTTP %d）' % code
+        return '套餐／额度用尽'         # 日志里连码都没有：只报分类词，别硬造一个 429 出来
     if code in (401, 403) or reason in _AUTH_REASONS:
         if msg:
             return _AUTH_PREFIX + msg
@@ -186,3 +192,118 @@ def _markers(store) -> list[tuple[str, str]]:
         if isinstance(request, str) and request:
             out.append((sid, request))
     return out
+
+
+# ---- 扫一轮：把日志里认出来的失败记进部门账（路由器每轮跑一次） ----
+
+def scan(store, ts: float, log_dir: Path | None = None) -> int:
+    """扫一遍应用日志，把本机上 agent／创建请求的失败记进账；返回写了几笔，不因坏文件抛出去。
+
+    读今天与昨天两份（先昨天后今天，见 `_day_files`）：应用一天换一个文件，跨零点时昨天那份
+    还在写尾巴、今天那份刚开张。`ts` 是调用方（路由器）的此刻，只用于"账里的东西还活不活着"
+    的比较；文件名一律取真实时钟——测试传假时刻，文件名也还是真今天。
+
+    同一场故障会重试很多次、每次原因一样：靠两层去重压成一笔——盘上已有的账（`anomaly.detect`，
+    上一轮或别的机器报的）与本次扫描自己记下的 `seen`。去重键是 `(kind, key, 原因文本)`：换了原因
+    说明是新情况，照记。
+
+    目标是"谁"由 `targets` 给（注册过的 agent，或建它的请求）；再回盘上读一次那条记录取部门
+    （`anomaly.dept_of`）——记录已经没了（注销、取消、注册完成）就跳过：编不出部门，宁可不报。
+    """
+    log_dir = LOG_DIR if log_dir is None else Path(log_dir)
+    names = _day_files()
+    offsets = _read_offsets(store)
+    recs = []
+    for name in names:
+        path = log_dir / name
+        got, offsets[name] = read_new(path, _offset_for(offsets, name, path, names[-1]))
+        recs += got                     # 坏行由 read_new 跳过：一条坏记录不能把整轮观察拖垮
+
+    # 日志是本机应用写的，只认本机 actor：本机的身份写法是 'local'（装成对面才有 machine.json，
+    # 见 cli 的 enqueue_reg 与 ui 快照，两边归一同一份规矩）。不用 ops.this_machine()——那是操作系统
+    # 的主机名，只当显示名用，从不落进 agent 记录，拿它比会一个都匹配不上。
+    tgt = targets(store, store.machine_token() or dept.LOCAL)
+    reported = anomaly.detect(store, ts)        # 已经报过的底：同一场故障的重试不再记第二笔
+    seen = set()
+    count = 0
+    for rec in recs:
+        sid = rec.get('sessionId')
+        text = reason_text(rec)
+        if text is None or not isinstance(sid, str):
+            continue                    # 不是失败事件（人自己打断、别的会话事件）或没有会话 ID
+        target = tgt.get(sid)
+        if target is None:
+            continue                    # 不是我们自己人的会话（别的机器、别的工具）：不记
+        kind, key = target
+        try:
+            trec = store.agent(key) if kind == 'agent' else store.request_any(key)
+        except (OSError, ValueError):
+            continue                    # 记录读不出（手改坏、写一半）：认不出部门，跳过
+        if not isinstance(trec, dict):
+            continue                    # 目标已经销账（注销、取消、注册完成）：跳过
+        if (kind, key, text) in seen:
+            continue                    # 本次扫描里刚记过：同一场故障的十几次重试只算一笔
+        was = reported[kind].get(key)
+        if isinstance(was, dict) and was.get('text') == text:
+            continue                    # 账里已经有同 key 同原因：那笔还活着，不再记
+        anomaly.record(store, anomaly.dept_of(trec), key, kind, 'applog', text,
+                       _record_ts(rec, ts))
+        seen.add((kind, key, text))
+        count += 1
+
+    try:
+        write_json(store.root / OFFSETS_NAME, offsets)   # 最后写游标：写不进去下一轮重读，最多多记一笔
+    except OSError:
+        pass
+    return count
+
+
+def _day_files() -> list[str]:
+    """今天与昨天两份日志的文件名（先昨天后今天）。日期取真实时钟，不取调用方传的 `ts`。
+
+    昨天先读是为了同一场故障跨零点延续时，账上留的是故障起点那笔（`anomaly.record` 只有
+    同原因才保留更早的时刻）；今天那份首次见到从 0 读（安装前当天早些时候的失败也算），
+    昨天那份首次见到从末尾读（不翻旧账）。
+    """
+    today = date.today()
+    return [LOG_NAME_FMT % (today - timedelta(days=1)).isoformat(),
+            LOG_NAME_FMT % today.isoformat()]
+
+
+def _read_offsets(store) -> dict:
+    """游标文件 → `{日志文件名: 已消费字节}`。没有、坏 JSON、不是对象（手改坏、写一半）一律当空：
+    从头算起比抛出去强，大不了重复读一遍旧记录（账那边还有一层去重兜着）。
+    """
+    try:
+        rec = read_json(store.root / OFFSETS_NAME)
+    except (OSError, ValueError):
+        return {}
+    return rec if isinstance(rec, dict) else {}
+
+
+def _offset_for(offsets: dict, name: str, path: Path, today: str) -> int:
+    """这份日志从哪个字节开始读：游标里有（且是合法非负整数）就接着读；首次见到时，
+    `today` 那份（`_day_files` 的第二个）从 0 读，更早的从文件末尾读——不翻旧账。
+    """
+    off = offsets.get(name)
+    if isinstance(off, int) and not isinstance(off, bool) and off >= 0:
+        return off                      # 上一轮读到哪儿，接着读（跨重启也算：游标在盘上）
+    if name == today:
+        return 0
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0                        # 文件不在：没账可翻，等它出现
+
+
+def _record_ts(rec: dict, fallback: float) -> float:
+    """这笔账的时刻：用日志记录自己的 `timestamp`（ISO UTC，如 `2026-12-14T06:39:16.743Z`）——
+    页面上"从什么时候开始跑不动"要按真时刻显示；解不出时刻（字段缺了、手改坏）退回 `fallback`。
+    """
+    raw = rec.get('timestamp')
+    if isinstance(raw, str):
+        try:
+            return datetime.fromisoformat(raw).timestamp()
+        except ValueError:
+            return fallback
+    return fallback

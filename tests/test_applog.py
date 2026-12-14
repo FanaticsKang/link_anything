@@ -1,7 +1,10 @@
 """applog.py 的测试：增量 tail 日志只吃完整的行，失败原因归一成一句给人看的话，
-日志里的 sessionId 对回我们自己的 agent 或创建请求。"""
+日志里的 sessionId 对回我们自己的 agent 或创建请求，扫一轮就能把失败记进账。"""
+import json
 import tempfile
+import time
 import unittest
+from datetime import date, timedelta
 from pathlib import Path
 
 from link import applog
@@ -76,6 +79,11 @@ class TestReasonText(unittest.TestCase):
         # 日志里只有码、没有提供方原话时，也得是句读得通的话（表格里"没有原文"那一行）
         self.assertEqual(applog.reason_text(self._rec(reason='rate_limited', statusCode=429)),
                          '套餐／额度用尽（HTTP 429）')
+
+    def test_quota_without_any_code_is_just_the_category(self):
+        # 连码都没有的 rate_limited：只报分类词。给一条没写状态码的日志硬造「（HTTP 429）」，
+        # 是把日志里没有的事实当事实——排查的人会照着这个码去找，找不到。
+        self.assertEqual(applog.reason_text(self._rec(reason='rate_limited')), '套餐／额度用尽')
 
     def test_auth_is_named(self):
         rec = self._rec(reason='auth', statusCode=401, statusMessage='unauthorized')
@@ -161,3 +169,132 @@ class TestTargets(unittest.TestCase):
         (self.store.root / 'agents' / 'notdict.json').write_text('[1, 2]', encoding='utf-8')
         got = applog.targets(self.store, 'local')
         self.assertEqual(got['sess_a'], ('agent', 'A'))
+
+
+class TestScan(unittest.TestCase):
+    """扫一轮应用日志：认出是我们自己人的失败才记进账，同一场故障的重试只算一笔。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)      # 仓库惯例：临时目录自己清（Windows 上留到 GC 会刷 ResourceWarning）
+        self.root = Path(self._tmp.name)
+        self.store = Store(self.root)
+        self.store.register('A', 'sess_a', machine='local')
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        self.logs = self.root / 'zlogs'; self.logs.mkdir()
+        # 文件名按真实时钟取：scan 也按真实今天找文件，传进去的 ts 只是假时刻（2000.0 那种）
+        self.today = applog.LOG_NAME_FMT % time.strftime('%Y-%m-%d')
+
+    def _line(self, sid, **ctx):
+        return json.dumps({'timestamp': '2026-12-14T06:39:16.743Z', 'level': 'warn',
+                           'event': 'model.request.failed', 'sessionId': sid,
+                           'context': dict({'reason': 'rate_limited', 'statusCode': 429,
+                                            'statusMessage': '额度用尽'}, **ctx)}) + '\n'
+
+    def _dayfile(self, days_ago):
+        """days_ago 天前那份日志的文件名（0 是今天、1 是昨天）：scan 也按真实日期找文件。"""
+        return applog.LOG_NAME_FMT % (date.today() - timedelta(days=days_ago)).isoformat()
+
+    def test_failure_for_a_known_agent_lands_in_the_ledger(self):
+        (self.logs / self.today).write_text(self._line('sess_a'), encoding='utf-8')
+        self.assertEqual(applog.scan(self.store, 2000.0, log_dir=self.logs), 1)
+        self.assertIn('A', self.store.doorkeeper_of('zcode')['failed'])
+
+    def test_second_scan_does_not_double_report(self):
+        (self.logs / self.today).write_text(self._line('sess_a'), encoding='utf-8')
+        applog.scan(self.store, 2000.0, log_dir=self.logs)
+        self.assertEqual(applog.scan(self.store, 2001.0, log_dir=self.logs), 0)
+
+    def test_unknown_session_is_ignored(self):
+        (self.logs / self.today).write_text(self._line('sess_other'), encoding='utf-8')
+        self.assertEqual(applog.scan(self.store, 2000.0, log_dir=self.logs), 0)
+
+    def test_create_session_failure_lands_on_the_request(self):
+        # 注意：不要用 store.write_request——它会把传入的 id 换成 new_id()（store.py:844），
+        # 钉不住 'r1'。直接按它在盘上的形状写文件（Task 2／3 的实现者都踩过这个坑）。
+        write_json(self.store.requests_dir / 'pending' / 'r1.json',
+                   {'kind': 'agent', 'harness': 'zcode', 'machine': 'local',
+                    'name': 'new', 'id': 'r1', 'ts': 1.0})
+        write_json(self.store.root / 'preagents' / 'sess_new.json', {'ts': 2.0, 'request': 'r1'})
+        (self.logs / self.today).write_text(self._line('sess_new'), encoding='utf-8')
+        applog.scan(self.store, 2000.0, log_dir=self.logs)
+        self.assertIn('r1', self.store.doorkeeper_of('zcode')['failed'])
+
+    def test_first_sight_of_today_reads_from_the_start(self):
+        (self.logs / self.today).write_text(self._line('sess_a') * 3, encoding='utf-8')
+        self.assertEqual(applog.scan(self.store, 2000.0, log_dir=self.logs), 1)  # 三笔同一原因＝一笔
+
+    def test_offsets_survive_a_restart(self):
+        (self.logs / self.today).write_text(self._line('sess_a'), encoding='utf-8')
+        applog.scan(self.store, 2000.0, log_dir=self.logs)
+        self.assertEqual(applog.scan(Store(self.root), 2001.0, log_dir=self.logs), 0)
+
+    def test_bad_offsets_file_starts_over_without_crashing(self):
+        (self.root / applog.OFFSETS_NAME).write_text('{ not json', encoding='utf-8')
+        (self.logs / self.today).write_text(self._line('sess_a'), encoding='utf-8')
+        self.assertEqual(applog.scan(self.store, 2000.0, log_dir=self.logs), 1)
+
+    def test_first_sight_of_yesterday_does_not_re_dig(self):
+        # 昨天那份首次见到从末尾读：升级安装不该把前一天的旧失败一股脑翻出来当新账
+        (self.logs / self._dayfile(1)).write_text(self._line('sess_a'), encoding='utf-8')
+        self.assertEqual(applog.scan(self.store, 2000.0, log_dir=self.logs), 0)
+
+    def test_yesterday_offsets_are_resumed(self):
+        # 昨天那份已经在 offsets 里（上一轮读过一段、还留着没读的）：接着读，照样记进账
+        (self.logs / self._dayfile(1)).write_text(self._line('sess_a'), encoding='utf-8')
+        write_json(self.root / applog.OFFSETS_NAME, {self._dayfile(1): 0})
+        self.assertEqual(applog.scan(self.store, 2000.0, log_dir=self.logs), 1)
+        self.assertIn('A', self.store.doorkeeper_of('zcode')['failed'])
+
+    def test_record_keeps_the_timestamp_from_the_log_line(self):
+        # 账里的时刻用日志自己那句 timestamp（2026-12-14T06:39:16.743Z），不是传进来的假 ts：
+        # 页面上"从什么时候开始跑不动"要按真时刻显示
+        (self.logs / self.today).write_text(self._line('sess_a'), encoding='utf-8')
+        applog.scan(self.store, 2000.0, log_dir=self.logs)
+        ts = self.store.doorkeeper_of('zcode')['failed']['A']['ts']
+        self.assertGreater(ts, 1_700_000_000.0)
+
+    def test_bad_timestamp_falls_back_to_the_passed_ts(self):
+        line = json.dumps({'timestamp': '不是时刻', 'level': 'warn',
+                           'event': 'model.request.failed', 'sessionId': 'sess_a',
+                           'context': {'reason': 'rate_limited'}}) + '\n'
+        (self.logs / self.today).write_text(line, encoding='utf-8')
+        self.assertEqual(applog.scan(self.store, 2000.0, log_dir=self.logs), 1)
+        self.assertEqual(self.store.doorkeeper_of('zcode')['failed']['A']['ts'], 2000.0)
+
+    def test_reason_of_a_record_is_the_page_text(self):
+        # 账里那句原因就是 reason_text 归一出来的那句话（分类词＋提供方原话），页面照它显示
+        (self.logs / self.today).write_text(self._line('sess_a'), encoding='utf-8')
+        applog.scan(self.store, 2000.0, log_dir=self.logs)
+        self.assertEqual(self.store.doorkeeper_of('zcode')['failed']['A']['reason'],
+                         '套餐／额度用尽：额度用尽')
+
+    def test_a_new_reason_is_counted_again(self):
+        # 换了个原因（比如从限流变成鉴权失败）是新情况：重试去重只压同原因那一种
+        (self.logs / self.today).write_text(self._line('sess_a'), encoding='utf-8')
+        self.assertEqual(applog.scan(self.store, 2000.0, log_dir=self.logs), 1)
+        with open(self.logs / self.today, 'a', encoding='utf-8') as f:
+            f.write(self._line('sess_a', reason='auth', statusCode=401,
+                               statusMessage='unauthorized'))
+        self.assertEqual(applog.scan(self.store, 2001.0, log_dir=self.logs), 1)
+
+    def test_target_that_vanished_is_skipped(self):
+        # 日志里有它，但我们这儿的记录已经没了（agent 被注销）：编不出部门，整条跳过
+        (self.store.agents_dir / 'A.json').unlink()
+        (self.logs / self.today).write_text(self._line('sess_a'), encoding='utf-8')
+        self.assertEqual(applog.scan(self.store, 2000.0, log_dir=self.logs), 0)
+
+    def test_cancelled_record_is_not_an_anomaly(self):
+        (self.logs / self.today).write_text(self._line('sess_a', reason='cancelled',
+                                                       statusCode=None), encoding='utf-8')
+        self.assertEqual(applog.scan(self.store, 2000.0, log_dir=self.logs), 0)
+
+    def test_bad_log_lines_do_not_break_the_scan(self):
+        # 坏行（非 JSON、坏 UTF-8）跳过继续：一条坏记录不能把整轮观察拖垮（仓库通用纪律）
+        (self.logs / self.today).write_bytes(
+            b'\xff\xfe not utf8\nnot json\n' + self._line('sess_a').encode('utf-8'))
+        self.assertEqual(applog.scan(self.store, 2000.0, log_dir=self.logs), 1)
+
+    def test_missing_log_dir_is_not_an_error(self):
+        # 应用还没写过日志（或日志目录还没建）：一笔都不记，也不抛
+        self.assertEqual(applog.scan(self.store, 2000.0, log_dir=self.root / 'nope'), 0)

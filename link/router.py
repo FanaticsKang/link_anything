@@ -14,7 +14,7 @@ import time
 import traceback
 from pathlib import Path
 
-from link import ask, transfer, wake
+from link import applog, ask, transfer, wake
 from link.ported import now, replace_retry
 from link.store import Store
 
@@ -238,12 +238,28 @@ def maybe_notify(store, state, ts=None):
         return 0
 
 
+def maybe_scan(store, state, ts=None):
+    """应用日志扫描：距上次满 wake.SWEEP_INTERVAL 秒才扫一轮，返回本次记进账的笔数；间隔内直接返回 0。
+    节流与异常护栏同 maybe_sweep／maybe_notify：读日志、写账出问题只记 log/router-errors.log，
+    不拖垮消息路由——界面少显示一条异常，远不如消息投不出去严重。"""
+    ts = now() if ts is None else ts
+    last = state.get('last_scan')
+    if last is not None and 0 <= ts - last < wake.SWEEP_INTERVAL:
+        return 0
+    state['last_scan'] = ts
+    try:
+        return applog.scan(store, ts)
+    except Exception:  # noqa: BLE001  扫描异常只记日志，不拖垮消息路由
+        _log_router_error(store, '应用日志扫描异常（已继续）')
+        return 0
+
+
 def serve():
     """常驻路由循环。开局清掉残留的停止标记、恢复 processing/ 残留；每轮开头看到
     停止标记就删掉并退出，Ctrl+C 同样干净退出——两条退出路径都走 finally 收尾：
     专线传送的调度最先收（杀掉在途的 ssh，暂存的记录留在盘上、下次启动接着传），然后是同步总管
     （不再起新的对账线程、手上的也停）；循环内异常记日志继续，不退出。
-    每轮路由之后做一次唤醒巡检（maybe_sweep 自带间隔节流）。"""
+    每轮路由之后做一次唤醒巡检（maybe_sweep 自带间隔节流）；投递卡死检查与应用日志扫描同款节流。"""
     root = Path(os.environ.get('LINK_DATA') or DATA_ROOT)
     store = Store(root)
     store.clear_stop()  # 上一次没被消费的停止标记：不清掉，循环第一轮就会退出
@@ -256,6 +272,7 @@ def serve():
     last_hb = 0.0
     sweep_state = {}
     notify_state = {}
+    scan_state = {}
     try:
         try:
             while True:
@@ -269,6 +286,7 @@ def serve():
                     run_once(store)
                     maybe_sweep(store, sweep_state)
                     maybe_notify(store, notify_state)
+                    maybe_scan(store, scan_state)
                 except Exception:  # noqa: BLE001  serve 不因单轮异常退出
                     _log_router_error(store, 'serve 循环异常（已继续）')
                 time.sleep(SCAN_INTERVAL)
