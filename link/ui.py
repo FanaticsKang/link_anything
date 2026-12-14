@@ -34,14 +34,17 @@ Store(data_root) 与其它 link 命令一样，在新的或空的数据根下会
     sync（跨机器那期：本机部门 null；对面部门 {state, reason, last_sync, clock_offset}——机器记录里
     router 那组同步健康）、projects（那台机器注册表里的项目标题数组）；
     每个 agent 含 name、harness、desc、session_id、enrolled_at、last_seen、channel、pending、stuck、groups、
-    project（第四期：所属项目的标题，记录里带非空字符串才有，否则 null）。
+    project（第四期：所属项目的标题，记录里带非空字符串才有，否则 null）、
+    anomaly（这个 agent 的部门账条目「跑不动了」：{text, ts, kind, source}，没有就是 null）。
     部门从 agent 记录推导，∪ 上只有值守登记、还没有 agent 的 harness（machine 取本机、agents 空数组）——
     值守登记了哪个部门，页面就看得见哪个部门；
   groups：接着线的 agent 连成的一组，含 id（成员名用逗号连接）、members、wires（from / to）、truncated、messages；
     每条消息含 id、ts、from、kind、body、to（持有它的成员）、unread（它还在收件箱里的成员）。
   requests：进行中的操作（界面写下的请求），pending 与 claimed 合并、按 id 排序，每项含 id、kind、
     harness（记录里没有按 ''，不推导成 zcode）、name（记录里带 name 才有，哪种 kind 都可能带）、
-    state（'pending' 或 'claimed'）、ts；建 harness 与删 harness 的两类请求不在这里——它们走 harness_flows
+    state（'pending' 或 'claimed'）、ts、
+    failed／failed_ts（部门账里这条请求的失败原因与时刻，没有就是 null：页面据此显示「创建失败」与原因）；
+    建 harness 与删 harness 的两类请求不在这里——它们走 harness_flows
     （跨机器那期）。
   machines：连过的机器（跨机器那期，machines.list_machines，按机器名排序），每项含 machine、host、port、
     phase、sync、reason、last_sync、clock_offset（界面与 router 两组字段的并）；
