@@ -152,3 +152,12 @@ class TestTargets(unittest.TestCase):
         got = applog.targets(self.store, 'local')
         self.assertEqual(got['sess_ok'], ('request', 'r1'))
         self.assertEqual(got['sess_a'], ('agent', 'A'))
+
+    def test_bad_agent_record_does_not_break_the_mapping(self):
+        # agents/ 里一份坏记录同样不能让 targets 抛出去：一条坏记录不能把整轮观察拖垮。
+        # store.list_agents() 是裸推导（read_json 读不出就抛），所以 agent 那一支得自己扫
+        # agents/ 目录、逐文件兜住；这里用解不成 UTF-8 的字节与非对象 JSON 各钉一次。
+        (self.store.root / 'agents' / 'broken.json').write_bytes(b'\xff\xfe not utf8')
+        (self.store.root / 'agents' / 'notdict.json').write_text('[1, 2]', encoding='utf-8')
+        got = applog.targets(self.store, 'local')
+        self.assertEqual(got['sess_a'], ('agent', 'A'))

@@ -1,11 +1,11 @@
-"""applog：ZCode 应用日志（`~/.zcode/cli/log/zcode-<日期>.jsonl`）的增量读取与失败原因映射。
+"""applog：ZCode 应用日志（`~/.zcode/cli/log/zcode-<日期>.jsonl`）的增量读取、失败原因映射与"会话是谁"的辨认。
 
 界面要显示"某个 agent 跑不动了"，最可信的原料是应用自己写的日志：里面按 `sessionId` 记着
 失败的 `reason`／`statusCode`／`statusMessage`（提供方那句原话），比从外面猜"它好像不干活"确定得多。
-本模块只做两件纯事——按字节增量 tail 日志、把一条失败记录归一成一句给人看的话；不碰 store，
-所以不需要事务／锁：调用方每轮跑一次，跨零点换文件、日志被清空，都只是 offset 对不上、重来一遍。
-`targets` 是第三件：日志里的 `sessionId` 要显示成我们自己的名字，就得把它对回注册表／预登记标记；
-它只读不写，同样不需要锁。
+本模块三件事都只读：按字节增量 tail 日志、把一条失败记录归一成一句给人看的话、把日志里的
+`sessionId` 对回我们自己的 actor（`targets`——它要读 store 的注册表 `agents/` 与本地预登记标记）。
+只读，所以不需要事务／锁：调用方每轮跑一次，跨零点换文件、日志被清空，都只是 offset 对不上、重来一遍；
+store 那边被人并发改写，最坏也只是这一轮看到旧映射。
 """
 import json
 import os
@@ -132,19 +132,27 @@ def targets(store, machine: str) -> dict[str, tuple[str, str]]:
     只认 `machine` 这台机器上的 actor（本机 `''` 与 `'local'` 同义，比机器名走 `dept.norm_machine`）：
     日志是本机应用写的，别把对面机器上会话的故障算到本机头上。
     只回确定的映射：标记缺编号、编号已销账、记录读不出，一律不报——猜错了比不显示更糟。
-    坏文件名／坏标记跳过并继续：一条坏记录不能把整轮观察拖垮（仓库通用纪律）。
+    坏文件名／坏标记／坏 agent 记录一律跳过并继续：一条坏记录不能把整轮观察拖垮（仓库通用纪律）。
     """
     want = dept.norm_machine(machine)
     out = {}
-    for rec in store.list_agents():
-        if not isinstance(rec, dict):
-            continue                    # 手改坏的记录（store 已滤过一层，仍不假设）
-        sid, name = rec.get('session_id'), rec.get('name')
-        if not (isinstance(sid, str) and valid_key(sid) and isinstance(name, str) and name):
-            continue                    # 拼不出可用映射的记录：跳过
-        if dept.norm_machine(rec.get('machine')) != want:
-            continue
-        out[sid] = ('agent', name)
+    # 这里直接扫 agents/ 而不用 store.list_agents()：那一个是裸推导（read_json 读不出就抛），
+    # 一份被截断／被锁住／手改坏的记录会让 targets 整个抛出去，把调用方这一轮观察全拖垮。
+    # 纪律与 _markers 一致：坏文件跳过，继续下一个。
+    if store.agents_dir.is_dir():
+        for f in sorted(store.agents_dir.glob('*.json')):
+            try:
+                rec = read_json(f)
+            except (OSError, ValueError):
+                continue                # 读不出（被占着、写一半、解不成 UTF-8、不是 JSON）：跳过
+            if not isinstance(rec, dict):
+                continue                # JSON 是数组／字符串（手改过）：没法当记录用
+            sid, name = rec.get('session_id'), rec.get('name')
+            if not (isinstance(sid, str) and valid_key(sid) and isinstance(name, str) and name):
+                continue                # 拼不出可用映射的记录：跳过
+            if dept.norm_machine(rec.get('machine')) != want:
+                continue
+            out[sid] = ('agent', name)
     for sid, request in _markers(store):
         if sid in out:
             continue                    # 注册成功后旧标记还在：agent 的映射说了算，别退回请求
