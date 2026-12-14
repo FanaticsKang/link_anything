@@ -22,6 +22,10 @@ from link.ported import read_json
 # 的证据能佐证，而且应用日志自己也只留六七天。
 ANOMALY_TTL = 86400.0
 
+# 可用时刻的量级上限（秒）：1e15 秒≈三千万年，比这大的数看着像数字、其实不是时刻，而拿它去相减
+# 还会抛 OverflowError。同一个上限定在 link/ui.py::_time_or_none，两处的是同一条规矩。
+_TS_MAX = 1e15
+
 _KINDS = ('agent', 'request')   # 账里那笔失败是记在谁头上：联系人（agent 名）／进行中的请求（编号）
 
 
@@ -44,6 +48,8 @@ def record(store, dept: str, key: str, kind: str, source: str, reason: str, ts: 
     登记文件读不出（手改坏／写一半）时静默返回：这笔账是给页面看的附注，写不进去也不该让路由器
     这一轮出错。
     """
+    if not _is_num(ts):
+        return                          # 时刻不成形（NaN／巨大整数）：不落盘——见 _is_num 的说明
     try:
         rec = store.doorkeeper_of(dept)
     except (OSError, ValueError):
@@ -147,18 +153,25 @@ def _live(store, key: str, entry, ts: float) -> dict | None:
 
 
 def _is_num(v) -> bool:
-    """是不是可用的时刻：数值、有限，且不是布尔（布尔不算时刻，页面那边 `_time_or_none` 也是这条）。
+    """是不是可用的时刻：数值、有限、量级不离谱，且不是布尔（布尔不算时刻，页面那边 `_time_or_none` 也是这条）。
 
-    要比原来多挡一样：非有限值（NaN／Infinity）看着像数字，其实两处都真的坏事——TTL 判不掉它
-    （`nan > ANOMALY_TTL` 为假、`ts - inf` 又是负的），这种条目永不过期；而且它会一路走到页面的
-    序列化上，那边是 `allow_nan=False` 发严格 JSON，抛出来就是整页 500。所以"有限"是页面能用一条
-    账的前提，不是额外的洁癖。
+    要比原来多挡两样：
+    - 非有限值（NaN／Infinity）看着像数字，其实两处都真的坏事——TTL 判不掉它（`nan > ANOMALY_TTL`
+      为假、`ts - inf` 又是负的），这种条目永不过期；而且它会一路走到页面的序列化上，那边是
+      `allow_nan=False` 发严格 JSON，抛出来就是整页 500。写侧还会把它写成裸 `NaN` 落盘、随同步
+      跑到对面，所以 `record` 也用这条判据挡住。
+    - 量级：一个手改出来的 400 位整数是合法 JSON、也确实是 int，却会在 `ts - ets` 那次相减里抛
+      OverflowError——整本账那一轮全被隐藏（读侧的兜底接得住，但一个坏条目不该连累同一本账里的
+      其它条目）。上限取 `1e15` 秒（约三千万年），与 `link/ui.py::_time_or_none` 同一根线。
 
     有限性只对 float 问（`math.isfinite`）：int 不可能是 NaN／Infinity，而拿一个手改出来的超大整数
-    去问 isfinite，反而在转换时抛 OverflowError——一条坏账不该让整本账读不出来。`type(v) is` 而不是
-    `isinstance`：布尔是 int 的子类，`type(True) is int` 为假，正好不用再单判一次。
+    去问 isfinite，反而在转换时抛 OverflowError——一条坏账不该让整本账读不出来。量级比较是
+    Python 的精确 int／float 比较，不会先转成 float，所以 400 位整数在这里不会溢出。
+    `type(v) is` 而不是 `isinstance`：布尔是 int 的子类，`type(True) is int` 为假，正好不用再单判一次。
     """
-    return type(v) is int or (type(v) is float and math.isfinite(v))
+    if not (type(v) is int or (type(v) is float and math.isfinite(v))):
+        return False
+    return abs(v) < _TS_MAX
 
 
 def _agent_moved(store, name: str, ts: float) -> bool:

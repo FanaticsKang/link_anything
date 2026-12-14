@@ -83,6 +83,23 @@ class TestRecordAndDetect(unittest.TestCase):
                               'ts': float('inf')}}})
         self.assertEqual(anomaly.detect(self.store, 1001.0), {'agent': {}, 'request': {}})
 
+    def test_non_numeric_ts_writes_nothing(self):
+        # 写侧也要挡一道：NaN 不是时刻，落盘会变成裸 NaN 字面量（write_json 默认 allow_nan=True）
+        # 并随同步跑到对面的机器上；只靠读侧过滤不够——那笔账已经写成"脏数据"了。
+        anomaly.record(self.store, 'zcode', 'A', 'agent', 'applog', 'x', float('nan'))
+        self.assertNotIn('failed', self.store.doorkeeper_of('zcode'))
+
+    def test_huge_ts_drops_only_that_entry(self):
+        # 手改出来的 400 位整数 ts 看着是数字，却会让 `ts - ets` 抛 OverflowError，把整本账那一轮
+        # 全隐藏（读侧兜底接得住，但一个坏条目不该连累别的）。量级上限把它缩成"只隐掉那一条"。
+        write_json(self.store.doorkeepers_dir / 'zcode.json',
+                   {'session_id': 'sess_dk', 'failed': {
+                       'A': {'kind': 'agent', 'source': 'applog', 'reason': 'x', 'ts': 10 ** 400},
+                       'B': {'kind': 'agent', 'source': 'applog', 'reason': 'y', 'ts': 1000.0}}})
+        got = anomaly.detect(self.store, 1001.0)
+        self.assertNotIn('A', got['agent'])
+        self.assertEqual(got['agent']['B']['text'], 'y')
+
     def test_missing_doorkeeper_record_writes_nothing(self):
         anomaly.record(self.store, 'nosuch', 'A', 'agent', 'applog', 'x', 1000.0)
         self.assertFalse((self.store.doorkeepers_dir / 'nosuch.json').exists())
