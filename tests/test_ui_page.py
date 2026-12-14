@@ -843,6 +843,39 @@ class TestWireDetail(UiChromeCase):
         self.assertEqual(self.texts('#modal .check'), [' B'])   # 单向的不算已直连，列不出来
         self.click_modal_button('取消')
 
+    def test_unwire_hint_follows_the_chosen_partner(self):
+        # A 同时直连着 B 与 D，拆哪一条都散，但散法不同：说明要跟着选中的人就地改。
+        # 开弹层时还没选人，按名单里第一个候选算（候选按名字排序：B 在前、D 在后）
+        self.store.register('D', 'sid-D', 'local', '丁')
+        self.store.add_edge('A', 'D')                       # B 与 D 之间没有线：拆一条，另一个就落单
+        self.wait("document.querySelectorAll('#contacts .row').length === 4")
+        self.open_detail('A')
+        self.click('#agent-unwire')
+        self.wait("!document.getElementById('modal').hidden")
+        self.assertEqual(self.texts('#modal .check'), [' B', ' D'])
+        self.assertEqual(self.js("document.querySelector('#modal .form-sub').textContent"),
+                         '拆完这个工作流会分成两块：A、D ／ B')
+        self.pick('D')
+        self.wait("document.querySelector('#modal .form-sub').textContent"
+                  " === '拆完这个工作流会分成两块：A、B ／ D'")
+        self.click_modal_button('取消')
+
+    def test_unwire_hint_stays_on_the_whole_workflow_when_nothing_splits(self):
+        # A–B、A–D、B–D 成环：拆哪一条都还在一个工作流里（候选 B 与 D 都要说这句）
+        self.store.register('D', 'sid-D', 'local', '丁')
+        self.store.add_edge('A', 'D')
+        self.store.add_edge('B', 'D')
+        self.wait("document.querySelectorAll('#contacts .row').length === 4")
+        self.open_detail('A')
+        self.click('#agent-unwire')
+        self.wait("!document.getElementById('modal').hidden")
+        self.assertEqual(self.js("document.querySelector('#modal .form-sub').textContent"),
+                         '拆完这些人还在同一个工作流里（其余成员没动）')
+        self.pick('D')
+        self.assertEqual(self.js("document.querySelector('#modal .form-sub').textContent"),
+                         '拆完这些人还在同一个工作流里（其余成员没动）')
+        self.click_modal_button('取消')
+
     def test_unwire_is_greyed_when_nothing_is_direct(self):
         self.open_detail('C')                               # C 谁也不直连
         self.assertEqual(self.js("document.getElementById('agent-unwire').disabled"), True)

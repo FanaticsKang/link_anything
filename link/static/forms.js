@@ -72,7 +72,10 @@ function buildForm(title, sub, fields, submitLabel, onSubmit) {
   const form = el('form', 'modal');
   form.addEventListener('submit', (event) => event.preventDefault());
   form.append(el('h2', '', title));
-  if (sub) form.append(el('div', 'form-sub', sub));
+  // 副题节点先建出来、留个引用（返回对象里的 sub）：拆线弹层的说明要跟着换人就地改；
+  // 没传 sub 的弹层不摆它
+  const subEl = sub ? el('div', 'form-sub', sub) : null;
+  if (subEl) form.append(subEl);
   for (const field of fields) form.append(field);
   const error = el('div', 'form-error');
   error.hidden = true;
@@ -95,7 +98,7 @@ function buildForm(title, sub, fields, submitLabel, onSubmit) {
       onSubmit();
     }
   });
-  return { form, error, submit };
+  return { form, error, submit, sub: subEl };
 }
 
 // 表单的错误行：写一句、亮出来（表单不关，改了再交）
@@ -722,7 +725,7 @@ function openWireForm() {
 }
 
 // 拆线…：名单只收与它双向直连的人（快照的 wires 本地算，单向的边不算相手，也就不进名单）。
-// 说明里说清拆完会不会把这个工作流拆散：会拆散就写出分成哪两块
+// 说明里说清拆完会不会把这个工作流拆散：会拆散就写出分成哪两块；换选一个人，说明跟着重算
 function openUnwireForm() {
   const me = picked.contacts;
   if (modalBusy || !state || !me) return;
@@ -742,16 +745,20 @@ function openUnwireForm() {
   }
   const listBox = el('div', 'field');
   listBox.append(el('div', 'field-label', '拆掉哪一条'), checks);
-  // 说明按本地算的结果来（服务端仍是权威）：拆掉哪一条还没选，按名单里第一个候选算——
+  // 说明按本地算的结果来（服务端仍是权威）：拆掉哪一条还没选，先按名单里第一个候选算——
   // 一个候选都没有（按钮本该灰着）时拿自己顶，算出来只有一块，落到「还在同一个工作流里」那句
   const wires = wiresOf(me);
   const group = state.groups.find((g) => g.members.includes(me));
   const members = group ? group.members : [];
-  const blocks = blocksAfterDrop(members, wires, me, partners.length ? partners[0].name : me);
-  const sub = blocks.length > 1
-    ? '拆完这个工作流会分成两块：' + blocks.map((b) => b.join('、')).join(' ／ ')
-    : '拆完这些人还在同一个工作流里（其余成员没动）';
-  const parts = buildForm('拆线…', sub, [listBox], '拆线', doSubmit);
+  function hintText(other) {
+    const blocks = blocksAfterDrop(members, wires, me, other);
+    return blocks.length > 1
+      ? '拆完这个工作流会分成两块：' + blocks.map((b) => b.join('、')).join(' ／ ')
+      : '拆完这些人还在同一个工作流里（其余成员没动）';
+  }
+  const parts = buildForm('拆线…', hintText(partners.length ? partners[0].name : me), [listBox], '拆线', doSubmit);
+  // 换一个人拆，说明跟着他重算就地改：拆 B 与拆 D 会分成哪几块可能不一样
+  for (const box of boxes) box.addEventListener('change', () => setText(parts.sub, hintText(box.value)));
   function doSubmit() {
     if (modalBusy) return;
     const chosen = boxes.find((b) => b.checked);
