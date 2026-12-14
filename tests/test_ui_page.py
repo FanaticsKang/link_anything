@@ -236,10 +236,6 @@ class TestHarnessView(UiChromeCase):
         self.js("[...document.querySelectorAll('.menu-pop .menu-item')]"
                 ".find((b) => b.textContent === %s).click()" % json.dumps(label))
 
-    def click_modal_button(self, label):
-        self.js("[...document.querySelectorAll('#modal button')]"
-                ".find((b) => b.textContent === %s).click()" % json.dumps(label))
-
     def has_modal_button(self, label):
         return self.js("[...document.querySelectorAll('#modal button')]"
                        ".some((b) => b.textContent === %s)" % json.dumps(label))
@@ -802,11 +798,6 @@ class TestWireDetail(UiChromeCase):
                 " i.dispatchEvent(new Event('change', {bubbles: true})); return 0; })()"
                 % json.dumps(value))
 
-    def click_modal_button(self, label):
-        """点弹层里文字是 label 的按钮（夹具里没有这个帮手，写法同 TestHarnessView 的那份）。"""
-        self.js("[...document.querySelectorAll('#modal button')]"
-                ".find((b) => b.textContent === %s).click()" % json.dumps(label))
-
     def edges(self):
         return sorted(p.name for p in self.store.edges_dir.glob('*.json'))
 
@@ -932,11 +923,6 @@ class TestDiagramWire(UiChromeCase):
         return self.js("document.querySelector('#flow-canvas .dg-box[data-name=%s]').getAttribute('class')"
                        % json.dumps(name))
 
-    def click_modal_button(self, label):
-        """点弹层里文字是 label 的按钮（夹具里没有这个帮手，写法同 TestWireDetail 的那份）。"""
-        self.js("[...document.querySelectorAll('#modal button')]"
-                ".find((b) => b.textContent === %s).click()" % json.dumps(label))
-
     def test_two_boxes_without_a_wire_get_a_direct_one_and_the_selection_clears(self):
         self.click_box('A')
         self.assertEqual(self.box_class('A'), 'dg-box pick')
@@ -1024,11 +1010,6 @@ class TestDiagramOneWay(UiChromeCase):
     def click_box(self, name):
         self.js("document.querySelector('#flow-canvas .dg-box[data-name=%s] rect')"
                 ".dispatchEvent(new MouseEvent('click', {bubbles: true}))" % json.dumps(name))
-
-    def click_modal_button(self, label):
-        """点弹层里文字是 label 的按钮（夹具里没有这个帮手，写法同 TestWireDetail 的那份）。"""
-        self.js("[...document.querySelectorAll('#modal button')]"
-                ".find((b) => b.textContent === %s).click()" % json.dumps(label))
 
     def test_a_one_way_wire_is_completed_into_both_directions(self):
         self.click_box('C')
