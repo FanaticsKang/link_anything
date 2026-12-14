@@ -155,6 +155,8 @@ span.dept-logo.fallback {
 .row-line > span { min-width: 0; overflow-wrap: anywhere; }
 .row-name { font-weight: 600; }
 .row-sub { font-size: 12px; color: var(--muted); }
+/* 跑不动的原因那一行：铺满整行的小号红字（与描述行同宽、比它更小，不与名字争地方） */
+.row-line.row-anomaly { font-size: 12px; color: var(--bad); overflow-wrap: anywhere; }
 .chip {
   flex: none;
   display: inline-block;
@@ -205,11 +207,13 @@ span.dept-logo.fallback {
 .ops { max-height: 208px; overflow-y: auto; border-top: 1px solid var(--line); }
 /* 小标题条：横带的「进行中的操作」与部门块里的项目分组条（row-group）共用一条规则——小号灰字加粗 */
 .ops-title, .row-group { padding: 8px 14px 2px; color: var(--muted); font-size: 12px; font-weight: 600; }
-.op-row { display: flex; align-items: center; gap: 8px; padding: 5px 14px; }
+.op-row { display: flex; align-items: center; gap: 8px; padding: 5px 14px; flex-wrap: wrap; }
 .op-row:hover { background: var(--hover); }
 .op-kind { flex: none; font-size: 12px; color: var(--muted); white-space: nowrap; }
 .op-name { flex: 1; min-width: 0; font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
 .op-row .chip { margin-left: 0; }
+/* 失败原因：整行独占（flex-basis 100%）、小号红字、长句照旧折行——横带是窄的，那段话不能把它撑宽 */
+.op-anomaly { flex-basis: 100%; font-size: 12px; color: var(--bad); overflow-wrap: anywhere; }
 .op-btn {
   flex: none;
   padding: 0 4px;
