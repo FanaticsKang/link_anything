@@ -820,13 +820,14 @@ class _ServerTest(unittest.TestCase):
 
     def test_post_routes_and_methods(self):
         auth = {'Authorization': 'Bearer tok123'}
-        # POST 只认列出的十三条，一条不多、一条不少（跨机器那期加四条 harness 流程路由）
+        # POST 只认列出的十五条，一条不多、一条不少（跨机器那期加四条 harness 流程路由，连线那期加
+        # 两条连线／拆线）
         self.assertEqual(ui.POST_ROUTES,
                          ('/api/department/name', '/api/router/start', '/api/router/stop',
                           '/api/agent/create', '/api/harness/create', '/api/group/create',
                           '/api/agent/delete', '/api/request/cancel', '/api/request/resend',
                           '/api/harness/delete', '/api/harness/delete/force', '/api/harness/cancel',
-                          '/api/harness/retry'))
+                          '/api/harness/retry', '/api/wire/create', '/api/wire/delete'))
         self.assertEqual(self._post('/api/state', b'', auth)[0], 404)             # POST 只认列出的路径
         self.assertEqual(self._post('/', b'', auth)[0], 404)
         self.assertEqual(self._post('/api/nope', b'', auth)[0], 404)
@@ -1223,6 +1224,34 @@ class _ServerTest(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.server.store.edges_dir.glob('*.json')),
                          ['A__B.json', 'B__A.json'])
         self.assertEqual([read_json(p)['names'] for p in self.server.store.pending('topo')], [['A', 'B']])
+
+    def test_wire_routes(self):
+        self.store.register('B', 'sid-B', 'local', '')
+        # 请求体缺 a／b：400（与建群缺 members 同一句）
+        self.assertEqual(self._write('/api/wire/create', {'a': 'A'}),
+                         (400, {'error': '请求体不是 JSON 对象'}))
+        # 同一个名字、不是字符串、空串：400 参数不合法，什么都不落
+        for body in ({'a': 'A', 'b': 'A'}, {'a': 5, 'b': 'B'}, {'a': 'A', 'b': ''}):
+            with self.subTest(body=body):
+                self.assertEqual(self._write('/api/wire/create', body), (400, {'error': '参数不合法'}))
+        # 没注册：404，一条边、一条 topo 都不落
+        for path in ('/api/wire/create', '/api/wire/delete'):
+            with self.subTest(path=path):
+                self.assertEqual(self._write(path, {'a': 'A', 'b': 'ghost'}),
+                                 (404, {'error': '没有这个 agent'}))
+        self.assertEqual(list(self.server.store.edges_dir.glob('*.json')), [])
+        self.assertEqual(self.server.store.pending('topo'), [])
+        # 连线：两个方向都落边
+        self.assertEqual(self._write('/api/wire/create', {'a': 'A', 'b': 'B'}),
+                         (200, {'ok': True, 'from': 'A', 'to': 'B'}))
+        self.assertEqual(sorted(p.name for p in self.server.store.edges_dir.glob('*.json')),
+                         ['A__B.json', 'B__A.json'])
+        # 拆线：两条边都删；边不在也照回 200（幂等）
+        self.assertEqual(self._write('/api/wire/delete', {'a': 'A', 'b': 'B'}),
+                         (200, {'ok': True, 'from': 'A', 'to': 'B'}))
+        self.assertEqual(list(self.server.store.edges_dir.glob('*.json')), [])
+        self.assertEqual(self._write('/api/wire/delete', {'a': 'A', 'b': 'B'}),
+                         (200, {'ok': True, 'from': 'A', 'to': 'B'}))
 
     def test_agent_delete_route(self):
         status, rec = self._write('/api/agent/delete', {'name': 'A'})
