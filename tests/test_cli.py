@@ -747,6 +747,32 @@ class TestCliHookPreToolUse(_CliTestBase):
             self.assertEqual(cfg['other'], 'x')
 
 
+class TestCliPreRegister(_CliTestBase):
+    """预登记标记带请求编号：新会话从「已开场白、未注册」到「注册落库」这段窗口里，
+    界面读日志时只有靠标记里这个编号，才能把日志的 sessionId 认成是哪条创建请求。
+
+    标记目录走 _data_root()：这里把它指到临时根（同本文件 redirect 数据根的写法），
+    绝不碰真实 ~。
+    """
+
+    def test_pre_register_records_the_request_id(self):
+        prompt = ('你是 link_anything 的 agent。用 Bash 运行 "py" "cli" register --request r7，'
+                  '注册完成后按输出里「建议：」开头的那一行调用 RenameSession 工具改本会话标题，'
+                  '然后结束本轮，不要做别的。')
+        with mock.patch('link.cli._data_root', return_value=self.store.root), \
+                mock.patch.dict(os.environ, {'ZCODE_SESSION_ID': 'sess_zz'}):
+            cli._pre_register({'prompt': prompt, 'session_id': 'sess_zz'})
+        rec = json.loads((self.store.root / 'preagents' / 'sess_zz.json').read_text(encoding='utf-8'))
+        self.assertEqual(rec['request'], 'r7')
+
+    def test_pre_register_without_request_id_writes_no_field(self):
+        with mock.patch('link.cli._data_root', return_value=self.store.root), \
+                mock.patch.dict(os.environ, {'ZCODE_SESSION_ID': 'sess_yy'}):
+            cli._pre_register({'prompt': cli.OPENING_DOORKEEPER_PREFIX + '…', 'session_id': 'sess_yy'})
+        rec = json.loads((self.store.root / 'preagents' / 'sess_yy.json').read_text(encoding='utf-8'))
+        self.assertNotIn('request', rec)
+
+
 class TestCliWake(_CliTestBase):
 
     def test_whoami(self):

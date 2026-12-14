@@ -1,9 +1,12 @@
-"""applog.py 的测试：增量 tail 日志只吃完整的行，失败原因归一成一句给人看的话。"""
+"""applog.py 的测试：增量 tail 日志只吃完整的行，失败原因归一成一句给人看的话，
+日志里的 sessionId 对回我们自己的 agent 或创建请求。"""
 import tempfile
 import unittest
 from pathlib import Path
 
 from link import applog
+from link.ported import write_json
+from link.store import Store
 
 
 class TestReadNew(unittest.TestCase):
@@ -88,3 +91,64 @@ class TestReasonText(unittest.TestCase):
         text = applog.reason_text(rec)
         self.assertLessEqual(len(text), applog.REASON_MAX + len('套餐／额度用尽：'))
         self.assertNotIn('\n', text)
+
+
+class TestTargets(unittest.TestCase):
+    """日志里的会话 ID → 我们自己的 actor：注册过的 agent，或建它的请求（新会话已开场白、未注册）。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)      # 仓库惯例：临时目录自己清（Windows 上留到 GC 会刷 ResourceWarning）
+        self.store = Store(Path(self._tmp.name))
+        self.store.register('A', 'sess_a', machine='local')
+
+    def _marker(self, sid, **extra):
+        d = self.store.root / 'preagents'
+        d.mkdir(parents=True, exist_ok=True)
+        write_json(d / (sid + '.json'), dict({'ts': 1000.0}, **extra))
+        return d / (sid + '.json')
+
+    def _pending_request(self, rid):
+        """直接落请求文件，而不是走 store.write_request：后者会自己 new_id() 换掉编号，
+        而这里要的正是能按名字查到的固定编号（标记里记的就是它）。"""
+        write_json(self.store.requests_dir / 'pending' / (rid + '.json'),
+                   {'kind': 'agent', 'harness': 'zcode', 'machine': 'local',
+                    'name': 'new', 'id': rid, 'ts': 1.0})
+        return rid
+
+    def test_agent_session_maps_to_agent(self):
+        self.assertEqual(applog.targets(self.store, 'local')['sess_a'], ('agent', 'A'))
+
+    def test_other_machine_agents_are_skipped(self):
+        self.store.register('B', 'sess_b', machine='OTHER')
+        self.assertNotIn('sess_b', applog.targets(self.store, 'local'))
+
+    def test_marker_with_request_maps_unregistered_session_to_request(self):
+        self._pending_request('r1')
+        self._marker('sess_new', request='r1')
+        self.assertEqual(applog.targets(self.store, 'local')['sess_new'], ('request', 'r1'))
+
+    def test_marker_without_request_field_is_not_mapped(self):
+        self._marker('sess_old')                       # 升级前写的旧标记
+        self.assertNotIn('sess_old', applog.targets(self.store, 'local'))
+
+    def test_marker_request_that_no_longer_exists_is_not_mapped(self):
+        self._marker('sess_gone', request='gone')
+        self.assertNotIn('sess_gone', applog.targets(self.store, 'local'))
+
+    def test_agent_mapping_wins_over_request_mapping(self):
+        self._pending_request('r2')
+        self._marker('sess_a', request='r2')           # 注册成功后旧标记还在
+        self.assertEqual(applog.targets(self.store, 'local')['sess_a'], ('agent', 'A'))
+
+    def test_bad_marker_does_not_break_the_mapping(self):
+        # 手改坏／写一半的标记：读不出就跳过（全局纪律：坏记录不能把整轮观察拖垮）
+        self._pending_request('r1')
+        self._marker('sess_ok', request='r1')
+        (self.store.root / 'preagents' / 'sess_bad.json').write_text('不是 JSON', encoding='utf-8')
+        (self.store.root / 'preagents' / 'sess_list.json').write_text('[1, 2]', encoding='utf-8')
+        (self.store.root / 'preagents' / 'sess_weird.json').write_text(
+            '{"ts": 1.0, "request": 7}', encoding='utf-8')
+        got = applog.targets(self.store, 'local')
+        self.assertEqual(got['sess_ok'], ('request', 'r1'))
+        self.assertEqual(got['sess_a'], ('agent', 'A'))

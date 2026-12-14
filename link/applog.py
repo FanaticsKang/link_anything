@@ -4,11 +4,16 @@
 失败的 `reason`／`statusCode`／`statusMessage`（提供方那句原话），比从外面猜"它好像不干活"确定得多。
 本模块只做两件纯事——按字节增量 tail 日志、把一条失败记录归一成一句给人看的话；不碰 store，
 所以不需要事务／锁：调用方每轮跑一次，跨零点换文件、日志被清空，都只是 offset 对不上、重来一遍。
+`targets` 是第三件：日志里的 `sessionId` 要显示成我们自己的名字，就得把它对回注册表／预登记标记；
+它只读不写，同样不需要锁。
 """
 import json
 import os
 import re
 from pathlib import Path
+
+from link import dept
+from link.ported import read_json, valid_key
 
 # 照 cli.py 的 CONFIG_PATH 写法：优先环境变量（测试与多机场景要指到别处），否则 Windows 用户目录下的 ZCode 日志。
 LOG_DIR = Path(os.environ.get('LINK_ZCODE_LOG_DIR') or
@@ -106,3 +111,70 @@ def _clean(raw) -> str:
     if len(msg) > REASON_MAX:
         msg = msg[:REASON_MAX - 1] + '…'    # 省略号算在 REASON_MAX 里：分类前缀已经另计，整句不封顶
     return msg
+
+
+# ---- 会话 → agent／请求：日志里的 sessionId 是应用给的，得换回我们自己的名字 ----
+
+def preagents_dir(store) -> Path:
+    """预登记标记目录（`preagents/`）：标记由 cli 侧写（link/cli.py 的 `_preagents_dir`），
+    本模块只读。路径字面在这边再写一份，是为了 applog 不反向 import cli——一个读日志的模块
+    不该把 cli 的重依赖链（router、wake 等）拖进来。"""
+    return store.root / 'preagents'
+
+
+def targets(store, machine: str) -> dict[str, tuple[str, str]]:
+    """会话 ID → 我们自己的 actor：`('agent', 名字)` 或 `('request', 请求编号)`。
+
+    界面要显示"某条会话跑不动了"，先得知道它是谁。只有两种可能：已注册的 agent（会话 ID 落了库），
+    或者建它的请求还挂着、新会话刚念完开场白还没注册——后者靠预登记标记里的请求编号认出来
+    （标记是 cli 侧写的，见 `link/cli.py::_pre_register`）。
+
+    只认 `machine` 这台机器上的 actor（本机 `''` 与 `'local'` 同义，比机器名走 `dept.norm_machine`）：
+    日志是本机应用写的，别把对面机器上会话的故障算到本机头上。
+    只回确定的映射：标记缺编号、编号已销账、记录读不出，一律不报——猜错了比不显示更糟。
+    坏文件名／坏标记跳过并继续：一条坏记录不能把整轮观察拖垮（仓库通用纪律）。
+    """
+    want = dept.norm_machine(machine)
+    out = {}
+    for rec in store.list_agents():
+        if not isinstance(rec, dict):
+            continue                    # 手改坏的记录（store 已滤过一层，仍不假设）
+        sid, name = rec.get('session_id'), rec.get('name')
+        if not (isinstance(sid, str) and valid_key(sid) and isinstance(name, str) and name):
+            continue                    # 拼不出可用映射的记录：跳过
+        if dept.norm_machine(rec.get('machine')) != want:
+            continue
+        out[sid] = ('agent', name)
+    for sid, request in _markers(store):
+        if sid in out:
+            continue                    # 注册成功后旧标记还在：agent 的映射说了算，别退回请求
+        if store.request_any(request) is None:
+            continue                    # 请求已销账（注册完成／取消）：这条会话不再是它的
+        out[sid] = ('request', request)
+    return out
+
+
+def _markers(store) -> list[tuple[str, str]]:
+    """预登记标记目录 → `[(会话 ID, 请求编号)]`：文件名是会话 ID，记录里的 `request` 是编号。
+
+    没有 `request` 字段的标记（升级前写的旧文件）、字段类型不对的、读不出的、JSON 不是对象的
+    一律跳过——那些标记本来就代表"不知道对应哪条请求"，编不出来。
+    """
+    d = preagents_dir(store)
+    out = []
+    if not d.is_dir():
+        return out                      # 目录还没建（没人开过新会话）：没有标记可看
+    for f in sorted(d.glob('*.json')):
+        sid = f.stem
+        if not valid_key(sid):
+            continue                    # 文件名不是合法会话 ID：映射出来也指向不存在的会话
+        try:
+            rec = read_json(f)
+        except (OSError, ValueError):
+            continue                    # 读不出（被占着、写一半、不是 JSON）：跳过
+        if not isinstance(rec, dict):
+            continue
+        request = rec.get('request')
+        if isinstance(request, str) and request:
+            out.append((sid, request))
+    return out

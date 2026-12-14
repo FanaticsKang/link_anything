@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 import time
 import traceback
@@ -45,6 +46,10 @@ OPENING_AGENT_PREFIX = '你是 link_anything 的 agent。'            # manual/a
 OPENING_DOORKEEPER_PREFIX = '你是 link_anything 的值守会话。'    # 手工值守
 OPENING_HARNESS_PREFIX = '你是 link_anything '                   # harness 版：机器与部门插在后面
 OPENING_HARNESS_MARK = '部门的守护会话。'                        # harness 版首句必含（旧版「值守会话」不再算）
+# 开场白里「register --request <编号>」的编号：界面读日志时靠它把"还没注册的新会话"认成
+# 是哪条创建请求（applog.targets）。只在确认是开场白之后才去取——普通 prompt 里出现这串字
+# （比如用户在讨论本仓库）不该被当成请求编号。
+REQUEST_MARK_RE = re.compile(r'register --request ([A-Za-z0-9_-]+)')
 
 
 def _data_root():
@@ -149,9 +154,14 @@ def _is_opening_prompt(prompt):
     return False
 
 
-def _write_marker(sid):
-    """写预登记标记 preagents/<sid>.json＝{"ts": now()}；写前 glob 懒清理过期的标记。
-    读不出的标记先留着（读不出≠过期）；删除撞上占用则留给下次写时再清。"""
+def _write_marker(sid, request=None):
+    """写预登记标记 preagents/<sid>.json＝{"ts": now()}；有请求编号时连它一起写——
+    新会话从开场白到注册落库这段窗口里，界面读日志要靠标记里的编号才认得出"这是哪条请求"。
+
+    `request` 只在是非空字符串时落盘：None／'' 表示"这条会话没有对应的请求"（值守、删 harness
+    都不带编号），写个 null 会让读的人以为"有编号但读坏了"。
+    写前 glob 懒清理过期的标记。读不出的标记先留着（读不出≠过期）；删除撞上占用则留给下次写时再清。
+    """
     d = _preagents_dir()
     d.mkdir(parents=True, exist_ok=True)
     ts = now()
@@ -166,17 +176,26 @@ def _write_marker(sid):
                 f.unlink()
             except OSError:
                 pass
-    write_json(d / (sid + '.json'), {'ts': ts})
+    rec = {'ts': ts}
+    if isinstance(request, str) and request:
+        rec['request'] = request
+    write_json(d / (sid + '.json'), rec)
 
 
 def _pre_register(payload):
     """UserPromptSubmit 的独立副作用：prompt 命中四版固定开场白 → 写预登记标记。
+
+    开场白里带 `register --request <编号>`（建 agent 的自注册版）时把编号一并记下：界面只有
+    靠它才能把"已开场白、还没注册"的新会话对回创建请求。取编号只在确认是开场白之后做——别处
+    出现这串字不认（见 REQUEST_MARK_RE 的注释）。
     开场白不撞巡检前缀也不撞触发语，与闸门/注入互不相干；出错由调用方吞掉。"""
-    if not _is_opening_prompt(payload.get('prompt')):
+    prompt = payload.get('prompt')
+    if not _is_opening_prompt(prompt):
         return
     sid = _hook_sid(payload)
     if valid_key(sid):          # 文件名拼自会话 ID：不合法的不写
-        _write_marker(sid)
+        m = REQUEST_MARK_RE.search(prompt)
+        _write_marker(sid, m.group(1) if m else None)
 
 
 def hook(event, payload):
