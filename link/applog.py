@@ -25,7 +25,10 @@ LOG_NAME_FMT = 'zcode-%s.jsonl'  # %s 是 %Y-%m-%d：应用一天换一个文件
 # 已消费字节的游标文件（`{日志文件名: 字节数}`），放数据根：跨重启接着读，日志里的老失败不重记
 OFFSETS_NAME = 'applog.state.json'
 
-_FAILED_EVENT = 'model.request.failed'      # 只有它带 reason／statusCode／statusMessage；turn.failed 不带原因，归别的任务管
+# 只有这两个事件带 reason／statusCode／statusMessage（spec §5.1 并列的两类：请求失败与网络失败，
+# 映射同一套；同一场故障两者常常成对出现，`scan` 的 `(kind, key, 文本)` 去重会把它们并成一笔）。
+# turn.failed 不带原因，归别的任务管。
+_FAILED_EVENTS = ('model.request.failed', 'model.network.failed')
 _QUOTA_PREFIX = '套餐／额度用尽：'
 _AUTH_PREFIX = '凭据或权限被拒：'
 _AUTH_REASONS = ('auth', 'forbidden', 'unauthorized', 'authentication')
@@ -34,18 +37,23 @@ _AUTH_REASONS = ('auth', 'forbidden', 'unauthorized', 'authentication')
 _CTRL_RE = re.compile(r'[\x00-\x1f\x7f-\x9f]')
 
 
-def read_new(path: Path, offset: int) -> tuple[list[dict], int]:
+def read_new(path: Path, offset: int) -> tuple[list[dict], int | None]:
     """从 `path` 的 `offset` 字节处读到 EOF，返回 `(新记录, 新 offset)`。
 
     只消费到最后一个换行符为止：进程正在写的那半行不算已消费，下次接着读——否则半行会被当成
-    坏行丢掉，这条失败就永远看不到了。文件不在、或比 `offset` 短（被清空／轮转）时从 0 重来：
+    坏行丢掉，这条失败就永远看不到了。文件比 `offset` 短（被清空／轮转）时从 0 重来：
     重复读一遍旧记录也强过漏掉。
     读不出、不是 JSON、不是对象的行一律跳过并继续——一条坏记录不能把整轮观察拖垮（仓库通用纪律）。
+
+    尺寸读不出来（文件不在、刚被删、被锁住、被占）时返回 `([], None)`：这一刻给不出可信的游标，
+    调用方必须**保留原来那份**，别把 None 当 0 落盘。归零的代价是下一轮从头重读整份（实测 0.82 秒、
+    224 MB 常驻），对"昨天"那份更是废掉"首见从末尾读"的规矩——最多 24 小时前的旧失败会被重新
+    记成活异常。
     """
     try:
         size = path.stat().st_size
     except OSError:
-        return [], 0                    # 文件还没生成／刚被删：从 0 算起，等下一轮
+        return [], None                 # 尺寸读不出：游标无可信值，留给调用方原有的那份
     if offset < 0 or size < offset:
         offset = 0                      # 负 offset 是调用方的错，重来比抛出去强
     try:
@@ -77,7 +85,7 @@ def reason_text(rec: dict) -> str | None:
     分类词是给读者省事的：看到"套餐／额度用尽"就知道不是自己代码坏了。所以按 reason／statusCode
     归到最贴近的那一句，`statusMessage` 照抄提供方原话——转述会丢信息，而排查的人正需要原话。
     """
-    if not isinstance(rec, dict) or rec.get('event') != _FAILED_EVENT:
+    if not isinstance(rec, dict) or rec.get('event') not in _FAILED_EVENTS:
         return None
     ctx = rec.get('context')
     if not isinstance(ctx, dict):
@@ -209,6 +217,10 @@ def scan(store, ts: float, log_dir: Path | None = None) -> int:
 
     目标是"谁"由 `targets` 给（注册过的 agent，或建它的请求）；再回盘上读一次那条记录取部门
     （`anomaly.dept_of`）——记录已经没了（注销、取消、注册完成）就跳过：编不出部门，宁可不报。
+
+    逐条记账包在 `try/except Exception` 里、游标在 `finally` 里无条件落盘：任何一条记录记不上
+    （账那边抛了、竞态），代价只能是"丢这一条"，绝不能是"游标卡住、此后每轮白扫"。`except
+    Exception` 兜的是这一条记录，不是整轮；`KeyboardInterrupt` 那类照旧往外走。
     """
     log_dir = LOG_DIR if log_dir is None else Path(log_dir)
     names = _day_files()
@@ -216,8 +228,10 @@ def scan(store, ts: float, log_dir: Path | None = None) -> int:
     recs = []
     for name in names:
         path = log_dir / name
-        got, offsets[name] = read_new(path, _offset_for(offsets, name, path, names[-1]))
+        got, off = read_new(path, _offset_for(offsets, name, path, names[-1]))
         recs += got                     # 坏行由 read_new 跳过：一条坏记录不能把整轮观察拖垮
+        if off is not None:
+            offsets[name] = off         # stat 不了的那一份不动游标（见 read_new）：归零＝下一轮重读整份
 
     # 日志是本机应用写的，只认本机 actor：本机的身份写法是 'local'（装成对面才有 machine.json，
     # 见 cli 的 enqueue_reg 与 ui 快照，两边归一同一份规矩）。不用 ops.this_machine()——那是操作系统
@@ -226,35 +240,39 @@ def scan(store, ts: float, log_dir: Path | None = None) -> int:
     reported = anomaly.detect(store, ts)        # 已经报过的底：同一场故障的重试不再记第二笔
     seen = set()
     count = 0
-    for rec in recs:
-        sid = rec.get('sessionId')
-        text = reason_text(rec)
-        if text is None or not isinstance(sid, str):
-            continue                    # 不是失败事件（人自己打断、别的会话事件）或没有会话 ID
-        target = tgt.get(sid)
-        if target is None:
-            continue                    # 不是我们自己人的会话（别的机器、别的工具）：不记
-        kind, key = target
-        try:
-            trec = store.agent(key) if kind == 'agent' else store.request_any(key)
-        except (OSError, ValueError):
-            continue                    # 记录读不出（手改坏、写一半）：认不出部门，跳过
-        if not isinstance(trec, dict):
-            continue                    # 目标已经销账（注销、取消、注册完成）：跳过
-        if (kind, key, text) in seen:
-            continue                    # 本次扫描里刚记过：同一场故障的十几次重试只算一笔
-        was = reported[kind].get(key)
-        if isinstance(was, dict) and was.get('text') == text:
-            continue                    # 账里已经有同 key 同原因：那笔还活着，不再记
-        anomaly.record(store, anomaly.dept_of(trec), key, kind, 'applog', text,
-                       _record_ts(rec, ts))
-        seen.add((kind, key, text))
-        count += 1
-
     try:
-        write_json(store.root / OFFSETS_NAME, offsets)   # 最后写游标：写不进去下一轮重读，最多多记一笔
-    except OSError:
-        pass
+        for rec in recs:
+            try:
+                sid = rec.get('sessionId')
+                text = reason_text(rec)
+                if text is None or not isinstance(sid, str):
+                    continue            # 不是失败事件（人自己打断、别的会话事件）或没有会话 ID
+                target = tgt.get(sid)
+                if target is None:
+                    continue            # 不是我们自己人的会话（别的机器、别的工具）：不记
+                kind, key = target
+                try:
+                    trec = store.agent(key) if kind == 'agent' else store.request_any(key)
+                except (OSError, ValueError):
+                    continue            # 记录读不出（手改坏、写一半）：认不出部门，跳过
+                if not isinstance(trec, dict):
+                    continue            # 目标已经销账（注销、取消、注册完成）：跳过
+                if (kind, key, text) in seen:
+                    continue            # 本次扫描里刚记过：同一场故障的十几次重试只算一笔
+                was = reported[kind].get(key)
+                if isinstance(was, dict) and was.get('text') == text:
+                    continue            # 账里已经有同 key 同原因：那笔还活着，不再记
+                anomaly.record(store, anomaly.dept_of(trec), key, kind, 'applog', text,
+                               _record_ts(rec, ts))
+                seen.add((kind, key, text))
+                count += 1
+            except Exception:
+                continue                # 这一条没记上：丢它一条，别让游标也跟着卡住（见 docstring）
+    finally:
+        try:
+            write_json(store.root / OFFSETS_NAME, offsets)   # 无论怎么退出都落游标：写不进去下一轮重读
+        except OSError:
+            pass
     return count
 
 
@@ -299,11 +317,15 @@ def _offset_for(offsets: dict, name: str, path: Path, today: str) -> int:
 def _record_ts(rec: dict, fallback: float) -> float:
     """这笔账的时刻：用日志记录自己的 `timestamp`（ISO UTC，如 `2026-12-14T06:39:16.743Z`）——
     页面上"从什么时候开始跑不动"要按真时刻显示；解不出时刻（字段缺了、手改坏）退回 `fallback`。
+
+    兜 `OSError`／`OverflowError` 是为了 Windows：naive（不带时区）且早于 1970 的值会让
+    `timestamp()` 走本地 mktime 抛 OSError，年份离谱的值也可能溢出。真日志都带 `Z`＝aware，
+    走不到那儿，但一行手改／截断的坏行不该让这一条记不上。
     """
     raw = rec.get('timestamp')
     if isinstance(raw, str):
         try:
             return datetime.fromisoformat(raw).timestamp()
-        except ValueError:
+        except (ValueError, OSError, OverflowError):
             return fallback
     return fallback
