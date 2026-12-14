@@ -258,6 +258,24 @@ class TestCliAgent(_CliTestBase):
         self.assertIn('没有这个待创建请求', err)
         self.assertEqual(self.store.pending_requests(), [])
 
+    def test_register_with_a_dead_rid_in_a_doorkeeper_session_writes_nothing(self):
+        # 值守会话也不归档：它自己开场白写的标记同样是新鲜标记，不能被误判成死胡同
+        self._marker('sess-dk')
+        self.store.set_harness_doorkeeper('zcode', 'sess-dk')
+        rc, _out, err = self._run(['register', '--request', 'r-gone'], sid='sess-dk')
+        self.assertEqual(rc, 1)
+        self.assertIn('没有这个待创建请求', err)
+        self.assertEqual(self.store.pending_requests(), [])
+
+    def test_register_with_a_dead_rid_and_a_queued_registration_writes_nothing(self):
+        # 注册已入队、router 还没落库：这一刻它还活着，不能归档
+        self._marker('sess-new')
+        self.store.enqueue_reg('newkid', 'sess-new', 'local', '', 'zcode')
+        rc, _out, err = self._run(['register', '--request', 'r-gone'], sid='sess-new')
+        self.assertEqual(rc, 1)
+        self.assertIn('没有这个待创建请求', err)
+        self.assertEqual(self.store.pending_requests(), [])
+
     def test_register_keeps_its_marker(self):
         # 注册成功后标记要留着：autoperm 第二段判据得盖住"开场白 → router 落库"这个窗口
         self._marker('sess-live', rid='r1')
@@ -861,6 +879,16 @@ class TestCliHookPreToolUse(_CliTestBase):
         self.store.register('a1', 'sess_reg', 'local', 'd')
         self.assertIsNone(self._hook('UserPromptSubmit', {'session_id': 'sess_reg', 'prompt': self._OPENING % 'r-gone'}))
         self.assertEqual(self.store.pending_requests(), [])
+
+    def test_hook_leaves_a_session_alone_while_its_registration_is_queued(self):
+        # 注册已入队、router 还没落库：这一刻它活着——不归档、照旧写标记（死胡同判据放行）
+        d = self.tmp / 'preagents'
+        write_json(d / 'sess-new.json', {'ts': now(), 'request': 'r-gone'})
+        self.store.enqueue_reg('newkid', 'sess-new', 'local', '', 'zcode')
+        self.assertIsNone(self._hook('UserPromptSubmit', {'session_id': 'sess-new',
+                                                          'prompt': self._OPENING % 'r-gone'}))
+        self.assertEqual(self.store.pending_requests(), [])
+        self.assertEqual(self._marker_files(), ['sess-new.json'])
 
     def test_doorkeeper_opening_prompt_is_untouched(self):
         # 值守版开场白没有编号：永远不判死、照旧写标记

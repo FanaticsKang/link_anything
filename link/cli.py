@@ -153,24 +153,33 @@ def _fresh_marker(sid):
     return isinstance(ts, (int, float)) and now() - ts <= MARKER_TTL
 
 
-def _drop_marker(sid):
-    """删掉本会话的预登记标记（本会话已被判定为死胡同）：删不掉不抛，与 _write_marker 的懒清理同纪律。"""
-    try:
-        (_preagents_dir() / (sid + '.json')).unlink()
-    except OSError:
-        pass
+def _registration_queued(store, sid):
+    """本会话的注册请求已经在 queue/regs 里排队（register 入队了、router 还没落库）：
+    这一刻它还活着，不能归档。读不出、手改坏的文件跳过。"""
+    for path in store.pending('regs'):
+        try:
+            rec = json.loads(read_text_retry(path))
+        except (OSError, ValueError):
+            continue
+        if isinstance(rec, dict) and rec.get('session_id') == sid:
+            return True
+    return False
 
 
 def _archive_self(store, sid, require_marker=True):
     """把本会话交给值守归档：写一条 kind=archive 的请求。归档请求不带 harness——新会话无从知道
     自己该算哪个部门（请求已经不在了），靠 write_request 的缺省：machine='local'、harness 缺省
     zcode。新会话一定和建它的值守同机，而同机的本地部门就是 zcode（HARNESS_TYPES 只有它）。
-    返回 True＝写了；三种情况返回 False、一个字都不写：本会话已经注册（绝不动有身份的会话）、
-    require_marker 时身上没有新鲜标记（不是 CreateSession 建出来的会话，别误伤手敲命令的人）、
-    session_id 不合法。"""
-    if not valid_key(sid) or store.agent_by_session(sid) is not None:
+    返回 True＝写了；以下情况返回 False、一个字都不写：本会话已经注册（绝不动有身份的会话）、
+    登记过的值守会话也不动——与 `_auto_allow` 第一段同一条口径、本会话的注册已经入队
+    queue/regs 只等 router 落库（这一刻它活着）、require_marker 时身上没有新鲜标记
+    （不是 CreateSession 建出来的会话，别误伤手敲命令的人）、session_id 不合法。"""
+    if (not valid_key(sid) or store.agent_by_session(sid) is not None
+            or store.doorkeeper_by_session(sid) is not None):
         return False
     if require_marker and not _fresh_marker(sid):
+        return False
+    if _registration_queued(store, sid):
         return False
     store.write_request({'kind': 'archive', 'session_id': sid})
     return True
@@ -220,7 +229,8 @@ def _pre_register(payload):
     agent 版开场白还多一步"这次创建还算数吗"：请求编号在 pending/claimed 里都找不到（被取消，
     或同编号已有别的会话注册完）＝本会话是死胡同——不写标记，写一条自归档请求，返回 wake.Blocked
     由调用方拦下这一轮（模型不白跑）。开场白本身是"本会话刚被 CreateSession 建出来"的证据，
-    同 autoperm 第二段取的是同一个信物。"""
+    同 autoperm 第二段取的是同一个信物。还活着的会话（已注册、值守会话、注册已入队只等落库）
+    判不死，落回下面的写标记，与死胡同逻辑出现之前一字不变。"""
     prompt = payload.get('prompt')
     if not _is_opening_prompt(prompt):
         return None
@@ -230,11 +240,9 @@ def _pre_register(payload):
     rid = _request_in_prompt(prompt)
     if rid is not None:
         store = _store()
-        if store.request_any(rid) is None:          # 请求不在了：本会话是死胡同
-            if _archive_self(store, sid, require_marker=False):
-                _drop_marker(sid)                   # 上一次投递留下的标记一起收掉
-                return wake.Blocked('[link] 这次创建已被取消：本会话已交给值守归档，本轮拦下。')
-            return None                             # 已注册的会话不归档：放行判定走它已注册那一支
+        if store.request_any(rid) is None and _archive_self(store, sid, require_marker=False):
+            store.drop_preagent_marker(sid)      # 上一次投递留下的标记一起收掉
+            return wake.Blocked('[link] 这次创建已被取消：本会话已交给值守归档，本轮拦下。')
     _write_marker(sid, rid)
     return None
 
@@ -356,7 +364,7 @@ def _register_from_request(store, sid, rid):
         # （身上有新鲜标记）、且还没注册，就自己写归档请求收尾；手敲错编号的人一个字都不写，
         # 维持今天的报错退出。标记在这里删掉：本会话已经是死胡同，不必再被 autoperm 放行。
         if _archive_self(store, sid):
-            _drop_marker(sid)
+            store.drop_preagent_marker(sid)
             print('这条创建已被取消：本会话已交给值守归档（归档由值守下一轮巡检执行）。')
             return 0
         print('错误：没有这个待创建请求', file=sys.stderr)
