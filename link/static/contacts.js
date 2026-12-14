@@ -499,6 +499,14 @@ function renderAgentDetail() {
   setText($('agent-pending'), String(agent.pending));
   setAgo($('agent-seen'), agent.last_seen, '未知');
   setText($('agent-stuck'), agent.stuck ? '是' : '否');
+  // 运行异常那一行（spec §5.6 的第四处，与联系人行的红芯片是同一笔账）：有账写原因、有时刻的
+  // 括号里跟上相对时间；没有账写「无」。相对时间这里要的是字符串，用 ago() 现算——agoLabel()
+  // 给的是带 data-ago 的元素，拼进字符串会得到 "[object HTMLSpanElement]"。这一整块每次渲染
+  // 都重跑（renderAgentDetail 跟着每份快照走），所以现算的文字每轮都新，不登记 data-ago 也不旧
+  setText($('agent-anomaly'),
+          agent.anomaly ? agent.anomaly.text + (isTime(agent.anomaly.ts)
+                                                ? '（' + ago(state.now - agent.anomaly.ts) + '）' : '')
+                        : '无');
   setText($('agent-session'), agent.session_id == null ? '未知' : String(agent.session_id));
   setText($('agent-enrolled'), isTime(agent.enrolled_at) ? clock(agent.enrolled_at, true) : '未知');
   const flows = agent.groups.map((id) => id.split(',').join('、'));

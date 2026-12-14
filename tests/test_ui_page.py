@@ -863,3 +863,21 @@ class TestAnomalyView(UiChromeCase):
         text = self.js("document.querySelector('#contacts .row.ghost').textContent")
         self.assertIn('套餐／额度用尽：y', text)
         self.assertNotIn('创建请求在途', text)
+
+    def test_detail_pane_shows_the_reason_and_a_healthy_agent_reads_none(self):
+        # spec §5.6 的第四处呈现：详情页那一行。异常的那个看得到原因（账上有刚记的时刻，括号里
+        # 跟一句相对时间）；没有账的那个写「无」
+        dept = anomaly.dept_of(self.store.agent('A'))
+        self.store.set_harness_doorkeeper(dept, 'sess_dk')
+        anomaly.record(self.store, dept, 'A', 'agent', 'applog', '套餐／额度用尽：详情页', time.time())
+        self.open_ui()
+        self.wait("document.querySelectorAll('#contacts .row').length >= 2")
+        self.click('#contacts .row[data-pick="A"]')
+        self.wait("!document.getElementById('pane-agent').hidden")
+        shown = self.js("document.getElementById('agent-anomaly').textContent")
+        self.assertIn('套餐／额度用尽：详情页', shown)
+        self.assertIn('（', shown)
+        self.assertIn('秒前）', shown)
+        self.click('#contacts .row[data-pick="C"]')                     # 换一个没记账的：那一行变「无」
+        self.wait("document.getElementById('agent-anomaly').textContent === '无'")
+        self.assertEqual(self.js("document.getElementById('agent-stuck').textContent"), '否')
