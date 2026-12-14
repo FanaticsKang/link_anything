@@ -777,3 +777,99 @@ class TestWorkflowFiles(UiChromeCase):
         self.click('#tab-workflow')
         self.wait("document.querySelectorAll('#flows .row').length === 1")
         self.assertIn('📎 setup.exe', self.texts('#flows .row')[0])
+
+
+class TestWireDetail(UiChromeCase):
+    """agent 详情里的「连线到…」「拆线…」：弹层、提交、置灰。"""
+
+    def setUp(self):
+        self.start_ui()
+        self.store.register('A', 'sid-A', 'local', '甲')
+        self.store.register('B', 'sid-B', 'local', '乙')
+        self.store.register('C', 'sid-C', 'local', '丙')
+        self.store.add_edge('A', 'B')                      # A 与 B 已双向直连
+        self.open_ui()
+
+    def open_detail(self, name):
+        self.js("[...document.querySelectorAll('#contacts .row')].find("
+                "(r) => r.dataset.pick === %s).click()" % json.dumps(name))
+        self.wait("!document.getElementById('pane-agent').hidden")
+
+    def pick(self, value):
+        """把弹层里 value 那个单选项选上。"""
+        self.js("(() => { const i = [...document.querySelectorAll('#modal input')]"
+                ".find((x) => x.value === %s); i.checked = true;"
+                " i.dispatchEvent(new Event('change', {bubbles: true})); return 0; })()"
+                % json.dumps(value))
+
+    def click_modal_button(self, label):
+        """点弹层里文字是 label 的按钮（夹具里没有这个帮手，写法同 TestHarnessView 的那份）。"""
+        self.js("[...document.querySelectorAll('#modal button')]"
+                ".find((b) => b.textContent === %s).click()" % json.dumps(label))
+
+    def edges(self):
+        return sorted(p.name for p in self.store.edges_dir.glob('*.json'))
+
+    def test_wire_dialog_marks_direct_partners_and_wires_the_chosen_one(self):
+        self.open_detail('A')
+        self.click('#agent-wire')
+        self.wait("!document.getElementById('modal').hidden")
+        self.assertEqual(self.texts('#modal .check'), [' B 已直连', ' C'])
+        self.pick('C')
+        self.click_modal_button('连线')
+        self.wait("document.getElementById('modal').hidden")
+        self.assertEqual(self.edges(), ['A__B.json', 'A__C.json', 'B__A.json', 'C__A.json'])
+
+    def test_unwire_dialog_lists_direct_partners_only_and_says_how_it_splits(self):
+        self.store.register('D', 'sid-D', 'local', '丁')
+        self.store.add_edge('B', 'D')                      # A–B–D 一个工作流；A 只和 B 双向直连
+        self.wait("document.querySelectorAll('#contacts .row').length === 4")   # 等页面拿到新边：分成几块要按新名单算
+        self.open_detail('A')
+        self.click('#agent-unwire')
+        self.wait("!document.getElementById('modal').hidden")
+        self.assertEqual(self.texts('#modal .check'), [' B'])
+        self.assertIn('拆完这个工作流会分成两块：A ／ B、D',
+                      self.js("document.querySelector('#modal .form-sub').textContent"))
+        self.pick('B')
+        self.click_modal_button('拆线')
+        self.wait("document.getElementById('modal').hidden")
+        self.assertEqual(self.edges(), ['B__D.json', 'D__B.json'])
+
+    def test_a_one_way_edge_is_not_offered_as_a_direct_partner(self):
+        self.store.add_edge('C', 'A', one_way=True)         # 终端留下的单向：C → A
+        self.open_detail('A')
+        self.click('#agent-unwire')
+        self.wait("!document.getElementById('modal').hidden")
+        self.assertEqual(self.texts('#modal .check'), [' B'])   # 单向的不算已直连，列不出来
+        self.click_modal_button('取消')
+
+    def test_unwire_is_greyed_when_nothing_is_direct(self):
+        self.open_detail('C')                               # C 谁也不直连
+        self.assertEqual(self.js("document.getElementById('agent-unwire').disabled"), True)
+        self.assertEqual(self.js("document.getElementById('agent-wire').disabled"), False)
+
+    def test_submitting_twice_posts_once(self):
+        self.open_detail('A')
+        self.click('#agent-wire')
+        self.wait("!document.getElementById('modal').hidden")
+        self.pick('C')
+        self.click_modal_button('连线')
+        self.click_modal_button('连线')                     # 连点第二下：modalBusy 挡住
+        self.wait("document.getElementById('modal').hidden")
+        self.assertEqual(self.edges(), ['A__B.json', 'A__C.json', 'B__A.json', 'C__A.json'])
+        self.assertEqual(len(self.store.pending('topo')), 1)
+
+
+class TestWireDetailAlone(UiChromeCase):
+    """router 上只有一个 agent：「连线到…」置灰（没有别人可接）。"""
+
+    def setUp(self):
+        self.start_ui()
+        self.store.register('A', 'sid-A', 'local', '甲')
+        self.open_ui()
+
+    def test_wire_button_is_greyed_with_nobody_to_connect_to(self):
+        self.js("document.querySelector('#contacts .row').click()")
+        self.wait("!document.getElementById('pane-agent').hidden")
+        self.assertEqual(self.js("document.getElementById('agent-wire').disabled"), True)
+        self.assertEqual(self.js("document.getElementById('agent-unwire').disabled"), True)

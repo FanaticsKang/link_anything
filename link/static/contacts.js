@@ -479,4 +479,9 @@ function renderAgentDetail() {
   setText($('agent-enrolled'), isTime(agent.enrolled_at) ? clock(agent.enrolled_at, true) : '未知');
   const flows = agent.groups.map((id) => id.split(',').join('、'));
   setText($('agent-groups'), flows.length ? flows.join('、') : '未接线');
+  // 连线／拆线两个按钮的可用与否：除自己之外一个 agent 都没有（没什么可接的）时「连线到…」灰着；
+  // 没有双向直连的相手时「拆线…」灰着——单向的边在界面上拆不掉（那是终端 disconnect 的活）
+  const others = allAgents().filter((a) => a.name !== agent.name);
+  wireEl.disabled = others.length === 0;
+  unwireEl.disabled = !others.some((a) => isDirect(agent.name, a.name));
 }

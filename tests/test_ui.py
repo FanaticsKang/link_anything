@@ -1572,20 +1572,21 @@ class TestPage(unittest.TestCase):
     def test_page_fetches_only_known_api_paths(self):
         # fetch 仍然只有一处（全走 request()，自动带 Authorization 头）；页面里出现的每条 /api/ 路径
         # 都对得上白名单——多写一个字母也算打错路。第三期把 GET 轮询扩成轮询＋六条写接口，
-        # 跨机器那期页面再添四条 harness 流程路由（删、强删、取消、重试）
+        # 跨机器那期页面再添四条 harness 流程路由（删、强删、取消、重试）；连线那期添两条
+        # 接线路由（连线、拆线）
         self.assertEqual(self.html.count('fetch('), 1)
         allowed = {'/api/state', '/api/department/name', '/api/router/start', '/api/router/stop',
                    '/api/agent/create', '/api/harness/create', '/api/group/create',
                    '/api/agent/delete', '/api/request/cancel', '/api/request/resend',
                    '/api/harness/delete', '/api/harness/delete/force', '/api/harness/cancel',
-                   '/api/harness/retry'}
+                   '/api/harness/retry', '/api/wire/create', '/api/wire/delete'}
         hits = set(re.findall(r'/api/[A-Za-z0-9/_-]+', self.html))
         self.assertTrue(hits)                     # 数得出目标：页面确实指着这些路发请求
         self.assertEqual(hits - allowed, set())   # 每一个都在白名单内
         for path in ('/api/agent/create', '/api/harness/create', '/api/group/create',
                      '/api/agent/delete', '/api/request/cancel', '/api/request/resend',
                      '/api/harness/delete', '/api/harness/delete/force', '/api/harness/cancel',
-                     '/api/harness/retry'):
+                     '/api/harness/retry', '/api/wire/create', '/api/wire/delete'):
             self.assertIn(path, self.html, msg=path)    # 写接口页面上都有
         self.assertIn('POLL_MS = 2000', self.html)      # 2 秒一轮；验收"5 秒内出现"靠它
         for needle in ('sessionStorage', 'Authorization', 'document.hidden', 'token='):

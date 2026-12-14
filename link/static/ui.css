@@ -231,8 +231,9 @@ span.dept-logo.fallback {
 .kv dt { color: var(--muted); }
 .kv dd { margin: 0; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 
-/* 详情里的危险动作：删除（二次确认在 JS 里） */
+/* 详情里的危险动作：删除（二次确认在 JS 里）；连线／拆线并排摆，中间留一点间距 */
 .actions { margin-top: 24px; }
+.actions .btn { margin-right: 8px; }
 .danger {
   padding: 5px 16px;
   border: 1px solid var(--bad);
