@@ -323,6 +323,59 @@ class TestUi3AcceptanceFlow(_CliTestBase):
         self.assertEqual([r['kind'] for r in store.pending_requests()], ['archive', 'archive'])
 
 
+class TestCancelCreationFlow(_CliTestBase):
+    """取消创建 agent 的两条时间线（设计文档的场景）：取消在先、会话后到；取消在后、会话已在。
+    全程走真件：ops.request_agent 写请求、wake.gate 以值守身份认领并注入、cli.hook 模拟新会话的
+    UserPromptSubmit、request-done 模拟值守归档后销账。"""
+
+    PY, CLI = 'py', 'cli'
+
+    def setUp(self):
+        super().setUp()
+        self.store.set_harness_doorkeeper('zcode', 'sid-dk')
+
+    def _opening_prompt(self, rid):
+        """值守贴给新会话的开场白（真件：wake._agent_prompt），参数走类上的 dummy 路径。"""
+        return wake._agent_prompt(rid, self.PY, self.CLI, 'manual')
+
+    def test_cancel_first_then_the_session_arrives(self):
+        rec = ops.request_agent(self.store, 'zcode', 'newkid', '', 'manual', [])
+        text = wake.gate(self.store, 'sid-dk', wake.PATROL_PROMPT, self.PY, self.CLI)
+        self.assertIn('register --request %s' % rec['id'], text)      # 值守被交代去建
+        # 取消（会话还没建出来）：只删请求，不留归档请求
+        self.assertEqual(ops.cancel_request(self.store, rec['id']),
+                         {'id': rec['id'], 'archived_session': None})
+        self.assertEqual(self.store.pending_requests() + self.store.claimed_requests(), [])
+        # 值守那一轮已经在飞：会话这才被 CreateSession 建出来，开场白到了
+        verdict = self._hook('UserPromptSubmit', {'session_id': 'sess-new',
+                                                  'prompt': self._opening_prompt(rec['id'])})
+        self.assertIsInstance(verdict, wake.Blocked)                  # 拦下这一轮：模型不白跑
+        [areq] = self.store.pending_requests()
+        self.assertEqual((areq['kind'], areq['session_id']), ('archive', 'sess-new'))
+        # 下一轮巡检：值守被交代去归档它，销账后请求清空
+        text2 = wake.gate(self.store, 'sid-dk', wake.PATROL_PROMPT, self.PY, self.CLI)
+        self.assertIn('SetSessionArchived', text2)
+        self.assertIn('sess-new', text2)
+        rc, _out, _err = self._run(['request-done', areq['id']], sid='sid-dk')
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.store.claimed_requests(), [])
+
+    def test_cancel_after_the_session_arrived(self):
+        rec = ops.request_agent(self.store, 'zcode', 'newkid', '', 'manual', [])
+        self.store.claim_requests('zcode')
+        self.assertIsNone(self._hook('UserPromptSubmit', {'session_id': 'sess-new',
+                                                          'prompt': self._opening_prompt(rec['id'])}))
+        self.assertTrue((self.store.root / 'preagents' / 'sess-new.json').is_file())   # 标记写了
+        # 取消：标记指着本编号 → 顺手写归档请求、删标记
+        self.assertEqual(ops.cancel_request(self.store, rec['id'])['archived_session'], 'sess-new')
+        [areq] = self.store.pending_requests()
+        self.assertEqual((areq['kind'], areq['session_id'], areq['harness']),
+                         ('archive', 'sess-new', 'zcode'))
+        self.assertFalse((self.store.root / 'preagents' / 'sess-new.json').exists())
+        text = wake.gate(self.store, 'sid-dk', wake.PATROL_PROMPT, self.PY, self.CLI)
+        self.assertIn('sess-new', text)
+
+
 class TestUi4ProjectFlow(_CliTestBase):
     """ui4 全链验收流（带项目的端到端链路）：
 
