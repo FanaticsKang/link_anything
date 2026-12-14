@@ -864,9 +864,16 @@ class TestRealRouter(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.store = Store(Path(self._tmp.name))
-        # 子进程继承本进程的环境：会话变量会让 serve 被操作者防线拒绝
-        env = {k: v for k, v in os.environ.items() if k != 'ZCODE_SESSION_ID'}
-        patcher = mock.patch.dict(os.environ, env, clear=True)
+        # 真 router 从"读应用日志"那期起每轮会扫 ZCode 日志（applog.LOG_DIR）：这里必须把它指到一个
+        # 空的临时目录，否则子进程会读**开发者自己**的 ~/.zcode/cli/log（既是隐私，也是测试的机器
+        # 依赖源——今天那份 57 MB，首轮全量读要 1 秒上下）。applog 在 import 时读这个环境变量，
+        # 而 router 是新起的子进程，来得及。顺手把继承来的同名变量滤掉，免得外部设过。
+        self._logs = tempfile.TemporaryDirectory()
+        self.addCleanup(self._logs.cleanup)
+        env = {k: v for k, v in os.environ.items()
+               if k not in ('ZCODE_SESSION_ID', 'LINK_ZCODE_LOG_DIR')}
+        env['LINK_ZCODE_LOG_DIR'] = self._logs.name
+        patcher = mock.patch.dict(os.environ, env, clear=True)   # 会话变量会让 serve 被操作者防线拒绝
         patcher.start()
         self.addCleanup(patcher.stop)
         self.addCleanup(self._kill_leftover)
@@ -878,6 +885,19 @@ class TestRealRouter(unittest.TestCase):
                 return rec
             time.sleep(0.02)
         self.fail('router 没有写出心跳')
+
+    def _wait_heartbeat_after(self, ts, timeout=15.0):
+        """等心跳的 ts 走到 `ts` 之后（带超时），返回它有没有前进。
+
+        不用固定 sleep 赌窗口：路由器的轮长不单调（有日志扫描时一轮长得多），固定时长既会
+        在快机器上浪费、又会在慢的时候假红。这里量的是这条用例自己声称的性质："它还在写心跳"。
+        """
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self._heartbeat()['ts'] > ts:
+                return True
+            time.sleep(0.05)
+        return False
 
     def _kill_leftover(self):
         # 断言失败时也不能把 router 留在机器上
@@ -919,6 +939,5 @@ class TestRealRouter(unittest.TestCase):
             starter.stdout.close()
         pid = self._heartbeat()['pid']
         ts = self._heartbeat()['ts']
-        time.sleep(1.6)
-        self.assertGreater(self._heartbeat()['ts'], ts)       # 还在写心跳
+        self.assertTrue(self._wait_heartbeat_after(ts), 'router 心跳没有再前进')   # 还在写心跳
         self.assertTrue(_pid_alive(pid))
