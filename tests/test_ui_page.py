@@ -820,9 +820,9 @@ class TestAnomalyView(UiChromeCase):
         self.assertIn('异常 1', ' '.join(self.texts('#contacts .harness-head')))
 
     def test_a_live_page_picks_up_a_request_failure(self):
-        # 同上，只是这次在横带与幽灵行上：失败原因后到，红芯片、原因与重发的解禁都要跟着上屏。
-        # 用 pending 的请求：claimed 的重发本来就是可点的，只有「还没交值守 + 已经记过失败」这一档
-        # 才看得出解禁（req.state !== 'claimed' && !req.failed）
+        # 同上，只是这次在横带与幽灵行上：失败原因后到，红芯片与原因要跟着上屏。
+        # 用 pending 的请求：重发只对已交值守（claimed）的可用——pending 的点了必 404
+        # （store.resend_request 只在 claimed/ 里找），有账也不解禁
         rec = {'kind': 'agent', 'harness': 'zcode', 'machine': 'local',
                'name': 'new', 'id': 'r9', 'ts': time.time()}
         write_json(self.store.requests_dir / 'pending' / 'r9.json', rec)
@@ -835,7 +835,7 @@ class TestAnomalyView(UiChromeCase):
         anomaly.record(self.store, dept, 'r9', 'request', 'applog', '套餐／额度用尽：后到', time.time())
         self.wait("document.querySelector('#ops-rows .op-row .op-anomaly') !== null")
         self.assertIn('创建失败', ' '.join(self.texts('#ops-rows .op-row')))
-        self.assertEqual(self.js("document.querySelector('#ops-rows .op-row .op-btn:last-child').disabled"), False)
+        self.assertEqual(self.js("document.querySelector('#ops-rows .op-row .op-btn:last-child').disabled"), True)
         self.assertIn('套餐／额度用尽：后到', self.js("document.querySelector('#contacts .row.ghost').textContent"))
 
     def test_failed_request_shows_reason_and_resend_enabled(self):

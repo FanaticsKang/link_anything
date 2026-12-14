@@ -297,8 +297,7 @@ function renderOps() {
   syncList(opsRowsEl,
            reqs.map((req) => {
              const label = req.kind === 'harness' ? req.harness : req.name;
-             // 判据带 failed：账一记上来（或重发后清掉）这一行要跟着重画——红芯片、原因、
-             // 重发的可用与否都从它来
+             // 判据带 failed：账一记上来（或重发后清掉）这一行要跟着重画——红芯片与原因都从它来
              return ['op:' + req.id, JSON.stringify([req.kind, label, req.state, req.failed || null]),
                      () => buildOpRow(req)];
            }).concat(flows.map((f) => {
@@ -309,7 +308,8 @@ function renderOps() {
 }
 
 // 横带里的一行（请求）：取消对两态都可用；重发只对已交值守的（pending 的本来就在等值守，挑不动）
-// ——但被记了失败的不算：值守交回来了却没能把成员建起来，这时重发正是唯一的出路
+// ——有账（failed）也**不**解禁：resend_request 只把 claimed/ 挪回 pending/，对 pending 的请求点下去
+// 只会 404；有账只说明上一次失败还没被重做过，等值守干完活或人点取消
 function buildOpRow(req) {
   const row = el('div', 'op-row');
   row.append(el('span', 'op-kind', REQ_KIND.get(req.kind) || String(req.kind)));
@@ -325,7 +325,7 @@ function buildOpRow(req) {
   const resend = el('button', 'op-btn', '重发');
   resend.type = 'button';
   resend.title = '挑回 pending，等值守重做';
-  resend.disabled = req.state !== 'claimed' && !req.failed;
+  resend.disabled = req.state !== 'claimed';
   resend.addEventListener('click', () => requestAction('/api/request/resend', req.id, row));
   // 原因整行铺开（flex-basis 100%：换行、不把横带撑宽）。排在重发之前，为的是重发照旧是这一行
   // 的最后一个孩子——按钮的位置（最后一个 op-btn）不能因为多了一句话就变
