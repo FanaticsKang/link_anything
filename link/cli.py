@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 import time
 import traceback
@@ -45,6 +46,9 @@ OPENING_AGENT_PREFIX = '你是 link_anything 的 agent。'            # manual/a
 OPENING_DOORKEEPER_PREFIX = '你是 link_anything 的值守会话。'    # 手工值守
 OPENING_HARNESS_PREFIX = '你是 link_anything '                   # harness 版：机器与部门插在后面
 OPENING_HARNESS_MARK = '部门的守护会话。'                        # harness 版首句必含（旧版「值守会话」不再算）
+# 开场白里的请求编号（manual/auto 两版都有 `register --request <编号>`）：字符类只能是编号自己的
+# 字母表——manual 版编号后面紧跟「，注册完成后…」，\S+ 会把后半句一起吞进来
+_REQUEST_IN_PROMPT = re.compile(r'register\s+--request\s+([A-Za-z0-9_-]+)')
 
 
 def _data_root():
@@ -122,6 +126,16 @@ def _preagents_dir():
     return _data_root() / 'preagents'
 
 
+def _request_in_prompt(prompt):
+    """开场白里的创建请求编号（manual/auto 两版都带 `register --request <编号>`，长度与
+    字母表同 new_id 的编号）：prompt 不是字符串、没命中、编号过不了 valid_key 都给 None。"""
+    if not isinstance(prompt, str):
+        return None
+    m = _REQUEST_IN_PROMPT.search(prompt)
+    rid = m.group(1) if m else None
+    return rid if isinstance(rid, str) and valid_key(rid) else None
+
+
 def _auto_allow(store, sid):
     """PreToolUse 三段判定的前两段（第三段＝不放行）：① 注册过的 agent 或登记过的值守；
     ② 新鲜的预登记标记（preagents/<sid>.json，MARKER_TTL 内算新鲜）。读不出/手改坏＝不新鲜。"""
@@ -149,9 +163,10 @@ def _is_opening_prompt(prompt):
     return False
 
 
-def _write_marker(sid):
+def _write_marker(sid, request=None):
     """写预登记标记 preagents/<sid>.json＝{"ts": now()}；写前 glob 懒清理过期的标记。
-    读不出的标记先留着（读不出≠过期）；删除撞上占用则留给下次写时再清。"""
+    读不出的标记先留着（读不出≠过期）；删除撞上占用则留给下次写时再清。
+    request（可选）＝这次创建对应的请求编号（ops.cancel_request 按它扫回本会话）；取不到或不合法的只写 ts——值守版/harness 版开场白没有它。"""
     d = _preagents_dir()
     d.mkdir(parents=True, exist_ok=True)
     ts = now()
@@ -166,7 +181,10 @@ def _write_marker(sid):
                 f.unlink()
             except OSError:
                 pass
-    write_json(d / (sid + '.json'), {'ts': ts})
+    rec = {'ts': ts}
+    if isinstance(request, str) and valid_key(request):
+        rec['request'] = request     # 这次创建对应的请求编号：取消那条请求时按它找回本会话
+    write_json(d / (sid + '.json'), rec)
 
 
 def _pre_register(payload):
@@ -176,7 +194,7 @@ def _pre_register(payload):
         return
     sid = _hook_sid(payload)
     if valid_key(sid):          # 文件名拼自会话 ID：不合法的不写
-        _write_marker(sid)
+        _write_marker(sid, _request_in_prompt(payload.get('prompt')))
 
 
 def hook(event, payload):

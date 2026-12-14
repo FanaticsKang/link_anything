@@ -18,7 +18,7 @@ from unittest import mock
 
 from link import blobs, cli, ops, transfer, wake
 from link.cli import hook, main
-from link.ported import now, replace_retry, write_json
+from link.ported import now, read_json, replace_retry, write_json
 from link.store import Store
 
 UUID1 = '9a441417-c3f7-4639-bf6a-bb65fbc4d3f2'
@@ -687,6 +687,29 @@ class TestCliHookPreToolUse(_CliTestBase):
                        '你是 link_anything qa 机器上 zcode 部门的守护会话。你不是 agent'):  # harness 版（贴话）
             self._hook('UserPromptSubmit', {'prompt': prompt})
             self.assertEqual(len(self._marker_files()), 1)
+
+    def test_marker_records_the_request_id_from_the_manual_opening_prompt(self):
+        # manual 版开场白整句：编号后面紧跟「，注册完成后…」——编号要恰好是那一串
+        rid = '1797230280396-4b7e6b83'
+        self._hook('UserPromptSubmit', {'session_id': 'sess_new',
+                   'prompt': '你是 link_anything 的 agent。用 Bash 运行 "py" "cli" register --request %s，'
+                             '注册完成后按 register 输出里「建议：」开头的那一行调用 RenameSession 工具'
+                             '改本会话标题，然后结束本轮，不要做别的。' % rid})
+        rec = read_json(self.tmp / 'preagents' / 'sess_new.json')
+        self.assertEqual(rec['request'], rid)
+
+    def test_marker_records_the_request_id_from_the_auto_opening_prompt(self):
+        # auto 版：编号后面是「。」，同样只取编号
+        rid = '1797230280396-4b7e6b83'
+        self._hook('UserPromptSubmit', {'session_id': 'sess_auto',
+                   'prompt': '你是 link_anything 的 agent。先用 Bash 运行 "py" "cli" register --request %s。' % rid})
+        self.assertEqual(read_json(self.tmp / 'preagents' / 'sess_auto.json')['request'], rid)
+
+    def test_marker_without_a_request_id_has_no_request_field(self):
+        # 值守版开场白（没有 register --request）：标记照写，但不带 request 字段
+        self._hook('UserPromptSubmit', {'session_id': 'sess_dk',
+                   'prompt': '你是 link_anything 的值守会话。照注入里的待办执行。'})
+        self.assertNotIn('request', read_json(self.tmp / 'preagents' / 'sess_dk.json'))
 
     def test_hook_pretool_use_swallows_errors(self):
         # store 读不了（构造抛错）：静默退出、无输出；payload 不是对象：同样静默
