@@ -12,7 +12,7 @@
 <数据根>/log/router-stderr.log（之后由那个进程自己写）。第三期再加六个写接口（页面的写操作，都验过令牌才动盘）：
 建 agent（/api/agent/create）与建部门（/api/harness/create）各写一条请求进 requests/pending/（创建走值守代建）；
 建群（/api/group/create）两两双向落边＋一条 topo 事件；删 agent（/api/agent/delete）按删除面直删该 agent 的文件、
-给它的会话留注销通知、写一条归档请求；取消请求（/api/request/cancel）删 pending/claimed 里的请求文件；重发
+给它的会话留注销通知、写一条归档请求；取消请求（/api/request/cancel）删 pending/claimed 里的请求文件、并把这次创建已经建出来的会话写成一条归档请求交给值守（200 回执带 archived）；重发
 （/api/request/resend）把 claimed 里的请求挑回 pending。
 跨机器那期（Task 12）再加四条 harness 流程接口：删除（/api/harness/delete，确认即删身份＋一条
 kind=harness-delete 的请求，flows 的监视线程盯收尾）、强删（/api/harness/delete/force，守护会话不在了

@@ -293,6 +293,20 @@ class TestCliAgent(_CliTestBase):
         self.assertIn('没有这个待创建请求', err)
         self.assertEqual(self.store.pending_requests(), [])
 
+    def test_register_with_a_resent_request_keeps_the_session(self):
+        # 请求被「重发」挑回 pending（值守迟迟不执行、操作者按横带那行的「重发」）＝它还活着：
+        # 死胡同的判据必须看 pending/claimed 两处，只认 claimed 会误把在飞的会话归档，
+        # 还打印一句假的「这条创建已被取消」并退出 0
+        rec = self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': 'newkid'})
+        self.store.claim_requests('zcode')
+        self.assertTrue(self.store.resend_request(rec['id']))
+        self._marker('sess-new', rec['id'])
+        rc, _out, err = self._run(['register', '--request', rec['id']], sid='sess-new')
+        self.assertEqual(rc, 1)
+        self.assertIn('没有这个待创建请求', err)
+        self.assertEqual([r['kind'] for r in self.store.pending_requests()], ['agent'])   # 没写归档请求
+        self.assertTrue((self.tmp / 'preagents' / 'sess-new.json').exists())             # 标记仍留着
+
     # ---- me / inbox ----
 
     def test_me_prints_channel(self):
@@ -895,6 +909,20 @@ class TestCliHookPreToolUse(_CliTestBase):
         self.assertIsNone(self._hook('UserPromptSubmit', {'session_id': 'sess_dk',
                                                           'prompt': '你是 link_anything 的值守会话。照注入执行。'}))
         self.assertEqual(self._marker_files(), ['sess_dk.json'])
+
+    def test_opening_prompt_on_a_session_with_an_identity_records_no_request_id(self):
+        # 已经有身份的会话收到 agent 开场白（误投/重复投的开场白）：标记照写，但不记编号——
+        # 取消那一刻不能照编号把这个活会话当死胡同的主人归档（终审 C1）
+        rid = self.store.write_request({'kind': 'agent', 'harness': 'zcode',
+                                        'name': 'newkid'})['id']
+        self.store.register('newkid', 'sess_live', 'local', 'd')
+        self.assertIsNone(self._hook('UserPromptSubmit', {'session_id': 'sess_live',
+                                                          'prompt': self._OPENING % rid}))
+        marker = read_json(self.tmp / 'preagents' / 'sess_live.json')
+        self.assertNotIn('request', marker)
+        # 加一句：之后取消这条请求，也不会把这份标记当死胡同的主人收走
+        self.assertIsNone(ops.cancel_request(self.store, rid)['archived_session'])
+        self.assertNotIn('archive', [r['kind'] for r in self.store.pending_requests()])
 
 
 class TestCliWake(_CliTestBase):

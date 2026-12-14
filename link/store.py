@@ -935,6 +935,28 @@ class Store:
             except (FileNotFoundError, PermissionError):
                 pass  # 没有文件时静默；被别的进程占着删不掉也不抛，留给下一次清理
 
+    def session_alive(self, sid: str) -> bool:
+        """这个会话已经有身份、或马上就要有身份——任何"把会话交给值守归档"的地方都不许动它：
+
+        ① 注册过的 agent；② 登记过的值守会话（含它自己的开场白带来的预登记标记）；
+        ③ queue/regs 里排着它的注册（register 入队了、router 还没落库）。
+        三条判据只写在这一处：cli 的自归档与 ops 取消那一刻的归档共用，免得两边各长一套"活着"的定义。
+        sid 不合法返回 False（不拿去拼路径）。"""
+        if not isinstance(sid, str) or not valid_key(sid):
+            return False
+        if self.agent_by_session(sid) is not None:
+            return True
+        if self.doorkeeper_by_session(sid) is not None:
+            return True
+        for path in self.pending('regs'):
+            try:
+                rec = json.loads(read_text_retry(path))
+            except (OSError, ValueError):
+                continue                      # 读不出、手改坏的文件跳过
+            if isinstance(rec, dict) and rec.get('session_id') == sid:
+                return True
+        return False
+
     def preagent_sessions(self, rid: str) -> list[str]:
         """预登记标记里指着这条请求的会话 ID（按会话 ID 排序、去重）：扫 preagents/*.json，
         取 request == rid 且新鲜的（MARKER_TTL 内）那些。读不出、手改坏、过期的跳过；rid 不合法

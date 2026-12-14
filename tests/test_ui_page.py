@@ -721,11 +721,40 @@ class TestHarnessView(UiChromeCase):
         self.type_text(0, 'newkid')
         self.click('#modal .btn.primary')
         self.click_modal_button('取消')                 # 这一下落在 POST 在途里
+        # 先钉死就地反馈：取消按钮变成「正在收回…」且禁用（此刻 POST 还在 400ms 的延迟里没回来）
+        self.wait("[...document.querySelectorAll('#modal button')]"
+                  ".some((b) => b.textContent === '正在收回…' && b.disabled)")
+        # 再等可观测的后果（不发请求前是看不到的，wait 让服务端线程处理完那两轮 POST 再断言）：
+        # 弹层关掉、提示带「已取消」、取消 POST 恰好发过一次
         self.wait("document.getElementById('modal').hidden")
+        self.wait("document.getElementById('notice').textContent.includes('已取消')")
         self.wait("window.__fetches.filter((p) => p === '/api/request/cancel').length === 1")
         self.assertEqual(self.store.pending_requests(), [])            # 收回去了
-        self.assertTrue(self.js("document.getElementById('notice').textContent"
-                                ".includes('已取消')"))
+
+    def test_agent_form_cancel_restores_the_button_when_the_submit_is_rejected(self):
+        # /api/agent/create 被 400 拒时：收回的意图作废，按钮还原成「取消」且可点、弹层不关、
+        # 一个 /api/request/cancel 都不发（那一刻根本没有请求可撤）
+        self.seed_local()
+        self.open_ui()
+        self.watch_fetches()
+        self.js("document.querySelectorAll('.harness-head .dept-add')[0].click()")
+        self.wait("!document.getElementById('modal').hidden")
+        self.js("(() => { const real = window.post; window.post = (p, b) => "
+                "new Promise((ok) => setTimeout(() => ok(real(p, b)), 400)); return 0; })()")
+        self.type_text(0, 'newkid')                     # 此刻页面里还没有重名请求：提交按钮亮着
+        # 落一条同名的在途创建请求：服务端 ops.request_agent 会以重名拒掉这次 POST（400）。
+        # 在 type_text 之后写：客户端预检只在 input 时跑一次，不会再去看到它
+        self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': 'newkid'})
+        self.click('#modal .btn.primary')
+        self.click_modal_button('取消')                 # 在途点取消：记下收回意图、按钮变「正在收回…」
+        self.wait("[...document.querySelectorAll('#modal button')]"
+                  ".some((b) => b.textContent === '正在收回…' && b.disabled)")
+        # 400 回来后：错误留在错误行里、弹层照开着、按钮还原成「取消」且可点
+        self.wait("!document.querySelector('#modal .form-error').hidden")
+        self.wait("[...document.querySelectorAll('#modal button')]"
+                  ".some((b) => b.textContent === '取消' && !b.disabled)")
+        self.assertFalse(self.js("document.getElementById('modal').hidden"))
+        self.assertEqual(self.fetch_hits('/api/request/cancel'), 0)
 
     def test_agent_form_cancel_outside_submit_only_closes_the_dialog(self):
         # 不在途时点「取消」：只关弹层，既不发建请求也不取消任何东西

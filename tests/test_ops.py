@@ -586,6 +586,40 @@ class TestCancelRequest(_NamesFileTest):
         self.assertEqual(ops.cancel_request(self.store, rec['id'])['archived_session'], None)
         self.assertTrue((self.store.root / 'preagents' / 'sess-old.json').exists())
 
+    def test_cancel_never_archives_a_registered_agent_session(self):
+        # 会话已经有身份（注册过的 agent），哪怕它收到过带本编号的开场白标记（误投/重复投），
+        # 取消也不许归档它——标记只说明它收过开场白，不说明它没身份（终审 C1）
+        rec = self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': 'newkid'})
+        self._marker('sess-live', rec['id'])
+        self.store.register('newkid', 'sess-live', 'local', 'd')
+        out = ops.cancel_request(self.store, rec['id'])
+        self.assertIsNone(out['archived_session'])
+        self.assertIsNone(self.store.request_any(rec['id']))            # 请求照删
+        self.assertNotIn('archive', [r['kind'] for r in self.store.pending_requests()])
+        self.assertTrue((self.store.root / 'preagents' / 'sess-live.json').exists())   # 标记也不动
+
+    def test_cancel_never_archives_a_doorkeeper_session(self):
+        # 值守会话同样不许归档：它自己的开场白也会写下带编号的预登记标记，照标记归档会让值守
+        # 在下一轮巡检里把自己归档（终审 C1）
+        rec = self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': 'newkid'})
+        self._marker('sess-dk', rec['id'])
+        self.store.set_harness_doorkeeper('zcode', 'sess-dk')
+        out = ops.cancel_request(self.store, rec['id'])
+        self.assertIsNone(out['archived_session'])
+        self.assertIsNone(self.store.request_any(rec['id']))
+        self.assertEqual(self.store.pending_requests(), [])
+
+    def test_cancel_writes_no_archive_when_the_request_cannot_be_deleted(self):
+        # 顺序钉死：先删请求、后写归档。请求没删成（被占，cancel_request 返回 False）时，
+        # 归档请求一个字都不写——否则会留下一条"假归档"（请求还活着，值守照样会建出 agent）
+        rec = self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': 'newkid'})
+        self._marker('sess-new', rec['id'])
+        with mock.patch.object(Store, 'cancel_request', return_value=False) as fake:
+            self.assertIsNone(ops.cancel_request(self.store, rec['id']))
+            fake.assert_called_once()
+        self.assertNotIn('archive', [r['kind'] for r in self.store.pending_requests()])
+        self.assertTrue((self.store.root / 'preagents' / 'sess-new.json').exists())    # 标记也留着
+
     def test_cancel_an_archive_request_just_deletes_it(self):
         # 别的 kind（归档请求、建 harness 的请求）行为与 store.cancel_request 逐字相同
         rec = self.store.write_request({'kind': 'archive', 'session_id': 'sess-x', 'harness': 'zcode'})

@@ -109,11 +109,11 @@ function formError(parts, text) {
 }
 
 // 提交一张表单：POST 成了关弹层、立刻刷一轮快照；败了（非 2xx 的 error 正文）把那句留在错误行里
-// cancelPath（可选）＝"提交在途时点取消"要打的那个接口：给了它，那条请求建出来之后立刻取消掉
+// cancelPath（可选）＝“提交在途时点取消”要打的那个接口：给了它，那条请求建出来之后立刻取消掉
 function sendForm(path, body, parts, cancelPath) {
   if (modalBusy) return;
   modalBusy = true;
-  cancelAfterSend = false;                 // 每次提交都从"没打算收回"开始
+  cancelAfterSend = false;                 // 每次提交都从“没打算收回”开始
   parts.submit.disabled = true;
   parts.error.hidden = true;
   post(path, body).then((res) => {
@@ -284,7 +284,7 @@ function openAgentForm(key) {
                project: projectInput.value, caps_mode: capsMode, caps: caps },
              parts, '/api/request/cancel');
   }
-  // 提交在途时「取消」关不掉弹层（closeModal 被 modalBusy 挡着），改成"建好就收回"：
+  // 提交在途时「取消」关不掉弹层（closeModal 被 modalBusy 挡着），改成“建好就收回”：
   // 点一下就地变成「正在收回…」，POST 回来 sendForm 自己按这个意图取消那条请求
   parts.cancel.addEventListener('click', () => {
     if (!modalBusy) return;        // 不在途：那一刻还没有请求可撤，走原来的监听（closeModal）

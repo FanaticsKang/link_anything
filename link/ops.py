@@ -573,12 +573,15 @@ def cancel_request(store, rid) -> dict | None:
     kind=archive 的请求（带原请求的 name/harness/machine——归档要交给同一个部门的值守）并删标记。
     顺序是先删请求、后写归档：反过来会在"写归档请求失败/被占"时留下一条假归档（请求还活着，
     值守照样会建出 agent）。真被占着导致 cancel 没成时，归档请求一个字都不写。
+    已经有身份的会话（注册过的 agent、登记过的值守、regs 里排着注册的）一律跳过——标记只说明它
+    收过开场白，不说明它没身份：误投/重复投的开场白会给活着的会话盖上一条带本编号的标记，
+    照标记归档会把活会话（乃至值守自己）写进归档。判据只有 store.session_alive 一处。
     别的 kind（archive／建 harness 的请求）与没有标记的：只删请求，行为与 store.cancel_request 相同。"""
     rid_ok = isinstance(rid, str)
     rec = store.request_any(rid) if rid_ok else None
     sids = []
     if isinstance(rec, dict) and rec.get('kind') == 'agent':
-        sids = store.preagent_sessions(rid)
+        sids = [s for s in store.preagent_sessions(rid) if not store.session_alive(s)]
     if not store.cancel_request(rid):
         return None
     for sid in sids:

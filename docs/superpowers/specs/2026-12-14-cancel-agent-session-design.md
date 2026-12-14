@@ -54,9 +54,9 @@
 
 ### B. 取消那一刻扫标记（`link/store.py` + `link/ops.py` + `link/ui.py`）
 
-- `store.preagent_session(rid)`：扫 `preagents/*.json`，返回 `request == rid` 且新鲜的 `(sid, ts)`；没有返回 `None`。读不出、手改坏的标记跳过（同 `pending_requests` 的读法）。
-- `ops.cancel_request(store, rid)`（新包装）：`store.request_any(rid)` 是 `kind='agent'` → 若 `preagent_session(rid)` 有命中 → 先 `write_request({'kind':'archive','session_id':sid,'name':…,'harness':…,'machine':…})`（名字只给界面看，抄请求里的 `name`）→ 删掉那份标记 → 再 `store.cancel_request(rid)`。返回 `{'id', 'archived_session': sid|None}`。
-  顺序是先写归档请求、后删请求：反了会在两步之间留下"请求没了、标记还在"的窗口（有 C/D 兜底，但顺序对了窗口就不存在）。
+- `store.preagent_sessions(rid) -> list[str]`：扫 `preagents/*.json`，返回 `request == rid` 且新鲜的会话 ID 列表（按 ID 排序、去重）；没有返回空表。读不出、手改坏的标记跳过（同 `pending_requests` 的读法）。
+- `ops.cancel_request(store, rid)`（新包装）：`store.request_any(rid)` 是 `kind='agent'` → 只读地算出该归档的会话（`store.preagent_sessions(rid)` 里**跳过** `store.session_alive(sid)` 的：注册过的 agent、登记过的值守、regs 里排着注册的——标记只说明它收过开场白，不说明它没身份）→ `store.cancel_request(rid)` 删请求 → 逐条 `write_request({'kind':'archive','session_id':sid,'name':…,'harness':…,'machine':…})`（名字只给界面看，抄请求里的 `name`）→ 删掉那份标记。返回 `{'id', 'archived_session': sid|None}`。
+  顺序是先删请求、后写归档：反过来的话，写归档失败/被占时会留下一条"假归档"（请求还活着，值守照样会建出 agent）——先删请求，`store.cancel_request` 没成（返回 False）时归档请求一个字都不写。
 - `ui.py:_request_cancel` 改成调 `ops.cancel_request`（今天直接调 `store.cancel_request`），200 回 `{'ok': True, 'archived': sid|None}`。别的 kind（`archive`/`harness`）行为不变：包一层直接转发。
 - `contacts.js:requestAction` 在成功回执带 `archived` 时提示一句「已取消：它的会话已交给值守归档」。
 
@@ -87,7 +87,7 @@
 
 ## 测试
 
-- `test_cli`：标记带请求编号；开场白 + 请求已取消 → 不写标记、写了一条 `archive` 请求、`hook` 返回 `Blocked`；`register` 请求没了 + 有标记 + 未注册 → 写归档请求 + 删标记 + 退出 0；`register` 请求没了 + 没标记 → 退出 1、什么都没写；`register` 请求没了 + **已注册** → 退出 1、什么都没写（不误伤）；注册成功后标记没了；值守版/harness 版开场白的标记没有 `request` 字段。
+- `test_cli`：标记带请求编号；开场白 + 请求已取消 → 不写标记、写了一条 `archive` 请求、`hook` 返回 `Blocked`；`register` 请求没了 + 有标记 + 未注册 → 写归档请求 + 删标记 + 退出 0；`register` 请求没了 + 没标记 → 退出 1、什么都没写；`register` 请求没了 + **已注册** → 退出 1、什么都没写（不误伤）；注册成功后标记照旧留着（它是 autoperm 第二段的信物，要盖住「开场白 → router 落库」这个窗口，见 §D）；值守版/harness 版开场白的标记没有 `request` 字段。
 - `test_ops`：`cancel_request` 对 `kind='agent'` + 有标记 → 归档请求的部门/会话对得上 + 标记删了 + 请求删了；没有标记 → 只删请求；kind 是 `archive` → 只删请求。
 - `test_ui`：`/api/request/cancel` 走 ops、回执带 `archived`；没有标记时行为与今天逐字相同。
 - `test_ui_page`（页面）：取消后横带上出现一条「归档会话」行；添加成员表单在提交在途时点「取消」→ `/api/request/cancel` 发了一次、请求从盘上消失、弹层关掉并出提示；不在途时点「取消」照旧只关表单、不发任何 POST。
@@ -99,3 +99,12 @@
 - 归档由值守执行，通常下一轮巡检（≤ 约 1 分钟）完成。
 - 自归档写的 archive 请求没有 `name`（请求已删，名字无从取），横带那行的名字位是空——只影响观感。
 - 建 harness / 建群表单的「取消」行为不变；建 harness 提交在途时点「取消」仍然无效（那是另一条流程自己的对话框在管）。
+
+## 实施记录（2026-12-14）
+
+- 分支：`cancel-archive`。提交范围：`1b41580..HEAD`（`1b41580` 是与 `main` 的 merge-base；本记录所在的那次提交即终审修复波，`HEAD` 就是它）。前 8 个提交是设计与实现，最后一次是终审修复（C1／I1／I2／I3／M1／M3）。
+- 测试结果：`python -m unittest discover -s tests -t .` → `Ran 1119 tests ... OK`（295 秒；输出里只有 `main` 上同样存在的线程退出噪音 `link-tray-ui ... OSError: [WinError 10038]`）。
+- 终审修复的要点（已并入上文）：`store.session_alive` 是"会话还活着"的唯一判据（①注册过的 agent ②登记过的值守 ③regs 里排着注册），`cli._archive_self`、`ops.cancel_request`、`cli._pre_register` 三处共用；`register --request` 的死胡同判据改用 `request_any`（`request` 仍是"只有已认领的请求才谈得上注册"的门）。
+- 真机验收（人来做）：
+  ① 在界面建一个 agent；在横带上点它的「取消」，看那个会话进归档、横带上短暂出现一条「归档会话」行、随后消失。
+  ② 再在「添加成员」表单里提交之后立刻点「取消」，确认那条请求被收回（横带上不留请求行）。
