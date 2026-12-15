@@ -751,6 +751,9 @@ def _patch_config(path, cfg, backup_raw=None):
             backup_raw, encoding='utf-8')
     tmp = path.with_name(path.name + '.link-tmp')
     tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding='utf-8')
+    if os.name != 'nt' and path.is_file():
+        import stat
+        os.chmod(tmp, stat.S_IMODE(path.stat().st_mode))
     replace_retry(tmp, path)
     try:
         back = json.loads(read_text_retry(path))

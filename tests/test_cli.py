@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -495,6 +496,16 @@ class TestCliOperator(_CliTestBase):
         cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
         self.assertNotIn('hooks', cfg)   # 只剩我们的事件时，整个键消失
         self.assertEqual(cfg['other'], 'x')
+
+    def test_hooks_on_preserves_config_mode_on_posix(self):
+        if os.name == 'nt':
+            self.skipTest('权限位只在 POSIX 有意义')
+        cfg = self.tmp / 'config.json'
+        cfg.write_text('{}', encoding='utf-8')
+        os.chmod(cfg, 0o600)
+        with mock.patch('link.remote.hook_paths', return_value=('py', '/x/cli.py')):
+            cli.hooks_on(cfg)
+        self.assertEqual(stat.S_IMODE(cfg.stat().st_mode), 0o600)
 
 
 class TestCliHookGate(_CliTestBase):

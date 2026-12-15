@@ -21,6 +21,7 @@ shutil、subprocess、http.server 之类的重件在用到的函数里 import—
 import json
 import os
 import re
+import shlex
 import sys
 import time
 import uuid
@@ -134,6 +135,12 @@ def quote_cmd(parts):
     各一个引号后命令名前面就多出一个引号，直接报「不是内部或外部命令」；各段自己
     该加的引号则原样到达（如 '"<python>" "<cli>" hooks on'）。"""
     return ' '.join(part if _plain_word(part) else '"%s"' % part for part in parts)
+
+
+def quote_sh(parts):
+    """把一段命令拼成发往 POSIX 对面的命令行：各段经 shlex.quote，空格等字符不会
+    撕开命令（对面的远端命令由 sh 解析，不需要 cmd 那套引号规则）。"""
+    return ' '.join(shlex.quote(p) for p in parts)
 
 
 def ssh_argv(host, port=None, key=None, command=None, batch=True):
@@ -803,6 +810,130 @@ def install_remote(store, machine, host=None, port=None, key=None, info=None) ->
         raise SshError('对面装钩子失败：' + (clean_stderr(err) or '退出码 %d' % rc))
     machines.update_machine(store, machine, hooks_installed=True, deployed_at=now())
     rc, out, err = run_ssh(host, port, key, quote_cmd([py, cli, 'sync-probe']))
+    first = out.splitlines()[0].strip() if out.splitlines() else ''
+    if not first.startswith('LINK_SYNC_PROBE machine=' + machine):
+        raise SshError('对面自检失败：' + (first or clean_stderr(err) or '对面没有回应'))
+    machines.update_machine(store, machine, phase='ready')
+    return machines.get_machine(store, machine)
+
+
+# ---- POSIX 对面：探环境、打包（tar）与远程安装（Linux 容器经 ssh）----
+
+# 探 POSIX 对面环境的固定 sh 脚本（不含用户输入）。逐行 LINK_PROBE <键>=<值>；
+# config 与 server 只在存在时打印（缺行＝没有）；没有 python3 也打印空 python。
+POSIX_PROBE_SCRIPT = r'''printf 'LINK_PROBE os=%s\n' "$(uname -s 2>/dev/null)"
+printf 'LINK_PROBE user=%s\n' "$(id -un 2>/dev/null)"
+printf 'LINK_PROBE home=%s\n' "$HOME"
+py=$(command -v python3 2>/dev/null)
+printf 'LINK_PROBE python=%s\n' "$py"
+if [ -n "$py" ]; then
+  printf 'LINK_PROBE pyver=%s\n' "$("$py" -c 'import sys;print("%d.%d.%d" % sys.version_info[:3])' 2>/dev/null)"
+fi
+if [ -f "$HOME/.zcode/cli/config.json" ]; then
+  printf 'LINK_PROBE config=%s\n' "$HOME/.zcode/cli/config.json"
+fi
+if [ -d "$HOME/.zcode/server" ]; then
+  printf 'LINK_PROBE server=%s\n' "$HOME/.zcode/server"
+fi
+printf 'LINK_PROBE host=%s\n' "$(uname -n 2>/dev/null)"
+'''
+
+
+def posix_probe(host, port=None, key=None) -> dict:
+    """探 POSIX 对面的环境：返回 os／user／home／python／pyver／config／server／host
+    八个键（缺的值补空串）。ssh 失败（退出码非 0 或输出无 LINK_PROBE 行）抛
+    SshError(stderr 首行人话，空给「对面没有回应」）；不是 Linux、没有 python3、
+    python3 低于 3.10、没有 ZCode 的配置或服务目录，都抛 SshError（中文原因）。"""
+    rc, out, err = run_ssh(host, port, key, POSIX_PROBE_SCRIPT)
+    if rc != 0 or 'LINK_PROBE ' not in out:
+        raise SshError(clean_stderr(err) or '对面没有回应')
+    info = parse_probe(out)
+    if info.get('os') != 'Linux':
+        raise SshError('对面不是 Linux：%s' % (info.get('os') or ''))
+    if not info.get('python'):
+        raise SshError('对面没有 python3')
+    pyver = info.get('pyver') or ''
+    try:
+        major, minor = (int(x) for x in pyver.split('.')[:2])
+    except ValueError:
+        major, minor = 0, 0
+    if (major, minor) < (3, 10):
+        raise SshError('对面没有 3.10 以上的 python3：%s' % pyver)
+    if not info.get('config'):
+        raise SshError('对面没有 ZCode 的配置文件：$HOME/.zcode/cli/config.json')
+    if not info.get('server'):
+        raise SshError('对面没有 ZCode 的服务目录：$HOME/.zcode/server')
+    return {k: info.get(k, '') for k in
+            ('os', 'user', 'home', 'python', 'pyver', 'config', 'server', 'host')}
+
+
+def tar_link_dir() -> bytes:
+    """把正在跑的这份 link/ 打成 tar 的字节：条目名以 link/ 开头，不含 __pycache__
+    与 *.pyc，按相对路径排序（确定性）。POSIX 对面用 tar -C <root> -xf - 解开。"""
+    import io
+    import tarfile
+    root = Path(__file__).resolve().parent
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode='w') as tf:
+        for p in sorted(root.rglob('*'), key=lambda p: p.relative_to(root).as_posix()):
+            if not p.is_file() or '__pycache__' in p.parts or p.name.endswith('.pyc'):
+                continue
+            tf.add(p, arcname='link/' + p.relative_to(root).as_posix())
+    return buf.getvalue()
+
+
+def install_remote_posix(store, machine, host=None, port=None, key=None, info=None) -> dict:
+    """把这份代码装到 POSIX 对面（Linux 容器经 ssh）：mkdir 建根 → tar 经 ssh 标准
+    输入解开 → 写 install.json 与 data/machine.json → hooks on → sync-probe 自检 →
+    记录落 ready，返回整份记录。host／port／key 缺省取机器记录；info 缺省先
+    posix_probe。机器名用对面 hostname 规范化后查重（机器名是表单起的，不核对回显）。
+    任何一步不成抛 SshError（中文原因）。"""
+    from link import machines, ops
+    rec = machines.get_machine(store, machine)
+    if rec is None:
+        raise SshError('机器记录不在：%s' % machine)
+    host = host or rec.get('host')
+    port = port if port is not None else rec.get('port')
+    key = key if key is not None else rec.get('key')
+    info = info or posix_probe(host, port, key)
+    home = info['home']
+    root = home + '/.link_anything'
+    py = info['python']
+    cli = root + '/link/cli.py'
+    slug = machines.machine_slug(info.get('host') or machine)
+    problem = machines.slug_problem(slug, host, ops.this_machine(), store)
+    if problem:
+        raise SshError(problem)
+    machines.update_machine(store, machine, computer=info.get('host') or '', python=py,
+                            cli=cli, config=info['config'],
+                            python_version=info.get('pyver', ''), phase='deploying')
+    rc, _out, err = run_ssh(host, port, key, 'mkdir -p ' + shlex.quote(root))
+    if rc != 0:
+        raise SshError('对面建目录失败：' + (clean_stderr(err) or '退出码 %d' % rc)
+                       + '（代码包送不过去）')
+    rc, _out, err = run_ssh(host, port, key, 'tar -C %s -xf -' % shlex.quote(root),
+                            stdin=tar_link_dir(), timeout=120.0)
+    if rc != 0:
+        raise SshError('代码包送不过去：' + (clean_stderr(err) or '退出码 %d' % rc))
+    ts = now()
+
+    def _write_json(path, obj, label):
+        data = json.dumps(obj, ensure_ascii=True).encode('ascii')
+        parent = path.rsplit('/', 1)[0]
+        command = 'mkdir -p %s && cat > %s' % (shlex.quote(parent), shlex.quote(path))
+        rc, _out, err = run_ssh(host, port, key, command, stdin=data)
+        if rc != 0:
+            raise SshError('对面写 %s 失败：%s' % (label, clean_stderr(err) or '退出码 %d' % rc))
+
+    _write_json(root + '/install.json',
+                {'python': py, 'cli': cli, 'installed_at': ts}, 'install.json')
+    _write_json(root + '/data/machine.json',
+                {'machine': machine, 'kind': 'source', 'installed_at': ts}, 'machine.json')
+    rc, _out, err = run_ssh(host, port, key, quote_sh([py, cli, 'hooks', 'on']))
+    if rc != 0:
+        raise SshError('对面装钩子失败：' + (clean_stderr(err) or '退出码 %d' % rc))
+    machines.update_machine(store, machine, hooks_installed=True, deployed_at=now())
+    rc, out, err = run_ssh(host, port, key, quote_sh([py, cli, 'sync-probe']))
     first = out.splitlines()[0].strip() if out.splitlines() else ''
     if not first.startswith('LINK_SYNC_PROBE machine=' + machine):
         raise SshError('对面自检失败：' + (first or clean_stderr(err) or '对面没有回应'))
