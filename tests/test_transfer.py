@@ -691,6 +691,26 @@ class TestSshChannel(unittest.TestCase):
 
         self.assertTrue(blobs.has(self.side, _sha_of(PNG)))
 
+    def test_blob_commands_use_posix_style_for_source_machine(self):
+        self.put(self.center)
+        seen = {}
+        rec = dict(self.rec(), python='/usr/bin/python3',
+                   cli='/root/.link_anything/link/cli.py', kind='source')
+        channel = transfer.SshChannel(self.center, runner=self.runner_that_really_runs_the_side(seen),
+                                      poll=0, clock=time.monotonic)
+        channel.run(rec, transfer.Job('push', 'OFFICE-PC', _sha_of(PNG), 24), self.reports.append)
+        self.assertTrue(seen['command'].startswith(
+            '/usr/bin/python3 /root/.link_anything/link/cli.py blob-fetch --machine OFFICE-PC '
+            '--sha %s --size 24 --url http://' % _sha_of(PNG)))
+        self.assertNotIn('"', seen['command'])
+        self.put(self.side)
+        seen.clear()
+        channel.run(rec, transfer.Job('pull', 'OFFICE-PC', _sha_of(PNG), 24), self.reports.append)
+        self.assertTrue(seen['command'].startswith(
+            '/usr/bin/python3 /root/.link_anything/link/cli.py blob-send --machine OFFICE-PC '
+            '--sha %s --url http://' % _sha_of(PNG)))
+        self.assertNotIn('"', seen['command'])
+
     def test_pull_uploads_and_the_center_verifies(self):
         self.put(self.side)
         seen = {}

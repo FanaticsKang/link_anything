@@ -995,6 +995,29 @@ class TestPosix(_Home):
         self.assertEqual(remote.quote_sh(['/usr/bin/python3', '/root/a b/cli.py', 'x']),
                          "/usr/bin/python3 '/root/a b/cli.py' x")
 
+    def test_sync_and_blob_commands_posix_style(self):
+        cmd = remote.sync_command('/usr/bin/python3', '/root/.link_anything/link/cli.py',
+                                  '171docker', 'http://127.0.0.1:1/t/req.json', style='posix')
+        self.assertEqual(cmd, '/usr/bin/python3 /root/.link_anything/link/cli.py sync '
+                              '--machine 171docker --url http://127.0.0.1:1/t/req.json')
+        cmd = remote.blob_fetch_command('/usr/bin/python3', '/root/a b/cli.py', '171docker',
+                                        'a' * 64, 10, 'http://x/y', style='posix')
+        self.assertTrue(cmd.startswith("/usr/bin/python3 '/root/a b/cli.py' blob-fetch "))
+
+    def test_blob_send_command_posix_style(self):
+        cmd = remote.blob_send_command('/usr/bin/python3', '/root/a b/cli.py', '171docker',
+                                       'a' * 64, 'http://x/y', style='posix')
+        self.assertTrue(cmd.startswith("/usr/bin/python3 '/root/a b/cli.py' blob-send "))
+
+    def test_uninstall_posix_uses_sh_quoting(self):
+        machines.new_machine_record(self.store, '171docker', 'triton-docker')
+        machines.update_machine(self.store, '171docker', python='/usr/bin/python3',
+                                cli='/root/a b/cli.py', kind='source')
+        fake = _FakeSsh()
+        with mock.patch('link.remote.run_ssh', fake):
+            self.assertTrue(remote.uninstall_remote(self.store, '171docker'))
+        self.assertEqual(fake.command, "/usr/bin/python3 '/root/a b/cli.py' hooks off")
+
     def test_posix_probe_ok(self):
         with mock.patch.object(remote, 'run_ssh',
                                return_value=(0, '\n'.join(PROBE_POSIX), '')) as rs:

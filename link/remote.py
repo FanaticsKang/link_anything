@@ -339,12 +339,13 @@ def ps_write_json(path, obj) -> str:
     return 'powershell -NoProfile -EncodedCommand ' + encoded_ps(script)
 
 
-def sync_command(py, cli, machine, url=None) -> str:
+def sync_command(py, cli, machine, url=None, style='cmd') -> str:
     """对面定时跑的同步命令行（router 经 ssh 下发）：<py> <cli> sync --machine <机器名>；
     给了 url 再接 --url——对面的 sshd 标准输入不可用（真机实测），同步请求改经反向
     隧道让对面用 HTTP 取，应答走标准输出。URL 只含 127.0.0.1、令牌与文件名，不带
-    cmd 的元字符，裸拼即可。"""
-    command = quote_cmd([py, cli, 'sync', '--machine', machine])
+    cmd 的元字符，裸拼即可。style='posix' 时各段按 POSIX shell 规则引用。"""
+    q = quote_sh if style == 'posix' else quote_cmd
+    command = q([py, cli, 'sync', '--machine', machine])
     if url:
         command += ' --url ' + url
     return command
@@ -536,16 +537,20 @@ def blob_port(machine) -> int:
     return 40000 + zlib.crc32(machine.encode('ascii')) % 20000
 
 
-def blob_fetch_command(py, cli, machine, sha, size, url) -> str:
+def blob_fetch_command(py, cli, machine, sha, size, url, style='cmd') -> str:
     """对面取一个文件的命令行（中心→对面）：<py> <cli> blob-fetch --machine M --sha S --size N --url U。
-    形状同 sync_command：quote_cmd 之后接 --url；机器名、指纹、大小、URL 全是 ASCII，裸拼即可。"""
-    return quote_cmd([py, cli, 'blob-fetch', '--machine', machine, '--sha', sha,
-                      '--size', str(int(size))]) + ' --url ' + url
+    形状同 sync_command：quote_cmd 之后接 --url；机器名、指纹、大小、URL 全是 ASCII，裸拼即可。
+    style='posix' 时各段按 POSIX shell 规则引用。"""
+    q = quote_sh if style == 'posix' else quote_cmd
+    return q([py, cli, 'blob-fetch', '--machine', machine, '--sha', sha,
+              '--size', str(int(size))]) + ' --url ' + url
 
 
-def blob_send_command(py, cli, machine, sha, url) -> str:
-    """对面回传一个文件的命令行（对面→中心）：<py> <cli> blob-send --machine M --sha S --url U。"""
-    return quote_cmd([py, cli, 'blob-send', '--machine', machine, '--sha', sha]) + ' --url ' + url
+def blob_send_command(py, cli, machine, sha, url, style='cmd') -> str:
+    """对面回传一个文件的命令行（对面→中心）：<py> <cli> blob-send --machine M --sha S --url U。
+    style='posix' 时各段按 POSIX shell 规则引用。"""
+    q = quote_sh if style == 'posix' else quote_cmd
+    return q([py, cli, 'blob-send', '--machine', machine, '--sha', sha]) + ' --url ' + url
 
 
 def tunnel_argv(host, port=None, key=None, *, remote_port, center_port, command=None):
@@ -951,8 +956,10 @@ def uninstall_remote(store, machine) -> bool:
     py, cli = rec.get('python'), rec.get('cli')
     if not py or not cli:
         raise SshError('对面还没有安装信息：%s' % machine)
+    style = 'posix' if rec.get('kind') == 'source' else 'cmd'
     rc, _out, _err = run_ssh(rec.get('host'), rec.get('port'), rec.get('key'),
-                             quote_cmd([py, cli, 'hooks', 'off']))
+                             (quote_sh if style == 'posix' else quote_cmd)(
+                                 [py, cli, 'hooks', 'off']))
     return rc == 0
 
 
