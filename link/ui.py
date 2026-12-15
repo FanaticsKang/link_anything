@@ -113,6 +113,7 @@ STATIC_TYPES = {
     'contacts.js': 'text/javascript; charset=utf-8',
     'workflow.js': 'text/javascript; charset=utf-8',
     'forms.js': 'text/javascript; charset=utf-8',
+    'wire.js': 'text/javascript; charset=utf-8',
     'boot.js': 'text/javascript; charset=utf-8',
 }
 

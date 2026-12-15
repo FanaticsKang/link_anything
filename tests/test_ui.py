@@ -1542,8 +1542,8 @@ class TestDrainLeft(unittest.TestCase):
 
 
 class TestPage(unittest.TestCase):
-    # 页面拆分后（2026-12-03）：壳＋样式＋六个脚本拼起来当"页面全文"钉字符串——钉子语义与单文件时代一致
-    JS_FILES = ('app.js', 'contacts.js', 'workflow.js', 'forms.js', 'boot.js')
+    # 页面拆分后（2026-12-03）：壳＋样式＋七个脚本拼起来当"页面全文"钉字符串——钉子语义与单文件时代一致
+    JS_FILES = ('app.js', 'contacts.js', 'workflow.js', 'forms.js', 'wire.js', 'boot.js')
 
     def setUp(self):
         parts = [ui.INDEX.read_text(encoding='utf-8'),
