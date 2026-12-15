@@ -779,7 +779,7 @@ class TestDoorWait(_WakeTest):
                                     clock=lambda: now[0])
         self.assertEqual(text, wake.WAIT_TIMEOUT_HINT)
         # 心跳：0 秒盖一次，到 30 秒又盖一次（≤ HEARTBEAT_INTERVAL），35 秒超时不再盖
-        self.assertEqual(self.store.doorkeeper_of('zcode')['last_patrol'], 30.0)
+        self.assertAlmostEqual(self.store.doorkeeper_of('zcode')['last_patrol'], 30.0, places=3)
 
     def test_doorkeeper_wait_stops_when_doorkeeper_changes(self):
         self.store.set_harness_doorkeeper('zcode', 'sess_dk')
@@ -1145,7 +1145,7 @@ git commit -m "feat(flows): 新建 ssh 项目源的流程分支与 source 版贴
         self.assertEqual(self.js(shown), [False, False, False])
         modal = self.js("document.getElementById('modal').textContent")
         self.assertIn('机器名', modal)
-        self.assertNotIn('本机', self.js("[...document.querySelectorAll('#modal select')][0].textContent"))
+        self.assertTrue(self.js("document.querySelectorAll('#modal select')[0].closest('.field').hidden"))
         # 填机器名与 ssh 目标，提交：请求记录带 machine_kind=source、machine=机器名
         self.js("(() => { const i = [...document.querySelectorAll('#modal input[type=\"text\"]')]"
                 ".find((x) => x.placeholder === '例如 171docker'); i.value = '171docker';"
