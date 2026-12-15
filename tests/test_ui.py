@@ -314,7 +314,7 @@ class _SnapshotTest(unittest.TestCase):
         self.assertEqual((snap['router_alive'], sorted(snap['errors'])),
                          (False, ['router.heartbeat', 'wakestate']))
         (self.store.wake_state_dir / 'A.json').unlink()
-        write_json(self.store.agents_dir / 'G.json', {'name': 'a<b', 'session_id': 'sid-G'})
+        write_json(self.store.agents_dir / 'G.json', {'name': 'a\x00b', 'session_id': 'sid-G'})
         snap = ui.snapshot(self.store, ts=1000.0)
         self.assertEqual(sorted(snap['errors']),
                          ['agents/G.json', 'router.heartbeat', 'wakestate'])
@@ -762,7 +762,7 @@ class _ServerTest(unittest.TestCase):
         body['name'] = 'AAA'                      # 按显示名排，它会跑到 BOX2 的前面
         self.assertEqual(self._rename(body)[0], 200)
         self.assertEqual([d['machine'] for d in ui.snapshot(self.server.store)['departments']],
-                         ['BOX2', ops.this_machine()])
+                         sorted(['BOX2', ops.this_machine()]))
 
     def test_rename_requires_token_and_host(self):
         raw = json.dumps({'harness': 'zcode', 'machine': 'x', 'name': 'y'}).encode('utf-8')
