@@ -305,7 +305,27 @@ function openHarnessForm() {
   machineError.hidden = true;
   const machineBox = el('div', 'field');
   machineBox.append(el('div', 'field-label', '机器'), machineInput, machineError);
-  // ssh 目标／端口／密钥：只选「另一台电脑」时出现——连过的机器这三样从机器记录里带，不用再填
+  // 机器类型：默认「另一台电脑（装 ZCode）」；选「本 ZCode 的 ssh 项目源」时收起机器下拉、
+  // 改填机器名（对面 ssh 项目源的名字），ssh 目标／端口／密钥照填
+  const kindOther = el('input');
+  kindOther.type = 'radio';
+  kindOther.name = 'harness-machine-kind';
+  kindOther.value = '';
+  kindOther.checked = true;
+  const kindSource = el('input');
+  kindSource.type = 'radio';
+  kindSource.name = 'harness-machine-kind';
+  kindSource.value = 'source';
+  const kindLabelOther = el('label', 'radio');
+  kindLabelOther.append(kindOther, '另一台电脑（装 ZCode）');
+  const kindLabelSource = el('label', 'radio');
+  kindLabelSource.append(kindSource, '本 ZCode 的 ssh 项目源');
+  const kindRadios = el('div', 'radios');
+  kindRadios.append(kindLabelOther, kindLabelSource);
+  const kindBox = el('div', 'field');
+  kindBox.append(el('div', 'field-label', '机器类型'), kindRadios);
+  // ssh 目标／端口／密钥：只选「另一台电脑」或「本 ZCode 的 ssh 项目源」时出现——连过的机器
+  // 这三样从机器记录里带，不用再填
   const hostInput = el('input');
   hostInput.type = 'text';
   hostInput.placeholder = '用户@主机（或 ~/.ssh/config 里的别名）';
@@ -313,6 +333,15 @@ function openHarnessForm() {
   hostInput.spellcheck = false;
   const hostBox = el('div', 'field new-machine-only');
   hostBox.append(el('div', 'field-label', 'ssh 目标'), hostInput);
+  // 机器名：只选「本 ZCode 的 ssh 项目源」时出现（排在 hostInput 之后，不改变 text input 的顺序）
+  const nameInput = el('input');
+  nameInput.type = 'text';
+  nameInput.placeholder = '例如 171docker';
+  nameInput.autocomplete = 'off';
+  nameInput.spellcheck = false;
+  const nameBox = el('div', 'field source-only');
+  nameBox.hidden = true;
+  nameBox.append(el('div', 'field-label', '机器名'), nameInput);
   const portInput = el('input');
   portInput.type = 'text';
   portInput.placeholder = '默认 22';
@@ -343,9 +372,26 @@ function openHarnessForm() {
   typeBox.append(el('div', 'field-label', 'harness 类型'), typeLabel);
   const parts = buildForm('新建 harness',
                           '建好后在对话框里给你一段话，贴进那台机器的 ZCode 新会话，守护会话就有了。',
-                          [machineBox, hostBox, portBox, keyBox, typeBox], '提交', doSubmit);
+                          [machineBox, kindBox, hostBox, nameBox, portBox, keyBox, typeBox], '提交', doSubmit);
+  const machineKind = () => (kindSource.checked ? 'source' : '');
   function doSubmit() {
     if (modalBusy) return;
+    if (machineKind() === 'source') {
+      const name = nameInput.value.trim();
+      if (!name) { formError(parts, '请填机器名'); return; }
+      const host = hostInput.value.trim();
+      if (!host) { formError(parts, '请填 ssh 目标'); return; }
+      const body = { harness: 'zcode', machine: name, machine_kind: 'source', host: host };
+      const port = portInput.value.trim();
+      if (port && (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535)) {
+        formError(parts, '端口要是 1 到 65535 的数字');
+        return;
+      }
+      if (port) body.port = Number(port);
+      if (keyInput.value) body.key = keyInput.value;
+      sendForm('/api/harness/create', body, parts);
+      return;
+    }
     const which = machineInput.value;
     if (which === 'local' && localZcodeTaken()) { formError(parts, '本机已有 zcode，要先删除才能新建'); return; }
     // machine 与 harness 两个键永远都发（接口的必备键）；连过的机器另带 machine_id，服务端
@@ -368,15 +414,23 @@ function openHarnessForm() {
     sendForm('/api/harness/create', body, parts);
   }
   const sync = () => {
+    const source = machineKind() === 'source';
     const only = machineInput.value === 'new';
-    for (const box of [hostBox, portBox, keyBox]) box.hidden = !only;
-    const taken = machineInput.value === 'local' && localZcodeTaken();
+    machineBox.hidden = source;
+    for (const box of [hostBox, portBox, keyBox]) box.hidden = source ? false : !only;
+    nameBox.hidden = !source;
+    const taken = !source && machineInput.value === 'local' && localZcodeTaken();
     setText(machineError, taken ? '本机已有 zcode，要先删除才能新建' : '');
     machineError.hidden = !taken;
-    parts.submit.disabled = taken || (only && !hostInput.value.trim());
+    parts.submit.disabled = source
+      ? (!nameInput.value.trim() || !hostInput.value.trim())
+      : (taken || (only && !hostInput.value.trim()));
   };
   machineInput.addEventListener('change', sync);
+  kindOther.addEventListener('change', sync);
+  kindSource.addEventListener('change', sync);
   hostInput.addEventListener('input', sync);
+  nameInput.addEventListener('input', sync);
   sync();
   openModal(parts.form);
 }

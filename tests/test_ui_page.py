@@ -354,6 +354,31 @@ class TestHarnessView(UiChromeCase):
         self.select_option(0, 'local')
         self.assertEqual(self.js(shown), [True, True, True])
 
+    def test_create_form_source_kind_collects_machine_name(self):
+        self.open_ui()
+        self.watch_fetches()
+        self.click('#new-dept')
+        self.wait("!document.getElementById('modal').hidden")
+        # 机器类型默认是「另一台电脑」；切成「本 ZCode 的 ssh 项目源」：机器下拉收起、出现机器名
+        self.js("(() => { const r = [...document.querySelectorAll('#modal input[type=radio]')]"
+                ".find((x) => x.parentElement.textContent === '本 ZCode 的 ssh 项目源');"
+                "r.checked = true; r.dispatchEvent(new Event('change', {bubbles: true})); return 0; })()")
+        shown = "[...document.querySelectorAll('#modal .new-machine-only')].map((f) => f.hidden)"
+        self.assertEqual(self.js(shown), [False, False, False])
+        modal = self.js("document.getElementById('modal').textContent")
+        self.assertIn('机器名', modal)
+        self.assertTrue(self.js("document.querySelectorAll('#modal select')[0].closest('.field').hidden"))
+        # 填机器名与 ssh 目标，提交：请求记录带 machine_kind=source、machine=机器名
+        self.js("(() => { const i = [...document.querySelectorAll('#modal input[type=\"text\"]')]"
+                ".find((x) => x.placeholder === '例如 171docker'); i.value = '171docker';"
+                "i.dispatchEvent(new Event('input', {bubbles: true})); return 0; })()")
+        self.type_text(0, 'triton-docker')   # hostInput 仍是第一个 text input
+        self.click('#modal .btn.primary')
+        self.wait("document.querySelectorAll('.dept-ghost').length === 1")
+        [rec] = self.store.pending_requests()
+        self.assertEqual((rec['kind'], rec['machine'], rec.get('machine_kind'), rec['host']),
+                         ('harness', '171docker', 'source', 'triton-docker'))
+
     def test_create_form_blocks_local_duplicate(self):
         self.seed_local()
         self.open_ui()

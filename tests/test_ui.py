@@ -1567,7 +1567,8 @@ class TestPage(unittest.TestCase):
         # 本机已有 zcode 的红字）、进度与删除对话框（那段话＋复制＋兜底）、横带行与虚框行
         for needle in ('新建 harness', '另一台电脑', '新建一把', '本机已有 zcode，要先删除才能新建',
                        '复制这段话', '守护会话不在了，直接删记录', '删除 harness', '状态…',
-                       '建 harness：', '连接中', '请校时', 'state.harness_flows', 'state.machines'):
+                       '建 harness：', '连接中', '请校时', 'state.harness_flows', 'state.machines',
+                       '本 ZCode 的 ssh 项目源', '例如 171docker'):
             self.assertIn(needle, self.html, msg=needle)
         self.assertNotIn('新建部门', self.html)
 
