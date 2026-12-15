@@ -491,6 +491,29 @@ def opening_prompt_harness(label, machine, harness, token, py, cli):
     ])
 
 
+def opening_prompt_harness_source(label, machine, harness, token, py, cli):
+    """贴给那台机器上新 ZCode 会话的开场白（source 版，brief 逐字模板）：会话没有
+    CronCreate，不做定时巡检——第 1 步跑 doorkeeper-join 登记，第 2 步以后台方式
+    跑 doorkeeper-wait 挂等；之后每收到「【link 值守】」文本按说明执行，每轮做完
+    再后台挂等一次。machine/label 的含义同 opening_prompt_harness。"""
+    return '\n'.join([
+        '你是 link_anything %s 机器上 %s 部门的守护会话。你不是 agent：不要注册、不要发消息、不要参与任何拓扑。' % (label, harness),
+        '现在只做下面两步，不做任何别的事。',
+        '',
+        '第 1 步：用 Bash 运行下面这条命令：',
+        '"%s" "%s" doorkeeper-join --machine %s --harness %s --token %s' % (py, cli, machine, harness, token),
+        '',
+        '第 2 步：用 Bash 运行下面这条命令，并且设 run_in_background=true（后台运行，不要等它）：',
+        '"%s" "%s" doorkeeper-wait --timeout 1800' % (py, cli),
+        '然后只回复「已就绪」，结束本轮。',
+        '',
+        '之后的规则：',
+        '- 每当收到以「【link 值守】」开头的文本（来自后台任务的返回，或来自用户消息），严格按它下面的说明执行，不要做它没要求的事。',
+        '- 每轮把该做的全部做完之后（包括最后一条按说明执行的命令），再用 Bash 以后台方式运行同一条 doorkeeper-wait --timeout 1800 命令一次，然后结束本轮。',
+        '- 若后台任务返回的是挂等超时或出错提示：不要做别的，重新以后台方式运行同一条 doorkeeper-wait --timeout 1800 命令，然后结束本轮。',
+    ])
+
+
 def leave_prompt_harness(label, machine, harness, token, py, cli, sessions, doorkeeper_sid):
     """贴给某部门守护会话的收尾话（brief 逐字模板）：归档部门里每个 agent 的会话、删自己的
     定时任务、跑 doorkeeper-leave 注销登记，最后归档它自己。sessions 是中心这边记下的、
@@ -509,6 +532,30 @@ def leave_prompt_harness(label, machine, harness, token, py, cli, sessions, door
         '第 2 步：调用 CronList，把标题是「link 值守巡检 每分钟」的每一条定时任务都用 CronDelete 删除。',
         '第 3 步：用 Bash 运行下面这条命令（报错也继续做第 4 步）：',
         '"%s" "%s" doorkeeper-leave --machine %s --harness %s --token %s' % (py, cli, machine, harness, token),
+        last,
+    ]
+    return '\n'.join(lines)
+
+
+def leave_prompt_harness_source(label, machine, harness, token, py, cli, sessions, doorkeeper_sid):
+    """贴给某部门守护会话的收尾话（source 版，brief 逐字模板）：归档部门里每个 agent 的
+    会话、跑 doorkeeper-leave 注销登记，最后归档它自己。会话没有 CronDelete，所以没有删
+    定时任务那一步，步骤编号顺次提前一位。sessions/doorkeeper_sid 的处理同
+    leave_prompt_harness。"""
+    lines = [
+        '你是 link_anything %s 机器上 %s 部门的守护会话，操作者要删除这个 harness。请按下面的步骤收尾，不做任何别的事。' % (label, harness),
+        '',
+        '第 1 步：对下面每一个会话各调用一次 SetSessionArchived（archived 填 true）：',
+    ]
+    lines += ['- %s' % sid for sid in sessions] or ['（一个都没有就跳过这一步。）']
+    last = ('第 3 步：对会话 %s 调用 SetSessionArchived（archived 填 true）——这就是你自己的会话。' % doorkeeper_sid
+            if isinstance(doorkeeper_sid, str) and valid_key(doorkeeper_sid) else
+            '第 3 步：对你自己这个会话调用 SetSessionArchived（archived 填 true）。')
+    lines += [
+        '',
+        '第 2 步：用 Bash 运行下面这条命令（报错也继续做第 3 步）：',
+        '"%s" "%s" doorkeeper-leave --machine %s --harness %s --token %s' % (py, cli, machine, harness, token),
+        '',
         last,
     ]
     return '\n'.join(lines)

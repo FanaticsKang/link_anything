@@ -760,6 +760,70 @@ class TestTemplates(unittest.TestCase):
         ])
         self.assertEqual(opening, expected_opening)
 
+    def test_opening_prompt_harness_source_verbatim(self):
+        text = wake.opening_prompt_harness_source(
+            '171docker', '171docker', 'zcode', 'tok', '/usr/bin/python3',
+            '/root/.link_anything/link/cli.py')
+        self.assertEqual(text, '\n'.join([
+            '你是 link_anything 171docker 机器上 zcode 部门的守护会话。你不是 agent：不要注册、不要发消息、不要参与任何拓扑。',
+            '现在只做下面两步，不做任何别的事。',
+            '',
+            '第 1 步：用 Bash 运行下面这条命令：',
+            '"/usr/bin/python3" "/root/.link_anything/link/cli.py" doorkeeper-join --machine 171docker --harness zcode --token tok',
+            '',
+            '第 2 步：用 Bash 运行下面这条命令，并且设 run_in_background=true（后台运行，不要等它）：',
+            '"/usr/bin/python3" "/root/.link_anything/link/cli.py" doorkeeper-wait --timeout 1800',
+            '然后只回复「已就绪」，结束本轮。',
+            '',
+            '之后的规则：',
+            '- 每当收到以「【link 值守】」开头的文本（来自后台任务的返回，或来自用户消息），严格按它下面的说明执行，不要做它没要求的事。',
+            '- 每轮把该做的全部做完之后（包括最后一条按说明执行的命令），再用 Bash 以后台方式运行同一条 doorkeeper-wait --timeout 1800 命令一次，然后结束本轮。',
+            '- 若后台任务返回的是挂等超时或出错提示：不要做别的，重新以后台方式运行同一条 doorkeeper-wait --timeout 1800 命令，然后结束本轮。',
+        ]))
+        self.assertNotIn('CronCreate', text)
+        from link import cli
+        self.assertTrue(cli._is_opening_prompt(text))
+
+    def test_leave_prompt_harness_source_verbatim(self):
+        text = wake.leave_prompt_harness_source(
+            '171docker', '171docker', 'zcode', 'tok', '/usr/bin/python3',
+            '/root/.link_anything/link/cli.py', ['sess-a', 'sess-b'], 'sess-dk')
+        self.assertEqual(text, '\n'.join([
+            '你是 link_anything 171docker 机器上 zcode 部门的守护会话，操作者要删除这个 harness。请按下面的步骤收尾，不做任何别的事。',
+            '',
+            '第 1 步：对下面每一个会话各调用一次 SetSessionArchived（archived 填 true）：',
+            '- sess-a',
+            '- sess-b',
+            '',
+            '第 2 步：用 Bash 运行下面这条命令（报错也继续做第 3 步）：',
+            '"/usr/bin/python3" "/root/.link_anything/link/cli.py" doorkeeper-leave --machine 171docker --harness zcode --token tok',
+            '',
+            '第 3 步：对会话 sess-dk 调用 SetSessionArchived（archived 填 true）——这就是你自己的会话。',
+        ]))
+        self.assertNotIn('Cron', text)
+
+    def test_leave_prompt_harness_source_empty_sessions_and_bad_doorkeeper_sid(self):
+        text = wake.leave_prompt_harness_source(
+            '171docker', '171docker', 'zcode', 'tok', '/usr/bin/python3',
+            '/root/.link_anything/link/cli.py', [], None)
+        self.assertEqual(text, '\n'.join([
+            '你是 link_anything 171docker 机器上 zcode 部门的守护会话，操作者要删除这个 harness。请按下面的步骤收尾，不做任何别的事。',
+            '',
+            '第 1 步：对下面每一个会话各调用一次 SetSessionArchived（archived 填 true）：',
+            '（一个都没有就跳过这一步。）',
+            '',
+            '第 2 步：用 Bash 运行下面这条命令（报错也继续做第 3 步）：',
+            '"/usr/bin/python3" "/root/.link_anything/link/cli.py" doorkeeper-leave --machine 171docker --harness zcode --token tok',
+            '',
+            '第 3 步：对你自己这个会话调用 SetSessionArchived（archived 填 true）。',
+        ]))
+        # 不合法（not valid_key）的 doorkeeper_sid 同样是「你自己这个会话」那支
+        bad = wake.leave_prompt_harness_source(
+            '171docker', '171docker', 'zcode', 'tok', '/usr/bin/python3',
+            '/root/.link_anything/link/cli.py', [], '../bad')
+        self.assertTrue(bad.endswith(
+            '第 3 步：对你自己这个会话调用 SetSessionArchived（archived 填 true）。'))
+
     def test_render_jobs_ignores_harness_delete_requests(self):
         # Task 11：删 harness 的请求同样不进值守注入（认领只搬 agent／archive，登记走
         # doorkeeper-leave 销账）——整块跳过、0 项
