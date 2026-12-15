@@ -3,6 +3,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from link import wake
 from link.ported import write_json
@@ -672,6 +673,69 @@ class TestGate(_WakeTest):
         self.assertEqual(text, wake.projects_sync_block(self.PY, self.CLI) + '\n\n'
                          + wake.render_jobs([rec], self.PY, self.CLI, self.store, wait_follows=True)
                          + '\n\n' + wake.render_wait(self.PY, self.CLI))
+
+
+class TestDoorWait(_WakeTest):
+    """Task 7：gate 的认领＋拼装抽成 patrol_text，doorkeeper-wait 后台挂等。"""
+
+    PY, CLI = 'C:/py.exe', 'C:/cli.py'
+
+    def setUp(self):
+        super().setUp()
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        # 与 TestGate 同夹具：先建一份新鲜的项目注册表，免得同步块插进 jobs 段前
+        self.store.projects_add('a=%s=local' % UUID1)
+        self.store.projects_commit()
+
+    def _one_pending_agent_request(self):
+        """造一条可被认领的 agent 创建请求（同 TestGate.agent_request 的形状，无 machine → zcode 部门）。
+        编号固定住：相等回归用例拿两次注入文本逐字比，随机编号会让它们只差编号。"""
+        with mock.patch('link.store.new_id', return_value='req1'):
+            return self.store.write_request({
+                'kind': 'agent', 'harness': 'zcode', 'name': '张三', 'desc': '表单里的说明',
+                'caps_mode': 'manual', 'caps': [{'name': '表单能力', 'desc': '表单能力的说明'}]})
+
+    def test_patrol_text_equals_gate_injection(self):
+        # gate 重构的回归：同样的夹具下 gate(巡检提示) 的注入文本 == patrol_text(...)。
+        # 认领会把待办销账，所以两次调用各建一条待办（夹具照 TestGate 里建待办的样子）
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        self._one_pending_agent_request()
+        text = wake.patrol_text(self.store, 'zcode', 'py', 'cli', ts=1000.0)
+        self._one_pending_agent_request()
+        gate_text = wake.gate(self.store, 'sess_dk', wake.PATROL_PROMPT, 'py', 'cli', ts=1000.0)
+        self.assertEqual(text, gate_text)
+        self.assertEqual(wake.patrol_text(self.store, 'zcode', 'py', 'cli', ts=1001.0), None)  # 空 → None
+        self.assertIsInstance(wake.gate(self.store, 'sess_dk', wake.PATROL_PROMPT, 'py', 'cli',
+                                        ts=1002.0), wake.Blocked)
+
+    def test_doorkeeper_wait_returns_jobs_text(self):
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        self._one_pending_agent_request()
+        text = wake.doorkeeper_wait(self.store, 'sess_dk', 'py', 'cli', timeout=5.0)
+        self.assertTrue(text.startswith('【link 值守】有 1 项操作待执行'))
+
+    def test_doorkeeper_wait_timeout_hint_and_heartbeat(self):
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        now = [0.0]
+        text = wake.doorkeeper_wait(self.store, 'sess_dk', 'py', 'cli', timeout=35.0,
+                                    sleep=lambda s: now.__setitem__(0, now[0] + s),
+                                    clock=lambda: now[0])
+        self.assertEqual(text, wake.WAIT_TIMEOUT_HINT)
+        # 心跳：0 秒盖一次，到 30 秒又盖一次（≤ HEARTBEAT_INTERVAL），35 秒超时不再盖
+        self.assertAlmostEqual(self.store.doorkeeper_of('zcode')['last_patrol'], 30.0, places=3)
+
+    def test_doorkeeper_wait_stops_when_doorkeeper_changes(self):
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        self.store.set_harness_doorkeeper('zcode', 'sess_other')   # 换了值守会话
+        text = wake.doorkeeper_wait(self.store, 'sess_dk', 'py', 'cli', timeout=5.0,
+                                    sleep=lambda s: None, clock=lambda: 0.0)
+        self.assertEqual(text, wake.WAIT_STOPPED_HINT)
+
+    def test_patrol_text_swallows_corrupt_request_file(self):
+        # Review Focus 4：非 UTF-8 请求文件不能让挂等抛异常（同 gate 的旧兜底）
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        (self.store.requests_dir / 'pending' / 'bad.json').write_bytes(b'\xff\xfe')
+        self.assertIsNone(wake.patrol_text(self.store, 'zcode', 'py', 'cli', ts=1000.0))
 
 
 class TestTemplates(unittest.TestCase):

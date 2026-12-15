@@ -1,6 +1,6 @@
 """cli：link_anything 命令行——agent 侧（register / send / inbox / me / caps / ask / answer / collect）、
 操作者侧（agents / connect / disconnect / graph / status / serve / install / hooks / doorkeeper / ui / tray）、
-值守会话侧（whoami / wake-wait / doorkeeper-join / doorkeeper-leave / request-done / projects-add / projects-commit）与 hook 入口。
+值守会话侧（whoami / wake-wait / doorkeeper-wait / doorkeeper-join / doorkeeper-leave / request-done / projects-add / projects-commit）与 hook 入口。
 
 操作者命令在 zcode 会话内一律拒绝（退出 2）。hook 永远放行：任何异常吞掉、写 log/hook-errors.log、exit 0；只有闸门拦下（wake.Blocked）时退出 2。
 PreToolUse 分支例外地往 stdout 打 allow JSON（autoperm）：link 会话（注册过的 agent／登记过的值守／新鲜预登记标记）自动放行，其余会话零输出——放行判定出错也按零输出处理，永不把调用方挂死。
@@ -461,6 +461,21 @@ def _cmd_wake_wait(args):
               '（由操作者在终端执行 doorkeeper --session <会话ID> 登记）。', file=sys.stderr)
         return 1
     print(json.dumps(wake.wait(store, timeout=args.timeout, sid=sid), ensure_ascii=False))
+    return 0
+
+
+def _cmd_doorkeeper_wait(args):
+    """doorkeeper-wait：source 版值守会话用后台 Bash 挂等本部门的待办/名单，
+    有事就打印注入文本并退出（退出即唤醒空闲会话），超时打印重挂提示。
+    只对登记的值守会话开放；挂等期间换了值守会话由 wake.doorkeeper_wait 返回停止提示。"""
+    sid = require_session()
+    if not sid:
+        return 1
+    store = _store()
+    if not wake.is_doorkeeper(store, sid):
+        print('错误：本会话不是登记的值守会话，不能挂等。', file=sys.stderr)
+        return 1
+    print(wake.doorkeeper_wait(store, sid, PY, SELF, timeout=args.timeout))
     return 0
 
 
@@ -1247,6 +1262,11 @@ def main(argv):
     w = sub.add_parser('wake-wait', help='（仅登记的值守会话）挂等唤醒请求，认领后打印名单')
     w.add_argument('--timeout', type=float, default=wake.WAIT_MAX,
                    help='挂等秒数（默认与上限 %d 秒；负数按 0 处理；NaN 按默认值）' % wake.WAIT_MAX)
+    dw = sub.add_parser('doorkeeper-wait',
+                        help='（仅登记的值守会话，用后台方式运行）挂等本部门的待办/名单：'
+                             '有事就打印注入文本并退出，超时打印重挂提示')
+    dw.add_argument('--timeout', type=float, default=wake.DOOR_WAIT_TIMEOUT,
+                    help='挂等秒数（默认 %.0f）' % wake.DOOR_WAIT_TIMEOUT)
     dj = sub.add_parser('doorkeeper-join',
                         help='（会话侧）贴话里的新会话凭建 harness 请求里的令牌自登记成守护会话')
     dj.add_argument('--machine', required=True, help='机器名（须与请求记录一致，本机就是 local）')
@@ -1366,6 +1386,8 @@ def main(argv):
         return _cmd_whoami(args)
     if args.cmd == 'wake-wait':
         return _cmd_wake_wait(args)
+    if args.cmd == 'doorkeeper-wait':
+        return _cmd_doorkeeper_wait(args)
     if args.cmd == 'doorkeeper-join':
         return _cmd_doorkeeper_join(args)
     if args.cmd == 'doorkeeper-leave':

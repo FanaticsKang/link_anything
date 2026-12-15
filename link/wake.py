@@ -166,6 +166,37 @@ def wait(store, timeout=WAIT_MAX, sleep=time.sleep, clock=now, sid=None):
         sleep(WAIT_POLL)
 
 
+DOOR_WAIT_TIMEOUT = 1800.0   # doorkeeper-wait 缺省挂等秒数
+HEARTBEAT_INTERVAL = 30.0    # 挂等期间每这么久盖一次巡检章（≤60，600 秒失联阈值留足余量）
+WAIT_TIMEOUT_HINT = '【link 值守】挂等超时：没有待办。请用 Bash 以后台方式重新运行同一条 doorkeeper-wait 命令，然后结束本轮。'
+WAIT_STOPPED_HINT = '【link 值守】本会话已不是值守会话，停止挂等。'
+
+
+def doorkeeper_wait(store, sid, py, cli, timeout=DOOR_WAIT_TIMEOUT, sleep=time.sleep, clock=now):
+    """doorkeeper-wait 的挂等（source 版值守用，会话没有 CronCreate）：每 WAIT_POLL 秒
+    重解一次值守身份与部门，按 HEARTBEAT_INTERVAL 盖巡检章，看本部门有没有可注入的
+    待办/名单/同步块——有就返回注入文本并退出（后台 Bash 任务退出即唤醒空闲会话）；
+    超时返回 WAIT_TIMEOUT_HINT；挂等期间本会话不再是值守会话（换了人）返回
+    WAIT_STOPPED_HINT。认领与拼装复用 patrol_text，挂等自己不另行认领。
+    负数超时按 0 处理（立刻看一眼再超时）；clock/sleep 注入给测试。"""
+    deadline = clock() + max(0.0, float(timeout))
+    last_stamp = None
+    while True:
+        dept = store.doorkeeper_by_session(sid)
+        if dept is None:
+            return WAIT_STOPPED_HINT
+        t = clock()
+        if last_stamp is None or t - last_stamp >= HEARTBEAT_INTERVAL:
+            store.update_harness_doorkeeper(dept, last_patrol=t)
+            last_stamp = t
+        text = patrol_text(store, dept, py, cli, ts=t, stamp=False)
+        if text is not None:
+            return text
+        if t >= deadline:
+            return WAIT_TIMEOUT_HINT
+        sleep(WAIT_POLL)
+
+
 def stuck(store):
     """「叫不醒」的 agent：连续被认领 MAX_ATTEMPTS 次以上。按名字排序。
     坏记录（读不出、不是字典、没有 name）跳过：一个坏文件不能让 status 崩溃。"""
@@ -231,41 +262,36 @@ def is_doorkeeper(store, sid):
     return store.doorkeeper_by_session(sid) is not None
 
 
-def gate(store, sid, prompt, py, cli, ts=None):
-    """UserPromptSubmit 的闸门。不是巡检返回 None，其余 prompt 的行为完全不变。
+def patrol_text(store, dept, py, cli, ts=None, *, stamp=True):
+    """一次巡检的认领与拼装：认领本部门的唤醒名单与待办、盖巡检章，返回注入文本；
+    三段（同步块/待办段/名单段）全空返回 None。
 
-    巡检落在未登记的会话：拦下，请求原地不动。
-    落在登记的值守会话（doorkeeper_by_session 反查它属于哪个部门）：认领并记一笔巡检时间
-    （拦与放都记，供 status 判断值守还在）；认领按部门——本部门的唤醒名单（claim）加本部门的
-    创建请求（claim_requests）。
-    名单与请求都空才拦。放行后值守要挂等的两种情形都起算本轮预算（wait_started）：有名单；
-    或待办里有一条会被真正建出来的「创建 agent」（create-then-wait——跳过的块不算，归档
-    不挂等；建 harness 的请求自 Task 10 起根本不是待办，见下面那段）。注入先待办段
-    （render_jobs）后名单（render_wake），两段之间空一行；只有
-    其一就只注入那一段。只有创建待办、没有名单时，待办段之后再接一段挂等段（render_wait）。
-    ui4：should_sync_projects(ts) 为 True（注册表过期且过了退避；判定与写全局尝试标记一体）
-    时同步块（projects_sync_block）是 parts[0]——先同步后待办/名单；三段全空才拦，安静系统
-    也靠这一轮建起注册表。
+    认领与记账都按部门（dept）：认领按部门——本部门的唤醒名单（claim）加本部门的
+    创建请求（claim_requests）；巡检时间盖在本部门的登记上（拦与放都记，供 status
+    判断值守还在）。名单与请求都空时只可能因注册表到期而注入同步块。
+    放行后值守要挂等的两种情形都起算本轮预算（wait_started）：有名单；或待办里有一条
+    会被真正建出来的「创建 agent」（create-then-wait——跳过的块不算，归档不挂等；
+    建 harness 的请求自 Task 10 起根本不是待办）。注入先待办段（render_jobs）后名单
+    （render_wake），两段之间空一行；只有其一就只注入那一段。只有创建待办、没有名单时，
+    待办段之后再接一段挂等段（render_wait）。ui4：should_sync_projects(ts) 为 True
+    （注册表过期且过了退避；判定与写全局尝试标记一体）时同步块（projects_sync_block）
+    是 parts[0]——先同步后待办/名单；三段全空才返回 None，安静系统也靠这一轮建起注册表。
 
     承接 Task 2 评审指针：pending 里解不成 UTF-8 的请求文件会让整轮认领抛
     UnicodeDecodeError（ValueError 子类）——这里接住（OSError 一并），这一轮的待办段按空
     处理：巡检照常走，唤醒名单不被一个手改文件扣为人质，坏文件留在原地等下一次巡检。
-    Task 10 起建 harness 的请求不是闸门的待办（认领只搬 agent／archive，登记走
-    doorkeeper-join、创建走 flows 流程线程）。
-    返回 str（注入文本）或 Blocked，由 cli 的 IO 层分别放行、退出 2。
+
+    stamp=False 不进巡检章：doorkeeper_wait 按 HEARTBEAT_INTERVAL 自己盖心跳章，
+    免得挂等每 WAIT_POLL 秒就把 last_patrol 重写一遍（闸门默认 stamp=True，行为不变）。
     """
-    if not is_patrol(prompt):
-        return None
-    dept = store.doorkeeper_by_session(sid)
-    if dept is None:
-        return Blocked('[link] 值守巡检：本会话不是登记的值守会话，本轮拦下。')
     ts = now() if ts is None else ts
     roster = claim(store, ts=ts, dept=dept)
     try:
         jobs = store.claim_requests(dept)
     except (ValueError, OSError):
         jobs = []  # 这一轮的待办按空处理：巡检继续，名单不被人质，坏文件留原地
-    store.update_harness_doorkeeper(dept, last_patrol=ts)
+    if stamp:
+        store.update_harness_doorkeeper(dept, last_patrol=ts)
     creates_agent = any(kind == 'agent' for kind, _block in _job_blocks(jobs, py, cli, store))
     guard = bool(roster) or creates_agent          # 本轮放行后值守要挂等
     parts = []
@@ -280,8 +306,28 @@ def gate(store, sid, prompt, py, cli, ts=None):
         else:
             parts.append(render_wake(roster, py, cli))
     if not parts:
-        return Blocked('[link] 值守巡检：没有待唤醒的 agent，也没有待执行的操作，本轮拦下。')
+        return None
     return '\n\n'.join(parts)
+
+
+def gate(store, sid, prompt, py, cli, ts=None):
+    """UserPromptSubmit 的闸门。不是巡检返回 None，其余 prompt 的行为完全不变。
+
+    认领与拼装在 `patrol_text`，闸门只判提示与拦下。
+    巡检落在未登记的会话：拦下，请求原地不动。
+    落在登记的值守会话（doorkeeper_by_session 反查它属于哪个部门）：交给 patrol_text
+    认领本部门的唤醒名单与创建请求、记巡检时间并拼装注入文本；三段全空才拦。
+    返回 str（注入文本）或 Blocked，由 cli 的 IO 层分别放行、退出 2。
+    """
+    if not is_patrol(prompt):
+        return None
+    dept = store.doorkeeper_by_session(sid)
+    if dept is None:
+        return Blocked('[link] 值守巡检：本会话不是登记的值守会话，本轮拦下。')
+    text = patrol_text(store, dept, py, cli, ts=ts)
+    if text is None:
+        return Blocked('[link] 值守巡检：没有待唤醒的 agent，也没有待执行的操作，本轮拦下。')
+    return text
 
 
 def patrol_stale(store, dept, ts=None, clock_offset=0.0):
