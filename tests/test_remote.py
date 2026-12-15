@@ -1034,6 +1034,9 @@ class TestPosix(_Home):
         with run_with([l for l in PROBE_POSIX if 'os=' not in l]):
             with self.assertRaisesRegex(remote.SshError, 'Linux'):
                 remote.posix_probe('h')
+        with run_with([l for l in PROBE_POSIX if 'python=' not in l]):
+            with self.assertRaisesRegex(remote.SshError, 'python3'):
+                remote.posix_probe('h')
         with run_with([l for l in PROBE_POSIX if 'pyver=' not in l]):
             with self.assertRaisesRegex(remote.SshError, '3.10'):
                 remote.posix_probe('h')
@@ -1075,6 +1078,8 @@ class TestPosix(_Home):
         self.assertEqual((rec['python'], rec['cli'], rec['config']),
                          ('/usr/bin/python3', '/root/.link_anything/link/cli.py',
                           '/root/.zcode/cli/config.json'))
+        self.assertEqual((rec['computer'], rec['python_version']),
+                         ('6cc3b9a62a0b', '3.10.18'))
         cmds = [c for c, _s in seen]
         self.assertTrue(cmds[0].startswith('mkdir -p /root/.link_anything'))
         self.assertIn('tar -C /root/.link_anything -xf -', cmds[1])
@@ -1083,18 +1088,45 @@ class TestPosix(_Home):
         self.assertEqual(json.loads(install)['python'], '/usr/bin/python3')
         mj = [s for c, s in seen if '/root/.link_anything/data/machine.json' in c][0]
         self.assertEqual(json.loads(mj)['kind'], 'source')
+        self.assertEqual(json.loads(mj)['machine'], '171docker')
         self.assertIn('hooks on', cmds[-2])
         self.assertIn('sync-probe', cmds[-1])
+
+    def test_install_remote_posix_rejects_empty_home(self):
+        machines.new_machine_record(self.store, '171docker', 'triton-docker')
+        info = {'os': 'Linux', 'user': 'root', 'home': '', 'python': '/usr/bin/python3',
+                'pyver': '3.10.18', 'config': '/root/.zcode/cli/config.json',
+                'server': '/root/.zcode/server', 'host': 'h'}
+        with mock.patch.object(remote, 'run_ssh') as rs:
+            with self.assertRaisesRegex(remote.SshError, r'\$HOME'):
+                remote.install_remote_posix(self.store, '171docker', info=info)
+        rs.assert_not_called()
 
     def test_install_remote_posix_failures(self):
         machines.new_machine_record(self.store, '171docker', 'triton-docker')
         info = {'os': 'Linux', 'user': 'root', 'home': '/root', 'python': '/usr/bin/python3',
                 'pyver': '3.10.18', 'config': '/root/.zcode/cli/config.json',
                 'server': '/root/.zcode/server', 'host': 'h'}
-        with mock.patch.object(remote, 'run_ssh', return_value=(1, '', 'disk full')):
+
+        # (a) mkdir 成功后 tar 失败
+        def fail_tar(host, port, key, command, stdin=None, timeout=20.0):
+            if command.startswith('mkdir -p '):
+                return (0, '', '')
+            return (1, '', 'disk full')
+        with mock.patch.object(remote, 'run_ssh', side_effect=fail_tar):
             with self.assertRaisesRegex(remote.SshError, '代码包'):
                 remote.install_remote_posix(self.store, '171docker', info=info)
 
+        # (b) mkdir 与 tar 成功后写 install.json 失败
+        def fail_json(host, port, key, command, stdin=None, timeout=20.0):
+            if 'install.json' in command:
+                return (1, '', 'read-only file system')
+            return (0, '', '')
+        with mock.patch.object(remote, 'run_ssh', side_effect=fail_json):
+            with self.assertRaisesRegex(remote.SshError, 'install.json'):
+                remote.install_remote_posix(self.store, '171docker', info=info)
+
+        # (c) 装钩子失败
         def fail_hooks(host, port, key, command, stdin=None, timeout=20.0):
             if 'hooks on' in command:
                 return (1, '', 'no config')
@@ -1103,4 +1135,13 @@ class TestPosix(_Home):
             return (0, '', '')
         with mock.patch.object(remote, 'run_ssh', side_effect=fail_hooks):
             with self.assertRaisesRegex(remote.SshError, '钩子'):
+                remote.install_remote_posix(self.store, '171docker', info=info)
+
+        # (d) 其余都成功、sync-probe 回的机器前缀不对
+        def wrong_probe(host, port, key, command, stdin=None, timeout=20.0):
+            if 'sync-probe' in command:
+                return (0, 'LINK_SYNC_PROBE machine=WRONG python=3.10', '')
+            return (0, '', '')
+        with mock.patch.object(remote, 'run_ssh', side_effect=wrong_probe):
+            with self.assertRaisesRegex(remote.SshError, '自检'):
                 remote.install_remote_posix(self.store, '171docker', info=info)

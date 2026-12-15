@@ -172,7 +172,9 @@ def _wait_for_sync(store, rid, machine, d):
 
 def run_create(store, rid, deps=None) -> str:
     """新建 harness 的流程，返回停在的那一步（'paste' 或 'failed'；请求中途没了给
-    'gone'）。deps 注入远端依赖（见 _deps）。步骤：①本机确认装了 link，停在贴话；
+    'gone'）。machine_kind == 'source' 时交给 _run_create_source（ssh 项目源：连接→
+    POSIX 探环境→stdin 送代码包部署→等同步→贴话）。deps 注入远端依赖（见 _deps）。
+    其余步骤：①本机确认装了 link，停在贴话；
     ②对面①连接：挑定密钥、免密不通就弹部署公钥的窗口；③探环境：新机器按对面的
     计算机名现取名字、落机器记录；④那台机器上已有这种 harness 就拦下；⑤对面②部署；
     ⑥对面③等同步：机器记录的 last_sync 不早于 deployed_at 才算对面拿到了正本；
@@ -331,8 +333,10 @@ def _run_create_source(store, rid, d) -> str:
             if machines.get_machine(store, slug) is not None:
                 fail(store, rid, 'deploy', '已有同名机器：%s' % slug)
                 return 'failed'
-            machines.new_machine_record(store, slug, host, port, key)
-            machines.update_machine(store, slug, kind='source', computer=info.get('host') or '',
+            # 先定下步名再落记录：两次写之间出错也记在「部署」步，重试按 source 记录接上
+            step = 'deploy'
+            machines.new_machine_record(store, slug, host, port, key, kind='source')
+            machines.update_machine(store, slug, computer=info.get('host') or '',
                                     python=info['python'],
                                     cli=info['home'] + '/.link_anything/link/cli.py',
                                     config=info['config'], python_version=info.get('pyver') or '',

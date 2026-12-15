@@ -472,7 +472,8 @@ def _machines_section(store) -> list[dict]:
                       'host': host if isinstance(host, str) else None,
                       'port': port if _finite_number(port) else None,
                       'phase': phase if isinstance(phase, str) else None,
-                      'kind': rec.get('kind') if isinstance(rec.get('kind'), str) and rec.get('kind') else None,
+                      'kind': (rec.get('kind') if isinstance(rec.get('kind'), str)
+                               and rec.get('kind') else None),
                       'sync': healthy['state'], 'reason': healthy['reason'],
                       'last_sync': healthy['last_sync'], 'clock_offset': healthy['clock_offset']})
     items.sort(key=lambda item: item['machine'])

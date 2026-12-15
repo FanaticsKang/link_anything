@@ -167,7 +167,7 @@ class Store:
         machine = rec.get('machine') if isinstance(rec, dict) else None
         return machine if isinstance(machine, str) and machine else None
 
-    def machine_kind(self):
+    def machine_kind(self) -> str:
         """本机机器类别（machine.json 的 kind 字段）：文件在、是对象、kind 是非空字符串
         才给；文件不在、读不出、不成形都给 ''。与 machine_token 同样每次读盘、不缓存。"""
         try:

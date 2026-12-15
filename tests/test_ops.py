@@ -448,6 +448,7 @@ class TestRequestHarness(_NamesFileTest):
         with self.assertRaises(ops.Invalid):   # 已有同名机器记录：source 不重装
             ops.request_harness(self.store, 'EXISTING', 'zcode', host='kang@x',
                                 machine_kind='source')
+        self.assertEqual(self.store.pending_requests(), [])
 
     def test_ssh_target_whitelist(self):
         # F1：host 随后裸放进 ssh 的 argv 末位（以 - 开头会被 ssh 当选项）、还进过部署公钥

@@ -2,9 +2,11 @@
 
 文件前部是安装一段：把代码装到 ~/.link_anything、写 install.json、hooks on 把本机
 钩子指过去（install_local，两台机器同一套三步）。中间是 ssh 一段：拼 ssh 命令行、
-跑 ssh（run_ssh）、探对面的环境（probe）。接着是对面安装一段：中心的代码包经反向
-隧道送到对面解开（FileServer／fetch_file）、对面没有 Python 就送官方便携版
-（ensure_python）、install_remote／uninstall_remote 是对面装与卸的整条流程。最后是
+跑 ssh（run_ssh）、探对面的环境（probe）。接着是对面安装一段：Windows 对面的代码
+包经反向隧道送到对面解开（FileServer／fetch_file）、对面没有 Python 就送官方便携版
+（ensure_python）、install_remote／uninstall_remote 是对面装与卸的整条流程；POSIX
+对面（ssh 项目源）走另一条 stdin 路径：install_remote_posix 把代码包经 ssh 标准
+输入 tar 解开、写 install.json 与 machine.json、hooks on、sync-probe 自检。最后是
 公钥部署（pop_key_deploy——密码只经操作者的手，link 不读、不传、不存）与本机
 ~/.ssh 的几个读法。各 PowerShell 脚本的正文只含 ASCII（经 UTF-16LE base64 传过去，
 不依赖对面的代码页）。
@@ -902,7 +904,10 @@ def install_remote_posix(store, machine, host=None, port=None, key=None, info=No
     port = port if port is not None else rec.get('port')
     key = key if key is not None else rec.get('key')
     info = info or posix_probe(host, port, key)
-    home = info['home']
+    home = info.get('home')
+    if not isinstance(home, str) or not home:
+        raise SshError('对面没有 $HOME，无法确定安装目录')
+    home = home.rstrip('/')
     root = home + '/.link_anything'
     py = info['python']
     cli = root + '/link/cli.py'
@@ -915,8 +920,7 @@ def install_remote_posix(store, machine, host=None, port=None, key=None, info=No
                             python_version=info.get('pyver', ''), phase='deploying')
     rc, _out, err = run_ssh(host, port, key, 'mkdir -p ' + shlex.quote(root))
     if rc != 0:
-        raise SshError('对面建目录失败：' + (clean_stderr(err) or '退出码 %d' % rc)
-                       + '（代码包送不过去）')
+        raise SshError('对面建目录失败：' + (clean_stderr(err) or '退出码 %d' % rc))
     rc, _out, err = run_ssh(host, port, key, 'tar -C %s -xf -' % shlex.quote(root),
                             stdin=tar_link_dir(), timeout=120.0)
     if rc != 0:

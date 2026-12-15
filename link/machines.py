@@ -65,12 +65,13 @@ def _sync_path(store, machine):
     return store.sync_dir / (machine_slug(machine) + '.json')
 
 
-def new_machine_record(store, machine, host, port=None, key=None) -> dict:
+def new_machine_record(store, machine, host, port=None, key=None, kind=None) -> dict:
     """新建并落盘一条机器记录：MACHINE_FIELDS 与 SYNC_FIELDS 的每个键都在——界面
     不用判键在不在。phase 从等输密码起步，钩子没装，同步健康是 none；host／port／
-    key 照给（port 与 key 缺着就是 ssh 的默认端口与默认密钥）。"""
+    key 照给（port 与 key 缺着就是 ssh 的默认端口与默认密钥）；kind 给了就在这第一
+    次写里落定（source 记录不必分两次写，崩在两次写之间不会留下半份记录）。"""
     rec = dict.fromkeys(MACHINE_FIELDS)
-    rec.update(machine=machine, host=host, port=port, key=key,
+    rec.update(machine=machine, host=host, port=port, key=key, kind=kind,
                hooks_installed=False, phase='awaiting_password', created_at=now())
     rec.update(sync='none', reason=None, last_sync=None, clock_offset=0.0)
     with locked(store.machines_dir):

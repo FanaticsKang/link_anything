@@ -335,7 +335,18 @@ class TestRunCreate(_Flow):
         rec = ops.request_harness(self.store, '171docker', 'zcode', host='triton-docker',
                                   machine_kind='source')
         deps = self.deps()
+        before = []
+        real_install = self._installed_posix
+
+        def install(store, machine, info=None):
+            m = machines.get_machine(store, machine)
+            before.append((m['kind'], m['phase']))
+            return real_install(store, machine, info=info)
+
+        deps['install_remote_posix'] = mock.Mock(side_effect=install)
         self.assertEqual(flows.run_create(self.store, rec['id'], deps), 'paste')
+        # 部署开始（install_remote_posix 被调到时）记录已是 source、部署中——一次写完
+        self.assertEqual(before, [('source', 'deploying')])
         mrec = machines.get_machine(self.store, '171docker')
         self.assertEqual((mrec['kind'], mrec['phase'], mrec['python'], mrec['cli']),
                          ('source', 'ready', '/usr/bin/python3',
@@ -345,6 +356,28 @@ class TestRunCreate(_Flow):
                                                     str(self.ssh / 'id_ed25519'))
         deps['install_remote_posix'].assert_called_once_with(self.store, '171docker',
                                                              info=POSIX_PROBE)
+
+    def test_source_recovers_from_record_written_only_once(self):
+        # 第一次写机器记录后就崩（kind=source、phase=awaiting_password、没有 python/cli），
+        # 请求停在「部署」步：重试必须按同一份 source 记录接上并重新部署，而不是报
+        # 「已有同名机器」
+        rec = ops.request_harness(self.store, '171docker', 'zcode', host='triton-docker',
+                                  machine_kind='source')
+        machines.new_machine_record(self.store, '171docker', 'triton-docker', kind='source')
+        half = machines.get_machine(self.store, '171docker')
+        self.assertEqual((half['kind'], half['phase'], half['python'], half['cli']),
+                         ('source', 'awaiting_password', None, None))
+        self.store.update_request(rec['id'], step='deploy', failed='deploy', note='中断了')
+        deps = self.deps()
+        self.assertEqual(flows.run_create(self.store, rec['id'], deps), 'paste')
+        deps['test_login'].assert_called_once()
+        deps['posix_probe'].assert_called_once()
+        deps['install_remote_posix'].assert_called_once_with(self.store, '171docker',
+                                                             info=POSIX_PROBE)
+        mrec = machines.get_machine(self.store, '171docker')
+        self.assertEqual((mrec['kind'], mrec['phase'], mrec['hooks_installed']),
+                         ('source', 'ready', True))
+        self.assertEqual(self.store.request_any(rec['id'])['step'], 'paste')
 
     def test_source_create_login_failure(self):
         rec = ops.request_harness(self.store, '171docker', 'zcode', host='triton-docker',
