@@ -173,9 +173,10 @@ def _decode_remote(data):
 
 def run_ssh(host, port=None, key=None, command=None, stdin=None, timeout=20.0):
     """跑一条 ssh 命令，返回 (退出码, stdout, stderr)；输出经 _decode_remote 解码。
-    超时抛 SshError('超时')——subprocess.run 超时自己会杀掉进程。stdin
-    不要拿来送数据：真机实测对面的 sshd 上经标准输入送数据会卡死／截断（Task 6
-    改走反向隧道）。"""
+    超时抛 SshError('超时')——subprocess.run 超时自己会杀掉进程。给 Windows 对方机
+    时 stdin 不要拿来送数据：真机实测那台 sshd 上经标准输入送数据会卡死／截断
+    （Task 6 改走反向隧道）；本 ZCode 的 ssh 项目源对端是 Linux 容器，其 sshd 的
+    标准输入可用，install_remote_posix 用它送 tar 与 JSON（spec §3.7）。"""
     import subprocess
     argv = ssh_argv(host, port, key, command)
     try:
