@@ -19,6 +19,9 @@ from tests.fakessh import Chain
 
 PROBE = {'computer': 'OFFICE-PC', 'userprofile': 'C:/Users/kang', 'python': 'C:/py/python.exe',
          'pyver': '3.12.9', 'config': 'C:/Users/kang/.zcode/cli/config.json'}
+POSIX_PROBE = {'os': 'Linux', 'user': 'root', 'home': '/root', 'python': '/usr/bin/python3',
+               'pyver': '3.10.18', 'config': '/root/.zcode/cli/config.json',
+               'server': '/root/.zcode/server', 'host': '6cc3b9a62a0b'}
 # 假 ~/.ssh 里那把公钥的内容：pop_key_deploy 收到的就是这一行（F2 起 read_pubkey 有
 # 形状校验：第二段得是 base64——替换掉早先带中文的假值）
 FAKE_PUB = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFl1nk'
@@ -55,6 +58,8 @@ class _Flow(unittest.TestCase):
                 'pop_key_deploy': mock.Mock(),
                 'probe': mock.Mock(return_value=PROBE),
                 'install_remote': mock.Mock(side_effect=self._installed),
+                'posix_probe': mock.Mock(return_value=POSIX_PROBE),
+                'install_remote_posix': mock.Mock(side_effect=self._installed_posix),
                 'uninstall_remote': mock.Mock(return_value=True),
                 'new_key': mock.Mock(return_value='link_ed25519'),
                 'key_has_passphrase': mock.Mock(return_value=False),
@@ -64,6 +69,12 @@ class _Flow(unittest.TestCase):
 
     @staticmethod
     def _installed(store, machine, info=None):
+        machines.update_machine(store, machine, hooks_installed=True, phase='ready', deployed_at=1.0)
+        machines.update_sync(store, machine, sync='online', last_sync=2.0)
+        return machines.get_machine(store, machine)
+
+    @staticmethod
+    def _installed_posix(store, machine, info=None):
         machines.update_machine(store, machine, hooks_installed=True, phase='ready', deployed_at=1.0)
         machines.update_sync(store, machine, sync='online', last_sync=2.0)
         return machines.get_machine(store, machine)
@@ -92,6 +103,24 @@ class TestOpeningText(_Flow):
         machines.new_machine_record(self.store, 'OFFICE-PC', 'kang@office-pc')
         with self.assertRaisesRegex(RuntimeError, '机器记录里没有对面的安装信息：OFFICE-PC'):
             flows.hook_paths_for(self.store, 'OFFICE-PC')
+
+    def test_source_text_uses_source_template(self):
+        machines.new_machine_record(self.store, '171docker', 'triton-docker')
+        machines.update_machine(self.store, '171docker', kind='source',
+                                python='/usr/bin/python3',
+                                cli='/root/.link_anything/link/cli.py')
+        text = flows.opening_text(self.store, '171docker', 'zcode', 'tok')
+        self.assertIn('doorkeeper-wait --timeout 1800', text)
+        self.assertNotIn('CronCreate', text)
+
+    def test_source_leave_text_uses_source_template(self):
+        machines.new_machine_record(self.store, '171docker', 'triton-docker')
+        machines.update_machine(self.store, '171docker', kind='source',
+                                python='/usr/bin/python3',
+                                cli='/root/.link_anything/link/cli.py')
+        text = flows.leave_text(self.store, '171docker', 'zcode', 'tok', ['sess-a'], 'sess-dk')
+        self.assertIn('doorkeeper-leave --machine 171docker --harness zcode --token tok', text)
+        self.assertNotIn('Cron', text)
 
 
 class TestFlowViews(_Flow):
@@ -164,6 +193,15 @@ class TestFlowViews(_Flow):
     def test_render_jobs_ignores_harness_requests(self):
         jobs = [{'id': '1-a', 'kind': 'harness', 'harness': 'zcode', 'token': 't', 'machine': 'local'}]
         self.assertTrue(wake.render_jobs(jobs, 'py', 'cli').startswith('【link 值守】有 0 项操作待执行：'))
+
+    def test_source_flow_view_has_all_five_steps_and_source_text(self):
+        rec = ops.request_harness(self.store, '171docker', 'zcode', host='triton-docker',
+                                  machine_kind='source')
+        self.assertEqual(flows.run_create(self.store, rec['id'], self.deps()), 'paste')
+        [flow] = flows.flow_views(self.store)
+        self.assertEqual([s['key'] for s in flow['steps']],
+                         ['key', 'deploy', 'sync', 'paste', 'join'])
+        self.assertIn('doorkeeper-wait', flow['text'])
 
 
 class TestRunCreate(_Flow):
@@ -292,6 +330,47 @@ class TestRunCreate(_Flow):
         self.assertEqual((again['failed'], again['note']), ('key', '只有公钥没有私钥：orphan'))
         deps['key_has_passphrase'].assert_not_called()
         deps['pop_key_deploy'].assert_not_called()
+
+    def test_source_create_happy_path(self):
+        rec = ops.request_harness(self.store, '171docker', 'zcode', host='triton-docker',
+                                  machine_kind='source')
+        deps = self.deps()
+        self.assertEqual(flows.run_create(self.store, rec['id'], deps), 'paste')
+        mrec = machines.get_machine(self.store, '171docker')
+        self.assertEqual((mrec['kind'], mrec['phase'], mrec['python'], mrec['cli']),
+                         ('source', 'ready', '/usr/bin/python3',
+                          '/root/.link_anything/link/cli.py'))
+        self.assertEqual(self.store.request_any(rec['id'])['step'], 'paste')
+        deps['posix_probe'].assert_called_once_with('triton-docker', None,
+                                                    str(self.ssh / 'id_ed25519'))
+        deps['install_remote_posix'].assert_called_once()
+
+    def test_source_create_login_failure(self):
+        rec = ops.request_harness(self.store, '171docker', 'zcode', host='triton-docker',
+                                  machine_kind='source')
+        deps = self.deps(test_login=mock.Mock(return_value=False))
+        self.assertEqual(flows.run_create(self.store, rec['id'], deps), 'failed')
+        r = self.store.request_any(rec['id'])
+        self.assertEqual((r['step'], r['failed']), ('key', 'key'))
+        self.assertIn('ssh 连接不通', r['note'])
+        self.assertIsNone(machines.get_machine(self.store, '171docker'))
+
+    def test_source_create_probe_failure_reports_reason(self):
+        rec = ops.request_harness(self.store, '171docker', 'zcode', host='triton-docker',
+                                  machine_kind='source')
+        deps = self.deps(posix_probe=mock.Mock(side_effect=remote.SshError(
+            '对面没有 ZCode 的配置文件：$HOME/.zcode/cli/config.json')))
+        self.assertEqual(flows.run_create(self.store, rec['id'], deps), 'failed')
+        r = self.store.request_any(rec['id'])
+        self.assertIn('ZCode 的配置文件', r['note'])
+
+    def test_source_create_name_collision_fails_at_deploy(self):
+        rec = ops.request_harness(self.store, '171docker', 'zcode', host='triton-docker',
+                                  machine_kind='source')
+        machines.new_machine_record(self.store, '171docker', 'triton-docker')  # 请求写完之后出现
+        self.assertEqual(flows.run_create(self.store, rec['id'], self.deps()), 'failed')
+        r = self.store.request_any(rec['id'])
+        self.assertEqual((r['step'], r['note']), ('deploy', '已有同名机器：171docker'))
 
     def test_cancel_during_probe_or_deploy_spares_the_machine_record(self):
         # 弹窗／部署等待期间被取消（请求没了）：流程收手返回 'gone'，不再写机器记录、不再部署

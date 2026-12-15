@@ -48,6 +48,8 @@ def _deps(override=None) -> dict:
          'pop_key_deploy': remote.pop_key_deploy,
          'probe': remote.probe,
          'install_remote': remote.install_remote,
+         'posix_probe': remote.posix_probe,
+         'install_remote_posix': remote.install_remote_posix,
          'uninstall_remote': remote.uninstall_remote,
          'new_key': remote.new_key,
          'key_has_passphrase': remote.key_has_passphrase,
@@ -82,11 +84,23 @@ def hook_paths_for(store, machine) -> tuple:
     return py, cli
 
 
+def _is_source(store, machine) -> bool:
+    """那台机器是不是 ssh 项目源（机器记录 kind='source'）：贴话用 source 版模板。
+    本机（'local' 或缺省）永远不是。"""
+    if norm_machine(machine) == LOCAL:
+        return False
+    return (machines.get_machine(store, machine) or {}).get('kind') == 'source'
+
+
 def opening_text(store, machine, harness, token) -> str:
     """贴给那台机器上新 ZCode 会话的开场白（对话框里的一段话）：首句点明是哪台机器
-    哪个部门的守护会话，第 1 步的 doorkeeper-join 带 machine、harness 与登记令牌。"""
+    哪个部门的守护会话，第 1 步的 doorkeeper-join 带 machine、harness 与登记令牌。
+    source 机器用没有 CronCreate 的 source 版模板（后台挂等 doorkeeper-wait）。"""
     from link import wake   # 函数内 import（模块头注明的纪律）
     py, cli = hook_paths_for(store, machine)
+    if _is_source(store, machine):
+        return wake.opening_prompt_harness_source(machine_label(machine), machine, harness,
+                                                  token, py, cli)
     return wake.opening_prompt_harness(machine_label(machine), machine, harness, token, py, cli)
 
 
@@ -125,6 +139,37 @@ def _create_main(store, rid, deps):
             traceback.print_exc()
 
 
+def _pick_key(store, rid, d) -> str:
+    """没指定密钥时挑一把：~/.ssh 里现成的第一把（id_ed25519 优先），一把都没有就
+    现建 link_ed25519；选定的私钥路径记回请求，重试不再重挑。"""
+    from link import remote   # 函数内 import（模块头注明的纪律）
+    names = remote.pubkey_choices()
+    name = ('id_ed25519' if 'id_ed25519' in names
+            else names[0] if names else d['new_key']())
+    key = str(remote.ssh_dir() / name)
+    store.update_request(rid, key=key)
+    return key
+
+
+def _wait_for_sync(store, rid, machine, d):
+    """对面③等同步——机器记录的 last_sync 不早于 deployed_at 才算对面上拿到了中心的全量。
+    router 不在线时把原因写在请求上（只写一次），一直等、不超时。请求中途没了返回
+    'gone'，同步到了返回 None。"""
+    while True:
+        rec = store.request_any(rid)
+        if rec is None:
+            return 'gone'
+        mrec = machines.get_machine(store, machine) or {}
+        deployed = mrec.get('deployed_at') or 0.0
+        last = mrec.get('last_sync')
+        if isinstance(last, (int, float)) and last >= deployed:
+            return None
+        if not store.router_alive() and rec.get('note') != 'router 不在线':
+            # 同一个原因只写一次：这一秒一轮的等待整晚会把请求文件反复落盘几千次
+            store.update_request(rid, note='router 不在线')
+        d['sleep'](1.0)
+
+
 def run_create(store, rid, deps=None) -> str:
     """新建 harness 的流程，返回停在的那一步（'paste' 或 'failed'；请求中途没了给
     'gone'）。deps 注入远端依赖（见 _deps）。步骤：①本机确认装了 link，停在贴话；
@@ -143,6 +188,8 @@ def run_create(store, rid, deps=None) -> str:
     # 第 1 步：本机——确认本机装了 link（贴出去的命令要它的 python 与 cli），停在贴话。
     # 注意 machine 为 None（新电脑，还没探到名字）不是本机：走下面的对面流程
     machine = rec.get('machine')
+    if rec.get('machine_kind') == 'source':
+        return _run_create_source(store, rid, d)
     if isinstance(machine, str) and norm_machine(machine) == LOCAL:
         try:
             hook_paths_for(store, LOCAL)
@@ -166,13 +213,7 @@ def run_create(store, rid, deps=None) -> str:
                 fail(store, rid, 'key', problem)
                 return 'failed'
             if not key:
-                # 没指定密钥：用 ~/.ssh 里现成的第一把（id_ed25519 优先），一把都没有就
-                # 现建 link_ed25519；选定的私钥路径记回请求，重试不再重挑
-                names = remote.pubkey_choices()
-                name = ('id_ed25519' if 'id_ed25519' in names
-                        else names[0] if names else d['new_key']())
-                key = str(remote.ssh_dir() / name)
-                store.update_request(rid, key=key)
+                key = _pick_key(store, rid, d)
             if not d['test_login'](host, port, key):
                 if not Path(key).is_file():
                     # 半套密钥（~/.ssh 里只剩 .pub，私钥没了）：不查的话 ssh-keygen 解不开
@@ -220,24 +261,74 @@ def run_create(store, rid, deps=None) -> str:
                 return 'gone'          # 部署最花时间、也最不该在取消之后照样做完：先查一次
             set_step(store, rid, 'deploy')
             d['install_remote'](store, machine, info=info)
-        # 第 6 步：对面③等同步——机器记录的 last_sync 不早于 deployed_at 才算对面上拿到
-        # 了中心的全量。router 不在线时把原因写在请求上，一直等、不超时
+        # 第 6 步：对面③等同步
         step = 'sync'
         set_step(store, rid, 'sync')
-        while True:
-            rec = store.request_any(rid)
-            if rec is None:
-                return 'gone'
-            mrec = machines.get_machine(store, machine) or {}
-            deployed = mrec.get('deployed_at') or 0.0
-            last = mrec.get('last_sync')
-            if isinstance(last, (int, float)) and last >= deployed:
-                break
-            if not store.router_alive() and rec.get('note') != 'router 不在线':
-                # 同一个原因只写一次：这一秒一轮的等待整晚会把请求文件反复落盘几千次
-                store.update_request(rid, note='router 不在线')
-            d['sleep'](1.0)
+        gone = _wait_for_sync(store, rid, machine, d)
+        if gone:
+            return gone
         # 第 7 步：停在贴话——贴出去的那段话由界面对话框经 opening_text 显示
+        set_step(store, rid, 'paste')
+        return 'paste'
+    except remote.SshError as e:
+        fail(store, rid, step, e.reason)
+        return 'failed'
+    except (ValueError, OSError) as e:
+        fail(store, rid, step, str(e))
+        return 'failed'
+
+
+def _run_create_source(store, rid, d) -> str:
+    """ssh 项目源的新建流程：连接（挑密钥、免密不通直接失败——不弹公钥窗口）→ 探明
+    POSIX 环境与命名 → 部署（install_remote_posix）→ 等同步 → 停在贴话。机器名由
+    请求给定（来源名字的规范化），探环境后不再改。返回停在的那一步。"""
+    from link import ops, remote   # 函数内 import（模块头注明的纪律）
+    rec = store.request_any(rid)
+    if rec is None:
+        return 'gone'
+    machine = rec.get('machine')
+    step = 'key'
+    try:
+        if not isinstance(machine, str) or not machine:
+            fail(store, rid, 'key', '记录里没有机器名')
+            return 'failed'
+        host, port, key = rec.get('host'), rec.get('port'), rec.get('key')
+        problem = ops._ssh_target_problem(host, port, key)
+        if problem:
+            fail(store, rid, 'key', problem)
+            return 'failed'
+        if not key:
+            key = _pick_key(store, rid, d)
+        if not d['test_login'](host, port, key):
+            fail(store, rid, 'key', 'ssh 连接不通：请先在本机终端确认能免密 ssh 到该目标')
+            return 'failed'
+        info = d['posix_probe'](host, port, key)
+        if store.request_any(rid) is None:
+            return 'gone'
+        slug = machines.machine_slug(machine)
+        problem = machines.slug_problem(slug, host, ops.this_machine(), store)
+        if problem:
+            fail(store, rid, 'deploy', problem)
+            return 'failed'
+        if machines.get_machine(store, slug) is not None:
+            fail(store, rid, 'deploy', '已有同名机器：%s' % slug)
+            return 'failed'
+        machines.new_machine_record(store, slug, host, port, key)
+        machines.update_machine(store, slug, kind='source', computer=info.get('host') or '',
+                                python=info['python'],
+                                cli=info['home'] + '/.link_anything/link/cli.py',
+                                config=info['config'], python_version=info.get('pyver') or '',
+                                phase='deploying')
+        step = 'deploy'
+        if store.request_any(rid) is None:
+            return 'gone'
+        set_step(store, rid, 'deploy')
+        d['install_remote_posix'](store, machine, info=info)
+        step = 'sync'
+        set_step(store, rid, 'sync')
+        gone = _wait_for_sync(store, rid, machine, d)
+        if gone:
+            return gone
         set_step(store, rid, 'paste')
         return 'paste'
     except remote.SshError as e:
@@ -304,6 +395,9 @@ def leave_text(store, machine, harness, token, sessions, doorkeeper_sid) -> str:
     from link.ported import valid_key
     py, cli = hook_paths_for(store, machine)
     sessions = [s for s in sessions if valid_key(s)]
+    if _is_source(store, machine):
+        return wake.leave_prompt_harness_source(machine_label(machine), machine, harness, token,
+                                                py, cli, sessions, doorkeeper_sid)
     return wake.leave_prompt_harness(machine_label(machine), machine, harness, token, py, cli,
                                      sessions, doorkeeper_sid)
 
