@@ -16,7 +16,7 @@ PHASES = ('awaiting_password', 'deploying', 'ready', 'idle')
 # 机器记录里归界面进程的字段；下面那组归 router——两组互不越界
 MACHINE_FIELDS = ('machine', 'host', 'port', 'key', 'computer', 'python', 'cli',
                   'config', 'hooks_installed', 'phase', 'created_at', 'deployed_at',
-                  'python_version')
+                  'python_version', 'kind')
 # 机器记录里归 router 的字段（同步健康：状态、原因、最近成功时间、时钟差）
 SYNC_FIELDS = ('sync', 'reason', 'last_sync', 'clock_offset')
 # 同步状态文件（sync/<机器名>.json）的缺省形状：文件不在、读不出时按这份算；
