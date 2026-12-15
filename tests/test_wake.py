@@ -3,6 +3,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from link import wake
 from link.ported import write_json
@@ -674,6 +675,69 @@ class TestGate(_WakeTest):
                          + '\n\n' + wake.render_wait(self.PY, self.CLI))
 
 
+class TestDoorWait(_WakeTest):
+    """Task 7：gate 的认领＋拼装抽成 patrol_text，doorkeeper-wait 后台挂等。"""
+
+    PY, CLI = 'C:/py.exe', 'C:/cli.py'
+
+    def setUp(self):
+        super().setUp()
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        # 与 TestGate 同夹具：先建一份新鲜的项目注册表，免得同步块插进 jobs 段前
+        self.store.projects_add('a=%s=local' % UUID1)
+        self.store.projects_commit()
+
+    def _one_pending_agent_request(self):
+        """造一条可被认领的 agent 创建请求（同 TestGate.agent_request 的形状，无 machine → zcode 部门）。
+        编号固定住：相等回归用例拿两次注入文本逐字比，随机编号会让它们只差编号。"""
+        with mock.patch('link.store.new_id', return_value='req1'):
+            return self.store.write_request({
+                'kind': 'agent', 'harness': 'zcode', 'name': '张三', 'desc': '表单里的说明',
+                'caps_mode': 'manual', 'caps': [{'name': '表单能力', 'desc': '表单能力的说明'}]})
+
+    def test_patrol_text_equals_gate_injection(self):
+        # gate 重构的回归：同样的夹具下 gate(巡检提示) 的注入文本 == patrol_text(...)。
+        # 认领会把待办销账，所以两次调用各建一条待办（夹具照 TestGate 里建待办的样子）
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        self._one_pending_agent_request()
+        text = wake.patrol_text(self.store, 'zcode', 'py', 'cli', ts=1000.0)
+        self._one_pending_agent_request()
+        gate_text = wake.gate(self.store, 'sess_dk', wake.PATROL_PROMPT, 'py', 'cli', ts=1000.0)
+        self.assertEqual(text, gate_text)
+        self.assertEqual(wake.patrol_text(self.store, 'zcode', 'py', 'cli', ts=1001.0), None)  # 空 → None
+        self.assertIsInstance(wake.gate(self.store, 'sess_dk', wake.PATROL_PROMPT, 'py', 'cli',
+                                        ts=1002.0), wake.Blocked)
+
+    def test_doorkeeper_wait_returns_jobs_text(self):
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        self._one_pending_agent_request()
+        text = wake.doorkeeper_wait(self.store, 'sess_dk', 'py', 'cli', timeout=5.0)
+        self.assertTrue(text.startswith('【link 值守】有 1 项操作待执行'))
+
+    def test_doorkeeper_wait_timeout_hint_and_heartbeat(self):
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        now = [0.0]
+        text = wake.doorkeeper_wait(self.store, 'sess_dk', 'py', 'cli', timeout=35.0,
+                                    sleep=lambda s: now.__setitem__(0, now[0] + s),
+                                    clock=lambda: now[0])
+        self.assertEqual(text, wake.WAIT_TIMEOUT_HINT)
+        # 心跳：0 秒盖一次，到 30 秒又盖一次（≤ HEARTBEAT_INTERVAL），35 秒超时不再盖
+        self.assertAlmostEqual(self.store.doorkeeper_of('zcode')['last_patrol'], 30.0, places=3)
+
+    def test_doorkeeper_wait_stops_when_doorkeeper_changes(self):
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        self.store.set_harness_doorkeeper('zcode', 'sess_other')   # 换了值守会话
+        text = wake.doorkeeper_wait(self.store, 'sess_dk', 'py', 'cli', timeout=5.0,
+                                    sleep=lambda s: None, clock=lambda: 0.0)
+        self.assertEqual(text, wake.WAIT_STOPPED_HINT)
+
+    def test_patrol_text_swallows_corrupt_request_file(self):
+        # Review Focus 4：非 UTF-8 请求文件不能让挂等抛异常（同 gate 的旧兜底）
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        (self.store.requests_dir / 'pending' / 'bad.json').write_bytes(b'\xff\xfe')
+        self.assertIsNone(wake.patrol_text(self.store, 'zcode', 'py', 'cli', ts=1000.0))
+
+
 class TestTemplates(unittest.TestCase):
     """ui3：render_jobs 与 opening_prompt_harness 的逐字模板（brief Step 3＋终审裁定）。
 
@@ -759,6 +823,70 @@ class TestTemplates(unittest.TestCase):
             % wake.PATROL_MARKER,
         ])
         self.assertEqual(opening, expected_opening)
+
+    def test_opening_prompt_harness_source_verbatim(self):
+        text = wake.opening_prompt_harness_source(
+            '171docker', '171docker', 'zcode', 'tok', '/usr/bin/python3',
+            '/root/.link_anything/link/cli.py')
+        self.assertEqual(text, '\n'.join([
+            '你是 link_anything 171docker 机器上 zcode 部门的守护会话。你不是 agent：不要注册、不要发消息、不要参与任何拓扑。',
+            '现在只做下面两步，不做任何别的事。',
+            '',
+            '第 1 步：用 Bash 运行下面这条命令：',
+            '"/usr/bin/python3" "/root/.link_anything/link/cli.py" doorkeeper-join --machine 171docker --harness zcode --token tok',
+            '',
+            '第 2 步：用 Bash 运行下面这条命令，并且设 run_in_background=true（后台运行，不要等它）：',
+            '"/usr/bin/python3" "/root/.link_anything/link/cli.py" doorkeeper-wait --timeout 1800',
+            '然后只回复「已就绪」，结束本轮。',
+            '',
+            '之后的规则：',
+            '- 每当收到以「【link 值守】」开头的文本（来自后台任务的返回，或来自用户消息），严格按它下面的说明执行，不要做它没要求的事。',
+            '- 每轮把该做的全部做完之后（包括最后一条按说明执行的命令），再用 Bash 以后台方式运行同一条 doorkeeper-wait --timeout 1800 命令一次，然后结束本轮。',
+            '- 若后台任务返回的是挂等超时或出错提示：不要做别的，重新以后台方式运行同一条 doorkeeper-wait --timeout 1800 命令，然后结束本轮。',
+        ]))
+        self.assertNotIn('CronCreate', text)
+        from link import cli
+        self.assertTrue(cli._is_opening_prompt(text))
+
+    def test_leave_prompt_harness_source_verbatim(self):
+        text = wake.leave_prompt_harness_source(
+            '171docker', '171docker', 'zcode', 'tok', '/usr/bin/python3',
+            '/root/.link_anything/link/cli.py', ['sess-a', 'sess-b'], 'sess-dk')
+        self.assertEqual(text, '\n'.join([
+            '你是 link_anything 171docker 机器上 zcode 部门的守护会话，操作者要删除这个 harness。请按下面的步骤收尾，不做任何别的事。',
+            '',
+            '第 1 步：对下面每一个会话各调用一次 SetSessionArchived（archived 填 true）：',
+            '- sess-a',
+            '- sess-b',
+            '',
+            '第 2 步：用 Bash 运行下面这条命令（报错也继续做第 3 步）：',
+            '"/usr/bin/python3" "/root/.link_anything/link/cli.py" doorkeeper-leave --machine 171docker --harness zcode --token tok',
+            '',
+            '第 3 步：对会话 sess-dk 调用 SetSessionArchived（archived 填 true）——这就是你自己的会话。',
+        ]))
+        self.assertNotIn('Cron', text)
+
+    def test_leave_prompt_harness_source_empty_sessions_and_bad_doorkeeper_sid(self):
+        text = wake.leave_prompt_harness_source(
+            '171docker', '171docker', 'zcode', 'tok', '/usr/bin/python3',
+            '/root/.link_anything/link/cli.py', [], None)
+        self.assertEqual(text, '\n'.join([
+            '你是 link_anything 171docker 机器上 zcode 部门的守护会话，操作者要删除这个 harness。请按下面的步骤收尾，不做任何别的事。',
+            '',
+            '第 1 步：对下面每一个会话各调用一次 SetSessionArchived（archived 填 true）：',
+            '（一个都没有就跳过这一步。）',
+            '',
+            '第 2 步：用 Bash 运行下面这条命令（报错也继续做第 3 步）：',
+            '"/usr/bin/python3" "/root/.link_anything/link/cli.py" doorkeeper-leave --machine 171docker --harness zcode --token tok',
+            '',
+            '第 3 步：对你自己这个会话调用 SetSessionArchived（archived 填 true）。',
+        ]))
+        # 不合法（not valid_key）的 doorkeeper_sid 同样是「你自己这个会话」那支
+        bad = wake.leave_prompt_harness_source(
+            '171docker', '171docker', 'zcode', 'tok', '/usr/bin/python3',
+            '/root/.link_anything/link/cli.py', [], '../bad')
+        self.assertTrue(bad.endswith(
+            '第 3 步：对你自己这个会话调用 SetSessionArchived（archived 填 true）。'))
 
     def test_render_jobs_ignores_harness_delete_requests(self):
         # Task 11：删 harness 的请求同样不进值守注入（认领只搬 agent／archive，登记走

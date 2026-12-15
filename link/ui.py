@@ -461,9 +461,9 @@ def _sync_fields(rec) -> dict:
 
 def _machines_section(store) -> list[dict]:
     """连过的机器（跨机器那期）：machines.list_machines 整理成 {machine, host, port, phase,
-    sync, reason, last_sync, clock_offset}，按机器名排序——页面的「连过的机器」，port 与
-    同步健康都要显示。host、phase 非字符串按 None，port 不是有限数字按 None；手改坏的
-    记录连自己是谁（machine）都不知道的不出块。"""
+    kind, sync, reason, last_sync, clock_offset}，按机器名排序——页面的「连过的机器」，port、
+    机器类型与同步健康都要显示。host、phase、kind 非字符串（或空串）按 None，port 不是
+    有限数字按 None；手改坏的记录连自己是谁（machine）都不知道的不出块。"""
     items = []
     for rec in machines.list_machines(store):
         name, host, phase, port = rec.get('machine'), rec.get('host'), rec.get('phase'), rec.get('port')
@@ -476,6 +476,8 @@ def _machines_section(store) -> list[dict]:
                       'host': host if isinstance(host, str) else None,
                       'port': port if _finite_number(port) else None,
                       'phase': phase if isinstance(phase, str) else None,
+                      'kind': (rec.get('kind') if isinstance(rec.get('kind'), str)
+                               and rec.get('kind') else None),
                       'sync': healthy['state'], 'reason': healthy['reason'],
                       'last_sync': healthy['last_sync'], 'clock_offset': healthy['clock_offset']})
     items.sort(key=lambda item: item['machine'])
@@ -1069,9 +1071,11 @@ class _Handler(BaseHTTPRequestHandler):
         （kind=harness，带登记令牌）进 requests/pending/，并起流程线程（flows.start_create——
         调用时才取模块属性，测试 patch link.flows.start_create 才拦得住），200 回 {'ok': True,
         'id': 请求编号}。请求体 {machine: 'local'|'new'|<机器名>, harness, host?, port?, key?,
-        machine_id?}：machine_id 是"连过的机器"里选中的那台（有它就以它当机器，host／port 从
-        机器记录里带）；key 缺或 null＝不传（ssh 默认那把），'new'＝专用密钥 ~/.ssh/link_ed25519，
-        别的名字必须是本机 ~/.ssh 里现成的公钥（否则 400 '没有这把密钥'）。校验（只支持 zcode、
+        machine_id?, machine_kind?}：machine_id 是"连过的机器"里选中的那台（有它就以它当机器，
+        host／port 从机器记录里带）；machine_kind='source' 表示对面是 ssh 项目源（交给 ops
+        按 source 校验并记进请求）；key 缺或 null＝不传（ssh 默认那把），'new'＝专用密钥
+        ~/.ssh/link_ed25519，别的名字必须是本机 ~/.ssh 里现成的公钥（否则 400 '没有这把密钥'）。
+        校验（只支持 zcode、
         目标机器上已有、新电脑在途等）是 ops 的事。错误约定（五条 harness 路由共用）：缺必备键
         400 '请求体不是 JSON 对象'（同旧写接口）；ops.Invalid 400 {'error': str(exc)}；ops.NotFound
         404；其余异常 500 固定句、原因进终端（同 _rename 的兜底）。"""
@@ -1097,7 +1101,8 @@ class _Handler(BaseHTTPRequestHandler):
             machine = req['machine_id'] if isinstance(req.get('machine_id'), str) \
                 and req['machine_id'] else req['machine']
             rec = ops.request_harness(self.server.store, machine, req['harness'],
-                                      req.get('host'), req.get('port'), key)
+                                      req.get('host'), req.get('port'), key,
+                                      machine_kind=req.get('machine_kind'))
             flows.start_create(self.server.store, rec['id'])
         except ops.Invalid as e:
             self._json(400, {'error': str(e)})

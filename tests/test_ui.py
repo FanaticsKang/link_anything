@@ -319,7 +319,7 @@ class _SnapshotTest(unittest.TestCase):
         self.assertEqual((snap['router_alive'], sorted(snap['errors'])),
                          (False, ['router.heartbeat', 'wakestate']))
         (self.store.wake_state_dir / 'A.json').unlink()
-        write_json(self.store.agents_dir / 'G.json', {'name': 'a<b', 'session_id': 'sid-G'})
+        write_json(self.store.agents_dir / 'G.json', {'name': 'a\x00b', 'session_id': 'sid-G'})
         snap = ui.snapshot(self.store, ts=1000.0)
         self.assertEqual(sorted(snap['errors']),
                          ['agents/G.json', 'router.heartbeat', 'wakestate'])
@@ -767,7 +767,7 @@ class _ServerTest(unittest.TestCase):
         body['name'] = 'AAA'                      # 按显示名排，它会跑到 BOX2 的前面
         self.assertEqual(self._rename(body)[0], 200)
         self.assertEqual([d['machine'] for d in ui.snapshot(self.server.store)['departments']],
-                         ['BOX2', ops.this_machine()])
+                         sorted(['BOX2', ops.this_machine()]))
 
     def test_rename_requires_token_and_host(self):
         raw = json.dumps({'harness': 'zcode', 'machine': 'x', 'name': 'y'}).encode('utf-8')
@@ -1619,7 +1619,8 @@ class TestPage(unittest.TestCase):
         # 本机已有 zcode 的红字）、进度与删除对话框（那段话＋复制＋兜底）、横带行与虚框行
         for needle in ('新建 harness', '另一台电脑', '新建一把', '本机已有 zcode，要先删除才能新建',
                        '复制这段话', '守护会话不在了，直接删记录', '删除 harness', '状态…',
-                       '建 harness：', '连接中', '请校时', 'state.harness_flows', 'state.machines'):
+                       '建 harness：', '连接中', '请校时', 'state.harness_flows', 'state.machines',
+                       '本 ZCode 的 ssh 项目源', '例如 171docker'):
             self.assertIn(needle, self.html, msg=needle)
         self.assertNotIn('新建部门', self.html)
 
@@ -1708,7 +1709,7 @@ class TestHarnessSnapshot(_SnapshotTest):
             snap = ui.snapshot(self.store)
         self.assertEqual(snap['machines'], [{
             'machine': 'OFFICE-PC', 'host': 'kang@office-pc', 'port': None, 'phase': 'awaiting_password',
-            'sync': 'none', 'reason': None, 'last_sync': None, 'clock_offset': 0.0}])
+            'kind': None, 'sync': 'none', 'reason': None, 'last_sync': None, 'clock_offset': 0.0}])
         by_machine = {d['machine_id']: d for d in snap['departments']}
         self.assertEqual(by_machine['OFFICE-PC']['projects'], ['对面项目'])
         self.assertEqual(by_machine['OFFICE-PC']['sync'],
@@ -1897,6 +1898,20 @@ class TestHarnessRoutes(_ServerTest):
             'machine': 'new', 'machine_id': 'OFFICE-PC', 'harness': 'zcode'})
         rec = self.store.request_any(body['id'])
         self.assertEqual((status, rec['machine'], rec['host'], rec['port']), (200, 'OFFICE-PC', 'kang@office-pc', 2200))
+
+    def test_harness_create_accepts_source_machine_kind(self):
+        with mock.patch('link.flows.start_create') as start:
+            status, body = self._write('/api/harness/create', {
+                'harness': 'zcode', 'machine': '171docker', 'machine_kind': 'source',
+                'host': 'triton-docker'})
+        self.assertEqual(status, 200)
+        [rec] = self.store.pending_requests()
+        self.assertEqual((rec['machine'], rec['machine_kind'], rec['host']),
+                         ('171docker', 'source', 'triton-docker'))
+        self.assertTrue(start.called)
+        status, _ = self._write('/api/harness/create', {
+            'harness': 'zcode', 'machine': '171docker', 'machine_kind': 'nope', 'host': 'x'})
+        self.assertEqual(status, 400)
 
     def test_create_key_must_exist_and_new_means_link_key(self):
         ssh = remote.ssh_dir()

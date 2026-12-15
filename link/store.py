@@ -59,6 +59,14 @@ PROJECTS_TITLE_MAX = 80
 # 严格 UUID（8-4-4-4-12 布局，36 位）：projectId 用；\A\Z 而非 ^$，尾随换行过不了
 _UUID_RE = re.compile(r'\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-'
                       r'[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z')
+# 项目条目的来源：本机 'local' 或远端源 remote:server:<小写 UUID>（严格格式）
+SOURCE_ID_RE = re.compile(
+    r'\A(?:local|remote:server:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\Z')
+
+
+def source_server_ok(value):
+    """项目条目的 source_server_id 是否合法：'local' 或严格格式的 remote:server:<uuid>。"""
+    return isinstance(value, str) and bool(SOURCE_ID_RE.match(value))
 
 
 def _edge_file(a, b):
@@ -78,7 +86,8 @@ def _check_project_title(title):
 
 def _check_project_entry(entry):
     """一个暂存条目的校验（commit 换正本前的把关）：必须是带合法标题、严格 UUID 的
-    project_id、且 source_server_id 恰为 'local'（本机项目）的对象，否则抛 ValueError。
+    project_id、且 source_server_id 合法（'local' 或严格格式的 remote:server:<uuid>）
+    的对象，否则抛 ValueError。
     add 写进暂存的条目天然过检；过不了的是手改坏的那类——拦在这里，不进正本。"""
     if not isinstance(entry, dict):
         raise ValueError('暂存里有不成形的项目条目：%r' % (entry,))
@@ -86,8 +95,8 @@ def _check_project_entry(entry):
     pid = entry.get('project_id')
     if not isinstance(pid, str) or not _UUID_RE.match(pid):
         raise ValueError('projectId 不是合法 UUID：%r' % (pid,))
-    if entry.get('source_server_id') != 'local':
-        raise ValueError('暂存里有非本机的项目条目：%r' % (entry,))
+    if not source_server_ok(entry.get('source_server_id')):
+        raise ValueError('暂存里有来源不对的项目条目：%r' % (entry,))
 
 
 def _request_claimable_by(rec: dict, dept: str) -> bool:
@@ -160,6 +169,16 @@ class Store:
             return None
         machine = rec.get('machine') if isinstance(rec, dict) else None
         return machine if isinstance(machine, str) and machine else None
+
+    def machine_kind(self) -> str:
+        """本机机器类别（machine.json 的 kind 字段）：文件在、是对象、kind 是非空字符串
+        才给；文件不在、读不出、不成形都给 ''。与 machine_token 同样每次读盘、不缓存。"""
+        try:
+            rec = read_json(self.root / 'machine.json')
+        except (ValueError, OSError):
+            return ''
+        kind = rec.get('kind') if isinstance(rec, dict) else None
+        return kind if isinstance(kind, str) and kind else ''
 
     def is_remote(self):
         """本数据根是不是对面（有 machine.json 就算）。"""
@@ -1134,15 +1153,15 @@ class Store:
     def project_by_title(self, title, machine=None) -> dict | None:
         """按标题找 machine 那台机器注册表里的项目（机器取法见 projects）：正本里第一个
         标题对得上且条目成形的项；没有返回 None（宽容读，见 projects）。读侧校验：标题
-        得是字符串、project_id 得过 _UUID_RE、source_server_id 得恰为 'local'——与写侧
-        _check_project_entry 同一套规矩（§5.9 的受控值不能只在写时把关，读时同样把关）。
+        得是字符串、project_id 得过 _UUID_RE、source_server_id 得合法（source_server_ok）
+        ——与写侧 _check_project_entry 同一套规矩（§5.9 的受控值不能只在写时把关，读时同样把关）。
         手改坏但标题恰好对得上的条目按「查不到→跳过」走：缺键的条目若照旧命中，
         render_jobs 会 KeyError（整轮巡检 fail-closed），不成形的值更不该进值守注入。"""
         for p in self.projects(machine):
             if (isinstance(p.get('title'), str) and p.get('title') == title
                     and isinstance(p.get('project_id'), str)
                     and _UUID_RE.match(p['project_id'])
-                    and p.get('source_server_id') == 'local'):
+                    and source_server_ok(p.get('source_server_id'))):
                 return p
         return None
 
@@ -1184,8 +1203,9 @@ class Store:
     def projects_add(self, entry: str) -> str:
         """一条 "标题=projectId=sourceServerId" 进暂存（projects.staging.json）：从右侧按 =
         切两刀（rsplit('=', 2)），标题可含 =。标题非空、不超过 PROJECTS_TITLE_MAX、不含换行，
-        projectId 严格 UUID——不过抛 ValueError。source_server_id 不是 'local' 的是远端项目：
-        跳过不算错，返回「已跳过远端项目 X」。同标题后写覆盖先写；暂存里不成形的条目
+        projectId 严格 UUID——不过抛 ValueError。source_server_id 不合格式、或不是 'local'
+        但不是 source 机器（machine_kind() != 'source'）：跳过不算错，返回「已跳过远端项目 X」。
+        同标题后写覆盖先写；暂存里不成形的条目
         （手改混进的非对象）顺手滤掉，不让它卡死往后的每次 commit；暂存 mtime 距今超过
         PROJECTS_STAGING_FRESH 的是上轮残留，作废重建。持 root 锁读改写暂存。"""
         parts = entry.rsplit('=', 2)
@@ -1195,9 +1215,10 @@ class Store:
         _check_project_title(title)
         if not _UUID_RE.match(project_id):
             raise ValueError('projectId 不是合法 UUID：%r' % (project_id,))
-        if source_server_id != 'local':
+        if (not source_server_ok(source_server_id)
+                or (source_server_id != 'local' and self.machine_kind() != 'source')):
             return '已跳过远端项目 %s' % title
-        rec = {'title': title, 'project_id': project_id, 'source_server_id': 'local'}
+        rec = {'title': title, 'project_id': project_id, 'source_server_id': source_server_id}
         with locked(self.root):
             entries = [e for e in self._load_staging()
                        if isinstance(e, dict) and e.get('title') != title]

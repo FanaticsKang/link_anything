@@ -35,7 +35,15 @@ def _pid_alive(pid):
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
-    return True
+    except PermissionError:
+        return True
+    try:
+        with open('/proc/%d/stat' % pid, 'rb') as f:
+            stat = f.read().decode('ascii', 'replace')
+        state = stat.rsplit(')', 1)[1].split()[0]
+        return state != 'Z'
+    except (OSError, IndexError):
+        return True
 
 
 def _kill(pid):
@@ -415,6 +423,32 @@ class TestRequestHarness(_NamesFileTest):
         with self.assertRaisesRegex(bad, '那台电脑上已经有 zcode 了'):
             ops.request_harness(self.store, 'OFFICE-PC', 'zcode')
         self.assertEqual(len(self.store.pending_requests()), 1)   # 校验不过的什么都没写：只有 new 那条
+
+    def test_request_harness_source_records_machine_name(self):
+        rec = ops.request_harness(self.store, '171docker', 'zcode', host='triton-docker',
+                                  machine_kind='source')
+        self.assertEqual((rec['machine'], rec['machine_kind'], rec['host'], rec['step']),
+                         ('171docker', 'source', 'triton-docker', 'key'))
+        self.assertEqual(self.store.pending_requests()[0]['machine'], '171docker')
+
+    def test_request_harness_source_rejects_bad_input(self):
+        with self.assertRaises(ops.Invalid):
+            ops.request_harness(self.store, '171docker', 'zcode', host='triton-docker',
+                                machine_kind='carrier-pigeon')
+        for bad_name in ('', 'local', 'link', 'new', 'a__b', 'a b'):
+            with self.assertRaises(ops.Invalid, msg=bad_name):
+                ops.request_harness(self.store, bad_name, 'zcode', host='triton-docker',
+                                    machine_kind='source')
+        with self.assertRaises(ops.Invalid):
+            ops.request_harness(self.store, '171docker', 'zcode', machine_kind='source')  # 没 host
+        with self.assertRaises(ops.Invalid):
+            ops.request_harness(self.store, '171docker', 'zcode', host='-oProxyCommand=x',
+                                machine_kind='source')
+        machines.new_machine_record(self.store, 'EXISTING', 'kang@x')
+        with self.assertRaises(ops.Invalid):   # 已有同名机器记录：source 不重装
+            ops.request_harness(self.store, 'EXISTING', 'zcode', host='kang@x',
+                                machine_kind='source')
+        self.assertEqual(self.store.pending_requests(), [])
 
     def test_ssh_target_whitelist(self):
         # F1：host 随后裸放进 ssh 的 argv 末位（以 - 开头会被 ssh 当选项）、还进过部署公钥

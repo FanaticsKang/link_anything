@@ -395,25 +395,53 @@ def harness_taken(store, machine, harness, skip=None) -> bool:
     return False
 
 
-def request_harness(store, machine, harness, host=None, port=None, key=None) -> dict:
+def request_harness(store, machine, harness, host=None, port=None, key=None,
+                    machine_kind=None) -> dict:
     """把"新建 harness"的表单值校验后写一条建 harness 请求（kind=harness）进 pending，
     返回写下的完整记录。machine 是 'local'（本机）、'new'（还没连过的新电脑）或已有机器
     的机器名；host／port 是 ssh 目标（缺了取机器记录里的），key 是私钥文件路径（None＝
     ssh 默认那把）。登记令牌 token_urlsafe(24) 随请求下发：那台机器上的新 ZCode 会话跑
-    doorkeeper-join 时凭 harness、机器、令牌三样对上才登记。
+    doorkeeper-join 时凭 harness、机器、令牌三样对上才登记。machine_kind='source' 时
+    machine 是对面 ssh 项目源的名字（规范化后与原名相同、slug_problem 不报、还没有同名
+    机器记录），请求记下 machine_kind='source' 与来回的 ssh 目标；别的 machine_kind 值不收。
 
     校验不过抛 Invalid、一条都不写：machine 不是字符串（界面没送来机器）；harness 不在
     HARNESS_TYPES；ssh 目标／端口／密钥名过不了白名单（_ssh_target_problem——已知机器
     缺了取机器记录，记录里的值同样要过：手改坏的记录不得把怪值写进请求）；本机已有这种
     harness（harness_taken：agent 记录 ∪ 本机登记的值守 ∪ 在途请求）；'new' 没填 ssh
     目标，或已有一条 machine 为 None 的建 harness 请求在途；已有机器没有记录，或那台
-    机器上已有这种 harness。本机请求直接停在 'paste'（贴话），对面的从 'key'（连接）起步。"""
-    if not isinstance(machine, str):
+    机器上已有这种 harness。source 请求另要求机器名合法、还没有同名机器记录、填了 ssh
+    目标且白名单过得了、那台电脑上还没有这种 harness。本机请求直接停在 'paste'（贴话），
+    对面的从 'key'（连接）起步。"""
+    if machine_kind not in (None, 'source'):
+        raise Invalid('不支持的机器类型')
+    if machine_kind is None and not isinstance(machine, str):
         raise Invalid('请选择机器')   # 不是字符串：machine=='local' 等分支比不动，第一道就拦下
     if harness not in HARNESS_TYPES:
         raise Invalid('暂不支持这种 harness：只支持 zcode')
     token = new_token()
-    if machine == 'local':
+    if machine_kind == 'source':
+        from link import machines   # 函数内 import：不加重 ops 的顶层依赖（与 store 同纪律）
+        if (not isinstance(machine, str) or not machine
+                or machines.machine_slug(machine) != machine):
+            raise Invalid('机器名不合法')
+        slug = machines.machine_slug(machine)
+        problem = machines.slug_problem(slug, host, this_machine(), store)
+        if problem:
+            raise Invalid(problem)
+        if machines.get_machine(store, slug) is not None:
+            raise Invalid('已有同名机器：%s' % slug)
+        if not host:
+            raise Invalid('请填 ssh 目标')
+        problem = _ssh_target_problem(host, port, key)
+        if problem:
+            raise Invalid(problem)
+        if harness_taken(store, slug, harness):
+            raise Invalid('那台电脑上已经有 zcode 了')
+        rec = {'kind': 'harness', 'machine': slug, 'machine_kind': 'source',
+               'harness': harness, 'token': token, 'host': host, 'port': port,
+               'key': key, 'step': 'key', 'note': ''}
+    elif machine == 'local':
         if harness_taken(store, machine, harness):
             raise Invalid('本机已有 zcode，要先删除才能新建')
         rec = {'kind': 'harness', 'machine': machine, 'harness': harness, 'token': token,

@@ -700,8 +700,9 @@ class SshTransport:
             with FileServer() as fs:
                 fs.add('req.json', body)
                 url = 'http://127.0.0.1:%d%s' % (self.remote_port, fs.url_path('req.json'))
+                style = 'posix' if self.rec.get('kind') == 'source' else 'cmd'
                 command = sync_command(self.rec['python'], self.rec['cli'],
-                                       self.rec['machine'], url)
+                                       self.rec['machine'], url, style=style)
                 # 经模块属性取（remote.run_tunnel_ssh）：测试 patch link.remote 的
                 # 这个名字才拦得住——用点取的是调用时刻的模块属性
                 rc, out, err = remote.run_tunnel_ssh(host=self.rec['host'],

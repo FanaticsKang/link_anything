@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -593,6 +594,16 @@ class TestCliOperator(_CliTestBase):
         self.assertNotIn('hooks', cfg)   # 只剩我们的事件时，整个键消失
         self.assertEqual(cfg['other'], 'x')
 
+    def test_hooks_on_preserves_config_mode_on_posix(self):
+        if os.name == 'nt':
+            self.skipTest('权限位只在 POSIX 有意义')
+        cfg = self.tmp / 'config.json'
+        cfg.write_text('{}', encoding='utf-8')
+        os.chmod(cfg, 0o600)
+        with mock.patch('link.remote.hook_paths', return_value=('py', '/x/cli.py')):
+            cli.hooks_on(cfg)
+        self.assertEqual(stat.S_IMODE(cfg.stat().st_mode), 0o600)
+
 
 class TestCliHookGate(_CliTestBase):
 
@@ -1018,6 +1029,17 @@ class TestCliWake(_CliTestBase):
             # M6：同时把自己的会话 ID 交下去——wait 靠它在认领前再验一次身份
             self.assertEqual(spy.call_args.kwargs.get('sid'), 'sess_dk', argv)
             self.assertEqual(self.store.pending_wake(), [])             # 而且确实认领了
+
+    def test_doorkeeper_wait_requires_doorkeeper_and_prints_text(self):
+        rc, _out, err = self._run(['doorkeeper-wait'], sid='sess_other')
+        self.assertEqual(rc, 1)
+        self.assertIn('不是登记的值守会话', err)
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        with mock.patch('link.wake.doorkeeper_wait', return_value='TEXT') as dw:
+            rc, out, _err = self._run(['doorkeeper-wait', '--timeout', '3'], sid='sess_dk')
+        self.assertEqual((rc, out), (0, 'TEXT\n'))
+        self.assertEqual(dw.call_args[0][1], 'sess_dk')
+        self.assertEqual(dw.call_args[1]['timeout'], 3.0)
 
     def test_doorkeeper_prints_howto_only_in_terminal(self):
         rc, out, _ = self._run(['doorkeeper'], sid=None)

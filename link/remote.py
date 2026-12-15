@@ -2,9 +2,11 @@
 
 文件前部是安装一段：把代码装到 ~/.link_anything、写 install.json、hooks on 把本机
 钩子指过去（install_local，两台机器同一套三步）。中间是 ssh 一段：拼 ssh 命令行、
-跑 ssh（run_ssh）、探对面的环境（probe）。接着是对面安装一段：中心的代码包经反向
-隧道送到对面解开（FileServer／fetch_file）、对面没有 Python 就送官方便携版
-（ensure_python）、install_remote／uninstall_remote 是对面装与卸的整条流程。最后是
+跑 ssh（run_ssh）、探对面的环境（probe）。接着是对面安装一段：Windows 对面的代码
+包经反向隧道送到对面解开（FileServer／fetch_file）、对面没有 Python 就送官方便携版
+（ensure_python）、install_remote／uninstall_remote 是对面装与卸的整条流程；POSIX
+对面（ssh 项目源）走另一条 stdin 路径：install_remote_posix 把代码包经 ssh 标准
+输入 tar 解开、写 install.json 与 machine.json、hooks on、sync-probe 自检。最后是
 公钥部署（pop_key_deploy——密码只经操作者的手，link 不读、不传、不存）与本机
 ~/.ssh 的几个读法。各 PowerShell 脚本的正文只含 ASCII（经 UTF-16LE base64 传过去，
 不依赖对面的代码页）。
@@ -21,6 +23,7 @@ shutil、subprocess、http.server 之类的重件在用到的函数里 import—
 import json
 import os
 import re
+import shlex
 import sys
 import time
 import uuid
@@ -136,6 +139,12 @@ def quote_cmd(parts):
     return ' '.join(part if _plain_word(part) else '"%s"' % part for part in parts)
 
 
+def quote_sh(parts):
+    """把一段命令拼成发往 POSIX 对面的命令行：各段经 shlex.quote，空格等字符不会
+    撕开命令（对面的远端命令由 sh 解析，不需要 cmd 那套引号规则）。"""
+    return ' '.join(shlex.quote(p) for p in parts)
+
+
 def ssh_argv(host, port=None, key=None, command=None, batch=True):
     """拼 ssh 的命令行（argv 形式）：BatchMode=yes（免密同步用；batch=False 不带
     这一项——要密码认证的场合自己拼，见 pop_key_deploy）＋ StrictHostKeyChecking
@@ -166,9 +175,10 @@ def _decode_remote(data):
 
 def run_ssh(host, port=None, key=None, command=None, stdin=None, timeout=20.0):
     """跑一条 ssh 命令，返回 (退出码, stdout, stderr)；输出经 _decode_remote 解码。
-    超时抛 SshError('超时')——subprocess.run 超时自己会杀掉进程。stdin
-    不要拿来送数据：真机实测对面的 sshd 上经标准输入送数据会卡死／截断（Task 6
-    改走反向隧道）。"""
+    超时抛 SshError('超时')——subprocess.run 超时自己会杀掉进程。给 Windows 对方机
+    时 stdin 不要拿来送数据：真机实测那台 sshd 上经标准输入送数据会卡死／截断
+    （Task 6 改走反向隧道）；本 ZCode 的 ssh 项目源对端是 Linux 容器，其 sshd 的
+    标准输入可用，install_remote_posix 用它送 tar 与 JSON（spec §3.7）。"""
     import subprocess
     argv = ssh_argv(host, port, key, command)
     try:
@@ -331,12 +341,13 @@ def ps_write_json(path, obj) -> str:
     return 'powershell -NoProfile -EncodedCommand ' + encoded_ps(script)
 
 
-def sync_command(py, cli, machine, url=None) -> str:
+def sync_command(py, cli, machine, url=None, style='cmd') -> str:
     """对面定时跑的同步命令行（router 经 ssh 下发）：<py> <cli> sync --machine <机器名>；
     给了 url 再接 --url——对面的 sshd 标准输入不可用（真机实测），同步请求改经反向
     隧道让对面用 HTTP 取，应答走标准输出。URL 只含 127.0.0.1、令牌与文件名，不带
-    cmd 的元字符，裸拼即可。"""
-    command = quote_cmd([py, cli, 'sync', '--machine', machine])
+    cmd 的元字符，裸拼即可。style='posix' 时各段按 POSIX shell 规则引用。"""
+    q = quote_sh if style == 'posix' else quote_cmd
+    command = q([py, cli, 'sync', '--machine', machine])
     if url:
         command += ' --url ' + url
     return command
@@ -528,16 +539,20 @@ def blob_port(machine) -> int:
     return 40000 + zlib.crc32(machine.encode('ascii')) % 20000
 
 
-def blob_fetch_command(py, cli, machine, sha, size, url) -> str:
+def blob_fetch_command(py, cli, machine, sha, size, url, style='cmd') -> str:
     """对面取一个文件的命令行（中心→对面）：<py> <cli> blob-fetch --machine M --sha S --size N --url U。
-    形状同 sync_command：quote_cmd 之后接 --url；机器名、指纹、大小、URL 全是 ASCII，裸拼即可。"""
-    return quote_cmd([py, cli, 'blob-fetch', '--machine', machine, '--sha', sha,
-                      '--size', str(int(size))]) + ' --url ' + url
+    形状同 sync_command：quote_cmd 之后接 --url；机器名、指纹、大小、URL 全是 ASCII，裸拼即可。
+    style='posix' 时各段按 POSIX shell 规则引用。"""
+    q = quote_sh if style == 'posix' else quote_cmd
+    return q([py, cli, 'blob-fetch', '--machine', machine, '--sha', sha,
+              '--size', str(int(size))]) + ' --url ' + url
 
 
-def blob_send_command(py, cli, machine, sha, url) -> str:
-    """对面回传一个文件的命令行（对面→中心）：<py> <cli> blob-send --machine M --sha S --url U。"""
-    return quote_cmd([py, cli, 'blob-send', '--machine', machine, '--sha', sha]) + ' --url ' + url
+def blob_send_command(py, cli, machine, sha, url, style='cmd') -> str:
+    """对面回传一个文件的命令行（对面→中心）：<py> <cli> blob-send --machine M --sha S --url U。
+    style='posix' 时各段按 POSIX shell 规则引用。"""
+    q = quote_sh if style == 'posix' else quote_cmd
+    return q([py, cli, 'blob-send', '--machine', machine, '--sha', sha]) + ' --url ' + url
 
 
 def tunnel_argv(host, port=None, key=None, *, remote_port, center_port, command=None):
@@ -810,6 +825,132 @@ def install_remote(store, machine, host=None, port=None, key=None, info=None) ->
     return machines.get_machine(store, machine)
 
 
+# ---- POSIX 对面：探环境、打包（tar）与远程安装（Linux 容器经 ssh）----
+
+# 探 POSIX 对面环境的固定 sh 脚本（不含用户输入）。逐行 LINK_PROBE <键>=<值>；
+# config 与 server 只在存在时打印（缺行＝没有）；没有 python3 也打印空 python。
+POSIX_PROBE_SCRIPT = r'''printf 'LINK_PROBE os=%s\n' "$(uname -s 2>/dev/null)"
+printf 'LINK_PROBE user=%s\n' "$(id -un 2>/dev/null)"
+printf 'LINK_PROBE home=%s\n' "$HOME"
+py=$(command -v python3 2>/dev/null)
+printf 'LINK_PROBE python=%s\n' "$py"
+if [ -n "$py" ]; then
+  printf 'LINK_PROBE pyver=%s\n' "$("$py" -c 'import sys;print("%d.%d.%d" % sys.version_info[:3])' 2>/dev/null)"
+fi
+if [ -f "$HOME/.zcode/cli/config.json" ]; then
+  printf 'LINK_PROBE config=%s\n' "$HOME/.zcode/cli/config.json"
+fi
+if [ -d "$HOME/.zcode/server" ]; then
+  printf 'LINK_PROBE server=%s\n' "$HOME/.zcode/server"
+fi
+printf 'LINK_PROBE host=%s\n' "$(uname -n 2>/dev/null)"
+'''
+
+
+def posix_probe(host, port=None, key=None) -> dict:
+    """探 POSIX 对面的环境：返回 os／user／home／python／pyver／config／server／host
+    八个键（缺的值补空串）。ssh 失败（退出码非 0 或输出无 LINK_PROBE 行）抛
+    SshError(stderr 首行人话，空给「对面没有回应」）；不是 Linux、没有 python3、
+    python3 低于 3.10、没有 ZCode 的配置或服务目录，都抛 SshError（中文原因）。"""
+    rc, out, err = run_ssh(host, port, key, POSIX_PROBE_SCRIPT)
+    if rc != 0 or 'LINK_PROBE ' not in out:
+        raise SshError(clean_stderr(err) or '对面没有回应')
+    info = parse_probe(out)
+    if info.get('os') != 'Linux':
+        raise SshError('对面不是 Linux：%s' % (info.get('os') or ''))
+    if not info.get('python'):
+        raise SshError('对面没有 python3')
+    pyver = info.get('pyver') or ''
+    try:
+        major, minor = (int(x) for x in pyver.split('.')[:2])
+    except ValueError:
+        major, minor = 0, 0
+    if (major, minor) < (3, 10):
+        raise SshError('对面没有 3.10 以上的 python3：%s' % pyver)
+    if not info.get('config'):
+        raise SshError('对面没有 ZCode 的配置文件：$HOME/.zcode/cli/config.json')
+    if not info.get('server'):
+        raise SshError('对面没有 ZCode 的服务目录：$HOME/.zcode/server')
+    return {k: info.get(k, '') for k in
+            ('os', 'user', 'home', 'python', 'pyver', 'config', 'server', 'host')}
+
+
+def tar_link_dir() -> bytes:
+    """把正在跑的这份 link/ 打成 tar 的字节：条目名以 link/ 开头，不含 __pycache__
+    与 *.pyc，按相对路径排序（确定性）。POSIX 对面用 tar -C <root> -xf - 解开。"""
+    import io
+    import tarfile
+    root = Path(__file__).resolve().parent
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode='w') as tf:
+        for p in sorted(root.rglob('*'), key=lambda p: p.relative_to(root).as_posix()):
+            if not p.is_file() or '__pycache__' in p.parts or p.name.endswith('.pyc'):
+                continue
+            tf.add(p, arcname='link/' + p.relative_to(root).as_posix())
+    return buf.getvalue()
+
+
+def install_remote_posix(store, machine, host=None, port=None, key=None, info=None) -> dict:
+    """把这份代码装到 POSIX 对面（Linux 容器经 ssh）：mkdir 建根 → tar 经 ssh 标准
+    输入解开 → 写 install.json 与 data/machine.json → hooks on → sync-probe 自检 →
+    记录落 ready，返回整份记录。host／port／key 缺省取机器记录；info 缺省先
+    posix_probe。机器名用对面 hostname 规范化后查重（机器名是表单起的，不核对回显）。
+    任何一步不成抛 SshError（中文原因）。"""
+    from link import machines, ops
+    rec = machines.get_machine(store, machine)
+    if rec is None:
+        raise SshError('机器记录不在：%s' % machine)
+    host = host or rec.get('host')
+    port = port if port is not None else rec.get('port')
+    key = key if key is not None else rec.get('key')
+    info = info or posix_probe(host, port, key)
+    home = info.get('home')
+    if not isinstance(home, str) or not home:
+        raise SshError('对面没有 $HOME，无法确定安装目录')
+    home = home.rstrip('/')
+    root = home + '/.link_anything'
+    py = info['python']
+    cli = root + '/link/cli.py'
+    slug = machines.machine_slug(info.get('host') or machine)
+    problem = machines.slug_problem(slug, host, ops.this_machine(), store)
+    if problem:
+        raise SshError(problem)
+    machines.update_machine(store, machine, computer=info.get('host') or '', python=py,
+                            cli=cli, config=info['config'],
+                            python_version=info.get('pyver', ''), phase='deploying')
+    rc, _out, err = run_ssh(host, port, key, 'mkdir -p ' + shlex.quote(root))
+    if rc != 0:
+        raise SshError('对面建目录失败：' + (clean_stderr(err) or '退出码 %d' % rc))
+    rc, _out, err = run_ssh(host, port, key, 'tar -C %s -xf -' % shlex.quote(root),
+                            stdin=tar_link_dir(), timeout=120.0)
+    if rc != 0:
+        raise SshError('代码包送不过去：' + (clean_stderr(err) or '退出码 %d' % rc))
+    ts = now()
+
+    def _write_json(path, obj, label):
+        data = json.dumps(obj, ensure_ascii=True).encode('ascii')
+        parent = path.rsplit('/', 1)[0]
+        command = 'mkdir -p %s && cat > %s' % (shlex.quote(parent), shlex.quote(path))
+        rc, _out, err = run_ssh(host, port, key, command, stdin=data)
+        if rc != 0:
+            raise SshError('对面写 %s 失败：%s' % (label, clean_stderr(err) or '退出码 %d' % rc))
+
+    _write_json(root + '/install.json',
+                {'python': py, 'cli': cli, 'installed_at': ts}, 'install.json')
+    _write_json(root + '/data/machine.json',
+                {'machine': machine, 'kind': 'source', 'installed_at': ts}, 'machine.json')
+    rc, _out, err = run_ssh(host, port, key, quote_sh([py, cli, 'hooks', 'on']))
+    if rc != 0:
+        raise SshError('对面装钩子失败：' + (clean_stderr(err) or '退出码 %d' % rc))
+    machines.update_machine(store, machine, hooks_installed=True, deployed_at=now())
+    rc, out, err = run_ssh(host, port, key, quote_sh([py, cli, 'sync-probe']))
+    first = out.splitlines()[0].strip() if out.splitlines() else ''
+    if not first.startswith('LINK_SYNC_PROBE machine=' + machine):
+        raise SshError('对面自检失败：' + (first or clean_stderr(err) or '对面没有回应'))
+    machines.update_machine(store, machine, phase='ready')
+    return machines.get_machine(store, machine)
+
+
 def uninstall_remote(store, machine) -> bool:
     """卸掉对面的钩子（hooks off）：退出码 0 为真。机器记录不动——phase 与
     hooks_installed 归界面流程（后面任务的收尾）。记录里还没有安装信息（没装过）
@@ -819,8 +960,10 @@ def uninstall_remote(store, machine) -> bool:
     py, cli = rec.get('python'), rec.get('cli')
     if not py or not cli:
         raise SshError('对面还没有安装信息：%s' % machine)
+    style = 'posix' if rec.get('kind') == 'source' else 'cmd'
     rc, _out, _err = run_ssh(rec.get('host'), rec.get('port'), rec.get('key'),
-                             quote_cmd([py, cli, 'hooks', 'off']))
+                             (quote_sh if style == 'posix' else quote_cmd)(
+                                 [py, cli, 'hooks', 'off']))
     return rc == 0
 
 

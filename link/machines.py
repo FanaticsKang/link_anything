@@ -16,7 +16,7 @@ PHASES = ('awaiting_password', 'deploying', 'ready', 'idle')
 # 机器记录里归界面进程的字段；下面那组归 router——两组互不越界
 MACHINE_FIELDS = ('machine', 'host', 'port', 'key', 'computer', 'python', 'cli',
                   'config', 'hooks_installed', 'phase', 'created_at', 'deployed_at',
-                  'python_version')
+                  'python_version', 'kind')
 # 机器记录里归 router 的字段（同步健康：状态、原因、最近成功时间、时钟差）
 SYNC_FIELDS = ('sync', 'reason', 'last_sync', 'clock_offset')
 # 同步状态文件（sync/<机器名>.json）的缺省形状：文件不在、读不出时按这份算；
@@ -65,12 +65,13 @@ def _sync_path(store, machine):
     return store.sync_dir / (machine_slug(machine) + '.json')
 
 
-def new_machine_record(store, machine, host, port=None, key=None) -> dict:
+def new_machine_record(store, machine, host, port=None, key=None, kind=None) -> dict:
     """新建并落盘一条机器记录：MACHINE_FIELDS 与 SYNC_FIELDS 的每个键都在——界面
     不用判键在不在。phase 从等输密码起步，钩子没装，同步健康是 none；host／port／
-    key 照给（port 与 key 缺着就是 ssh 的默认端口与默认密钥）。"""
+    key 照给（port 与 key 缺着就是 ssh 的默认端口与默认密钥）；kind 给了就在这第一
+    次写里落定（source 记录不必分两次写，崩在两次写之间不会留下半份记录）。"""
     rec = dict.fromkeys(MACHINE_FIELDS)
-    rec.update(machine=machine, host=host, port=port, key=key,
+    rec.update(machine=machine, host=host, port=port, key=key, kind=kind,
                hooks_installed=False, phase='awaiting_password', created_at=now())
     rec.update(sync='none', reason=None, last_sync=None, clock_offset=0.0)
     with locked(store.machines_dir):

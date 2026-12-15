@@ -48,6 +48,15 @@ class TestMachineRecord(unittest.TestCase):
         self.assertEqual(machines.slug_problem('OFFICE-PC', 'kang@other', 'ZHUANZ', self.store),
                          '已有同名机器，请改那台电脑的计算机名')
 
+    def test_machine_record_carries_kind(self):
+        rec = machines.new_machine_record(self.store, '171docker', 'triton-docker')
+        self.assertIn('kind', rec)
+        self.assertIsNone(rec['kind'])
+        rec = machines.update_machine(self.store, '171docker', kind='source')
+        self.assertEqual(rec['kind'], 'source')
+        with self.assertRaises(ValueError):
+            machines.update_sync(self.store, '171docker', kind='x')   # 不归 router 写
+
     def test_fields_are_partitioned(self):
         rec = machines.new_machine_record(self.store, 'OFFICE-PC', 'kang@office-pc')
         self.assertEqual((rec['phase'], rec['hooks_installed'], rec['sync']),

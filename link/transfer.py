@@ -568,16 +568,17 @@ class SshChannel:
         machine = rec['machine']
         base = remote.blob_port(machine)
         rc, out, err, part = None, '', '', None
+        style = 'posix' if rec.get('kind') == 'source' else 'cmd'
         for port in (base, base + 1):
             with remote.FileServer() as fs:
                 if job.direction == 'push':
                     counter = fs.add_file('blob', blobs.path_of(self.store, job.sha))
                     command = remote.blob_fetch_command(rec['python'], rec['cli'], machine, job.sha,
-                                                        job.size, self._url(port, fs))
+                                                        job.size, self._url(port, fs), style=style)
                 else:
                     counter, part = fs.receive('blob', blobs.dir_of(self.store), expected_size=job.size)
                     command = remote.blob_send_command(rec['python'], rec['cli'], machine, job.sha,
-                                                       self._url(port, fs))
+                                                       self._url(port, fs), style=style)
                 proc = self._popen(rec, port, fs.port, command)
                 try:
                     rc, out, err = self._watch(proc, counter, report)

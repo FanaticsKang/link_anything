@@ -497,6 +497,25 @@ class TestCenter(_Stores):
         self.assertNotIn('stdin', seen)
         self.assertEqual(seen['timeout'], 3.0)
 
+    def test_ssh_transport_uses_posix_quoting_for_source_machine(self):
+        rec = {'machine': '171docker', 'host': 'triton-docker', 'port': None, 'key': None,
+               'python': '/usr/bin/python3', 'cli': '/root/.link_anything/link/cli.py',
+               'kind': 'source'}
+        seen = {}
+
+        def fake_tunnel(host, port=None, key=None, **kwargs):
+            seen.update(kwargs)
+            url = re.search(r'http://\S+', kwargs['command']).group(0)
+            _fetch_via(kwargs['center_port'], url)
+            return 0, '{"ok": true, "machine": "171docker", "now": 1, "put": [], "listing": {}}\n', ''
+
+        with mock.patch('link.remote.run_tunnel_ssh', side_effect=fake_tunnel):
+            resp = sync.SshTransport(rec).exchange({'v': 1}, timeout=3.0)
+        self.assertTrue(resp['ok'])
+        self.assertTrue(seen['command'].startswith(
+            '/usr/bin/python3 /root/.link_anything/link/cli.py sync --machine 171docker --url '))
+        self.assertNotIn('"', seen['command'])
+
     def test_ssh_transport_retries_when_forwarding_fails(self):
         rec = dict(machines.get_machine(self.center, 'OFFICE-PC'),
                    python='C:/py/python.exe', cli='C:/l/cli.py')
