@@ -1,8 +1,9 @@
 """可视化界面：snapshot 把 data/ 组装成一份 JSON 快照（数据层），UiServer 起只听 127.0.0.1 的 http 服务
-（页面本身、不需要令牌的 /logo/<harness>.png、带令牌的 /api/state，与带令牌的十三条 POST：/api/department/name、
-/api/router/start、/api/router/stop，十个写接口 /api/agent/create、/api/harness/create、/api/group/create、
+（页面本身、不需要令牌的 /logo/<harness>.png、带令牌的 /api/state，与带令牌的十五条 POST：/api/department/name、
+/api/router/start、/api/router/stop，十二个写接口 /api/agent/create、/api/harness/create、/api/group/create、
 /api/agent/delete、/api/request/cancel、/api/request/resend，四条 harness 流程的 /api/harness/delete、
-/api/harness/delete/force、/api/harness/cancel、/api/harness/retry），run 是 link ui 的入口。
+/api/harness/delete/force、/api/harness/cancel、/api/harness/retry，两条连线／拆线的 /api/wire/create、
+/api/wire/delete），run 是 link ui 的入口。
 
 快照只读：读文件不改名、不删除、不持目录锁，不调用任何收取类函数（poll_inbox、poll_spool、claim*）；待收的消息
 留在收件箱里，等 agent 自己收取。写入原有三处：改名（POST /api/department/name）经 ops.save_department_name
@@ -53,11 +54,11 @@ http 服务：只监听 127.0.0.1；令牌用 secrets 生成，只存在服务�
 http://127.0.0.1:<端口>/#token=<令牌>。GET 只有四条路：/ 返回页面壳（标记＋对样式与脚本的引用，不含任何数据）；
 /api/state 验过令牌后返回 snapshot 的 JSON，读数据出错回 500（原因在终端留一行，连续相同的只打一次）；
 /logo/<harness>.png 返回部门的图标，不需要令牌（图里没有任何数据）；/static/<名字> 返回壳引用的样式或脚本
-文件（静态资产，同样不带任何数据）。POST 有十三条：/api/department/name、十个写接口（建 agent、建部门、建群、
-删 agent、取消与重发请求，跨机器那期再加删 harness、强删、取消与重试建 harness）
+文件（静态资产，同样不带任何数据）。POST 有十五条：/api/department/name、十二个写接口（建 agent、建部门、建群、
+删 agent、取消与重发请求，跨机器那期再加删 harness、强删、取消与重试建 harness，连线那期再加连线与拆线）
 都收一个 JSON 请求体——Host、路径、令牌依次验过之后才读（最多 MAX_BODY 字节）与解析（_read_json_body，改名与
 写接口共用）；/api/router/start 与 /api/router/stop——同样验过之后启停 router，都不接收请求体
-（带了就 400）。十四条都回 200，或出错时一句说明（JSON）——旧写接口是固定的一句，五条 harness 路由带具体
+（带了就 400）。十五条都回 200，或出错时一句说明（JSON）——旧写接口是固定的一句，五条 harness 路由带具体
 原因（见上面那段）；处理函数里 ops 抛的意外异常都回 500 固定正文（不枚举异常类型），原因经 report_state_error
 在终端留一行。
 启动与停止 router 共用一把锁（UiServer.start_lock）：同一时刻只许一个请求在启停 router，其余回 409。
@@ -627,12 +628,12 @@ DRAIN_MAX = 65536
 # 是总时长而不是单次读的超时：对端慢慢发，循环也要在时限内自己停
 DRAIN_SECONDS = 0.5
 # POST 只认这些路径，其余 404（前三个是改名与 router 的启停；中间六个是第三期的写接口；
-# 再四条是跨机器那期的 harness 流程——删、强删、取消、重试）
+# 再四条是跨机器那期的 harness 流程——删、强删、取消、重试；最后两条是连线那期的连线与拆线）
 POST_ROUTES = ('/api/department/name', '/api/router/start', '/api/router/stop',
                '/api/agent/create', '/api/harness/create', '/api/group/create',
                '/api/agent/delete', '/api/request/cancel', '/api/request/resend',
                '/api/harness/delete', '/api/harness/delete/force', '/api/harness/cancel',
-               '/api/harness/retry')
+               '/api/harness/retry', '/api/wire/create', '/api/wire/delete')
 # GET /logo/<harness>.png 只认这个形状，其余 404：harness 是图标文件的文件名，只许 1 到 64 个字母、数字、下划线、
 # 连字符——名字里有别的字符的 harness 永远没有 logo（logo_url 用的是同一条）。不做百分号解码，%2F、%20 都不认。
 # 用 \A...\Z 而不是 ^...$：$ 还会放过尾随换行（同 _LENGTH_RE）
@@ -640,12 +641,12 @@ LOGO_PATH_RE = re.compile(r'\A/logo/([A-Za-z0-9_-]{1,64})\.png\Z')
 
 
 class _Handler(BaseHTTPRequestHandler):
-    """只处理十七个请求：GET /（页面壳，不含任何数据）、GET /api/state（验过令牌后的快照 JSON）、
+    """只处理十九个请求：GET /（页面壳，不含任何数据）、GET /api/state（验过令牌后的快照 JSON）、
     GET /logo/<harness>.png（部门的图标，不需要令牌）、GET /static/<名字>（壳引用的样式与脚本文件，
-    不需要令牌）；十三条 POST——/api/department/name（验过令牌后给
-    部门改名）、/api/router/start 与 /api/router/stop（验过令牌后启动、停止 router），与十个收 JSON 请求体的
+    不需要令牌）；十五条 POST——/api/department/name（验过令牌后给
+    部门改名）、/api/router/start 与 /api/router/stop（验过令牌后启动、停止 router），与十二个收 JSON 请求体的
     写接口（验过令牌后才读：建 agent、建部门、建群、删 agent、取消与重发请求、删 harness、强删、取消与重试建
-    harness）。
+    harness、连线与拆线）。
     其余一律拒绝；拿不准的请求（头缺失、畸形、对不上）也一律拒绝。
 
     带着没读完的请求体关连接，Windows 会发 RST，客户端有一定概率收不到刚发出的回应。所以 POST 与被拒的其它方法
@@ -703,7 +704,9 @@ class _Handler(BaseHTTPRequestHandler):
                      '/api/harness/delete': self._harness_delete,
                      '/api/harness/delete/force': self._harness_delete_force,
                      '/api/harness/cancel': self._harness_cancel,
-                     '/api/harness/retry': self._harness_retry}.get(path)
+                     '/api/harness/retry': self._harness_retry,
+                     '/api/wire/create': self._wire_create,
+                     '/api/wire/delete': self._wire_delete}.get(path)
             if route is None:
                 self._reply(404, _NOT_FOUND)        # POST_ROUTES 里有、却没有处理函数的路径
             else:
@@ -875,7 +878,7 @@ class _Handler(BaseHTTPRequestHandler):
         self._reply(status, json.dumps(obj, ensure_ascii=False).encode('utf-8'), 'application/json; charset=utf-8')
 
     def _read_json_body(self) -> tuple[dict | None, int | None]:
-        """读并解析一个 JSON 请求体（改名、六条写接口与桥的开关共用，这段原先内联在 _rename 里）。
+        """读并解析一个 JSON 请求体（改名与六条写接口共用，这段原先内联在 _rename 里）。
         返回 (解析好的对象, None)；出了问题把固定的一句回出去、返回 (None, 状态码)——调用方见第二项
         不是 None 就直接 return，回应已经发过。各道防线（头的判法见 _read_body 与 _declared）：
         长度不明或没声明 Content-Length：400 '请求体不合法'；声明的超过 MAX_BODY：413 '请求体太大'；
@@ -1208,6 +1211,44 @@ class _Handler(BaseHTTPRequestHandler):
         self.server.last_state_error = None   # 成功：同一个错下次再出现要重新打
         self._json(200, {'ok': True, 'members': result['members'], 'pairs': result['pairs']})
 
+    def _wire(self, action) -> None:
+        """连线与拆线共用的一段（action 是 ops.wire 或 ops.unwire）：把 {a, b} 交给它，
+        200 回 {'ok': True, 'from': a, 'to': b}（就展开它回的那份）。请求体 {a, b}，缺任何一个都
+        当不是 JSON 对象那句回 400。两个名字不是非空字符串、或同一个名字：Invalid 400 '参数不合法'；
+        有名字没注册：NotFound 404 '没有这个 agent'；其余异常 500 固定句、原因进终端。"""
+        req, problem = self._read_json_body()
+        if problem is not None:
+            return
+        if 'a' not in req or 'b' not in req:
+            self._json(400, {'error': '请求体不是 JSON 对象'})
+            return
+        try:
+            result = action(self.server.store, req['a'], req['b'])
+        except ops.Invalid:
+            self._json(400, {'error': '参数不合法'})
+            return
+        except ops.NotFound:
+            self._json(404, {'error': '没有这个 agent'})
+            return
+        except Exception as e:  # noqa: BLE001  接任何异常，同 _group_create（不枚举异常类型）
+            self.server.report_state_error(e)
+            self._json(500, {'error': '处理失败，稍后重试'})
+            return
+        self.server.last_state_error = None   # 成功：同一个错下次再出现要重新打
+        self._json(200, {'ok': True, 'from': result['from'], 'to': result['to']})
+
+    def _wire_create(self) -> None:
+        """POST /api/wire/create：给两个 agent 接一条双向线（界面上点两个框的「连线」）——
+        ops.wire 两个方向都落边、再落一条 topo 事件，200 回 {'ok': True, 'from': a, 'to': b}。
+        回应与错误见 _wire。"""
+        self._wire(ops.wire)
+
+    def _wire_delete(self) -> None:
+        """POST /api/wire/delete：拆掉两个 agent 之间的线（界面上点两个框的「拆线」）——
+        ops.unwire 两个方向的边都删、再落一条 topo 事件；边本来就不在也静默成功（200，幂等）。
+        回应与错误见 _wire。"""
+        self._wire(ops.unwire)
+
     def _agent_delete(self) -> None:
         """POST /api/agent/delete：把 agent 名字交给 ops.delete_agent 按删除面整面直删（注销通知、
         归档请求都由它写），200 回 {'ok': True, 'name', 'session_id', 'leftovers': 删不掉的残留}。
@@ -1330,7 +1371,7 @@ class UiServer(ThreadingHTTPServer):
 
     def report_state_error(self, exc):
         """处理请求出错（/api/state 读快照、POST /api/department/name 保存改名、POST /api/router/start 与
-        /api/router/stop 启停 router、六个写接口与桥的开关调 ops/store 出错）：往 stderr 留一行原因，响应正文里不带，
+        /api/router/stop 启停 router、六个写接口调 ops/store 出错）：往 stderr 留一行原因，响应正文里不带，
         页面只看到固定的一句。
         连续相同的只打一次——页面每 2 秒轮询一次，同一个故障（比如数据目录指错了）不该每轮刷一行；
         请求成功一次后 _Handler 把 last_state_error 清空，这个错再出现时重新打。"""

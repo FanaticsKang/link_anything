@@ -15,6 +15,8 @@ routerEl.addEventListener('click', routerClick);
 newDeptEl.addEventListener('click', openHarnessForm);
 newFlowEl.addEventListener('click', openFlowForm);
 deleteEl.addEventListener('click', deleteAgentClick);
+wireEl.addEventListener('click', openWireForm);
+unwireEl.addEventListener('click', openUnwireForm);
 // "点遮罩＝取消"要按下、松开都在遮罩上才算：在输入框里按下、拖选文字、在遮罩上松开时，
 // 浏览器把 click 派发到两者的公共祖先——正是遮罩——只看 click 落点会把拖选当成取消
 let modalDownOnBackdrop = false;

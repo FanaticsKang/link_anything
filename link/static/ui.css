@@ -237,8 +237,9 @@ span.dept-logo.fallback {
 .kv dt { color: var(--muted); }
 .kv dd { margin: 0; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 
-/* 详情里的危险动作：删除（二次确认在 JS 里） */
+/* 详情里的危险动作：删除（二次确认在 JS 里）；连线／拆线并排摆，中间留一点间距 */
 .actions { margin-top: 24px; }
+.actions .btn { margin-right: 8px; }
 .danger {
   padding: 5px 16px;
   border: 1px solid var(--bad);
@@ -257,12 +258,14 @@ span.dept-logo.fallback {
 .flow-main h2 { flex: none; margin: 0; padding: 14px 24px 12px; border-bottom: 1px solid var(--line); font-size: 18px; overflow-wrap: anywhere; }
 .flow-side { flex: none; width: 400px; display: flex; flex-direction: column; min-height: 0; border-left: 1px solid var(--line); }
 .side-title { padding: 14px 24px 0; font-size: 12px; color: var(--muted); }
+.diagram-hint { padding: 8px 24px 0; color: var(--muted); font-size: 12px; }
 #flow-canvas { flex: 1; min-height: 0; }
 #flow-canvas svg { display: block; width: 100%; height: 100%; }
 .muted-tag { margin-left: 6px; padding: 0 6px; border-radius: 3px; background: #ececec; color: var(--muted); font-size: 11px; font-weight: normal; }
 /* 排布图：一个成员一个框，一根接线一根箭头。箭头三种样子——没用过（浅灰）、留痕（中灰）、亮起（绿、加粗、带辉光） */
 .dg-box rect { fill: #fafafa; stroke: #bdbdbd; stroke-width: 1.5; }
 .dg-box.on rect { stroke: var(--green); stroke-width: 2.5; }
+.dg-box.pick rect { stroke: var(--green); stroke-width: 2.5; }
 .dg-name { fill: var(--text); font-size: 13px; font-weight: 600; text-anchor: middle; }
 .dg-sub { fill: var(--muted); font-size: 11px; text-anchor: middle; }
 .dg-line { fill: none; stroke: #d9d9d9; stroke-width: 2; stroke-linecap: round; }

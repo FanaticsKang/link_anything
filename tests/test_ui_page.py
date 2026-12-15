@@ -236,10 +236,6 @@ class TestHarnessView(UiChromeCase):
         self.js("[...document.querySelectorAll('.menu-pop .menu-item')]"
                 ".find((b) => b.textContent === %s).click()" % json.dumps(label))
 
-    def click_modal_button(self, label):
-        self.js("[...document.querySelectorAll('#modal button')]"
-                ".find((b) => b.textContent === %s).click()" % json.dumps(label))
-
     def has_modal_button(self, label):
         return self.js("[...document.querySelectorAll('#modal button')]"
                        ".some((b) => b.textContent === %s)" % json.dumps(label))
@@ -777,3 +773,272 @@ class TestWorkflowFiles(UiChromeCase):
         self.click('#tab-workflow')
         self.wait("document.querySelectorAll('#flows .row').length === 1")
         self.assertIn('📎 setup.exe', self.texts('#flows .row')[0])
+
+
+class TestWireDetail(UiChromeCase):
+    """agent 详情里的「连线到…」「拆线…」：弹层、提交、置灰。"""
+
+    def setUp(self):
+        self.start_ui()
+        self.store.register('A', 'sid-A', 'local', '甲')
+        self.store.register('B', 'sid-B', 'local', '乙')
+        self.store.register('C', 'sid-C', 'local', '丙')
+        self.store.add_edge('A', 'B')                      # A 与 B 已双向直连
+        self.open_ui()
+
+    def open_detail(self, name):
+        self.js("[...document.querySelectorAll('#contacts .row')].find("
+                "(r) => r.dataset.pick === %s).click()" % json.dumps(name))
+        self.wait("!document.getElementById('pane-agent').hidden")
+
+    def pick(self, value):
+        """把弹层里 value 那个单选项选上。"""
+        self.js("(() => { const i = [...document.querySelectorAll('#modal input')]"
+                ".find((x) => x.value === %s); i.checked = true;"
+                " i.dispatchEvent(new Event('change', {bubbles: true})); return 0; })()"
+                % json.dumps(value))
+
+    def edges(self):
+        return sorted(p.name for p in self.store.edges_dir.glob('*.json'))
+
+    def test_wire_dialog_marks_direct_partners_and_wires_the_chosen_one(self):
+        self.open_detail('A')
+        self.click('#agent-wire')
+        self.wait("!document.getElementById('modal').hidden")
+        self.assertEqual(self.texts('#modal .check'), [' B 已直连', ' C'])
+        self.pick('C')
+        self.click_modal_button('连线')
+        self.wait("document.getElementById('modal').hidden")
+        self.assertEqual(self.edges(), ['A__B.json', 'A__C.json', 'B__A.json', 'C__A.json'])
+
+    def test_unwire_dialog_lists_direct_partners_only_and_says_how_it_splits(self):
+        self.store.register('D', 'sid-D', 'local', '丁')
+        self.store.add_edge('B', 'D')                      # A–B–D 一个工作流；A 只和 B 双向直连
+        self.wait("document.querySelectorAll('#contacts .row').length === 4")   # 等页面拿到新边：分成几块要按新名单算
+        self.open_detail('A')
+        self.click('#agent-unwire')
+        self.wait("!document.getElementById('modal').hidden")
+        self.assertEqual(self.texts('#modal .check'), [' B'])
+        self.assertIn('拆完这个工作流会分成两块：A ／ B、D',
+                      self.js("document.querySelector('#modal .form-sub').textContent"))
+        self.pick('B')
+        self.click_modal_button('拆线')
+        self.wait("document.getElementById('modal').hidden")
+        self.assertEqual(self.edges(), ['B__D.json', 'D__B.json'])
+
+    def test_a_one_way_edge_is_not_offered_as_a_direct_partner(self):
+        self.store.add_edge('C', 'A', one_way=True)         # 终端留下的单向：C → A
+        self.open_detail('A')
+        self.click('#agent-unwire')
+        self.wait("!document.getElementById('modal').hidden")
+        self.assertEqual(self.texts('#modal .check'), [' B'])   # 单向的不算已直连，列不出来
+        self.click_modal_button('取消')
+
+    def test_unwire_hint_follows_the_chosen_partner(self):
+        # A 同时直连着 B 与 D，拆哪一条都散，但散法不同：说明要跟着选中的人就地改。
+        # 开弹层时还没选人，按名单里第一个候选算（候选按名字排序：B 在前、D 在后）
+        self.store.register('D', 'sid-D', 'local', '丁')
+        self.store.add_edge('A', 'D')                       # B 与 D 之间没有线：拆一条，另一个就落单
+        self.wait("document.querySelectorAll('#contacts .row').length === 4")
+        self.open_detail('A')
+        self.click('#agent-unwire')
+        self.wait("!document.getElementById('modal').hidden")
+        self.assertEqual(self.texts('#modal .check'), [' B', ' D'])
+        self.assertEqual(self.js("document.querySelector('#modal .form-sub').textContent"),
+                         '拆完这个工作流会分成两块：A、D ／ B')
+        self.pick('D')
+        self.wait("document.querySelector('#modal .form-sub').textContent"
+                  " === '拆完这个工作流会分成两块：A、B ／ D'")
+        self.click_modal_button('取消')
+
+    def test_unwire_hint_stays_on_the_whole_workflow_when_nothing_splits(self):
+        # A–B、A–D、B–D 成环：拆哪一条都还在一个工作流里（候选 B 与 D 都要说这句）
+        self.store.register('D', 'sid-D', 'local', '丁')
+        self.store.add_edge('A', 'D')
+        self.store.add_edge('B', 'D')
+        self.wait("document.querySelectorAll('#contacts .row').length === 4")
+        self.open_detail('A')
+        self.click('#agent-unwire')
+        self.wait("!document.getElementById('modal').hidden")
+        self.assertEqual(self.js("document.querySelector('#modal .form-sub').textContent"),
+                         '拆完这些人还在同一个工作流里（其余成员没动）')
+        self.pick('D')
+        self.assertEqual(self.js("document.querySelector('#modal .form-sub').textContent"),
+                         '拆完这些人还在同一个工作流里（其余成员没动）')
+        self.click_modal_button('取消')
+
+    def test_unwire_is_greyed_when_nothing_is_direct(self):
+        self.open_detail('C')                               # C 谁也不直连
+        self.assertEqual(self.js("document.getElementById('agent-unwire').disabled"), True)
+        self.assertEqual(self.js("document.getElementById('agent-wire').disabled"), False)
+
+    def test_submitting_twice_posts_once(self):
+        self.open_detail('A')
+        self.click('#agent-wire')
+        self.wait("!document.getElementById('modal').hidden")
+        self.pick('C')
+        self.click_modal_button('连线')
+        self.click_modal_button('连线')                     # 连点第二下：modalBusy 挡住
+        self.wait("document.getElementById('modal').hidden")
+        self.assertEqual(self.edges(), ['A__B.json', 'A__C.json', 'B__A.json', 'C__A.json'])
+        self.assertEqual(len(self.store.pending('topo')), 1)
+
+
+class TestWireDetailAlone(UiChromeCase):
+    """router 上只有一个 agent：「连线到…」置灰（没有别人可接）。"""
+
+    def setUp(self):
+        self.start_ui()
+        self.store.register('A', 'sid-A', 'local', '甲')
+        self.open_ui()
+
+    def test_wire_button_is_greyed_with_nobody_to_connect_to(self):
+        self.js("document.querySelector('#contacts .row').click()")
+        self.wait("!document.getElementById('pane-agent').hidden")
+        self.assertEqual(self.js("document.getElementById('agent-wire').disabled"), True)
+        self.assertEqual(self.js("document.getElementById('agent-unwire').disabled"), True)
+
+
+class TestDiagramWire(UiChromeCase):
+    """排布图上点两个框：补一条直连、拆掉一条直连、选中与取消。"""
+
+    def setUp(self):
+        self.start_ui()
+        self.store.register('A', 'sid-A', 'local', '')
+        self.store.register('B', 'sid-B', 'local', '')
+        self.store.register('C', 'sid-C', 'local', '')
+        self.store.add_edge('A', 'B')
+        self.store.add_edge('B', 'C')                       # A–B–C 一个工作流；A 与 C 之间没有直连
+        self.open_ui()
+        self.click('#tab-workflow')
+        self.wait("document.querySelectorAll('#flows .row').length === 1")
+        self.js("document.querySelector('#flows .row').click()")
+        self.wait("document.querySelectorAll('#flow-canvas .dg-box').length === 3")
+
+    def click_box(self, name):
+        self.js("document.querySelector('#flow-canvas .dg-box[data-name=%s] rect')"
+                ".dispatchEvent(new MouseEvent('click', {bubbles: true}))" % json.dumps(name))
+
+    def box_class(self, name):
+        return self.js("document.querySelector('#flow-canvas .dg-box[data-name=%s]').getAttribute('class')"
+                       % json.dumps(name))
+
+    def test_two_boxes_without_a_wire_get_a_direct_one_and_the_selection_clears(self):
+        self.click_box('A')
+        self.assertEqual(self.box_class('A'), 'dg-box pick')
+        self.assertEqual(self.js("document.getElementById('diagram-hint').hidden"), False)
+        self.assertIn('再点一个框', self.js("document.getElementById('diagram-hint').textContent"))
+        self.click_box('C')
+        self.wait("!document.getElementById('modal').hidden")
+        self.assertEqual(self.js("document.querySelector('#modal h2').textContent"), '给 A 和 C 补一条直连')
+        self.click_modal_button('连线')
+        self.wait("document.querySelectorAll('#flow-canvas .dg-arrow').length === 6")   # 3 对 × 两个方向
+        self.assertEqual(sorted(self.store.out_edges('A')), ['B', 'C'])
+        self.assertEqual(self.box_class('A'), 'dg-box')                                  # 成功之后选中清掉
+        self.assertEqual(self.js("document.getElementById('diagram-hint').hidden"), True)
+
+    def test_cancelling_keeps_the_first_box_picked(self):
+        self.click_box('A')
+        self.click_box('C')
+        self.wait("!document.getElementById('modal').hidden")
+        self.click_modal_button('取消')
+        self.wait("document.getElementById('modal').hidden")
+        self.assertEqual(self.box_class('A'), 'dg-box pick')                             # 取消：先点的那个还选着
+        self.assertIn('再点一个框', self.js("document.getElementById('diagram-hint').textContent"))
+
+    def test_clicking_the_same_box_or_the_blank_canvas_clears_the_pick(self):
+        self.click_box('A')
+        self.click_box('A')
+        self.assertEqual(self.box_class('A'), 'dg-box')
+        self.click_box('A')
+        self.assertEqual(self.box_class('A'), 'dg-box pick')      # 先确认这第三次真的选上了，再点空白
+        self.js("document.querySelector('#flow-canvas svg')"
+                ".dispatchEvent(new MouseEvent('click', {bubbles: true}))")
+        self.assertEqual(self.box_class('A'), 'dg-box')
+
+    def test_two_directly_wired_boxes_get_unwired_and_the_flow_splits(self):
+        self.click_box('A')
+        self.click_box('B')
+        self.wait("!document.getElementById('modal').hidden")
+        self.assertEqual(self.js("document.querySelector('#modal h2').textContent"), '拆掉 A 与 B 的直连')
+        self.assertIn('拆完这个工作流会分成两块：A ／ B、C',
+                      self.js("document.querySelector('#modal .form-sub').textContent"))
+        self.click_modal_button('拆线')
+        self.wait("document.querySelectorAll('#flows .row').length === 2")               # B、C 一个工作流 ＋ 单飞的 A
+        self.assertEqual(self.store.out_edges('A'), [])
+        self.assertEqual(sorted(self.store.out_edges('B')), ['C'])
+        # 选中留在第一个框那边（拆散之后 A 成了"一个人的工作流"）
+        self.wait("document.getElementById('flow-title').textContent === 'A 未接线'")
+
+    def test_unwiring_a_ring_keeps_the_flow_together_and_the_selection(self):
+        self.store.add_edge('A', 'C')                        # A–B、B–C 之外再加 A–C：三个框绕成一圈
+        self.wait("document.querySelectorAll('#flow-canvas .dg-arrow').length === 6")   # 3 对 × 两个方向
+        self.assertEqual(self.js("document.querySelectorAll('#flows .row').length"), 1)
+        self.click_box('A')
+        self.click_box('B')
+        self.wait("!document.getElementById('modal').hidden")
+        self.assertEqual(self.js("document.querySelector('#modal h2').textContent"), '拆掉 A 与 B 的直连')
+        # 拆掉 A–B 之后 A–C–B 还通着：还是同一个工作流，说明里不写"分成两块"
+        self.assertEqual(self.js("document.querySelector('#modal .form-sub').textContent"),
+                         '拆完这些人还在同一个工作流里（其余成员没动）')
+        self.click_modal_button('拆线')
+        self.wait("document.getElementById('modal').hidden")
+        self.wait("document.querySelectorAll('#flow-canvas .dg-arrow').length === 4")
+        self.assertEqual(self.js("document.querySelectorAll('#flows .row').length"), 1)   # 没拆散
+        # 选中没丢：右栏的工作流编号是多成员用","连起来的那串，跟左边这一行对得上
+        self.wait("document.getElementById('flow-title').textContent === 'A、B、C'")
+        self.assertEqual(sorted(p.name for p in self.store.edges_dir.glob('*.json')),
+                         ['A__C.json', 'B__C.json', 'C__A.json', 'C__B.json'])
+
+    def test_a_lone_box_does_nothing(self):
+        self.store.register('L', 'sid-L', 'local', '')
+        self.wait("document.querySelectorAll('#flows .row').length === 2")
+        self.js("[...document.querySelectorAll('#flows .row')].find((r) => r.dataset.pick === 'L').click()")
+        self.wait("document.querySelectorAll('#flow-canvas .dg-box').length === 1")
+        self.click_box('L')
+        self.assertEqual(self.box_class('L'), 'dg-box')
+        self.assertEqual(self.js("document.getElementById('diagram-hint').hidden"), True)
+        self.assertEqual(self.js("document.getElementById('modal').hidden"), True)
+
+
+    def test_switching_to_another_flow_drops_the_pick(self):
+        self.click_box('A')                                              # 先在这个工作流里选中 A
+        self.store.register('D', 'sid-D', 'local', '')
+        self.wait("document.querySelectorAll('#flows .row').length === 2")
+        self.js("[...document.querySelectorAll('#flows .row')].find((r) => r.dataset.pick === 'D').click()")
+        self.wait("document.querySelectorAll('#flow-canvas .dg-box').length === 1")
+        # 换了张图，图里没有 A 这个框：选中与提示行都跟着作废（不然提示行会一直在说一个图上点不到的框）
+        self.assertEqual(self.js("document.getElementById('diagram-hint').hidden"), True)
+        self.click_box('D')
+        self.assertEqual(self.box_class('D'), 'dg-box')
+        self.assertEqual(self.js("document.getElementById('modal').hidden"), True)
+
+
+class TestDiagramOneWay(UiChromeCase):
+    """图上点两个框遇到终端留下的单向边：补成双向，不删它。"""
+
+    def setUp(self):
+        self.start_ui()
+        self.store.register('C', 'sid-C', 'local', '')
+        self.store.register('D', 'sid-D', 'local', '')
+        self.store.add_edge('C', 'D', one_way=True)          # 终端留下的单向：C → D
+        self.open_ui()
+        self.click('#tab-workflow')
+        self.wait("document.querySelectorAll('#flows .row').length === 1")
+        self.js("document.querySelector('#flows .row').click()")
+        self.wait("document.querySelectorAll('#flow-canvas .dg-box').length === 2")
+
+    def click_box(self, name):
+        self.js("document.querySelector('#flow-canvas .dg-box[data-name=%s] rect')"
+                ".dispatchEvent(new MouseEvent('click', {bubbles: true}))" % json.dumps(name))
+
+    def test_a_one_way_wire_is_completed_into_both_directions(self):
+        self.click_box('C')
+        self.click_box('D')
+        self.wait("!document.getElementById('modal').hidden")
+        self.assertEqual(self.js("document.querySelector('#modal h2').textContent"), '把 C 和 D 补成双向')
+        self.assertIn('现在只有 C → D 这一条', self.js("document.querySelector('#modal .form-sub').textContent"))
+        self.click_modal_button('补成双向')
+        self.wait("document.getElementById('modal').hidden")
+        self.assertEqual(sorted(self.store.out_edges('D')), ['C'])      # 反方向那条补上了
+        self.assertEqual(sorted(self.store.out_edges('C')), ['D'])

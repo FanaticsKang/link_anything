@@ -553,6 +553,55 @@ class TestCreateGroup(_NamesFileTest):
         self.assertEqual(self.store.pending('topo'), [])
 
 
+class TestWire(_NamesFileTest):
+    """wire／unwire：双向落边＋一条 topo 事件；拆线两条边都删；校验照 create_group。"""
+
+    def setUp(self):
+        super().setUp()
+        for name, sid in (('A', 'sid-A'), ('B', 'sid-B')):
+            self.store.register(name, sid, 'local', '')
+
+    def _edge_files(self):
+        return sorted(p.name for p in self.store.edges_dir.glob('*.json'))
+
+    def test_wire_writes_both_directions_and_one_topo(self):
+        self.assertEqual(ops.wire(self.store, 'A', 'B'), {'from': 'A', 'to': 'B'})
+        self.assertEqual(self._edge_files(), ['A__B.json', 'B__A.json'])
+        self.assertEqual([read_json(p)['names'] for p in self.store.pending('topo')], [['A', 'B']])
+
+    def test_wire_completes_a_one_way_edge_and_leaves_it_in_place(self):
+        # 终端留下的单向（A → B）：wire 把缺的那条补上，变成双向
+        self.store.add_edge('A', 'B', one_way=True)
+        self.assertEqual(ops.wire(self.store, 'A', 'B'), {'from': 'A', 'to': 'B'})
+        self.assertEqual(self._edge_files(), ['A__B.json', 'B__A.json'])
+
+    def test_unwire_removes_both_directions_and_emits_topo(self):
+        self.store.add_edge('A', 'B')
+        self.assertEqual(ops.unwire(self.store, 'A', 'B'), {'from': 'A', 'to': 'B'})
+        self.assertEqual(self._edge_files(), [])
+        self.assertEqual([read_json(p)['names'] for p in self.store.pending('topo')], [['A', 'B']])
+
+    def test_unwire_without_an_edge_is_not_an_error(self):
+        self.assertEqual(ops.unwire(self.store, 'A', 'B'), {'from': 'A', 'to': 'B'})
+        self.assertEqual(self._edge_files(), [])
+        self.assertEqual(len(self.store.pending('topo')), 1)          # 拆了个不在的：照样发一条 topo
+
+    def test_bad_names_are_invalid_or_not_found(self):
+        for a, b in (('A', 'A'), ('A', ''), (5, 'B'), ('A', None), (['A'], 'B')):
+            with self.subTest(a=a, b=b, call='wire'), self.assertRaises(ops.Invalid):
+                ops.wire(self.store, a, b)
+            with self.subTest(a=a, b=b, call='unwire'), self.assertRaises(ops.Invalid):
+                ops.unwire(self.store, a, b)                          # 拆线走同一段校验
+        write_json(self.store.root / 'x.json', {'name': 'x'})         # 界外有同名文件：注册检查不能形同虚设
+        for a, b in (('A', 'ghost'), ('ghost', 'A'), ('A', '../x')):
+            with self.subTest(a=a, b=b), self.assertRaises(ops.NotFound):
+                ops.wire(self.store, a, b)
+        with self.assertRaises(ops.NotFound):
+            ops.unwire(self.store, 'A', 'ghost')
+        self.assertEqual(self._edge_files(), [])
+        self.assertEqual(self.store.pending('topo'), [])
+
+
 class TestDeleteAgent(_NamesFileTest):
     """delete_agent：spec §5.3 的删除面（含对照文件只删 A 的）、注销通知与归档请求。"""
 

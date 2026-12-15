@@ -149,6 +149,11 @@ class UiChromeCase(unittest.TestCase):
         """点页面里的一个元素（按 id 或选择器）。"""
         self.page.evaluate('document.querySelector(%s).click()' % json.dumps(selector))
 
+    def click_modal_button(self, label):
+        """点弹层里文字是 label 的按钮。"""
+        self.js("[...document.querySelectorAll('#modal button')]"
+                ".find((b) => b.textContent === %s).click()" % json.dumps(label))
+
     def wait(self, cond, timeout=10.0):
         """等页面里的 JS 表达式为真；导航换执行上下文的窗口期会抛 CDPError，稍后重试。"""
         deadline = time.monotonic() + timeout

@@ -599,7 +599,7 @@ class _ServerTest(unittest.TestCase):
         for path in ('/index.html', '/static/index.html', '/data/agents/A.json',
                      '/api/', '/api/state/x', '//'):
             self.assertEqual(self._get(path, auth)[0], 404, msg=path)
-        for path in ui.POST_ROUTES:                      # 九条 POST 路径都不是 GET 路径：GET 一律 404
+        for path in ui.POST_ROUTES:                      # 十五条 POST 路径都不是 GET 路径：GET 一律 404
             self.assertEqual(self._get(path, auth)[0], 404, msg=path)
 
     def test_no_access_log_noise(self):
@@ -820,13 +820,14 @@ class _ServerTest(unittest.TestCase):
 
     def test_post_routes_and_methods(self):
         auth = {'Authorization': 'Bearer tok123'}
-        # POST 只认列出的十三条，一条不多、一条不少（跨机器那期加四条 harness 流程路由）
+        # POST 只认列出的十五条，一条不多、一条不少（跨机器那期加四条 harness 流程路由，连线那期加
+        # 两条连线／拆线）
         self.assertEqual(ui.POST_ROUTES,
                          ('/api/department/name', '/api/router/start', '/api/router/stop',
                           '/api/agent/create', '/api/harness/create', '/api/group/create',
                           '/api/agent/delete', '/api/request/cancel', '/api/request/resend',
                           '/api/harness/delete', '/api/harness/delete/force', '/api/harness/cancel',
-                          '/api/harness/retry'))
+                          '/api/harness/retry', '/api/wire/create', '/api/wire/delete'))
         self.assertEqual(self._post('/api/state', b'', auth)[0], 404)             # POST 只认列出的路径
         self.assertEqual(self._post('/', b'', auth)[0], 404)
         self.assertEqual(self._post('/api/nope', b'', auth)[0], 404)
@@ -1224,6 +1225,34 @@ class _ServerTest(unittest.TestCase):
                          ['A__B.json', 'B__A.json'])
         self.assertEqual([read_json(p)['names'] for p in self.server.store.pending('topo')], [['A', 'B']])
 
+    def test_wire_routes(self):
+        self.store.register('B', 'sid-B', 'local', '')
+        # 请求体缺 a／b：400（与建群缺 members 同一句）
+        self.assertEqual(self._write('/api/wire/create', {'a': 'A'}),
+                         (400, {'error': '请求体不是 JSON 对象'}))
+        # 同一个名字、不是字符串、空串：400 参数不合法，什么都不落
+        for body in ({'a': 'A', 'b': 'A'}, {'a': 5, 'b': 'B'}, {'a': 'A', 'b': ''}):
+            with self.subTest(body=body):
+                self.assertEqual(self._write('/api/wire/create', body), (400, {'error': '参数不合法'}))
+        # 没注册：404，一条边、一条 topo 都不落
+        for path in ('/api/wire/create', '/api/wire/delete'):
+            with self.subTest(path=path):
+                self.assertEqual(self._write(path, {'a': 'A', 'b': 'ghost'}),
+                                 (404, {'error': '没有这个 agent'}))
+        self.assertEqual(list(self.server.store.edges_dir.glob('*.json')), [])
+        self.assertEqual(self.server.store.pending('topo'), [])
+        # 连线：两个方向都落边
+        self.assertEqual(self._write('/api/wire/create', {'a': 'A', 'b': 'B'}),
+                         (200, {'ok': True, 'from': 'A', 'to': 'B'}))
+        self.assertEqual(sorted(p.name for p in self.server.store.edges_dir.glob('*.json')),
+                         ['A__B.json', 'B__A.json'])
+        # 拆线：两条边都删；边不在也照回 200（幂等）
+        self.assertEqual(self._write('/api/wire/delete', {'a': 'A', 'b': 'B'}),
+                         (200, {'ok': True, 'from': 'A', 'to': 'B'}))
+        self.assertEqual(list(self.server.store.edges_dir.glob('*.json')), [])
+        self.assertEqual(self._write('/api/wire/delete', {'a': 'A', 'b': 'B'}),
+                         (200, {'ok': True, 'from': 'A', 'to': 'B'}))
+
     def test_agent_delete_route(self):
         status, rec = self._write('/api/agent/delete', {'name': 'A'})
         self.assertEqual((status, rec), (200, {'ok': True, 'name': 'A', 'session_id': 'sid-A',
@@ -1289,19 +1318,21 @@ class _ServerTest(unittest.TestCase):
         for path in ('/api/harness/create', '/api/group/create', '/api/agent/delete',
                      '/api/request/cancel', '/api/request/resend',
                      '/api/harness/delete', '/api/harness/delete/force',
-                     '/api/harness/cancel', '/api/harness/retry'):
+                     '/api/harness/cancel', '/api/harness/retry',
+                     '/api/wire/create', '/api/wire/delete'):
             with self.subTest(path=path):
                 self.assertEqual(self._write(path, {}), (400, {'error': '请求体不是 JSON 对象'}))
         self.assertEqual(self.server.store.pending_requests(), [])
 
     def test_write_routes_share_the_defense_lines(self):
-        # 写接口（旧的六条加跨机器那期的四条 harness 流程路由）与改名同一条防线：
+        # 写接口（旧的六条加跨机器那期的四条 harness 流程路由，连线那期再加两条）与改名同一条防线：
         # 错令牌 403、错 Host 403、超大体 413、非 JSON 415、体不是对象 400
         raw = json.dumps({'harness': 'wb'}).encode('utf-8')
         for path in ('/api/agent/create', '/api/harness/create', '/api/group/create',
                      '/api/agent/delete', '/api/request/cancel', '/api/request/resend',
                      '/api/harness/delete', '/api/harness/delete/force',
-                     '/api/harness/cancel', '/api/harness/retry'):
+                     '/api/harness/cancel', '/api/harness/retry',
+                     '/api/wire/create', '/api/wire/delete'):
             with self.subTest(path=path):
                 self.assertEqual(self._post(path, raw)[0], 403)                          # 没带令牌
                 self.assertEqual(self._post(path, raw, {'Authorization': 'Bearer wrong'})[0], 403)
@@ -1543,20 +1574,21 @@ class TestPage(unittest.TestCase):
     def test_page_fetches_only_known_api_paths(self):
         # fetch 仍然只有一处（全走 request()，自动带 Authorization 头）；页面里出现的每条 /api/ 路径
         # 都对得上白名单——多写一个字母也算打错路。第三期把 GET 轮询扩成轮询＋六条写接口，
-        # 跨机器那期页面再添四条 harness 流程路由（删、强删、取消、重试）
+        # 跨机器那期页面再添四条 harness 流程路由（删、强删、取消、重试）；连线那期添两条
+        # 接线路由（连线、拆线）
         self.assertEqual(self.html.count('fetch('), 1)
         allowed = {'/api/state', '/api/department/name', '/api/router/start', '/api/router/stop',
                    '/api/agent/create', '/api/harness/create', '/api/group/create',
                    '/api/agent/delete', '/api/request/cancel', '/api/request/resend',
                    '/api/harness/delete', '/api/harness/delete/force', '/api/harness/cancel',
-                   '/api/harness/retry'}
+                   '/api/harness/retry', '/api/wire/create', '/api/wire/delete'}
         hits = set(re.findall(r'/api/[A-Za-z0-9/_-]+', self.html))
         self.assertTrue(hits)                     # 数得出目标：页面确实指着这些路发请求
         self.assertEqual(hits - allowed, set())   # 每一个都在白名单内
         for path in ('/api/agent/create', '/api/harness/create', '/api/group/create',
                      '/api/agent/delete', '/api/request/cancel', '/api/request/resend',
                      '/api/harness/delete', '/api/harness/delete/force', '/api/harness/cancel',
-                     '/api/harness/retry'):
+                     '/api/harness/retry', '/api/wire/create', '/api/wire/delete'):
             self.assertIn(path, self.html, msg=path)    # 写接口页面上都有
         self.assertIn('POLL_MS = 2000', self.html)      # 2 秒一轮；验收"5 秒内出现"靠它
         for needle in ('sessionStorage', 'Authorization', 'document.hidden', 'token='):

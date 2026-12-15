@@ -39,11 +39,12 @@ const $ = (id) => document.getElementById(id);
 const listEl = $('list'), noteEl = $('list-note'), contactsEl = $('contacts'), flowsEl = $('flows');
 const emptyEl = $('pane-empty'), agentPaneEl = $('pane-agent'), workflowPaneEl = $('pane-workflow');
 const flowTitleEl = $('flow-title'), flowAreaEl = $('flow-area'), truncatedEl = $('flow-truncated'), flowMsgsEl = $('flow-messages');
-const flowCanvasEl = $('flow-canvas');
+const flowCanvasEl = $('flow-canvas'), diagramHintEl = $('diagram-hint');
 const failureEl = $('failure'), routerEl = $('router'), routerTextEl = $('router-text'), refreshEl = $('refresh');
 const errorsEl = $('errors');
 const newDeptEl = $('new-dept'), newFlowEl = $('new-flow'), opsEl = $('ops'), opsRowsEl = $('ops-rows');
 const modalEl = $('modal'), noticeEl = $('notice'), deleteEl = $('agent-delete');
+const wireEl = $('agent-wire'), unwireEl = $('agent-unwire');
 
 // ================= 小工具 =================
 
@@ -354,5 +355,57 @@ function showList(container, rows, emptyText) {
   noteEl.hidden = rows.length > 0;
   setText(noteEl, emptyText);
   syncList(container, rows);
+}
+
+// ================= 接线（连线／拆线两处入口共用） =================
+
+// 一个 agent 所在工作流的接线：快照的 groups[].wires 是带方向的 {from, to} 数组；
+// 不在任何工作流里（单飞、或一条线都没有）给空数组
+function wiresOf(name) {
+  const group = state ? state.groups.find((g) => g.members.includes(name)) : null;
+  return group ? group.wires : [];
+}
+
+// 两个 agent 之间有接线吗：两个方向任一条在就算（终端留下的单向边也算有）
+function hasAnyWire(a, b) {
+  return wiresOf(a).some((w) => (w.from === a && w.to === b) || (w.from === b && w.to === a));
+}
+
+// 两个 agent 是「已直连」吗：两个方向都在才算——只有一个方向的边在界面上是“一件事没做完”
+function isDirect(a, b) {
+  const wires = wiresOf(a);
+  return wires.some((w) => w.from === a && w.to === b)
+      && wires.some((w) => w.from === b && w.to === a);
+}
+
+// 把 a、b 之间的两条边去掉之后，members 被剩下的边分成的块（块内成员排序，块间按各自最小的
+// 成员排序）。算法照 ui.py 的 _groups：把 agent 当点、接线当无向线，从每个没走过的成员起
+// 连成一堆。不在块里的边（对端不是 members 里的）不算——调用方给的 wires 本来就在块内
+function blocksAfterDrop(members, wires, a, b) {
+  const left = wires.filter((w) => !((w.from === a && w.to === b) || (w.from === b && w.to === a)));
+  const neighbors = new Map(members.map((m) => [m, new Set()]));
+  for (const w of left) {
+    if (!neighbors.has(w.from) || !neighbors.has(w.to)) continue;
+    neighbors.get(w.from).add(w.to);
+    neighbors.get(w.to).add(w.from);
+  }
+  const seen = new Set();
+  const blocks = [];
+  for (const start of [...members].sort()) {
+    if (seen.has(start)) continue;
+    const block = [];
+    const stack = [start];
+    seen.add(start);
+    while (stack.length) {
+      const member = stack.pop();
+      block.push(member);
+      for (const other of neighbors.get(member)) {
+        if (!seen.has(other)) { seen.add(other); stack.push(other); }
+      }
+    }
+    blocks.push(block.sort());
+  }
+  blocks.sort((x, y) => (x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0));
+  return blocks;
 }
 

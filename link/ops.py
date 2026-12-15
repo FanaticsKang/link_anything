@@ -22,6 +22,9 @@ kind=harness-delete 的请求给守护会话收尾）与守护会话不在了时
 直删：agents/edges/caps/wakestate 各持各的目录锁，queue 两目录不锁（与 router 的认领互斥靠改名原子性，残留
 由 deliver 拒投未注册兜住），Windows 上被占着的文件按 set_caps 的重试删、仍删不掉的收进 leftovers，删完先给
 该会话留注销通知（spool）再写一条 kind=archive 的请求交给值守去归档 ZCode 会话；asks/ 不动（24 小时 TTL）。
+连线那期再加两件（同批由 ui.py 的 POST 处理器照签名调）：连线（wire）与拆线（unwire）——两个名字过同一段
+校验（_check_pair）之后落／删双向边，各发一条 topo 事件。界面上只做双向：单向边是终端的活，wire 遇到只有
+一边时把缺的那条补上（不会多出一条重复的边），unwire 两个方向都删。
 """
 import copy
 import json
@@ -494,6 +497,39 @@ def create_group(store, members) -> dict:
             store.add_edge(unique[i], unique[j])
     store.enqueue_topo(unique)
     return {'members': unique, 'pairs': len(unique) * (len(unique) - 1) // 2}
+
+
+def _check_pair(store, a, b) -> None:
+    """连线（wire）与拆线（unwire）共用的校验：两个名字都是非空字符串、不相同，且都合法、已注册。
+    类型不对或同一个名字（自己接自己）抛 Invalid；没注册（含名字过不了 valid_key）抛 NotFound——
+    与 create_group 同款：名字先过 valid_key 再查注册，若不先用 valid_key 拦下 '../x' 这类名字，
+    store.agent 会读到 agents/ 之外、add_edge 会写到 edges/ 之外。"""
+    if not (isinstance(a, str) and isinstance(b, str)) or not a or not b:
+        raise Invalid('两个名字都要是非空字符串')
+    if a == b:
+        raise Invalid('不能把自己接到自己')
+    for name in (a, b):
+        if not valid_key(name) or store.agent(name) is None:
+            raise NotFound('没有这个 agent：%s' % name)
+
+
+def wire(store, a, b) -> dict:
+    """给两个 agent 接一条双向线（界面上的「连线」）：add_edge 两个方向都写——只有一边时
+    （终端 connect --one-way 留下的那种）把缺的那条补上，已有的那条原地重写；再落一条 topo
+    事件，那就是让这两个知道拓扑变了的那条路（终端 connect 与建群都走它）。"""
+    _check_pair(store, a, b)
+    store.add_edge(a, b)
+    store.enqueue_topo([a, b])
+    return {'from': a, 'to': b}
+
+
+def unwire(store, a, b) -> dict:
+    """拆掉两个 agent 之间的线（界面上的「拆线」）：remove_edge 两个方向的文件都删，再落一条
+    topo 事件。本来就没有这条边时静默成功——拆线与连线一样幂等（页面连点两下不出第二条）。"""
+    _check_pair(store, a, b)
+    store.remove_edge(a, b)
+    store.enqueue_topo([a, b])
+    return {'from': a, 'to': b}
 
 
 def _unlink_retry(path, leftovers) -> None:
