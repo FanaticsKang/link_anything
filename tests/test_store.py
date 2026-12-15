@@ -708,6 +708,8 @@ class TestDoorkeepers(unittest.TestCase):
 
 UUID1 = '9a441417-c3f7-4639-bf6a-bb65fbc4d3f2'
 UUID2 = 'dcba5422-c725-477f-a536-d5c489df5b84'
+U_ID = UUID1
+U_SRC = '60ac9568-9a4f-478f-859e-70617e5eb9b0'
 
 
 class TestProjects(unittest.TestCase):
@@ -738,6 +740,42 @@ class TestProjects(unittest.TestCase):
         self.assertIn('已跳过远端项目', msg)
         with self.assertRaises(ValueError):
             self.store.projects_commit()   # 暂存空：不换正本
+
+    def test_source_server_ok_formats(self):
+        from link.store import source_server_ok
+        u = '60ac9568-9a4f-478f-859e-70617e5eb9b0'
+        self.assertTrue(source_server_ok('local'))
+        self.assertTrue(source_server_ok('remote:server:' + u))
+        for bad in ('', 'local ', 'remote:server:', 'remote:server:XYZ', 'remote:server:' + u.upper(),
+                    'remote:server:"' + u + '"', 'remote:server:' + u + '\n', None, 5):
+            self.assertFalse(source_server_ok(bad), repr(bad))
+
+    def test_projects_add_accepts_remote_source_on_source_machine(self):
+        write_json(self.store.root / 'machine.json',
+                   {'machine': '171docker', 'kind': 'source'})
+        u = 'd1a181d7-91c0-48f1-8867-75be3aaf5d53'
+        self.assertEqual(self.store.projects_add('drive2gauss=%s=remote:server:%s' % (u, U_SRC)),
+                         '已暂存项目 drive2gauss')
+        self.assertIn('已提交 1 个项目', self.store.projects_commit())
+        [p] = self.store.projects()
+        self.assertEqual(p['source_server_id'], 'remote:server:' + U_SRC)
+        self.assertEqual(self.store.project_by_title('drive2gauss')['project_id'], u)
+
+    def test_projects_add_still_skips_remote_without_source_kind(self):
+        # 中心（没有 machine.json）或 kind 不是 source 的数据根：照旧跳过
+        self.assertEqual(self.store.projects_add('x=%s=remote:server:%s' % (U_ID, U_SRC)),
+                         '已跳过远端项目 x')
+        write_json(self.store.root / 'machine.json', {'machine': '171docker'})
+        self.assertEqual(self.store.projects_add('x=%s=remote:server:%s' % (U_ID, U_SRC)),
+                         '已跳过远端项目 x')
+
+    def test_project_by_title_and_commit_reject_bad_source_ids(self):
+        bad = {'title': 'x', 'project_id': U_ID, 'source_server_id': 'remote:server:nope'}
+        write_json(self.store.root / 'projects.json', {'projects': [bad]})
+        self.assertIsNone(self.store.project_by_title('x'))
+        write_json(self.store.projects_staging_path, {'projects': [bad]})
+        with self.assertRaises(ValueError):
+            self.store.projects_commit()
 
     def test_projects_add_rejects_bad_entries(self):
         for bad in ('', 'x', 'x=not-a-uuid=local', 'x' * 81 + '=%s=local' % UUID1,
