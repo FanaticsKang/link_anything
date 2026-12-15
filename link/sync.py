@@ -455,10 +455,13 @@ _HB_EPSILON = 1.0
 
 
 def merge_heartbeat(store, name: str, hb: dict, offset: float) -> bool:
-    """把对面报的心跳并进中心的 agent 记录：last_seen／last_poll 是数字才更新为
+    """把对面报的心跳并进中心的 agent 记录：last_seen／last_poll／last_tool 是数字才更新为
     「对面时间戳 ＋ offset」；记录不在（还没注册、已删）或读不出就跳过。新值与现有
     值差在 _HB_EPSILON 之内就不重写——对面的 hb 文件中心不落盘（文件照留在对面），
-    每轮的 put 都会带着它，不能让它每轮都把 agent 记录写一遍。动过记录返回 True。"""
+    每轮的 put 都会带着它，不能让它每轮都把 agent 记录写一遍。动过记录返回 True。
+
+    last_tool 也要并：中心侧的异常判定读的是 agent 记录，对面机器上的「模型出活」
+    只有并过来才看得见。"""
     try:
         rec = read_json(store.agents_dir / (name + '.json'))
     except (ValueError, OSError):
@@ -466,7 +469,7 @@ def merge_heartbeat(store, name: str, hb: dict, offset: float) -> bool:
     if not isinstance(rec, dict) or not isinstance(hb, dict):
         return False
     changed = False
-    for key in ('last_seen', 'last_poll'):
+    for key in ('last_seen', 'last_poll', 'last_tool'):
         value = hb.get(key)
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             updated = value + offset

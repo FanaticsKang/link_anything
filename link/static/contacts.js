@@ -198,7 +198,8 @@ function seenLabel(ts) {
   return isTime(ts) ? agoLabel(ts, 'row-sub') : el('span', 'row-sub', '未知');
 }
 
-// 一行 agent：第一行是名字、通道方向、有待收时的待收数、叫不醒；第二行是能力描述，右端是最近活动
+// 一行 agent：第一行是名字、通道方向、有待收时的待收数、叫不醒／异常；第二行是能力描述，右端是
+// 最近活动；第三行（只在跑不动时才有）是那笔账的原因
 function buildAgentRow(agent) {
   const row = el('button', 'row');
   row.type = 'button';
@@ -207,9 +208,13 @@ function buildAgentRow(agent) {
   top.append(el('span', 'row-name', agent.name), chip('channel', CHANNEL.get(agent.channel) || agent.channel));
   if (agent.pending > 0) top.append(chip('pending', '待收 ' + agent.pending));
   if (agent.stuck) top.append(chip('stuck', '叫不醒'));
+  if (agent.anomaly) top.append(chip('stuck', '异常'));
   const bottom = el('span', 'row-line split');
   bottom.append(el('span', 'row-sub', agent.desc), seenLabel(agent.last_seen));
   row.append(top, bottom);
+  // 原因单独占一行、铺满整行：它比芯片长得多（「套餐／额度用尽：…」这类推翻不了的一句话），
+  // 塞进第一行会把名字和通道挤走——描述行下面这一行既不遮住别的字段，也让原因是完整可读的
+  if (agent.anomaly) row.append(el('span', 'row-line row-anomaly', agent.anomaly.text));
   return row;
 }
 
@@ -260,14 +265,15 @@ function agentRequestsOf(harness) {
   return ((state && state.requests) || []).filter((r) => r.kind === 'agent' && r.harness === harness);
 }
 
-// 幽灵行：创建请求在途的“成员”占位——半透明、带状态芯片，不可点
+// 幽灵行：创建请求在途的“成员”占位——半透明、带状态芯片，不可点。值守记过这笔失败的那一行，
+// 底下那行不写“创建请求在途”（早就不是途中的事了）而写失败的原因：还是同一行，不新加结构
 function buildGhostRow(req) {
   const row = el('div', 'row ghost');
   const top = el('span', 'row-line');
   top.append(el('span', 'row-name', String(req.name || '')),
              chip(req.state === 'pending' ? 'pending' : '', REQ_STATE.get(req.state) || String(req.state)));
   const bottom = el('span', 'row-line');
-  bottom.append(el('span', 'row-sub', '创建请求在途'));
+  bottom.append(el('span', 'row-sub', req.failed || '创建请求在途'));
   row.append(top, bottom);
   return row;
 }
@@ -291,7 +297,9 @@ function renderOps() {
   syncList(opsRowsEl,
            reqs.map((req) => {
              const label = req.kind === 'harness' ? req.harness : req.name;
-             return ['op:' + req.id, JSON.stringify([req.kind, label, req.state]), () => buildOpRow(req)];
+             // 判据带 failed：账一记上来（或重发后清掉）这一行要跟着重画——红芯片与原因都从它来
+             return ['op:' + req.id, JSON.stringify([req.kind, label, req.state, req.failed || null]),
+                     () => buildOpRow(req)];
            }).concat(flows.map((f) => {
              return ['flow:' + f.id, JSON.stringify([f.kind, f.machine, f.host, f.harness,
                                                      currentStep(f).key, currentStep(f).state]),
@@ -302,6 +310,8 @@ function renderOps() {
 // 横带里的一行（请求）：两排摆——上排种类与名字，下排状态芯片与动作。名字自己占满一排：
 // 挤在同排里 280 像素的左栏只剩三十几个像素，「QRcode_sender」被断成一列三四个字。
 // 取消对两态都可用；重发只对已交值守的（pending 的本来就在等值守，挑不动）
+// ——有账（failed）也**不**解禁：resend_request 只把 claimed/ 挪回 pending/，对 pending 的请求点下去
+// 只会 404；有账只说明上一次失败还没被重做过，等值守干完活或人点取消
 function buildOpRow(req) {
   const row = el('div', 'op-row op-req');
   const top = el('div', 'op-top');
@@ -311,6 +321,7 @@ function buildOpRow(req) {
   row.append(top);
   const acts = el('div', 'op-acts');
   acts.append(chip(req.state === 'pending' ? 'pending' : '', REQ_STATE.get(req.state) || String(req.state)));
+  if (req.failed) acts.append(chip('stuck', '创建失败'));
   const cancel = el('button', 'op-btn', '取消');
   cancel.type = 'button';
   cancel.title = '删掉这条请求';
@@ -323,6 +334,9 @@ function buildOpRow(req) {
   resend.addEventListener('click', () => requestAction('/api/request/resend', req.id, row));
   acts.append(resend);
   row.append(acts);
+  // 原因整行铺开（换行、不把横带撑宽）。排在重发之前，为的是重发照旧是这一行
+  // 的最后一个孩子——按钮的位置（最后一个 op-btn）不能因为多了一句话就变
+  if (req.failed) row.append(el('span', 'op-anomaly', req.failed));
   return row;
 }
 
@@ -390,6 +404,9 @@ function buildDepartmentHead(d, isFolded) {
   toggle.setAttribute('aria-expanded', String(!isFolded));
   toggle.append(el('span', 'caret', isFolded ? '▸' : '▾'), buildDeptLogo(d), el('span', 'dept-name', d.name));
   if (dk.stale) toggle.append(chip('stuck', '失联'));
+  // 折叠时也看得见有几口跑不动了：不改折叠状态，只是把数报在标题上（谁跑不动在展开的行里）
+  const n = (d.agents || []).filter((a) => a.anomaly).length;
+  if (n > 0) toggle.append(chip('stuck', '异常 ' + n));
   toggle.addEventListener('click', (event) => {
     if (event.target.closest('.dept-edit')) return;   // 点的是改名输入框：算编辑，不算折叠
     if (editingKey === key) return;                   // 正在改名：不当折叠用，免得这一行被冻结着重画不了
@@ -433,10 +450,11 @@ function renderContacts() {
     const dk = d.doorkeeper;
     const key = deptKey(d);
     const folded = collapsed.has(key);
-    // 标题栏的重画判据：改名前后、图标、折叠与否、人数、值守三态。正在改名的这一行沿用上一轮的
-    // sig（输入框和焦点都留着），refresh 也不调
+    // 标题栏的重画判据：改名前后、图标、折叠与否、人数、值守三态，以及跑不动的有几口（标题上
+    // 那个「异常 N」）。正在改名的这一行沿用上一轮的 sig（输入框和焦点都留着），refresh 也不调
     const sig = JSON.stringify([d.name, d.renamed, d.logo, folded, d.agents.length,
-                                dk.registered, isTime(dk.last_patrol), dk.stale]);
+                                dk.registered, isTime(dk.last_patrol), dk.stale,
+                                (d.agents || []).filter((a) => a.anomaly).length]);
     if (editingKey === key) {
       rows.push(['d:' + key, lastSigOf(contactsEl, 'd:' + key) || sig, () => buildDepartmentHead(d, folded)]);
     } else {
@@ -448,13 +466,19 @@ function renderContacts() {
       for (const [title, bucket] of projectBuckets(d.agents)) {
         rows.push(['p:' + JSON.stringify([key, title]), title, () => buildProjectRow(title)]);
         for (const a of bucket) {
-          rows.push(['a:' + a.name, JSON.stringify([a.desc, a.channel, a.pending, a.stuck, isTime(a.last_seen)]),
+          // 判据里放的是那笔账的原文（不是「有没有」）：原因换了也要重画，页面每 2 秒轮询一次，
+          // 账是新记上来的——不放进来，红芯片与原因行就只在刷新页面时才露面
+          rows.push(['a:' + a.name,
+                     JSON.stringify([a.desc, a.channel, a.pending, a.stuck, isTime(a.last_seen),
+                                     a.anomaly ? a.anomaly.text : null]),
                      () => buildAgentRow(a), (row) => retime(row, a.last_seen)]);
         }
       }
-      // 幽灵行照旧垫在全部桶之后：在途的创建请求还没落项目，不进任何桶
+      // 幽灵行照旧垫在全部桶之后：在途的创建请求还没落项目，不进任何桶。判据里带上失败原因：
+      // 底下那行写的就是它，账一记上来这一行就得重画
       for (const req of agentRequestsOf(d.harness)) {
-        rows.push(['g:' + req.id, JSON.stringify([req.name, req.state]), () => buildGhostRow(req)]);
+        rows.push(['g:' + req.id, JSON.stringify([req.name, req.state, req.failed || null]),
+                   () => buildGhostRow(req)]);
       }
     }
   }
@@ -482,6 +506,14 @@ function renderAgentDetail() {
   setText($('agent-pending'), String(agent.pending));
   setAgo($('agent-seen'), agent.last_seen, '未知');
   setText($('agent-stuck'), agent.stuck ? '是' : '否');
+  // 运行异常那一行（spec §5.6 的第四处，与联系人行的红芯片是同一笔账）：有账写原因、有时刻的
+  // 括号里跟上相对时间；没有账写「无」。相对时间这里要的是字符串，用 ago() 现算——agoLabel()
+  // 给的是带 data-ago 的元素，拼进字符串会得到 "[object HTMLSpanElement]"。这一整块每次渲染
+  // 都重跑（renderAgentDetail 跟着每份快照走），所以现算的文字每轮都新，不登记 data-ago 也不旧
+  setText($('agent-anomaly'),
+          agent.anomaly ? agent.anomaly.text + (isTime(agent.anomaly.ts)
+                                                ? '（' + ago(state.now - agent.anomaly.ts) + '）' : '')
+                        : '无');
   setText($('agent-session'), agent.session_id == null ? '未知' : String(agent.session_id));
   setText($('agent-enrolled'), isTime(agent.enrolled_at) ? clock(agent.enrolled_at, true) : '未知');
   const flows = agent.groups.map((id) => id.split(',').join('、'));

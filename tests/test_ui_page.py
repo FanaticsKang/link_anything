@@ -5,7 +5,7 @@ import json
 import time
 from unittest import mock
 
-from link import blobs, ops
+from link import anomaly, blobs, ops
 from link.ported import now, read_json, write_json
 from tests.uichrome import UiChromeCase, free_port
 
@@ -1120,3 +1120,107 @@ class TestDiagramOneWay(UiChromeCase):
         self.wait("document.getElementById('modal').hidden")
         self.assertEqual(sorted(self.store.out_edges('D')), ['C'])      # 反方向那条补上了
         self.assertEqual(sorted(self.store.out_edges('C')), ['D'])
+
+
+class TestAnomalyView(UiChromeCase):
+    """异常那期（Task 7）：跑不动的 agent 与建不成的请求在通讯录和横带上露出来——红芯片加一行
+    原因。账要在 open_ui() 之前记（快照才带着它上屏），部门 ID 一律用 anomaly.dept_of 求，
+    不手写 'zcode'。"""
+
+    def setUp(self):
+        self.start_ui()
+        self.store.register('A', 'sid-A', 'local', '验收提问方')
+        self.store.register('C', 'sid-C', 'local', '验收回答方')
+
+    def test_agent_anomaly_shows_chip_and_reason(self):
+        dept = anomaly.dept_of(self.store.agent('A'))
+        self.store.set_harness_doorkeeper(dept, 'sess_dk')
+        anomaly.record(self.store, dept, 'A', 'agent', 'applog', '套餐／额度用尽：额度用尽', time.time())
+        self.open_ui()
+        self.wait("document.querySelectorAll('#contacts .row').length >= 2")
+        self.assertIn('异常', ' '.join(self.texts('#contacts .row .chip')))
+        self.assertIn('套餐／额度用尽：额度用尽', ' '.join(self.texts('#contacts .row')))
+        # 原因自成一行红字（描述行下面那一行），不在描述行里
+        self.assertEqual(self.texts('#contacts .row .row-anomaly'), ['套餐／额度用尽：额度用尽'])
+
+    def test_department_head_counts_anomalous_agents(self):
+        dept = anomaly.dept_of(self.store.agent('A'))
+        self.store.set_harness_doorkeeper(dept, 'sess_dk')
+        anomaly.record(self.store, dept, 'A', 'agent', 'applog', 'x', time.time())
+        self.open_ui()
+        self.assertIn('异常 1', ' '.join(self.texts('#contacts .harness-head')))
+
+    def test_a_live_page_picks_up_a_new_anomaly(self):
+        # 账是页面开着的时候路由器那一轮才记上来的：不刷新也要露面——行的重画判据里得带上那笔账，
+        # 否则页面每 2 秒轮询到的新快照会因为「描述/通道/待收/叫不醒都没变」被整行跳过
+        dept = anomaly.dept_of(self.store.agent('A'))
+        self.store.set_harness_doorkeeper(dept, 'sess_dk')
+        self.open_ui()
+        self.wait("document.querySelectorAll('#contacts .row').length >= 2")
+        self.assertNotIn('异常', ' '.join(self.texts('#contacts .row .chip')))
+        anomaly.record(self.store, dept, 'A', 'agent', 'applog', '套餐／额度用尽：后来才记上', time.time())
+        self.wait("document.querySelector('#contacts .row .row-anomaly') !== null")
+        self.assertIn('异常 1', ' '.join(self.texts('#contacts .harness-head')))
+
+    def test_a_live_page_picks_up_a_request_failure(self):
+        # 同上，只是这次在横带与幽灵行上：失败原因后到，红芯片与原因要跟着上屏。
+        # 用 pending 的请求：重发只对已交值守（claimed）的可用——pending 的点了必 404
+        # （store.resend_request 只在 claimed/ 里找），有账也不解禁
+        rec = {'kind': 'agent', 'harness': 'zcode', 'machine': 'local',
+               'name': 'new', 'id': 'r9', 'ts': time.time()}
+        write_json(self.store.requests_dir / 'pending' / 'r9.json', rec)
+        dept = anomaly.dept_of(rec)
+        self.store.set_harness_doorkeeper(dept, 'sess_dk')
+        self.open_ui()
+        self.wait("document.querySelectorAll('#ops-rows .op-row').length === 1")
+        self.assertEqual(self.js("document.querySelector('#ops-rows .op-row .op-btn:last-child').disabled"), True)
+        self.assertIn('创建请求在途', self.js("document.querySelector('#contacts .row.ghost').textContent"))
+        anomaly.record(self.store, dept, 'r9', 'request', 'applog', '套餐／额度用尽：后到', time.time())
+        self.wait("document.querySelector('#ops-rows .op-row .op-anomaly') !== null")
+        self.assertIn('创建失败', ' '.join(self.texts('#ops-rows .op-row')))
+        self.assertEqual(self.js("document.querySelector('#ops-rows .op-row .op-btn:last-child').disabled"), True)
+        self.assertIn('套餐／额度用尽：后到', self.js("document.querySelector('#contacts .row.ghost').textContent"))
+
+    def test_failed_request_shows_reason_and_resend_enabled(self):
+        rec = {'kind': 'agent', 'harness': 'zcode', 'machine': 'local',
+               'name': 'new', 'id': 'r9', 'ts': time.time()}
+        write_json(self.store.requests_dir / 'claimed' / 'r9.json', rec)
+        dept = anomaly.dept_of(rec)
+        self.store.set_harness_doorkeeper(dept, 'sess_dk')
+        anomaly.record(self.store, dept, 'r9', 'request', 'applog', '套餐／额度用尽：x', time.time())
+        self.open_ui()
+        self.wait("document.querySelectorAll('#ops-rows .op-row').length === 1")
+        self.assertIn('创建失败', ' '.join(self.texts('#ops-rows .op-row')))
+        self.assertIn('套餐／额度用尽：x', ' '.join(self.texts('#ops-rows .op-row')))
+        self.assertEqual(self.js("document.querySelector('#ops-rows .op-row .op-btn:last-child').disabled"), False)
+
+    def test_failed_ghost_row_shows_the_reason_instead_of_in_flight(self):
+        rec = {'kind': 'agent', 'harness': 'zcode', 'machine': 'local',
+               'name': 'new', 'id': 'r9', 'ts': time.time()}
+        write_json(self.store.requests_dir / 'claimed' / 'r9.json', rec)
+        dept = anomaly.dept_of(rec)
+        self.store.set_harness_doorkeeper(dept, 'sess_dk')
+        anomaly.record(self.store, dept, 'r9', 'request', 'applog', '套餐／额度用尽：y', time.time())
+        self.open_ui()
+        self.wait("document.querySelectorAll('#contacts .row.ghost').length === 1")
+        text = self.js("document.querySelector('#contacts .row.ghost').textContent")
+        self.assertIn('套餐／额度用尽：y', text)
+        self.assertNotIn('创建请求在途', text)
+
+    def test_detail_pane_shows_the_reason_and_a_healthy_agent_reads_none(self):
+        # spec §5.6 的第四处呈现：详情页那一行。异常的那个看得到原因（账上有刚记的时刻，括号里
+        # 跟一句相对时间）；没有账的那个写「无」
+        dept = anomaly.dept_of(self.store.agent('A'))
+        self.store.set_harness_doorkeeper(dept, 'sess_dk')
+        anomaly.record(self.store, dept, 'A', 'agent', 'applog', '套餐／额度用尽：详情页', time.time())
+        self.open_ui()
+        self.wait("document.querySelectorAll('#contacts .row').length >= 2")
+        self.click('#contacts .row[data-pick="A"]')
+        self.wait("!document.getElementById('pane-agent').hidden")
+        shown = self.js("document.getElementById('agent-anomaly').textContent")
+        self.assertIn('套餐／额度用尽：详情页', shown)
+        self.assertIn('（', shown)
+        self.assertIn('秒前）', shown)
+        self.click('#contacts .row[data-pick="C"]')                     # 换一个没记账的：那一行变「无」
+        self.wait("document.getElementById('agent-anomaly').textContent === '无'")
+        self.assertEqual(self.js("document.getElementById('agent-stuck').textContent"), '否')

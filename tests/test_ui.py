@@ -16,7 +16,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
-from link import blobs, ops, remote, sync, ui, wake
+from link import anomaly, blobs, ops, remote, sync, ui, wake
 from link.ported import now, read_json, valid_key, write_json
 from link.store import Store
 
@@ -82,10 +82,12 @@ class _SnapshotTest(unittest.TestCase):
         self.assertEqual(sorted(by_id), sorted([agent['id'], arch['id']]))    # 恰好两项
         self.assertEqual(by_id[agent['id']],
                          {'id': agent['id'], 'kind': 'agent', 'harness': 'zcode', 'name': '张三',
-                          'state': 'pending', 'ts': agent['ts']})
+                          'state': 'pending', 'ts': agent['ts'],
+                          'failed': None, 'failed_ts': None})
         self.assertEqual(by_id[arch['id']],
                          {'id': arch['id'], 'kind': 'archive', 'harness': 'zcode', 'name': 'A',
-                          'state': 'claimed', 'ts': arch['ts']})
+                          'state': 'claimed', 'ts': arch['ts'],
+                          'failed': None, 'failed_ts': None})
         self.assertEqual([r['id'] for r in snap['requests']], sorted(by_id))  # 按 id 排序
 
     def test_requests_without_optional_fields_keep_page_tolerance(self):
@@ -96,8 +98,10 @@ class _SnapshotTest(unittest.TestCase):
         write_json(self.store.requests_dir / 'pending' / 'b.json', {'kind': 'agent', 'ts': 5.0})
         snap = ui.snapshot(self.store, ts=1000.0)
         self.assertEqual(snap['requests'],
-                         [{'id': 'a', 'kind': 'agent', 'harness': '', 'state': 'pending', 'ts': None},
-                          {'id': 'b', 'kind': 'agent', 'harness': '', 'state': 'pending', 'ts': 5.0}])
+                         [{'id': 'a', 'kind': 'agent', 'harness': '', 'state': 'pending', 'ts': None,
+                           'failed': None, 'failed_ts': None},
+                          {'id': 'b', 'kind': 'agent', 'harness': '', 'state': 'pending', 'ts': 5.0,
+                           'failed': None, 'failed_ts': None}])
 
     def test_requests_name_field_is_coerced_to_a_string(self):
         # 手改的请求文件里 name 不是字符串（JSON 的 NaN 读成 float）：照 _text 转成字符串再下发，
@@ -107,7 +111,8 @@ class _SnapshotTest(unittest.TestCase):
         snap = ui.snapshot(self.store, ts=1000.0)
         self.assertEqual(snap['requests'],
                          [{'id': 'nan', 'kind': 'agent', 'harness': '', 'name': 'nan',
-                           'state': 'pending', 'ts': None}])
+                           'state': 'pending', 'ts': None,
+                           'failed': None, 'failed_ts': None}])
         json.dumps(snap, allow_nan=False)               # 合法 JSON，不会 500
 
     def test_corrupt_request_files_are_reported_not_fatal(self):
@@ -1756,6 +1761,106 @@ class TestHarnessSnapshot(_SnapshotTest):
         [d] = [d for d in ui.snapshot(self.store, ts=1000.0)['departments']
                if d['machine_id'] == 'OFFICE-PC']
         self.assertTrue(d['doorkeeper']['stale'])
+
+
+class TestAnomalySnapshot(_SnapshotTest):
+    """快照把部门账带出来（Task 6）：agent 多一个 anomaly 键（没有就是 None），requests 每行
+    多 failed／failed_ts（没有就是 None）——前端据此显示红芯片与原因行。"""
+
+    def test_agent_anomaly_reaches_the_snapshot(self):
+        dept = anomaly.dept_of(self.store.agent('A'))       # 不要手写部门名：本机/对外算法在 dept.py
+        self.store.set_harness_doorkeeper(dept, 'sess_dk')
+        anomaly.record(self.store, dept, 'A', 'agent', 'applog', '套餐／额度用尽：额度用尽', 1000.0)
+        state = ui.snapshot(self.store, ts=1001.0)
+        agent = [a for d in state['departments'] for a in d['agents'] if a['name'] == 'A'][0]
+        self.assertEqual(agent['anomaly']['text'], '套餐／额度用尽：额度用尽')
+        self.assertEqual(agent['anomaly']['source'], 'applog')
+
+    def test_agent_without_anomaly_is_null(self):
+        state = ui.snapshot(self.store, ts=1001.0)
+        agent = [a for d in state['departments'] for a in d['agents'] if a['name'] == 'A'][0]
+        self.assertIsNone(agent['anomaly'])
+
+    def test_request_failure_reaches_the_snapshot(self):
+        rec = {'kind': 'agent', 'harness': 'zcode', 'machine': 'local',
+               'name': 'n', 'id': 'r9', 'ts': 900.0}
+        write_json(self.store.requests_dir / 'claimed' / 'r9.json', rec)
+        dept = anomaly.dept_of(rec)
+        self.store.set_harness_doorkeeper(dept, 'sess_dk')
+        anomaly.record(self.store, dept, 'r9', 'request', 'applog', '套餐／额度用尽：x', 1000.0)
+        state = ui.snapshot(self.store, ts=1001.0)
+        self.assertEqual([r for r in state['requests'] if r['id'] == 'r9'][0]['failed'],
+                         '套餐／额度用尽：x')
+        self.assertEqual([r for r in state['requests'] if r['id'] == 'r9'][0]['failed_ts'], 1000.0)
+
+    def test_request_without_failure_has_null_failed(self):
+        # 同一份快照里既有记了账的请求行、也有没记账的：没记账的那两列都是 None
+        write_json(self.store.requests_dir / 'claimed' / 'r0.json',
+                   {'kind': 'agent', 'harness': 'zcode', 'machine': 'local',
+                    'name': 'n', 'id': 'r0', 'ts': 900.0})
+        rec = {'kind': 'agent', 'harness': 'zcode', 'machine': 'local',
+               'name': 'n', 'id': 'r9', 'ts': 900.0}
+        write_json(self.store.requests_dir / 'claimed' / 'r9.json', rec)
+        dept = anomaly.dept_of(rec)
+        self.store.set_harness_doorkeeper(dept, 'sess_dk')
+        anomaly.record(self.store, dept, 'r9', 'request', 'applog', '套餐／额度用尽：x', 1000.0)
+        state = ui.snapshot(self.store, ts=1001.0)
+        by_id = {r['id']: r for r in state['requests']}
+        self.assertIsNone(by_id['r0']['failed'])
+        self.assertIsNone(by_id['r0']['failed_ts'])
+        self.assertEqual(by_id['r9']['failed'], '套餐／额度用尽：x')
+
+    def test_non_finite_ledger_ts_never_breaks_the_page(self):
+        # 手改坏的账里 ts 是 NaN／Infinity：快照必须照常组装、照常发得成严格 JSON——/api/state
+        # 用 allow_nan=False，一个坏账把 ValueError 抛出来就是整页 500（本任务绑定约束禁止的事）。
+        # 这样的账不是可用时刻，按不成形丢掉（anomaly 侧已收紧；即便漏过来，下面还有第二道）
+        rec = {'kind': 'agent', 'harness': 'zcode', 'machine': 'local',
+               'name': 'n', 'id': 'r9', 'ts': 900.0}
+        write_json(self.store.requests_dir / 'claimed' / 'r9.json', rec)
+        dept = anomaly.dept_of(rec)
+        self.store.set_harness_doorkeeper(dept, 'sess_dk')
+        write_json(self.store.doorkeepers_dir / (dept + '.json'),
+                   {'session_id': 'sess_dk', 'failed': {
+                       'A': {'kind': 'agent', 'source': 'applog', 'reason': 'x', 'ts': float('nan')},
+                       'C': {'kind': 'agent', 'source': 'applog', 'reason': 'y', 'ts': float('inf')},
+                       'r9': {'kind': 'request', 'source': 'applog', 'reason': 'z', 'ts': float('nan')}}})
+        state = ui.snapshot(self.store, ts=1001.0)
+        json.dumps(state, allow_nan=False)              # 核心断言：这一句抛了就是整页 500
+        agent = [a for d in state['departments'] for a in d['agents'] if a['name'] == 'A'][0]
+        self.assertIsNone(agent['anomaly'])             # 不成形的账不显示
+        self.assertIsNone([r for r in state['requests'] if r['id'] == 'r9'][0]['failed'])
+
+    def test_ledger_ts_is_pinned_before_it_reaches_the_page(self):
+        # 第二道：账的 ts 到了快照这一层也照本文件自己的规矩走 _time_or_none——即便上游哪天把
+        # 非有限的时刻放进来（这里直接塞给 detect 模拟），下发出去的也是 None，不是 NaN
+        rec = {'kind': 'agent', 'harness': 'zcode', 'machine': 'local',
+               'name': 'n', 'id': 'r9', 'ts': 900.0}
+        write_json(self.store.requests_dir / 'claimed' / 'r9.json', rec)
+        led = {'agent': {'A': {'text': 'x', 'ts': float('nan'), 'kind': 'agent', 'source': 'applog'}},
+               'request': {'r9': {'text': 'y', 'ts': float('inf'), 'kind': 'request',
+                                  'source': 'applog'}}}
+        with mock.patch('link.ui.anomaly.detect', return_value=led):
+            state = ui.snapshot(self.store, ts=1001.0)
+        agent = [a for d in state['departments'] for a in d['agents'] if a['name'] == 'A'][0]
+        self.assertIsNone(agent['anomaly']['ts'])       # 形状不变（text 还在），只有时刻被钉住
+        self.assertEqual(agent['anomaly']['text'], 'x')
+        self.assertIsNone([r for r in state['requests'] if r['id'] == 'r9'][0]['failed_ts'])
+        self.assertEqual([r for r in state['requests'] if r['id'] == 'r9'][0]['failed'], 'y')
+        json.dumps(state, allow_nan=False)
+
+    def test_broken_ledger_read_keeps_the_page_alive(self):
+        # 账读崩了（detect 外抛）：只报 'anomaly' 进 errors，agent 的 anomaly 与请求的 failed
+        # 按"没有账"下发，整份快照照常出、照常发得成严格 JSON
+        rec = {'kind': 'agent', 'harness': 'zcode', 'machine': 'local',
+               'name': 'n', 'id': 'r9', 'ts': 900.0}
+        write_json(self.store.requests_dir / 'claimed' / 'r9.json', rec)
+        with mock.patch('link.ui.anomaly.detect', side_effect=RuntimeError('boom')):
+            state = ui.snapshot(self.store, ts=1001.0)
+        self.assertIn('anomaly', state['errors'])
+        agent = [a for d in state['departments'] for a in d['agents'] if a['name'] == 'A'][0]
+        self.assertIsNone(agent['anomaly'])
+        self.assertIsNone([r for r in state['requests'] if r['id'] == 'r9'][0]['failed'])
+        json.dumps(state, allow_nan=False)
 
 
 class TestHarnessRoutes(_ServerTest):

@@ -584,6 +584,18 @@ class TestCenter(_Stores):
                                      sync.DirectTransport(self.remote)).cycle())
         self.assertEqual((self.center.agents_dir / 'r1.json').stat().st_mtime, mtime)
 
+    def test_merge_heartbeat_carries_last_tool(self):
+        # 对面 hb 里的 last_tool 随心跳并进中心记录：异常判定在中心读的是 agent 记录，
+        # 对面机器上的工具活动只有并过来才看得见
+        rec = self.center.agent('r1')
+        rec['last_seen'] = now() - 3600.0        # 记录置陈旧：合并必须真的写入
+        write_json(self.center.root / 'agents' / 'r1.json', rec)
+        self.assertTrue(sync.merge_heartbeat(
+            self.center, 'r1', {'last_seen': 5.0, 'last_tool': 6.0}, 0.0))
+        rec = self.center.agent('r1')
+        self.assertEqual(rec['last_seen'], 5.0)
+        self.assertEqual(rec['last_tool'], 6.0)
+
 
 class TestFixpoint(_Stores):
 

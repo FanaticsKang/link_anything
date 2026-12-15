@@ -371,6 +371,20 @@ class TestCliAgent(_CliTestBase):
         text = self._hook('PostToolUse', {'session_id': 'sid-A'})
         self.assertIn('第二封', text)
 
+    def test_post_tool_use_hook_records_last_tool(self):
+        # 只有 PostToolUse 才写 last_tool；随后的 UserPromptSubmit（拿到提示那一刻）只刷
+        # last_seen，last_tool 保持不变——异常判定拿它区分「钩子活着」和「模型出活」
+        self.store.register('A', 'sess_a', 'local', '')
+        env = {k: v for k, v in os.environ.items() if k != 'ZCODE_SESSION_ID'}
+        env.update(LINK_DATA=str(self.tmp), ZCODE_SESSION_ID='sess_a')
+        with mock.patch.dict(os.environ, env, clear=True):
+            cli.hook('PostToolUse', {'session_id': 'sess_a'})
+        first = self.store.agent('A')['last_tool']
+        self.assertIsInstance(first, float)
+        with mock.patch.dict(os.environ, env, clear=True):
+            cli.hook('UserPromptSubmit', {'session_id': 'sess_a'})
+        self.assertEqual(self.store.agent('A')['last_tool'], first)
+
 
 class TestCliOperator(_CliTestBase):
 
@@ -923,6 +937,34 @@ class TestCliHookPreToolUse(_CliTestBase):
         # 加一句：之后取消这条请求，也不会把这份标记当死胡同的主人收走
         self.assertIsNone(ops.cancel_request(self.store, rid)['archived_session'])
         self.assertNotIn('archive', [r['kind'] for r in self.store.pending_requests()])
+
+
+class TestCliPreRegister(_CliTestBase):
+    """预登记标记带请求编号：新会话从「已开场白、未注册」到「注册落库」这段窗口里，
+    界面读日志时只有靠标记里这个编号，才能把日志的 sessionId 认成是哪条创建请求。
+
+    标记目录走 _data_root()：这里把它指到临时根（同本文件 redirect 数据根的写法），
+    绝不碰真实 ~。
+    """
+
+    def test_pre_register_records_the_request_id(self):
+        # 编号得真在 pending/claimed 里（后被并入的取消逻辑：查无此请求＝死胡同，标记不再落盘）
+        req = self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': 'newkid'})
+        prompt = ('你是 link_anything 的 agent。用 Bash 运行 "py" "cli" register --request %s，'
+                  '注册完成后按输出里「建议：」开头的那一行调用 RenameSession 工具改本会话标题，'
+                  '然后结束本轮，不要做别的。' % req['id'])
+        with mock.patch('link.cli._data_root', return_value=self.store.root), \
+                mock.patch.dict(os.environ, {'ZCODE_SESSION_ID': 'sess_zz'}):
+            cli._pre_register({'prompt': prompt, 'session_id': 'sess_zz'})
+        rec = json.loads((self.store.root / 'preagents' / 'sess_zz.json').read_text(encoding='utf-8'))
+        self.assertEqual(rec['request'], req['id'])
+
+    def test_pre_register_without_request_id_writes_no_field(self):
+        with mock.patch('link.cli._data_root', return_value=self.store.root), \
+                mock.patch.dict(os.environ, {'ZCODE_SESSION_ID': 'sess_yy'}):
+            cli._pre_register({'prompt': cli.OPENING_DOORKEEPER_PREFIX + '…', 'session_id': 'sess_yy'})
+        rec = json.loads((self.store.root / 'preagents' / 'sess_yy.json').read_text(encoding='utf-8'))
+        self.assertNotIn('request', rec)
 
 
 class TestCliWake(_CliTestBase):
