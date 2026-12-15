@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 import time
 import traceback
@@ -25,7 +26,7 @@ if _PROJECT_ROOT not in sys.path:
 from link import ask, blobs, dept, remote, wake
 from link.ported import new_id, now, read_text_retry, replace_retry, valid_key, write_json
 from link.router import CHANNEL_CN
-from link.store import DEFAULT_HARNESS, Store
+from link.store import DEFAULT_HARNESS, MARKER_TTL, Store
 
 DATA_ROOT = Path(__file__).resolve().parent.parent / 'data'
 POLL_INTERVAL = 10.0
@@ -38,13 +39,15 @@ HOOK_EVENTS = ('UserPromptSubmit', 'PostToolUse', 'PreToolUse')
 # 放行决策的 stdout JSON：逐字固定（钩子运行器 schema 严格，多一个键都会失败）
 PRETOOL_ALLOW_JSON = ('{"hookSpecificOutput": {"hookEventName": "PreToolUse", '
                       '"permissionDecision": "allow"}}')
-MARKER_TTL = 600.0          # 预登记标记有效期（秒）：兜新会话从开场白到注册落库的窗口
 # 四版固定开场白的字面前缀（不 import wake 的模板函数：模板是 % 拼接的，前缀取字面更直白；
 # 两处字面若日后漂移，tests/test_cli.py 钉四版真前缀的用例会红）
 OPENING_AGENT_PREFIX = '你是 link_anything 的 agent。'            # manual/auto 两版共用
 OPENING_DOORKEEPER_PREFIX = '你是 link_anything 的值守会话。'    # 手工值守
 OPENING_HARNESS_PREFIX = '你是 link_anything '                   # harness 版：机器与部门插在后面
 OPENING_HARNESS_MARK = '部门的守护会话。'                        # harness 版首句必含（旧版「值守会话」不再算）
+# 开场白里的请求编号（manual/auto 两版都有 `register --request <编号>`）：字符类只能是编号自己的
+# 字母表——manual 版编号后面紧跟「，注册完成后…」，\S+ 会把后半句一起吞进来
+_REQUEST_IN_PROMPT = re.compile(r'register\s+--request\s+([A-Za-z0-9_-]+)')
 
 
 def _data_root():
@@ -122,17 +125,48 @@ def _preagents_dir():
     return _data_root() / 'preagents'
 
 
+def _request_in_prompt(prompt):
+    """开场白里的创建请求编号（manual/auto 两版都带 `register --request <编号>`，长度与
+    字母表同 new_id 的编号）：prompt 不是字符串、没命中、编号过不了 valid_key 都给 None。"""
+    if not isinstance(prompt, str):
+        return None
+    m = _REQUEST_IN_PROMPT.search(prompt)
+    rid = m.group(1) if m else None
+    return rid if isinstance(rid, str) and valid_key(rid) else None
+
+
 def _auto_allow(store, sid):
     """PreToolUse 三段判定的前两段（第三段＝不放行）：① 注册过的 agent 或登记过的值守；
     ② 新鲜的预登记标记（preagents/<sid>.json，MARKER_TTL 内算新鲜）。读不出/手改坏＝不新鲜。"""
     if store.agent_by_session(sid) is not None or store.doorkeeper_by_session(sid) is not None:
         return True
+    return _fresh_marker(sid)
+
+
+def _fresh_marker(sid):
+    """本会话身上那份预登记标记在且新鲜（MARKER_TTL 内）：没有、读不出/手改坏、过期都 False。"""
     try:
         rec = json.loads(read_text_retry(_preagents_dir() / (sid + '.json')))
     except (OSError, ValueError):
         return False
     ts = rec.get('ts') if isinstance(rec, dict) else None
     return isinstance(ts, (int, float)) and now() - ts <= MARKER_TTL
+
+
+def _archive_self(store, sid, require_marker=True):
+    """把本会话交给值守归档：写一条 kind=archive 的请求。归档请求不带 harness——新会话无从知道
+    自己该算哪个部门（请求已经不在了），靠 write_request 的缺省：machine='local'、harness 缺省
+    zcode。新会话一定和建它的值守同机，而同机的本地部门就是 zcode（HARNESS_TYPES 只有它）。
+    返回 True＝写了；以下情况返回 False、一个字都不写：store.session_alive(sid)——已注册的 agent、
+    登记过的值守会话、注册已入队 queue/regs 只等 router 落库的，都算"已经有身份、或马上就要有
+    身份"，绝不动（判据只有 store.session_alive 这一处，不再各长一套）、require_marker 时身上
+    没有新鲜标记（不是 CreateSession 建出来的会话，别误伤手敲命令的人）、session_id 不合法。"""
+    if not valid_key(sid) or store.session_alive(sid):
+        return False
+    if require_marker and not _fresh_marker(sid):
+        return False
+    store.write_request({'kind': 'archive', 'session_id': sid})
+    return True
 
 
 def _is_opening_prompt(prompt):
@@ -149,9 +183,10 @@ def _is_opening_prompt(prompt):
     return False
 
 
-def _write_marker(sid):
+def _write_marker(sid, request=None):
     """写预登记标记 preagents/<sid>.json＝{"ts": now()}；写前 glob 懒清理过期的标记。
-    读不出的标记先留着（读不出≠过期）；删除撞上占用则留给下次写时再清。"""
+    读不出的标记先留着（读不出≠过期）；删除撞上占用则留给下次写时再清。
+    request（可选）＝这次创建对应的请求编号（ops.cancel_request 按它扫回本会话）；取不到或不合法的只写 ts——值守版/harness 版开场白没有它。"""
     d = _preagents_dir()
     d.mkdir(parents=True, exist_ok=True)
     ts = now()
@@ -166,17 +201,37 @@ def _write_marker(sid):
                 f.unlink()
             except OSError:
                 pass
-    write_json(d / (sid + '.json'), {'ts': ts})
+    rec = {'ts': ts}
+    if isinstance(request, str) and valid_key(request):
+        rec['request'] = request     # 这次创建对应的请求编号：取消那条请求时按它找回本会话
+    write_json(d / (sid + '.json'), rec)
 
 
 def _pre_register(payload):
     """UserPromptSubmit 的独立副作用：prompt 命中四版固定开场白 → 写预登记标记。
-    开场白不撞巡检前缀也不撞触发语，与闸门/注入互不相干；出错由调用方吞掉。"""
-    if not _is_opening_prompt(payload.get('prompt')):
-        return
+    开场白不撞巡检前缀也不撞触发语，与闸门/注入互不相干；出错由调用方吞掉。
+    agent 版开场白还多一步"这次创建还算数吗"：请求编号在 pending/claimed 里都找不到（被取消，
+    或同编号已有别的会话注册完）＝本会话是死胡同——不写标记，写一条自归档请求，返回 wake.Blocked
+    由调用方拦下这一轮（模型不白跑）。开场白本身是"本会话刚被 CreateSession 建出来"的证据，
+    同 autoperm 第二段取的是同一个信物。还活着的会话（已注册、值守会话、注册已入队只等落库）
+    判不死，落回下面的写标记，与死胡同逻辑出现之前一字不变——但已经不记编号（store.session_alive）：
+    这类会话收到开场白本就不该被"取消"归档，标记里带着编号会让取消那一刻把它当死胡同的主人。"""
+    prompt = payload.get('prompt')
+    if not _is_opening_prompt(prompt):
+        return None
     sid = _hook_sid(payload)
-    if valid_key(sid):          # 文件名拼自会话 ID：不合法的不写
-        _write_marker(sid)
+    if not valid_key(sid):      # 文件名拼自会话 ID：不合法的不写、不判
+        return None
+    rid = _request_in_prompt(prompt)
+    if rid is not None:
+        store = _store()
+        if store.request_any(rid) is None and _archive_self(store, sid, require_marker=False):
+            store.drop_preagent_marker(sid)      # 上一次投递留下的标记一起收掉
+            return wake.Blocked('[link] 这次创建已被取消：本会话已交给值守归档，本轮拦下。')
+        if store.session_alive(sid):
+            rid = None      # 已经有身份的会话不记编号：取消那一刻会照编号把标记的主人归档（终审 C1）
+    _write_marker(sid, rid)
+    return None
 
 
 def hook(event, payload):
@@ -200,11 +255,15 @@ def hook(event, payload):
         return None
     if event == 'UserPromptSubmit':
         # autoperm：固定开场白 → 预登记标记。独立副作用，放在闸门与会话早退之前：
-        # 开场白不撞闸门/触发语，现有行为零改动，只是多一个写文件的副作用
+        # 开场白不撞闸门/触发语；唯一例外是"死胡同会话"（创建请求已被取消）——那时返回 Blocked，
+        # 拦下这一轮，下面的闸门与注入都不必再走
         try:
-            _pre_register(payload)
+            verdict = _pre_register(payload)
         except Exception:  # noqa: BLE001  写不了标记不影响下面的闸门与注入
             _log_error(event)
+        else:
+            if isinstance(verdict, wake.Blocked):
+                return verdict
     sid = payload.get('session_id') or ''
     if not valid_key(sid):
         return None
@@ -286,8 +345,18 @@ def _register_from_request(store, sid, rid):
     """register --request：按已交值守的创建请求注册（表单值只进请求文件，一个字不进 prompt）。
     会话 ID 取环境变量：新会话被 CreateSession 起来后，自己跑这条命令完成自注册。
     ui4：请求带的 project（注册表标题，非字符串按没有）随注册入队，由 router 落进 agent 记录。"""
-    rec = store.request(rid)
+    rec = store.request(rid)      # 只有已交值守（claimed）的请求才谈得上注册：这道门保持不变
     if rec is None or rec.get('kind') != 'agent':
+        # 请求不在了：被取消（或同编号已由别的会话注册完）。本会话若是被 CreateSession 建出来的
+        # （身上有新鲜标记）、且还没注册，就自己写归档请求收尾；手敲错编号的人一个字都不写，
+        # 维持今天的报错退出。标记在这里删掉：本会话已经是死胡同，不必再被 autoperm 放行。
+        # 死胡同的判据用 request_any，两处都看：请求被「重发」挑回 pending 时（值守迟迟不执行、
+        # 操作者按横带那行的「重发」）它照样活着——只认 claimed 会把它当取消，误归档在飞的会话、
+        # 还打印一句假的「这条创建已被取消」。
+        if store.request_any(rid) is None and _archive_self(store, sid):
+            store.drop_preagent_marker(sid)
+            print('这条创建已被取消：本会话已交给值守归档（归档由值守下一轮巡检执行）。')
+            return 0
         print('错误：没有这个待创建请求', file=sys.stderr)
         return 1
     name = rec.get('name') or ''

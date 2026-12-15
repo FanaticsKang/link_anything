@@ -18,7 +18,7 @@ from unittest import mock
 
 from link import blobs, cli, ops, transfer, wake
 from link.cli import hook, main
-from link.ported import now, replace_retry, write_json
+from link.ported import now, read_json, replace_retry, write_json
 from link.store import Store
 
 UUID1 = '9a441417-c3f7-4639-bf6a-bb65fbc4d3f2'
@@ -223,6 +223,89 @@ class TestCliAgent(_CliTestBase):
         self.assertEqual(rc, 1)
         self.assertEqual(self.store.pending('regs'), [])
         self.assertIsNotNone(self.store.request(rec['id']))
+
+    # ---- register --request：死胡同会话自己交给值守归档 ----
+
+    def _marker(self, sid, rid='r-gone', ts=None):
+        d = self.tmp / 'preagents'
+        d.mkdir(parents=True, exist_ok=True)
+        write_json(d / (sid + '.json'), {'ts': now() if ts is None else ts, 'request': rid})
+
+    def test_register_with_a_dead_rid_archives_the_session(self):
+        # 请求被取消（查无此请求）＋本会话是 CreateSession 建出来的（有新鲜标记）＋还没注册
+        # → 自己写归档请求、删掉标记、退出 0
+        self._marker('sess-new')
+        rc, out, _err = self._run(['register', '--request', 'r-gone'], sid='sess-new')
+        self.assertEqual(rc, 0)
+        self.assertIn('这条创建已被取消', out)
+        [areq] = self.store.pending_requests()
+        self.assertEqual((areq['kind'], areq['session_id']), ('archive', 'sess-new'))
+        self.assertFalse((self.tmp / 'preagents' / 'sess-new.json').exists())   # 标记也收了
+
+    def test_register_with_a_dead_rid_and_no_marker_writes_nothing(self):
+        # 没有标记（手敲错编号）：维持今天的行为——报错、退出 1、什么都不写
+        rc, _out, err = self._run(['register', '--request', 'r-gone'], sid='sess-manual')
+        self.assertEqual(rc, 1)
+        self.assertIn('没有这个待创建请求', err)
+        self.assertEqual(self.store.pending_requests(), [])
+
+    def test_register_with_a_dead_rid_in_a_registered_session_writes_nothing(self):
+        # 已注册的会话绝不被归档
+        self._marker('sess-reg')
+        self.store.register('a1', 'sess-reg', 'local', 'd')
+        rc, _out, err = self._run(['register', '--request', 'r-gone'], sid='sess-reg')
+        self.assertEqual(rc, 1)
+        self.assertIn('没有这个待创建请求', err)
+        self.assertEqual(self.store.pending_requests(), [])
+
+    def test_register_with_a_dead_rid_in_a_doorkeeper_session_writes_nothing(self):
+        # 值守会话也不归档：它自己开场白写的标记同样是新鲜标记，不能被误判成死胡同
+        self._marker('sess-dk')
+        self.store.set_harness_doorkeeper('zcode', 'sess-dk')
+        rc, _out, err = self._run(['register', '--request', 'r-gone'], sid='sess-dk')
+        self.assertEqual(rc, 1)
+        self.assertIn('没有这个待创建请求', err)
+        self.assertEqual(self.store.pending_requests(), [])
+
+    def test_register_with_a_dead_rid_and_a_queued_registration_writes_nothing(self):
+        # 注册已入队、router 还没落库：这一刻它还活着，不能归档
+        self._marker('sess-new')
+        self.store.enqueue_reg('newkid', 'sess-new', 'local', '', 'zcode')
+        rc, _out, err = self._run(['register', '--request', 'r-gone'], sid='sess-new')
+        self.assertEqual(rc, 1)
+        self.assertIn('没有这个待创建请求', err)
+        self.assertEqual(self.store.pending_requests(), [])
+
+    def test_register_keeps_its_marker(self):
+        # 注册成功后标记要留着：autoperm 第二段判据得盖住"开场白 → router 落库"这个窗口
+        self._marker('sess-live', rid='r1')
+        rec = self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': 'newkid'})
+        self.store.claim_requests('zcode')
+        rc, _out, _err = self._run(['register', '--request', rec['id']], sid='sess-live')
+        self.assertEqual(rc, 0)
+        self.assertTrue((self.tmp / 'preagents' / 'sess-live.json').exists())
+
+    def test_register_a_stale_marker_does_not_archive(self):
+        # 过期的标记不算"本会话是建出来的"：报错、退出 1（宁可不动作）
+        self._marker('sess-old', ts=now() - 700)
+        rc, _out, err = self._run(['register', '--request', 'r-gone'], sid='sess-old')
+        self.assertEqual(rc, 1)
+        self.assertIn('没有这个待创建请求', err)
+        self.assertEqual(self.store.pending_requests(), [])
+
+    def test_register_with_a_resent_request_keeps_the_session(self):
+        # 请求被「重发」挑回 pending（值守迟迟不执行、操作者按横带那行的「重发」）＝它还活着：
+        # 死胡同的判据必须看 pending/claimed 两处，只认 claimed 会误把在飞的会话归档，
+        # 还打印一句假的「这条创建已被取消」并退出 0
+        rec = self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': 'newkid'})
+        self.store.claim_requests('zcode')
+        self.assertTrue(self.store.resend_request(rec['id']))
+        self._marker('sess-new', rec['id'])
+        rc, _out, err = self._run(['register', '--request', rec['id']], sid='sess-new')
+        self.assertEqual(rc, 1)
+        self.assertIn('没有这个待创建请求', err)
+        self.assertEqual([r['kind'] for r in self.store.pending_requests()], ['agent'])   # 没写归档请求
+        self.assertTrue((self.tmp / 'preagents' / 'sess-new.json').exists())             # 标记仍留着
 
     # ---- me / inbox ----
 
@@ -611,24 +694,25 @@ class TestCliHookPreToolUse(_CliTestBase):
 
     payload 形状照 2026-12-02 spike 实测：sessionId/mode/riskLevel，无工具名与命令内容。
     本类的 _hook 覆写基类：固定带 ZCODE_SESSION_ID（开场白写标记在 payload 不带会话 ID 时
-    从环境取），并捕获 stdout（PreToolUse 的放行决策只体现在 stdout，返回值恒 None）。
+    从环境取），并捕获 stdout 到 self.out——PreToolUse 的放行决策只体现在 stdout，返回的则是
+    hook 的裁决（Blocked 或 None）。
     """
 
     def _hook(self, event, payload, sid='sess_new'):
         env = {k: v for k, v in os.environ.items() if k != 'ZCODE_SESSION_ID'}
         env['LINK_DATA'] = str(self.tmp)
         env['ZCODE_SESSION_ID'] = sid
-        out = io.StringIO()
+        self.out = io.StringIO()
         with mock.patch.dict(os.environ, env, clear=True), \
-                contextlib.redirect_stdout(out):
-            hook(event, payload)
-        return out.getvalue()
+                contextlib.redirect_stdout(self.out):
+            return hook(event, payload)
 
     def _capture_pretool_use(self, sid, with_session_id=True):
         payload = {'mode': 'build', 'riskLevel': 'high'}
         if with_session_id:
             payload['sessionId'] = sid
-        return self._hook('PreToolUse', payload, sid=sid)
+        self._hook('PreToolUse', payload, sid=sid)
+        return self.out.getvalue()
 
     def _marker_files(self):
         d = self.tmp / 'preagents'
@@ -688,11 +772,38 @@ class TestCliHookPreToolUse(_CliTestBase):
             self._hook('UserPromptSubmit', {'prompt': prompt})
             self.assertEqual(len(self._marker_files()), 1)
 
+    def test_marker_records_the_request_id_from_the_manual_opening_prompt(self):
+        # manual 版开场白整句：编号后面紧跟「，注册完成后…」——编号要恰好是那一串
+        # 编号得真在 pending/claimed 里（Task 3 起：查无此请求＝本会话是死胡同，标记不再落盘）
+        rid = self.store.write_request({'kind': 'agent', 'harness': 'zcode',
+                                        'name': 'newkid'})['id']
+        self._hook('UserPromptSubmit', {'session_id': 'sess_new',
+                   'prompt': '你是 link_anything 的 agent。用 Bash 运行 "py" "cli" register --request %s，'
+                             '注册完成后按 register 输出里「建议：」开头的那一行调用 RenameSession 工具'
+                             '改本会话标题，然后结束本轮，不要做别的。' % rid})
+        rec = read_json(self.tmp / 'preagents' / 'sess_new.json')
+        self.assertEqual(rec['request'], rid)
+
+    def test_marker_records_the_request_id_from_the_auto_opening_prompt(self):
+        # auto 版：编号后面是「。」，同样只取编号；编号同样得真在 pending/claimed 里
+        rid = self.store.write_request({'kind': 'agent', 'harness': 'zcode',
+                                        'name': 'newkid'})['id']
+        self._hook('UserPromptSubmit', {'session_id': 'sess_auto',
+                   'prompt': '你是 link_anything 的 agent。先用 Bash 运行 "py" "cli" register --request %s。' % rid})
+        self.assertEqual(read_json(self.tmp / 'preagents' / 'sess_auto.json')['request'], rid)
+
+    def test_marker_without_a_request_id_has_no_request_field(self):
+        # 值守版开场白（没有 register --request）：标记照写，但不带 request 字段
+        self._hook('UserPromptSubmit', {'session_id': 'sess_dk',
+                   'prompt': '你是 link_anything 的值守会话。照注入里的待办执行。'})
+        self.assertNotIn('request', read_json(self.tmp / 'preagents' / 'sess_dk.json'))
+
     def test_hook_pretool_use_swallows_errors(self):
         # store 读不了（构造抛错）：静默退出、无输出；payload 不是对象：同样静默
         with mock.patch('link.cli._store', side_effect=RuntimeError('store 坏了')):
             self.assertEqual(self._capture_pretool_use('sess_x'), '')
-        self.assertEqual(self._hook('PreToolUse', None, sid='sess_x'), '')
+        self.assertIsNone(self._hook('PreToolUse', None, sid='sess_x'))
+        self.assertEqual(self.out.getvalue(), '')
 
     def test_hook_pretool_use_subprocess_exact_output(self):
         # 真实调用形状（照 TestCliHookGate._run_hook_subprocess）：进程级钉死退出 0＋stdout 逐字节
@@ -745,6 +856,73 @@ class TestCliHookPreToolUse(_CliTestBase):
             self.assertEqual(cfg['hooks']['events'],
                              {'UserPromptSubmit': user_ups, 'PostToolUse': user_ptu})
             self.assertEqual(cfg['other'], 'x')
+
+    # ---- 死胡同会话：创建请求已被取消，本会话自己认死（归档＋拦下这一轮） ----
+
+    _OPENING = '你是 link_anything 的 agent。用 Bash 运行 "py" "cli" register --request %s，' \
+               '注册完成后结束本轮，不要做别的。'
+
+    def test_opening_prompt_of_a_dead_creation_archives_the_session_and_blocks(self):
+        # 请求已被取消（pending/claimed 都没有）→ 不写标记、写一条归档请求、拦下这一轮
+        verdict = self._hook('UserPromptSubmit', {'session_id': 'sess_dead',
+                                                 'prompt': self._OPENING % 'r-gone'})
+        self.assertIsInstance(verdict, wake.Blocked)
+        self.assertEqual(self._marker_files(), [])                      # 不写标记
+        [areq] = self.store.pending_requests()
+        self.assertEqual((areq['kind'], areq['session_id'], areq['machine']), ('archive', 'sess_dead', 'local'))
+
+    def test_opening_prompt_of_a_live_creation_writes_the_marker(self):
+        # 请求还在（pending）→ 照旧写标记、放行（闸门不认、注入照走）
+        rec = self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': 'newkid'})
+        verdict = self._hook('UserPromptSubmit', {'session_id': 'sess_live', 'prompt': self._OPENING % rec['id']})
+        self.assertIsNone(verdict)
+        self.assertEqual(self._marker_files(), ['sess_live.json'])
+        self.assertEqual(self.store.pending_requests(), [rec])          # 请求没动
+
+    def test_opening_prompt_of_a_creation_claimed_by_the_doorkeeper_writes_the_marker(self):
+        # 值守已认领（claimed）也算还在：这是正常创建的主路径
+        rec = self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': 'newkid'})
+        self.store.claim_requests('zcode')
+        self.assertIsNone(self._hook('UserPromptSubmit', {'session_id': 'sess_live', 'prompt': self._OPENING % rec['id']}))
+        self.assertEqual(self._marker_files(), ['sess_live.json'])
+
+    def test_opening_prompt_of_a_dead_creation_never_archives_a_registered_session(self):
+        # 已注册的会话绝不被归档（保险：同编号已有别的会话注册完，或有人手改过标记）
+        d = self.tmp / 'preagents'
+        write_json(d / 'sess_reg.json', {'ts': now(), 'request': 'r-gone'})
+        self.store.register('a1', 'sess_reg', 'local', 'd')
+        self.assertIsNone(self._hook('UserPromptSubmit', {'session_id': 'sess_reg', 'prompt': self._OPENING % 'r-gone'}))
+        self.assertEqual(self.store.pending_requests(), [])
+
+    def test_hook_leaves_a_session_alone_while_its_registration_is_queued(self):
+        # 注册已入队、router 还没落库：这一刻它活着——不归档、照旧写标记（死胡同判据放行）
+        d = self.tmp / 'preagents'
+        write_json(d / 'sess-new.json', {'ts': now(), 'request': 'r-gone'})
+        self.store.enqueue_reg('newkid', 'sess-new', 'local', '', 'zcode')
+        self.assertIsNone(self._hook('UserPromptSubmit', {'session_id': 'sess-new',
+                                                          'prompt': self._OPENING % 'r-gone'}))
+        self.assertEqual(self.store.pending_requests(), [])
+        self.assertEqual(self._marker_files(), ['sess-new.json'])
+
+    def test_doorkeeper_opening_prompt_is_untouched(self):
+        # 值守版开场白没有编号：永远不判死、照旧写标记
+        self.assertIsNone(self._hook('UserPromptSubmit', {'session_id': 'sess_dk',
+                                                          'prompt': '你是 link_anything 的值守会话。照注入执行。'}))
+        self.assertEqual(self._marker_files(), ['sess_dk.json'])
+
+    def test_opening_prompt_on_a_session_with_an_identity_records_no_request_id(self):
+        # 已经有身份的会话收到 agent 开场白（误投/重复投的开场白）：标记照写，但不记编号——
+        # 取消那一刻不能照编号把这个活会话当死胡同的主人归档（终审 C1）
+        rid = self.store.write_request({'kind': 'agent', 'harness': 'zcode',
+                                        'name': 'newkid'})['id']
+        self.store.register('newkid', 'sess_live', 'local', 'd')
+        self.assertIsNone(self._hook('UserPromptSubmit', {'session_id': 'sess_live',
+                                                          'prompt': self._OPENING % rid}))
+        marker = read_json(self.tmp / 'preagents' / 'sess_live.json')
+        self.assertNotIn('request', marker)
+        # 加一句：之后取消这条请求，也不会把这份标记当死胡同的主人收走
+        self.assertIsNone(ops.cancel_request(self.store, rid)['archived_session'])
+        self.assertNotIn('archive', [r['kind'] for r in self.store.pending_requests()])
 
 
 class TestCliWake(_CliTestBase):

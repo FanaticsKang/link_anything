@@ -42,12 +42,16 @@ async function deleteAgentClick() {
 
 // ---- 弹层的骨架：Esc 关、点表单外的遮罩关；提交在途时都不关 ----
 
+// 提交在途时点「取消」＝建好就收回：sendForm 收到这个意图后，POST 回来就把刚建出来的请求取消掉
+let cancelAfterSend = false;
+
 function closeModal() {
   if (modalBusy) return;
   openFlowId = null;   // 流程对话框跟着关（开着的若是别的表单，这个置空没有影响）
   modalEl.textContent = '';
   modalEl.hidden = true;
   document.removeEventListener('keydown', onModalKey);
+  cancelAfterSend = false;      // 弹层一关，收回的意图跟着作废
 }
 
 function onModalKey(event) {
@@ -66,14 +70,12 @@ function openModal(form) {
 }
 
 // 一张弹层表单的公共骨架：标题、副题、若干字段、错误行、按钮排。提交只走按钮与回车（原生 submit 一律
-// 拦下）；回车在 textarea 里是换行、在 select 上是展开选项列表（第四期加的项目下拉），组合中的回车是
-// 确认输入法候选——都不当提交，照改名输入框的做法
+// 拦下）；回车在 textarea 里是换行、在 select 上是展开选项列表、组合中的回车是确认输入法候选——都不当提交
 function buildForm(title, sub, fields, submitLabel, onSubmit) {
   const form = el('form', 'modal');
   form.addEventListener('submit', (event) => event.preventDefault());
   form.append(el('h2', '', title));
-  // 副题节点先建出来、留个引用（返回对象里的 sub）：拆线弹层的说明要跟着换人就地改；
-  // 没传 sub 的弹层不摆它
+  // 副题节点先建出来、留个引用（返回对象里的 sub）：拆线弹层的说明要跟着换人就地改；没传 sub 的弹层不摆它
   const subEl = sub ? el('div', 'form-sub', sub) : null;
   if (subEl) form.append(subEl);
   for (const field of fields) form.append(field);
@@ -98,7 +100,7 @@ function buildForm(title, sub, fields, submitLabel, onSubmit) {
       onSubmit();
     }
   });
-  return { form, error, submit, sub: subEl };
+  return { form, error, submit, sub: subEl, cancel };
 }
 
 // 表单的错误行：写一句、亮出来（表单不关，改了再交）
@@ -107,24 +109,41 @@ function formError(parts, text) {
   parts.error.hidden = false;
 }
 
-// 提交一张表单：POST 成了关弹层、立刻刷一轮快照；败了（非 2xx 的 error 正文）把那句留在错误行里。
-// onOk 是可选的：成功那条路上在刷快照之前调一次——排布图的提交靠它换掉右栏选中的工作流编号，得赶在
-// 这一轮 render() 之前
-function sendForm(path, body, parts, onOk) {
+// 提交一张表单：POST 成了关弹层、立刻刷一轮快照；败了把那句 error 正文留在错误行里。
+// onOk（可选）在成功刷快照前调一次（排布图换选中的工作流编号）；cancelPath（可选）给了它，
+// 提交在途时点取消＝建好就收回
+function sendForm(path, body, parts, onOk, cancelPath) {
   if (modalBusy) return;
   modalBusy = true;
+  cancelAfterSend = false;                 // 每次提交都从“没打算收回”开始
   parts.submit.disabled = true;
   parts.error.hidden = true;
   post(path, body).then((res) => {
     modalBusy = false;
     parts.submit.disabled = false;
     if (res.ok) {
+      const rid = res.data && res.data.id;
+      const recalled = cancelAfterSend && cancelPath && rid;
       closeModal();
       if (onOk) onOk();
       poll();
+      if (recalled) recallCreated(cancelPath, rid);     // 建好了才谈得上收回
     } else {
+      // 提交没成，收回也无从谈起：意图与按钮都还原
+      cancelAfterSend = false;
+      parts.cancel.disabled = false;
+      parts.cancel.textContent = '取消';
       formError(parts, res.data && res.data.error ? res.data.error : '提交失败，稍后再试');
     }
+  });
+}
+
+// 收回刚建出来的请求：成败都提示一句、都刷一轮快照（同横带的 requestAction：请求的去向以快照为准）
+function recallCreated(path, id) {
+  post(path, { id: id }).then((res) => {
+    if (res.ok) setNotice('已取消：它的会话已交给值守归档');
+    else setNotice(res.data && res.data.error ? res.data.error : '没收回成，稍后在横带上取消');
+    poll();
   });
 }
 
@@ -266,8 +285,16 @@ function openAgentForm(key) {
     sendForm('/api/agent/create',
              { harness: d.harness, machine: d.machine_id, name: name, desc: descInput.value,
                project: projectInput.value, caps_mode: capsMode, caps: caps },
-             parts);
+             parts, null, '/api/request/cancel');
   }
+  // 提交在途时「取消」关不掉弹层（closeModal 被 modalBusy 挡着），改成“建好就收回”：
+  // 点一下就地变成「正在收回…」，POST 回来 sendForm 自己按这个意图取消那条请求
+  parts.cancel.addEventListener('click', () => {
+    if (!modalBusy) return;        // 不在途：那一刻还没有请求可撤，走原来的监听（closeModal）
+    cancelAfterSend = true;
+    parts.cancel.disabled = true;
+    parts.cancel.textContent = '正在收回…';
+  });
   const sync = () => {
     const problem = agentNameProblem(nameInput.value);
     setText(nameError, problem || '');

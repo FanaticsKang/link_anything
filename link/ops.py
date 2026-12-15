@@ -600,6 +600,33 @@ def _rmtree_deep(folder, leftovers) -> None:
     _rmtree_retry(folder, leftovers)
 
 
+def cancel_request(store, rid) -> dict | None:
+    """取消一条请求（界面横带那行的「取消」）：删请求，并把这次创建已经建出来的 ZCode 会话
+    交给值守归档。返回 {'id': rid, 'archived_session': sid|None}；没有这条请求（编号不合法、
+    pending/claimed 里都没有、被别的进程占着删不掉）返回 None，调用方按 404 处理。
+
+    kind='agent' 且本地有新鲜的预登记标记指着本编号时：先只读地找出那些会话，删请求，再逐条写
+    kind=archive 的请求（带原请求的 name/harness/machine——归档要交给同一个部门的值守）并删标记。
+    顺序是先删请求、后写归档：反过来会在"写归档请求失败/被占"时留下一条假归档（请求还活着，
+    值守照样会建出 agent）。真被占着导致 cancel 没成时，归档请求一个字都不写。
+    已经有身份的会话（注册过的 agent、登记过的值守、regs 里排着注册的）一律跳过——标记只说明它
+    收过开场白，不说明它没身份：误投/重复投的开场白会给活着的会话盖上一条带本编号的标记，
+    照标记归档会把活会话（乃至值守自己）写进归档。判据只有 store.session_alive 一处。
+    别的 kind（archive／建 harness 的请求）与没有标记的：只删请求，行为与 store.cancel_request 相同。"""
+    rid_ok = isinstance(rid, str)
+    rec = store.request_any(rid) if rid_ok else None
+    sids = []
+    if isinstance(rec, dict) and rec.get('kind') == 'agent':
+        sids = [s for s in store.preagent_sessions(rid) if not store.session_alive(s)]
+    if not store.cancel_request(rid):
+        return None
+    for sid in sids:
+        store.write_request({'kind': 'archive', 'session_id': sid, 'name': rec.get('name'),
+                             'harness': rec.get('harness'), 'machine': rec.get('machine')})
+        store.drop_preagent_marker(sid)
+    return {'id': rid, 'archived_session': sids[0] if sids else None}
+
+
 def delete_agent(store, name, archive=True) -> dict:
     """删掉一个 agent 的全部身份文件（spec §5.3 的删除面），返回 {'name', 'session_id',
     'leftovers'}。未注册（含名字不合法——合法的名字才注册得进来）抛 NotFound。
