@@ -297,6 +297,24 @@ def _run_create_source(store, rid, d) -> str:
         if problem:
             fail(store, rid, 'key', problem)
             return 'failed'
+        slug = machines.machine_slug(machine)
+        mrec = machines.get_machine(store, slug) if slug else None
+        if mrec is not None:
+            # 同一请求的重试／续做：只有自己刚落的 source 记录（同 kind、同 host）能接上；
+            # 别的情况（撞名）仍按新建请求的约定拒掉
+            if not (isinstance(mrec, dict) and mrec.get('kind') == 'source'
+                    and mrec.get('host') == host):
+                fail(store, rid, 'deploy', '已有同名机器：%s' % slug)
+                return 'failed'
+            if mrec.get('phase') == 'ready' and mrec.get('hooks_installed'):
+                # 已就绪且钩子已装：不再登录／探测／重装，直接从等同步接上
+                step = 'sync'
+                set_step(store, rid, 'sync')
+                gone = _wait_for_sync(store, rid, machine, d)
+                if gone:
+                    return gone
+                set_step(store, rid, 'paste')
+                return 'paste'
         if not key:
             key = _pick_key(store, rid, d)
         if not d['test_login'](host, port, key):
@@ -305,25 +323,25 @@ def _run_create_source(store, rid, d) -> str:
         info = d['posix_probe'](host, port, key)
         if store.request_any(rid) is None:
             return 'gone'
-        slug = machines.machine_slug(machine)
-        problem = machines.slug_problem(slug, host, ops.this_machine(), store)
-        if problem:
-            fail(store, rid, 'deploy', problem)
-            return 'failed'
-        if machines.get_machine(store, slug) is not None:
-            fail(store, rid, 'deploy', '已有同名机器：%s' % slug)
-            return 'failed'
-        machines.new_machine_record(store, slug, host, port, key)
-        machines.update_machine(store, slug, kind='source', computer=info.get('host') or '',
-                                python=info['python'],
-                                cli=info['home'] + '/.link_anything/link/cli.py',
-                                config=info['config'], python_version=info.get('pyver') or '',
-                                phase='deploying')
+        if mrec is None:
+            problem = machines.slug_problem(slug, host, ops.this_machine(), store)
+            if problem:
+                fail(store, rid, 'deploy', problem)
+                return 'failed'
+            if machines.get_machine(store, slug) is not None:
+                fail(store, rid, 'deploy', '已有同名机器：%s' % slug)
+                return 'failed'
+            machines.new_machine_record(store, slug, host, port, key)
+            machines.update_machine(store, slug, kind='source', computer=info.get('host') or '',
+                                    python=info['python'],
+                                    cli=info['home'] + '/.link_anything/link/cli.py',
+                                    config=info['config'], python_version=info.get('pyver') or '',
+                                    phase='deploying')
         step = 'deploy'
         if store.request_any(rid) is None:
             return 'gone'
         set_step(store, rid, 'deploy')
-        d['install_remote_posix'](store, machine, info=info)
+        d['install_remote_posix'](store, slug, info=info)
         step = 'sync'
         set_step(store, rid, 'sync')
         gone = _wait_for_sync(store, rid, machine, d)

@@ -343,7 +343,8 @@ class TestRunCreate(_Flow):
         self.assertEqual(self.store.request_any(rec['id'])['step'], 'paste')
         deps['posix_probe'].assert_called_once_with('triton-docker', None,
                                                     str(self.ssh / 'id_ed25519'))
-        deps['install_remote_posix'].assert_called_once()
+        deps['install_remote_posix'].assert_called_once_with(self.store, '171docker',
+                                                             info=POSIX_PROBE)
 
     def test_source_create_login_failure(self):
         rec = ops.request_harness(self.store, '171docker', 'zcode', host='triton-docker',
@@ -362,7 +363,9 @@ class TestRunCreate(_Flow):
             '对面没有 ZCode 的配置文件：$HOME/.zcode/cli/config.json')))
         self.assertEqual(flows.run_create(self.store, rec['id'], deps), 'failed')
         r = self.store.request_any(rec['id'])
+        self.assertEqual((r['step'], r['failed']), ('key', 'key'))
         self.assertIn('ZCode 的配置文件', r['note'])
+        self.assertIsNone(machines.get_machine(self.store, '171docker'))
 
     def test_source_create_name_collision_fails_at_deploy(self):
         rec = ops.request_harness(self.store, '171docker', 'zcode', host='triton-docker',
@@ -371,6 +374,61 @@ class TestRunCreate(_Flow):
         self.assertEqual(flows.run_create(self.store, rec['id'], self.deps()), 'failed')
         r = self.store.request_any(rec['id'])
         self.assertEqual((r['step'], r['note']), ('deploy', '已有同名机器：171docker'))
+
+    def test_source_conflicting_record_with_different_host_fails_at_deploy(self):
+        rec = ops.request_harness(self.store, '171docker', 'zcode', host='triton-docker',
+                                  machine_kind='source')
+        machines.new_machine_record(self.store, '171docker', 'other-host')
+        machines.update_machine(self.store, '171docker', kind='source')
+        deps = self.deps()
+        self.assertEqual(flows.run_create(self.store, rec['id'], deps), 'failed')
+        r = self.store.request_any(rec['id'])
+        self.assertEqual((r['step'], r['note']), ('deploy', '已有同名机器：171docker'))
+        deps['test_login'].assert_not_called()
+        deps['install_remote_posix'].assert_not_called()
+
+    def test_source_retry_after_deploy_failure_resumes_deploy(self):
+        rec = ops.request_harness(self.store, '171docker', 'zcode', host='triton-docker',
+                                  machine_kind='source')
+        calls = []
+
+        def install(store, machine, info=None):
+            calls.append(1)
+            if len(calls) == 1:
+                raise remote.SshError('boom')
+            return self._installed_posix(store, machine, info=info)
+
+        deps = self.deps(install_remote_posix=mock.Mock(side_effect=install))
+        self.assertEqual(flows.run_create(self.store, rec['id'], deps), 'failed')
+        r = self.store.request_any(rec['id'])
+        self.assertEqual((r['step'], r['failed']), ('deploy', 'deploy'))
+        m = machines.get_machine(self.store, '171docker')
+        self.assertEqual((m['kind'], m['phase']), ('source', 'deploying'))
+        self.store.update_request(rec['id'], failed=None, note='')
+        self.assertEqual(flows.run_create(self.store, rec['id'], deps), 'paste')
+        self.assertEqual(deps['install_remote_posix'].call_count, 2)
+        m = machines.get_machine(self.store, '171docker')
+        self.assertEqual((m['kind'], m['phase']), ('source', 'ready'))
+        self.assertEqual(self.store.request_any(rec['id'])['step'], 'paste')
+
+    def test_source_resume_from_sync_when_record_ready(self):
+        rec = ops.request_harness(self.store, '171docker', 'zcode', host='triton-docker',
+                                  machine_kind='source')
+        machines.new_machine_record(self.store, '171docker', 'triton-docker')
+        machines.update_machine(self.store, '171docker', kind='source',
+                                python='/usr/bin/python3',
+                                cli='/root/.link_anything/link/cli.py',
+                                hooks_installed=True, phase='ready', deployed_at=1.0)
+        machines.update_sync(self.store, '171docker', sync='online', last_sync=2.0)
+        boom = AssertionError('should not be called')
+        deps = self.deps(test_login=mock.Mock(side_effect=boom),
+                         posix_probe=mock.Mock(side_effect=boom),
+                         install_remote_posix=mock.Mock(side_effect=boom))
+        self.assertEqual(flows.run_create(self.store, rec['id'], deps), 'paste')
+        deps['test_login'].assert_not_called()
+        deps['posix_probe'].assert_not_called()
+        deps['install_remote_posix'].assert_not_called()
+        self.assertEqual(self.store.request_any(rec['id'])['step'], 'paste')
 
     def test_cancel_during_probe_or_deploy_spares_the_machine_record(self):
         # 弹窗／部署等待期间被取消（请求没了）：流程收手返回 'gone'，不再写机器记录、不再部署
