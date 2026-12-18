@@ -165,7 +165,8 @@ class _SnapshotTest(unittest.TestCase):
     def test_doorkeeper_absent_stale_and_never_patrolled(self):
         snap = ui.snapshot(self.store, ts=1000.0)
         self.assertEqual(snap['departments'][0]['doorkeeper'],
-                         {'registered': False, 'last_patrol': None, 'stale': False})
+                         {'registered': False, 'last_patrol': None, 'stale': False,
+                          'breaker': None, 'probe': True})
         self.store.set_harness_doorkeeper('zcode', 'sess_dk')
         self.store.update_harness_doorkeeper('zcode', ts=1000.0)          # 登记后从没巡检过
         dk = ui.snapshot(self.store, ts=1000.0 + wake.PATROL_STALE_SECONDS + 1)['departments'][0]['doorkeeper']
@@ -300,7 +301,8 @@ class _SnapshotTest(unittest.TestCase):
         e = snap['departments'][0]['agents'][1]
         self.assertEqual((e['session_id'], e['last_seen'], e['desc'], e['channel']), (None, None, '', 'none'))
         self.assertEqual(snap['departments'][0]['doorkeeper'],
-                         {'registered': False, 'last_patrol': None, 'stale': False})
+                         {'registered': False, 'last_patrol': None, 'stale': False,
+                          'breaker': None, 'probe': True})
         self.assertEqual(sorted(snap['errors']),
                          ['agents/C.json', 'agents/D.json', 'agents/F.json',
                           'doorkeepers/zcode.json', 'wakestate'])
@@ -365,7 +367,8 @@ class _SnapshotTest(unittest.TestCase):
         with mock.patch.object(self.store, 'doorkeeper_of', side_effect=PermissionError):
             snap = ui.snapshot(self.store, ts=1000.0)
         self.assertEqual(snap['departments'][0]['doorkeeper'],
-                         {'registered': False, 'last_patrol': None, 'stale': False})
+                         {'registered': False, 'last_patrol': None, 'stale': False,
+                          'breaker': None, 'probe': True})
         self.assertEqual(sorted(snap['errors']), ['doorkeepers/zcode.json'])
         self.assertEqual([a['name'] for a in snap['departments'][0]['agents']], ['A', 'C'])
 
@@ -378,8 +381,10 @@ class _SnapshotTest(unittest.TestCase):
         self.store.update_harness_doorkeeper('zcode', last_patrol=900.0)
         snap = ui.snapshot(self.store, ts=1000.0)
         self.assertEqual([(d['harness'], d['doorkeeper']) for d in snap['departments']],
-                         [('wb', {'registered': False, 'last_patrol': None, 'stale': False}),
-                          ('zcode', {'registered': True, 'last_patrol': 900.0, 'stale': False})])
+                         [('wb', {'registered': False, 'last_patrol': None, 'stale': False,
+                                  'breaker': None, 'probe': True}),
+                          ('zcode', {'registered': True, 'last_patrol': 900.0, 'stale': False,
+                                     'breaker': None, 'probe': True})])
 
     def test_doorkeeper_only_harness_is_a_department(self):
         # 门部门∪值守：登记了值守、还没有 agent 的 harness 也出一块——machine 取本机、
@@ -392,7 +397,8 @@ class _SnapshotTest(unittest.TestCase):
         wb = snap['departments'][0]
         self.assertEqual((wb['name'], wb['renamed'], wb['logo']), ('ZHUANZ', False, None))
         self.assertEqual(wb['doorkeeper'],
-                         {'registered': True, 'last_patrol': None, 'stale': False})
+                         {'registered': True, 'last_patrol': None, 'stale': False,
+                          'breaker': None, 'probe': True})
         self.assertEqual(snap['errors'], [])
 
     def test_doorkeeper_only_department_is_a_block_even_if_that_harness_has_agents_elsewhere(self):
@@ -825,14 +831,15 @@ class _ServerTest(unittest.TestCase):
 
     def test_post_routes_and_methods(self):
         auth = {'Authorization': 'Bearer tok123'}
-        # POST 只认列出的十五条，一条不多、一条不少（跨机器那期加四条 harness 流程路由，连线那期加
-        # 两条连线／拆线）
+        # POST 只认列出的十六条，一条不多、一条不少（跨机器那期加四条 harness 流程路由，连线那期加
+        # 两条连线／拆线，熔断那期加一条值守「刷新」）
         self.assertEqual(ui.POST_ROUTES,
                          ('/api/department/name', '/api/router/start', '/api/router/stop',
                           '/api/agent/create', '/api/harness/create', '/api/group/create',
                           '/api/agent/delete', '/api/request/cancel', '/api/request/resend',
                           '/api/harness/delete', '/api/harness/delete/force', '/api/harness/cancel',
-                          '/api/harness/retry', '/api/wire/create', '/api/wire/delete'))
+                          '/api/harness/retry', '/api/wire/create', '/api/wire/delete',
+                          '/api/doorkeeper/probe'))
         self.assertEqual(self._post('/api/state', b'', auth)[0], 404)             # POST 只认列出的路径
         self.assertEqual(self._post('/', b'', auth)[0], 404)
         self.assertEqual(self._post('/api/nope', b'', auth)[0], 404)
@@ -1320,6 +1327,27 @@ class _ServerTest(unittest.TestCase):
                 self.assertEqual(self._write('/api/request/resend', {'id': rid}),
                                  (404, {'error': '没有这个请求'}))
 
+    def test_doorkeeper_probe_route(self):
+        local = {'harness': 'zcode', 'machine': ops.this_machine()}
+        self.assertEqual(self._write('/api/doorkeeper/probe', local), (404, {'error': '没有这个值守'}))
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        self.assertEqual(self._write('/api/doorkeeper/probe', local),
+                         (409, {'error': '值守没有在熔断，不需要刷新'}))
+        self.store.update_harness_doorkeeper('zcode', breaker={
+            'session_id': 'sess_dk', 'since': 1.0, 'fails': 1, 'reason': 'x', 'failed_at': 2.0,
+            'next_probe': 3.0, 'probe_now': False, 'probe_sent': None})
+        self.assertEqual(self._write('/api/doorkeeper/probe', local), (200, {'ok': True}))
+        self.assertTrue(self.store.doorkeeper_of('zcode')['breaker']['probe_now'])
+        # 对面机器上的部门：那边的登记是对面的正本，这边写不进去
+        self.store.set_harness_doorkeeper('BOX__zcode', 'sess_box')
+        self.assertEqual(self._write('/api/doorkeeper/probe', {'harness': 'zcode', 'machine': 'BOX'}),
+                         (409, {'error': '对面机器上的值守请在那台机器上刷新'}))
+        # 字段不是字符串：当没有这个值守；缺字段：400
+        self.assertEqual(self._write('/api/doorkeeper/probe', {'harness': 5, 'machine': 'BOX'}),
+                         (404, {'error': '没有这个值守'}))
+        self.assertEqual(self._write('/api/doorkeeper/probe', {'machine': 'BOX'}),
+                         (400, {'error': '请求体不是 JSON 对象'}))
+
     def test_write_routes_require_all_fields(self):
         # 请求体是 JSON 对象、但缺了接口要的字段：400（与体不是对象同一句），不进 ops
         ok = {'harness': 'wb', 'name': 'zhang3', 'desc': '说明', 'caps_mode': 'auto', 'caps': None}
@@ -1339,7 +1367,7 @@ class _ServerTest(unittest.TestCase):
                      '/api/request/cancel', '/api/request/resend',
                      '/api/harness/delete', '/api/harness/delete/force',
                      '/api/harness/cancel', '/api/harness/retry',
-                     '/api/wire/create', '/api/wire/delete'):
+                     '/api/wire/create', '/api/wire/delete', '/api/doorkeeper/probe'):
             with self.subTest(path=path):
                 self.assertEqual(self._write(path, {}), (400, {'error': '请求体不是 JSON 对象'}))
         self.assertEqual(self.server.store.pending_requests(), [])
@@ -1352,7 +1380,7 @@ class _ServerTest(unittest.TestCase):
                      '/api/agent/delete', '/api/request/cancel', '/api/request/resend',
                      '/api/harness/delete', '/api/harness/delete/force',
                      '/api/harness/cancel', '/api/harness/retry',
-                     '/api/wire/create', '/api/wire/delete'):
+                     '/api/wire/create', '/api/wire/delete', '/api/doorkeeper/probe'):
             with self.subTest(path=path):
                 self.assertEqual(self._post(path, raw)[0], 403)                          # 没带令牌
                 self.assertEqual(self._post(path, raw, {'Authorization': 'Bearer wrong'})[0], 403)
@@ -1601,7 +1629,8 @@ class TestPage(unittest.TestCase):
                    '/api/agent/create', '/api/harness/create', '/api/group/create',
                    '/api/agent/delete', '/api/request/cancel', '/api/request/resend',
                    '/api/harness/delete', '/api/harness/delete/force', '/api/harness/cancel',
-                   '/api/harness/retry', '/api/wire/create', '/api/wire/delete'}
+                   '/api/harness/retry', '/api/wire/create', '/api/wire/delete',
+                   '/api/doorkeeper/probe'}
         hits = set(re.findall(r'/api/[A-Za-z0-9/_-]+', self.html))
         self.assertTrue(hits)                     # 数得出目标：页面确实指着这些路发请求
         self.assertEqual(hits - allowed, set())   # 每一个都在白名单内
@@ -1862,6 +1891,51 @@ class TestAnomalySnapshot(_SnapshotTest):
         self.assertIsNone(agent['anomaly'])
         self.assertIsNone([r for r in state['requests'] if r['id'] == 'r9'][0]['failed'])
         json.dumps(state, allow_nan=False)
+
+
+class TestBreakerSnapshot(_SnapshotTest):
+    """快照把熔断带出来：doorkeeper 多 breaker（没有就是 None）与 probe（本机部门才为 True）。"""
+
+    def breaker_rec(self, sid, **over):
+        rec = {'session_id': sid, 'since': 1000.0, 'fails': 2, 'reason': 'server_error（HTTP 500）：x',
+               'failed_at': 1500.0, 'next_probe': 3000.0, 'probe_now': False, 'probe_sent': None}
+        rec.update(over)
+        return rec
+
+    def view_of(self, sid, **over):
+        """快照里的 breaker 不带 session_id（页面用不到它）：七个键。"""
+        return {k: v for k, v in self.breaker_rec(sid, **over).items() if k != 'session_id'}
+
+    def dept_of_snapshot(self, state, machine):
+        return [d for d in state['departments'] if (d['harness'], d['machine']) == ('zcode', machine)][0]
+
+    def test_local_breaker_reaches_the_snapshot_with_the_refresh_flag(self):
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        self.store.update_harness_doorkeeper('zcode', breaker=self.breaker_rec('sess_dk'))
+        dk = self.dept_of_snapshot(ui.snapshot(self.store, ts=2000.0), ops.this_machine())['doorkeeper']
+        self.assertEqual(dk['breaker'], self.view_of('sess_dk'))
+        self.assertTrue(dk['probe'])
+
+    def test_remote_breaker_has_no_refresh_flag(self):
+        self.store.set_harness_doorkeeper('BOX__zcode', 'sess_box')
+        self.store.update_harness_doorkeeper('BOX__zcode', breaker=self.breaker_rec('sess_box'))
+        dk = self.dept_of_snapshot(ui.snapshot(self.store, ts=2000.0), 'BOX')['doorkeeper']
+        self.assertEqual(dk['breaker'], self.view_of('sess_box'))      # 没有机器记录：补差 0，原值
+        self.assertFalse(dk['probe'])
+
+    def test_without_a_breaker_the_field_is_none(self):
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        dk = self.dept_of_snapshot(ui.snapshot(self.store, ts=2000.0), ops.this_machine())['doorkeeper']
+        self.assertIsNone(dk['breaker'])
+        self.assertTrue(dk['probe'])
+
+    def test_malformed_breaker_reads_as_none_and_is_reported(self):
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        self.store.update_harness_doorkeeper('zcode', breaker={'fails': 'many'})
+        state = ui.snapshot(self.store, ts=2000.0)
+        dk = self.dept_of_snapshot(state, ops.this_machine())['doorkeeper']
+        self.assertIsNone(dk['breaker'])
+        self.assertIn('doorkeepers/zcode.json', state['errors'])
 
 
 class TestHarnessRoutes(_ServerTest):
