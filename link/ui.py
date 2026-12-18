@@ -57,11 +57,12 @@ http 服务：只监听 127.0.0.1；令牌用 secrets 生成，只存在服务�
 http://127.0.0.1:<端口>/#token=<令牌>。GET 只有四条路：/ 返回页面壳（标记＋对样式与脚本的引用，不含任何数据）；
 /api/state 验过令牌后返回 snapshot 的 JSON，读数据出错回 500（原因在终端留一行，连续相同的只打一次）；
 /logo/<harness>.png 返回部门的图标，不需要令牌（图里没有任何数据）；/static/<名字> 返回壳引用的样式或脚本
-文件（静态资产，同样不带任何数据）。POST 有十五条：/api/department/name、十二个写接口（建 agent、建部门、建群、
-删 agent、取消与重发请求，跨机器那期再加删 harness、强删、取消与重试建 harness，连线那期再加连线与拆线）
+文件（静态资产，同样不带任何数据）。POST 有十六条：/api/department/name、十二个写接口（建 agent、建部门、建群、
+删 agent、取消与重发请求，跨机器那期再加删 harness、强删、取消与重试建 harness，连线那期再加连线与拆线，
+熔断那期再加值守的「刷新」）
 都收一个 JSON 请求体——Host、路径、令牌依次验过之后才读（最多 MAX_BODY 字节）与解析（_read_json_body，改名与
 写接口共用）；/api/router/start 与 /api/router/stop——同样验过之后启停 router，都不接收请求体
-（带了就 400）。十五条都回 200，或出错时一句说明（JSON）——旧写接口是固定的一句，五条 harness 路由带具体
+（带了就 400）。十六条都回 200，或出错时一句说明（JSON）——旧写接口是固定的一句，五条 harness 路由带具体
 原因（见上面那段）；处理函数里 ops 抛的意外异常都回 500 固定正文（不枚举异常类型），原因经 report_state_error
 在终端留一行。
 启动与停止 router 共用一把锁（UiServer.start_lock）：同一时刻只许一个请求在启停 router，其余回 409。
@@ -671,7 +672,8 @@ DRAIN_MAX = 65536
 # 是总时长而不是单次读的超时：对端慢慢发，循环也要在时限内自己停
 DRAIN_SECONDS = 0.5
 # POST 只认这些路径，其余 404（前三个是改名与 router 的启停；中间六个是第三期的写接口；
-# 再四条是跨机器那期的 harness 流程——删、强删、取消、重试；最后两条是连线那期的连线与拆线）
+# 再四条是跨机器那期的 harness 流程——删、强删、取消、重试；再两条是连线那期的连线与拆线；
+# 最后一条是熔断那期值守的「刷新」）
 POST_ROUTES = ('/api/department/name', '/api/router/start', '/api/router/stop',
                '/api/agent/create', '/api/harness/create', '/api/group/create',
                '/api/agent/delete', '/api/request/cancel', '/api/request/resend',
@@ -687,10 +689,10 @@ LOGO_PATH_RE = re.compile(r'\A/logo/([A-Za-z0-9_-]{1,64})\.png\Z')
 class _Handler(BaseHTTPRequestHandler):
     """只处理十九个请求：GET /（页面壳，不含任何数据）、GET /api/state（验过令牌后的快照 JSON）、
     GET /logo/<harness>.png（部门的图标，不需要令牌）、GET /static/<名字>（壳引用的样式与脚本文件，
-    不需要令牌）；十五条 POST——/api/department/name（验过令牌后给
+    不需要令牌）；十六条 POST——/api/department/name（验过令牌后给
     部门改名）、/api/router/start 与 /api/router/stop（验过令牌后启动、停止 router），与十二个收 JSON 请求体的
     写接口（验过令牌后才读：建 agent、建部门、建群、删 agent、取消与重发请求、删 harness、强删、取消与重试建
-    harness、连线与拆线）。
+    harness、连线与拆线、值守熔断的「刷新」）。
     其余一律拒绝；拿不准的请求（头缺失、畸形、对不上）也一律拒绝。
 
     带着没读完的请求体关连接，Windows 会发 RST，客户端有一定概率收不到刚发出的回应。所以 POST 与被拒的其它方法

@@ -610,7 +610,7 @@ class _ServerTest(unittest.TestCase):
         for path in ('/index.html', '/static/index.html', '/data/agents/A.json',
                      '/api/', '/api/state/x', '//'):
             self.assertEqual(self._get(path, auth)[0], 404, msg=path)
-        for path in ui.POST_ROUTES:                      # 十五条 POST 路径都不是 GET 路径：GET 一律 404
+        for path in ui.POST_ROUTES:                      # 十六条 POST 路径都不是 GET 路径：GET 一律 404
             self.assertEqual(self._get(path, auth)[0], 404, msg=path)
 
     def test_no_access_log_noise(self):
