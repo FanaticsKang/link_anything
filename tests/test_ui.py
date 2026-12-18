@@ -1347,6 +1347,13 @@ class _ServerTest(unittest.TestCase):
                          (404, {'error': '没有这个值守'}))
         self.assertEqual(self._write('/api/doorkeeper/probe', {'machine': 'BOX'}),
                          (400, {'error': '请求体不是 JSON 对象'}))
+        # harness 不合法（路径穿越一类）：valid_key 这道闸在拼 doorkeepers/<dept>.json 之前拦下，
+        # 当没有这个值守——数据根一个文件都不许多出
+        before = sorted(p.name for p in self.store.doorkeepers_dir.iterdir())
+        self.assertEqual(self._write('/api/doorkeeper/probe',
+                                     {'harness': '../../x', 'machine': ops.this_machine()}),
+                         (404, {'error': '没有这个值守'}))
+        self.assertEqual(sorted(p.name for p in self.store.doorkeepers_dir.iterdir()), before)
 
     def test_write_routes_require_all_fields(self):
         # 请求体是 JSON 对象、但缺了接口要的字段：400（与体不是对象同一句），不进 ops

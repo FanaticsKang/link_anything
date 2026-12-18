@@ -1371,6 +1371,9 @@ class _Handler(BaseHTTPRequestHandler):
         请求体 {harness, machine}（与改名同一个部门键）。200 回 {'ok': True}；这个部门没有值守登记
         404 '没有这个值守'；登记在但没有熔断 409 '值守没有在熔断，不需要刷新'；对面机器上的部门
         409 '对面机器上的值守请在那台机器上刷新'（那边的登记是对面的正本，这边写不进去）。
+        harness 是外部请求里的字符串，马上要经 dept_id 进 store.doorkeeper_of／update_harness_doorkeeper
+        拼 doorkeepers/<dept>.json 的路径——按仓库纪律（同 store.cancel_request：不合法的名字不拿去拼路径），
+        先过 valid_key，不过就与「字段不是字符串」同一句 404。
         没有 ops 包装，处理函数直接调 breaker.request_probe。"""
         req, problem = self._read_json_body()
         if problem is not None:
@@ -1380,6 +1383,9 @@ class _Handler(BaseHTTPRequestHandler):
             return
         harness, machine = req['harness'], req['machine']
         if not (isinstance(harness, str) and isinstance(machine, str)):
+            self._json(404, {'error': '没有这个值守'})
+            return
+        if not valid_key(harness):
             self._json(404, {'error': '没有这个值守'})
             return
         if machine != ops.this_machine():
