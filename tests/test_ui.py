@@ -1637,7 +1637,8 @@ class TestPage(unittest.TestCase):
         for path in ('/api/agent/create', '/api/harness/create', '/api/group/create',
                      '/api/agent/delete', '/api/request/cancel', '/api/request/resend',
                      '/api/harness/delete', '/api/harness/delete/force', '/api/harness/cancel',
-                     '/api/harness/retry', '/api/wire/create', '/api/wire/delete'):
+                     '/api/harness/retry', '/api/wire/create', '/api/wire/delete',
+                     '/api/doorkeeper/probe'):
             self.assertIn(path, self.html, msg=path)    # 写接口页面上都有
         self.assertIn('POLL_MS = 2000', self.html)      # 2 秒一轮；验收"5 秒内出现"靠它
         for needle in ('sessionStorage', 'Authorization', 'document.hidden', 'token='):
@@ -1716,6 +1717,13 @@ class TestPage(unittest.TestCase):
         self.assertIn("confirm('停止 router？')", self.html)
         for needle in ('/api/router/start', '/api/router/stop', '正在启动 router', '正在停止 router', '点击启动'):
             self.assertIn(needle, self.html)
+
+    def test_page_shows_the_doorkeeper_breaker_and_refreshes_through_the_one_post(self):
+        # 熔断那期：标题芯片、原因两行、本机部门的「刷新」——都走页面唯一的那个 post()
+        for needle in ("chip('stuck', '模型故障')", "'模型故障：' + dk.breaker.reason", "'已暂停派活 '",
+                       "post('/api/doorkeeper/probe'", '已安排：下一轮巡检（1 分钟内）放一条试探',
+                       'function breakerSig(b)', 'function probeDoorkeeper(d, btn)', 'probeDoorkeeper(d, probe)'):
+            self.assertIn(needle, self.html, msg=needle)
 
 
 class TestHarnessSnapshot(_SnapshotTest):
