@@ -1221,6 +1221,25 @@ class TestCliWake(_CliTestBase):
         self.assertTrue(zcode_line.endswith('；失联（超过 10 分钟没有巡检）'))   # 失联按部门算
         self.assertFalse(wb_line.endswith('；失联（超过 10 分钟没有巡检）'))     # wb 还新鲜
 
+    def _tripped(self, next_probe):
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        self.store.update_harness_doorkeeper('zcode', breaker={
+            'session_id': 'sess_dk', 'since': now() - 1200.0, 'fails': 1, 'reason': 'x',
+            'failed_at': now() - 600.0, 'next_probe': next_probe, 'probe_now': False, 'probe_sent': None})
+
+    def test_hook_blocks_a_patrol_while_the_breaker_is_tripped(self):
+        self._tripped(now() + 600.0)
+        text = self._hook('UserPromptSubmit', {'session_id': 'sess_dk', 'prompt': wake.PATROL_PROMPT})
+        self.assertIsInstance(text, wake.Blocked)
+        self.assertIn('值守模型故障', text.reason)
+
+    def test_hook_passes_a_bare_probe_while_the_breaker_is_tripped(self):
+        # 熔断期间到点的巡检：钩子放行且不注入任何文本——模型只看到巡检提示原句
+        self._tripped(now() - 1.0)
+        self.assertIsNone(self._hook('UserPromptSubmit', {'session_id': 'sess_dk', 'prompt': wake.PATROL_PROMPT}))
+        b = self.store.doorkeeper_of('zcode')['breaker']
+        self.assertEqual((b['probe_now'], b['probe_sent'] is not None), (False, True))
+
     def test_status_remote_row_carries_the_machine(self):
         # G：同一个 harness 的本机与对面两行标签原来相同，人读分不出哪行是哪台——
         # 对面那行带 @ 机器；本机那行一字不变（「以下几行格式固定，测试与手动验收按它核对」）

@@ -1,4 +1,4 @@
-"""唤醒域的纯逻辑：巡检（sweep）、认领（claim）、挂等（wait）、闸门（gate）、建完 agent 就挂等与挂等见新待办让路（create-then-wait），以及给 status 用的查询。
+"""唤醒域的纯逻辑：巡检（sweep）、认领（claim）、挂等（wait）、闸门（gate；熔断期间先问 breaker.admit：拦下或放一条不带活的空巡检，不认领）、建完 agent 就挂等与挂等见新待办让路（create-then-wait），以及给 status 用的查询。
 
 IO 全部从 store 的目录出发，文件原语取自 link.ported；本模块不取锁（认领与值守登记在 store 里各自持锁）。
 agent 记录是逐个文件读的，坏文件跳过——不让一个坏文件拖垮整轮（见 _readable_agents）。
@@ -9,6 +9,7 @@ import json
 import math
 import time
 
+from link import breaker
 from link.dept import dept_of_record, dept_split
 from link.ported import now, read_text_retry, valid_key
 from link.store import DEFAULT_HARNESS
@@ -315,8 +316,10 @@ def gate(store, sid, prompt, py, cli, ts=None):
 
     认领与拼装在 `patrol_text`，闸门只判提示与拦下。
     巡检落在未登记的会话：拦下，请求原地不动。
-    落在登记的值守会话（doorkeeper_by_session 反查它属于哪个部门）：交给 patrol_text
-    认领本部门的唤醒名单与创建请求、记巡检时间并拼装注入文本；三段全空才拦。
+    落在登记的值守会话（doorkeeper_by_session 反查它属于哪个部门）：先过熔断（breaker.admit）——
+    值守自己的模型连续失败时，这里就拦下（照盖巡检章、什么都不认领），或到了试探时刻放一条不带活
+    的空巡检（直接返回 None，不注入任何文本）；没有熔断才交给 patrol_text 认领本部门的唤醒名单与
+    创建请求、记巡检时间并拼装注入文本；三段全空才拦。
     返回 str（注入文本）或 Blocked，由 cli 的 IO 层分别放行、退出 2。
     """
     if not is_patrol(prompt):
@@ -324,6 +327,11 @@ def gate(store, sid, prompt, py, cli, ts=None):
     dept = store.doorkeeper_by_session(sid)
     if dept is None:
         return Blocked('[link] 值守巡检：本会话不是登记的值守会话，本轮拦下。')
+    action, why = breaker.admit(store, dept, sid, now() if ts is None else ts)
+    if action == breaker.PROBE:
+        return None                     # 空巡检：不注入、不认领，模型只看到巡检提示原句、回一句 OK
+    if action == breaker.BLOCK:
+        return Blocked(why)
     text = patrol_text(store, dept, py, cli, ts=ts)
     if text is None:
         return Blocked('[link] 值守巡检：没有待唤醒的 agent，也没有待执行的操作，本轮拦下。')

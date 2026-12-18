@@ -225,3 +225,11 @@ class TestViewAndSummary(_BreakerTest):
         # 对面时钟慢 180 秒（本机 − 对面＝180）：对面写进记录的时刻都补 180 秒再算
         self.assertEqual(breaker.summary(rec(), 1120.0, clock_offset=180.0),
                          'server_error（HTTP 500）：x，已暂停派活 不到 1 分钟，下次试探在 11 分钟后')
+
+
+class TestRollout(unittest.TestCase):
+
+    def test_breaker_is_in_the_remote_self_check_list(self):
+        # 对面机器装完代码后的自检逐个 import sync.LINK_MODULES；wake 顶层 import 了 breaker，清单里必须有它
+        from link import sync
+        self.assertIn('breaker', sync.LINK_MODULES)
