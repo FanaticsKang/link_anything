@@ -14,7 +14,7 @@ import re
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from link import anomaly, dept
+from link import anomaly, breaker, dept
 from link.ported import read_json, valid_key, write_json
 
 # 照 cli.py 的 CONFIG_PATH 写法：优先环境变量（测试与多机场景要指到别处），否则 Windows 用户目录下的 ZCode 日志。
@@ -268,12 +268,57 @@ def scan(store, ts: float, log_dir: Path | None = None) -> int:
                 count += 1
             except Exception:
                 continue                # 这一条没记上：丢它一条，别让游标也跟着卡住（见 docstring）
+        # 熔断：本机值守会话自己的回合结果（同一条游标、同一批记录）。放在记账之后——它出任何错都不能
+        # 让前面的账少记；改了几笔也不计进返回值（那是账的笔数，路由器与测试都按它核对）
+        _watch_doorkeeper(store, recs, ts)
     finally:
         try:
             write_json(store.root / OFFSETS_NAME, offsets)   # 无论怎么退出都落游标：写不进去下一轮重读
         except OSError:
             pass
     return count
+
+
+def _watch_doorkeeper(store, recs: list[dict], ts: float) -> int:
+    """这一批新记录里，本机值守会话自己的回合结果交给熔断（link.breaker）。返回改了几笔熔断记录。
+
+    只认本机登记的值守会话（list_doorkeepers 里 machine 是本机的那些）——本机应用日志里只会出现本机
+    session，对面部门的会话 ID 不进这张表。四种记录：
+    - model.request.failed／model.network.failed 带原因原句：记在 (会话, queryId) 上，只在本批内有效；
+    - turn.failed：breaker.note_failure。已有熔断照记；没有熔断要有同一 queryId 的原句才开——人手动
+      打断那一类不该让值守停 10 分钟。原句与 turn.failed 被扫描恰好隔开时这一场不开，下一场照开；
+    - turn.completed：breaker.note_success（值守会话的回合是串行的，失败之后出现的成功回合就是试探
+      成功了，或操作者手动聊了一句）；
+    - session.model.updated：breaker.note_model_changed（换了模型，下一轮巡检就试）。
+    单条记录出错只丢这一条：一条坏记录不能拖垮整轮扫描（仓库通用纪律）。"""
+    local = {}
+    for rec in store.list_doorkeepers():
+        if rec.get('machine') == dept.LOCAL and isinstance(rec.get('session_id'), str):
+            local[rec['session_id']] = dept.dept_id(rec['machine'], rec['harness'])
+    reasons = {}
+    changed = 0
+    for rec in recs:
+        try:
+            sid = rec.get('sessionId')
+            if not isinstance(sid, str) or sid not in local:
+                continue
+            event = rec.get('event')
+            ctx = rec.get('context')
+            qid = ctx.get('queryId') if isinstance(ctx, dict) else None
+            if event in _FAILED_EVENTS:
+                text = reason_text(rec)
+                if text is not None and isinstance(qid, str):
+                    reasons[(sid, qid)] = text
+            elif event == 'turn.failed':
+                changed += breaker.note_failure(store, local[sid], reasons.get((sid, qid)),
+                                                _record_ts(rec, ts))
+            elif event == 'turn.completed':
+                changed += breaker.note_success(store, local[sid])
+            elif event == 'session.model.updated':
+                changed += breaker.note_model_changed(store, local[sid])
+        except Exception:
+            continue                # 这一条没记上：丢它一条，不让后面的记录跟着漏掉
+    return changed
 
 
 def _day_files() -> list[str]:

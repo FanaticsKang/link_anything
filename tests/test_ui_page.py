@@ -1249,3 +1249,53 @@ class TestAnomalyView(UiChromeCase):
         self.click('#contacts .row[data-pick="C"]')                     # 换一个没记账的：那一行变「无」
         self.wait("document.getElementById('agent-anomaly').textContent === '无'")
         self.assertEqual(self.js("document.getElementById('agent-stuck').textContent"), '否')
+
+
+class TestBreakerView(UiChromeCase):
+    """熔断那期：值守自己的模型连续失败时，部门标题出「模型故障」芯片，值守行多出原因与「已暂停派活」
+    两行，本机部门带「刷新」、对面部门没有。熔断记录要在 open_ui() 之前写进值守登记。"""
+
+    def setUp(self):
+        self.start_ui()
+        self.store.register('A', 'sid-A', 'local', '验收提问方')
+
+    def breaker(self, dept, sid, **over):
+        rec = {'session_id': sid, 'since': time.time() - 1560.0, 'fails': 2,
+               'reason': 'server_error（HTTP 500）：litellm.InternalServerError',
+               'failed_at': time.time() - 60.0, 'next_probe': time.time() + 600.0,
+               'probe_now': False, 'probe_sent': None}
+        rec.update(over)
+        self.store.update_harness_doorkeeper(dept, breaker=rec)
+
+    def test_chip_reason_and_refresh_button_for_the_local_department(self):
+        dept = anomaly.dept_of(self.store.agent('A'))
+        self.store.set_harness_doorkeeper(dept, 'sess_dk')
+        self.breaker(dept, 'sess_dk')
+        self.open_ui()
+        self.wait("document.querySelector('#contacts .harness-breaker') !== null")
+        self.assertIn('模型故障', self.texts('#contacts .harness-head .chip'))
+        lines = self.texts('#contacts .harness-breaker .harness-health')
+        self.assertEqual(lines[1], '模型故障：server_error（HTTP 500）：litellm.InternalServerError')
+        self.assertTrue(lines[2].startswith('已暂停派活 26 分钟，下次试探 '), lines[2])
+        self.assertEqual(self.texts('#contacts .harness-breaker .op-btn'), ['刷新'])
+
+    def test_remote_department_shows_the_chip_but_no_button(self):
+        self.store.set_harness_doorkeeper('BOX__zcode', 'sess_box')
+        self.breaker('BOX__zcode', 'sess_box')
+        self.open_ui()
+        self.wait("document.querySelector('#contacts .harness-breaker') !== null")
+        self.assertIn('模型故障', self.texts('#contacts .harness-head .chip'))
+        self.assertEqual(self.texts('#contacts .harness-breaker .op-btn'), [])
+
+    def test_refresh_posts_and_the_live_page_shows_the_scheduled_probe(self):
+        dept = anomaly.dept_of(self.store.agent('A'))
+        self.store.set_harness_doorkeeper(dept, 'sess_dk')
+        self.breaker(dept, 'sess_dk')
+        self.open_ui()
+        self.wait("document.querySelector('#contacts .harness-breaker .op-btn') !== null")
+        self.click('#contacts .harness-breaker .op-btn')
+        self.wait("!document.getElementById('notice').hidden && "
+                  "document.getElementById('notice').textContent.includes('已安排')")
+        # 不刷新页面：下一份快照把「下一轮巡检就试探」带上来（重画判据里带了熔断字段）
+        self.wait("document.querySelector('#contacts .harness-breaker').textContent.includes('下一轮巡检就试探')")
+        self.assertTrue(self.store.doorkeeper_of(dept)['breaker']['probe_now'])

@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from link import wake
+from link import breaker, wake
 from link.ported import write_json
 from link.store import Store
 
@@ -673,6 +673,97 @@ class TestGate(_WakeTest):
         self.assertEqual(text, wake.projects_sync_block(self.PY, self.CLI) + '\n\n'
                          + wake.render_jobs([rec], self.PY, self.CLI, self.store, wait_follows=True)
                          + '\n\n' + wake.render_wait(self.PY, self.CLI))
+
+
+class TestGateBreaker(_WakeTest):
+    """熔断：值守自己的模型连续失败时，闸门在认领与拼装之前先问 breaker.admit——拦下（照盖巡检章、
+    什么都不认领），或到了试探时刻放一条不带活的空巡检。"""
+
+    PY, CLI = 'C:/py.exe', 'C:/cli.py'
+
+    def setUp(self):
+        super().setUp()
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        self.store.projects_add('a=%s=local' % UUID1)       # 新鲜的项目注册表：同步块不到期（同 TestGate.setUp）
+        self.store.projects_commit()
+
+    def gate(self, ts, prompt=wake.PATROL_PROMPT, sid='sess_dk'):
+        return wake.gate(self.store, sid, prompt, self.PY, self.CLI, ts=ts)
+
+    def breaker(self, **over):
+        rec = {'session_id': 'sess_dk', 'since': 900.0, 'fails': 1, 'reason': 'server_error（HTTP 500）：x',
+               'failed_at': 1000.0, 'next_probe': 1600.0, 'probe_now': False, 'probe_sent': None}
+        rec.update(over)
+        self.store.update_harness_doorkeeper('zcode', breaker=rec)
+        return self.store.doorkeeper_of('zcode')
+
+    def request_for_a(self):
+        mail(self.store, 'A')
+        make_idle(self.store, 'A', 1000.0)
+        self.assertEqual(wake.sweep(self.store, ts=1000.0), 1)
+
+    def test_blocks_and_claims_nothing_while_the_model_is_down(self):
+        self.request_for_a()                                             # A 在等唤醒
+        self.store.write_request({'kind': 'agent', 'harness': 'zcode', 'name': 'new'})   # 创建请求在等
+        self.store.projects_path.unlink()                                # 项目清单也过期了（同步块本该注入）
+        self.breaker()
+        verdict = self.gate(1005.0)
+        self.assertIsInstance(verdict, wake.Blocked)
+        self.assertEqual(verdict.reason, '[link] 值守巡检：值守模型故障，本轮拦下（下次试探在 9 分钟后）。')
+        self.assertEqual([r['name'] for r in self.store.pending_wake()], ['A'])         # 名单没被认领
+        self.assertEqual(len(self.store.pending_requests()), 1)                        # 请求没被认领
+        self.assertIsNone(self.store.doorkeeper_of('zcode')['wait_started'])           # 没放行：不起算预算
+        self.assertEqual(self.store.doorkeeper_of('zcode')['last_patrol'], 1005.0)     # 巡检章照盖（不报失联）
+        self.assertFalse(self.store.projects_attempt_path.exists())                    # 同步也没被触发
+
+    def test_bare_probe_goes_out_at_the_appointed_time(self):
+        self.request_for_a()
+        self.breaker()
+        self.assertIsNone(self.gate(1600.0))                 # 不注入任何文本：模型只看到巡检提示原句
+        self.assertEqual([r['name'] for r in self.store.pending_wake()], ['A'])         # 试探不认领
+        dk = self.store.doorkeeper_of('zcode')
+        self.assertIsNone(dk['wait_started'])
+        self.assertEqual(dk['last_patrol'], 1600.0)
+        self.assertEqual((dk['breaker']['probe_sent'], dk['breaker']['next_probe'], dk['breaker']['probe_now']),
+                         (1600.0, 1600.0 + breaker.PROBE_INTERVAL, False))
+
+    def test_refresh_releases_a_probe_early(self):
+        self.breaker(probe_now=True)
+        self.assertIsNone(self.gate(1005.0))
+        self.assertFalse(self.store.doorkeeper_of('zcode')['breaker']['probe_now'])
+
+    def test_probe_in_flight_blocks(self):
+        self.breaker(probe_sent=1000.0, next_probe=2800.0)
+        verdict = self.gate(1010.0)
+        self.assertIsInstance(verdict, wake.Blocked)
+        self.assertIn('试探还没有结果', verdict.reason)
+
+    def test_a_probe_that_never_reports_falls_back_to_todays_behavior(self):
+        self.request_for_a()
+        self.breaker(probe_sent=1000.0, next_probe=2800.0)
+        text = self.gate(1000.0 + breaker.PROBE_RESULT_WAIT + 1.0)
+        self.assertIsInstance(text, str)                     # 当作没有熔断：照旧认领并注入名单
+        self.assertIn('有 1 个 agent 待唤醒', text)
+        self.assertEqual(self.store.pending_wake(), [])
+        self.assertIsNone(self.store.doorkeeper_of('zcode')['breaker'])
+
+    def test_breaker_of_a_previous_session_is_discarded(self):
+        self.breaker(session_id='sess_old')
+        verdict = self.gate(1005.0)
+        self.assertIsInstance(verdict, wake.Blocked)         # 没有待办：走的是原来的「安静轮」那一句
+        self.assertIn('没有待唤醒的 agent', verdict.reason)
+        self.assertIsNone(self.store.doorkeeper_of('zcode')['breaker'])
+
+    def test_malformed_breaker_does_not_block(self):
+        self.store.update_harness_doorkeeper('zcode', breaker={'fails': 'many'})
+        verdict = self.gate(1005.0)
+        self.assertIsInstance(verdict, wake.Blocked)
+        self.assertIn('没有待唤醒的 agent', verdict.reason)  # 拦它的是「没有活」，不是熔断
+
+    def test_ordinary_prompts_are_untouched_while_tripped(self):
+        self.breaker()
+        self.assertIsNone(self.gate(1005.0, prompt='你好'))
+        self.assertIsNone(self.store.doorkeeper_of('zcode')['last_patrol'])   # 不是巡检：熔断这一段根本不跑
 
 
 class TestDoorWait(_WakeTest):

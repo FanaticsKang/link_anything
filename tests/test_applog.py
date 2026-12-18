@@ -9,7 +9,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
-from link import applog
+from link import applog, breaker
 from link.ported import read_json, write_json
 from link.store import Store
 
@@ -382,3 +382,111 @@ class TestScan(unittest.TestCase):
         self.assertIn('B', failed)
         self.assertNotIn('A', failed)
         self.assertEqual(applog.scan(self.store, 2000.1, log_dir=self.logs), 0)       # 游标前进过了
+
+
+class TestDoorkeeperScan(unittest.TestCase):
+    """扫一轮应用日志：本机值守会话自己的回合结果交给熔断（link.breaker）——失败有证据才开、成功就关、
+    换模型就提前试探；别处的失败不碰熔断。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.store = Store(self.root)
+        self.store.register('A', 'sess_a', machine='local')
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        self.logs = self.root / 'zlogs'; self.logs.mkdir()
+        # 文件名按真实时钟取：scan 也按真实今天找文件
+        self.today = applog.LOG_NAME_FMT % time.strftime('%Y-%m-%d')
+
+    def _ev(self, sid, event, qid='q1', at='2026-12-18T00:19:52.293Z', **ctx):
+        return json.dumps({'timestamp': at, 'level': 'warn', 'event': event, 'sessionId': sid,
+                           'context': dict({'queryId': qid}, **ctx)}) + '\n'
+
+    def _fail(self, sid='sess_dk', qid='q1', at='2026-12-18T00:19:40.000Z', reason='server_error',
+              message='litellm.InternalServerError'):
+        return self._ev(sid, 'model.request.failed', qid, at, reason=reason, statusCode=500,
+                        statusMessage=message)
+
+    def _write(self, text):
+        (self.logs / self.today).write_text(text, encoding='utf-8')
+
+    def _append(self, text):
+        with open(self.logs / self.today, 'a', encoding='utf-8') as f:
+            f.write(text)
+
+    def breaker(self, dept='zcode'):
+        return breaker.of(self.store, dept)
+
+    def test_failed_turn_with_evidence_opens_the_breaker(self):
+        self._write(self._fail() + self._ev('sess_dk', 'turn.failed'))
+        self.assertEqual(applog.scan(self.store, 2000.0, log_dir=self.logs), 0)   # 返回值仍是「账」的笔数
+        at = datetime.fromisoformat('2026-12-18T00:19:52.293Z').timestamp()
+        self.assertEqual(self.breaker(), {
+            'session_id': 'sess_dk', 'since': at, 'fails': 1,
+            'reason': 'server_error（HTTP 500）：litellm.InternalServerError', 'failed_at': at,
+            'next_probe': at + breaker.PROBE_FIRST, 'probe_now': False, 'probe_sent': None})
+
+    def test_failed_turn_without_evidence_does_not_open(self):
+        self._write(self._ev('sess_dk', 'turn.failed'))
+        applog.scan(self.store, 2000.0, log_dir=self.logs)
+        self.assertIsNone(self.breaker())
+
+    def test_evidence_of_another_turn_does_not_count(self):
+        self._write(self._fail(qid='q1') + self._ev('sess_dk', 'turn.failed', qid='q2'))
+        applog.scan(self.store, 2000.0, log_dir=self.logs)
+        self.assertIsNone(self.breaker())
+
+    def test_a_cancelled_turn_is_not_evidence(self):
+        self._write(self._fail(reason='cancelled') + self._ev('sess_dk', 'turn.failed'))
+        applog.scan(self.store, 2000.0, log_dir=self.logs)
+        self.assertIsNone(self.breaker())
+
+    def test_evidence_in_an_earlier_batch_does_not_open(self):
+        # 设计写明的降级：最后一次模型失败与 turn.failed 被扫描恰好隔开——这一场不开
+        self._write(self._fail())
+        applog.scan(self.store, 2000.0, log_dir=self.logs)
+        self._append(self._ev('sess_dk', 'turn.failed'))
+        applog.scan(self.store, 2001.0, log_dir=self.logs)
+        self.assertIsNone(self.breaker())
+
+    def test_second_failed_turn_extends_the_outage(self):
+        self._write(self._fail() + self._ev('sess_dk', 'turn.failed'))
+        applog.scan(self.store, 2000.0, log_dir=self.logs)
+        first = self.breaker()['since']
+        self._append(self._fail(at='2026-12-18T00:26:10.000Z', message='still down')
+                     + self._ev('sess_dk', 'turn.failed', at='2026-12-18T00:26:16.000Z'))
+        applog.scan(self.store, 2001.0, log_dir=self.logs)
+        b = self.breaker()
+        at = datetime.fromisoformat('2026-12-18T00:26:16.000Z').timestamp()
+        self.assertEqual((b['since'], b['fails'], b['reason'], b['failed_at'], b['next_probe']),
+                         (first, 2, 'server_error（HTTP 500）：still down', at, at + breaker.PROBE_INTERVAL))
+
+    def test_completed_turn_closes_the_breaker(self):
+        self._write(self._fail() + self._ev('sess_dk', 'turn.failed') + self._ev('sess_dk', 'turn.completed'))
+        applog.scan(self.store, 2000.0, log_dir=self.logs)
+        self.assertIsNone(self.breaker())
+
+    def test_model_change_schedules_a_probe(self):
+        self._write(self._fail() + self._ev('sess_dk', 'turn.failed'))
+        applog.scan(self.store, 2000.0, log_dir=self.logs)
+        self.assertFalse(self.breaker()['probe_now'])
+        self._append(self._ev('sess_dk', 'session.model.updated', qid='', at='2026-12-18T00:27:00.000Z'))
+        applog.scan(self.store, 2001.0, log_dir=self.logs)
+        self.assertTrue(self.breaker()['probe_now'])
+
+    def test_remote_doorkeeper_session_is_not_watched(self):
+        self.store.set_harness_doorkeeper('BOX__zcode', 'sess_box')
+        self._write(self._fail('sess_box') + self._ev('sess_box', 'turn.failed'))
+        applog.scan(self.store, 2000.0, log_dir=self.logs)
+        self.assertIsNone(self.breaker('BOX__zcode'))
+
+    def test_agent_sessions_do_not_touch_the_breaker(self):
+        self._write(self._fail('sess_a') + self._ev('sess_a', 'turn.failed'))
+        applog.scan(self.store, 2000.0, log_dir=self.logs)
+        self.assertIsNone(self.breaker())
+
+    def test_a_bad_record_does_not_stop_the_watch(self):
+        self._write('[1, 2]\nnot json\n' + self._fail() + self._ev('sess_dk', 'turn.failed'))
+        applog.scan(self.store, 2000.0, log_dir=self.logs)
+        self.assertEqual(self.breaker()['fails'], 1)

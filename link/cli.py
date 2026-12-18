@@ -1035,6 +1035,12 @@ def _cmd_status(_args):
                 _stamp(shown) if shown is not None else '无')
             if wake.patrol_stale(store, dept.dept_id(machine, harness), clock_offset=offset):
                 line += '；失联（超过 10 分钟没有巡检）'
+            # 熔断（值守自己的模型连续失败）：熔断的时刻是写登记的那台机器的时钟，对面部门补差后再算
+            # 「已暂停多久／多久后试探」；不成形的熔断 breaker.of 当作没有，这里不显示
+            from link import breaker   # 函数内 import（模块头纪律：不加重顶层依赖）
+            tripped = breaker.of(store, dept.dept_id(machine, harness))
+            if tripped is not None:
+                line += '；模型故障（%s）' % breaker.summary(tripped, now(), offset)
             print(line)
     claimed_at = wake.last_claim(store)
     print('最近认领：%s' % (_stamp(claimed_at) if claimed_at is not None else '无'))

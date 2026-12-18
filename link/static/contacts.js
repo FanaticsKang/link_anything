@@ -382,14 +382,61 @@ function buildDeptLogo(d) {
   return box;
 }
 
-// 值守那一行（折叠时整个不渲染）：登记与最近巡检；失联时文字变红，标记在标题栏里
-function buildDoorkeeperLine(dk) {
+// 值守那一行（折叠时整个不渲染）：登记与最近巡检；失联时文字变红，标记在标题栏里。
+// 值守自己的模型连续失败（熔断）时多出两行：原因原句、「已暂停派活 …，下次试探 …」，本机部门带「刷新」
+function buildDoorkeeperLine(d) {
+  const dk = d.doorkeeper;
   const health = el('div', 'harness-health');
   if (!dk.registered) health.textContent = '值守：未登记';
   else if (!isTime(dk.last_patrol)) health.textContent = '值守：还没巡检过';
   else health.append('值守：最近巡检 ', agoLabel(dk.last_patrol));
   if (dk.stale) health.classList.add('stale');
-  return health;
+  if (!dk.breaker) return health;
+  const box = el('div', 'harness-breaker');
+  box.append(health);
+  // 原因是 ZCode 应用日志里那句原话：可能很长，自成一行、可折行
+  box.append(el('div', 'harness-health stale', '模型故障：' + dk.breaker.reason));
+  const line = el('div', 'harness-health stale breaker-line');
+  // ago() 给的是「N 分钟前」，这里要的是时长：去掉那个「前」
+  line.append('已暂停派活 ' + ago(state.now - dk.breaker.since).replace('前', '') + '，' + breakerWhen(dk.breaker));
+  if (dk.probe) {
+    const probe = el('button', 'op-btn', '刷新');
+    probe.type = 'button';
+    probe.title = '让值守下一轮巡检（1 分钟内）就放一条试探，不等排定的时间';
+    probe.addEventListener('click', () => probeDoorkeeper(d, probe));
+    line.append(probe);
+  }
+  box.append(line);
+  return box;
+}
+
+// 下次试探什么时候：点了刷新等下一轮；放出去了还没结果；否则是排定的时刻（按浏览器本地时区）
+function breakerWhen(b) {
+  if (b.probe_now) return '下一轮巡检就试探';
+  if (isTime(b.probe_sent)) return '试探在途';
+  return '下次试探 ' + clock(b.next_probe);
+}
+
+// 熔断那几行的重画判据：原因、失败轮数、下一轮就试探、试探在途与否、排定的时刻，以及「已暂停派活」的
+// 分钟数（它跟着快照走，每过一分钟要换一次字）。没有熔断是 null
+function breakerSig(b) {
+  return b ? [b.reason, b.fails, b.probe_now, isTime(b.probe_sent), b.next_probe,
+              Math.floor((state.now - b.since) / 60)] : null;
+}
+
+// 「刷新」：成败都刷一轮快照——熔断那行以快照为准；失败的那句进底部提示行。在途时忽略再点（双击不出
+// 第二条提示）：在途标记落在按钮上，快照重画把它换掉之后标记自然没了
+async function probeDoorkeeper(d, btn) {
+  if (btn.dataset.busy) return;
+  btn.dataset.busy = '1';
+  try {
+    const res = await post('/api/doorkeeper/probe', { harness: d.harness, machine: d.machine });
+    if (!res.ok) setNotice(res.data && res.data.error ? res.data.error : '没成功，稍后再试');
+    else setNotice('已安排：下一轮巡检（1 分钟内）放一条试探');
+    poll();
+  } finally {
+    delete btn.dataset.busy;
+  }
 }
 
 // 部门的标题栏：折叠箭头、图标、部门名（只有这三样，没有 harness 名、没有人数）；失联的标记也放在
@@ -404,6 +451,7 @@ function buildDepartmentHead(d, isFolded) {
   toggle.setAttribute('aria-expanded', String(!isFolded));
   toggle.append(el('span', 'caret', isFolded ? '▸' : '▾'), buildDeptLogo(d), el('span', 'dept-name', d.name));
   if (dk.stale) toggle.append(chip('stuck', '失联'));
+  if (dk.breaker) toggle.append(chip('stuck', '模型故障'));
   // 折叠时也看得见有几口跑不动了：不改折叠状态，只是把数报在标题上（谁跑不动在展开的行里）
   const n = (d.agents || []).filter((a) => a.anomaly).length;
   if (n > 0) toggle.append(chip('stuck', '异常 ' + n));
@@ -432,7 +480,7 @@ function buildDepartmentHead(d, isFolded) {
   addMember.addEventListener('click', () => openAgentForm(key));
   head.append(addMember);
   if (saveFailedKey === key) head.append(el('div', 'dept-failed', '没保存成功'));
-  if (!isFolded) head.append(buildDoorkeeperLine(dk));
+  if (!isFolded) head.append(buildDoorkeeperLine(d));
   return head;
 }
 
@@ -454,7 +502,7 @@ function renderContacts() {
     // 那个「异常 N」）。正在改名的这一行沿用上一轮的 sig（输入框和焦点都留着），refresh 也不调
     const sig = JSON.stringify([d.name, d.renamed, d.logo, folded, d.agents.length,
                                 dk.registered, isTime(dk.last_patrol), dk.stale,
-                                (d.agents || []).filter((a) => a.anomaly).length]);
+                                (d.agents || []).filter((a) => a.anomaly).length, breakerSig(dk.breaker)]);
     if (editingKey === key) {
       rows.push(['d:' + key, lastSigOf(contactsEl, 'd:' + key) || sig, () => buildDepartmentHead(d, folded)]);
     } else {

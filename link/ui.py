@@ -1,9 +1,9 @@
 """可视化界面：snapshot 把 data/ 组装成一份 JSON 快照（数据层），UiServer 起只听 127.0.0.1 的 http 服务
-（页面本身、不需要令牌的 /logo/<harness>.png、带令牌的 /api/state，与带令牌的十五条 POST：/api/department/name、
+（页面本身、不需要令牌的 /logo/<harness>.png、带令牌的 /api/state，与带令牌的十六条 POST：/api/department/name、
 /api/router/start、/api/router/stop，十二个写接口 /api/agent/create、/api/harness/create、/api/group/create、
 /api/agent/delete、/api/request/cancel、/api/request/resend，四条 harness 流程的 /api/harness/delete、
 /api/harness/delete/force、/api/harness/cancel、/api/harness/retry，两条连线／拆线的 /api/wire/create、
-/api/wire/delete），run 是 link ui 的入口。
+/api/wire/delete，一条值守熔断「刷新」的 /api/doorkeeper/probe），run 是 link ui 的入口。
 
 快照只读：读文件不改名、不删除、不持目录锁，不调用任何收取类函数（poll_inbox、poll_spool、claim*）；待收的消息
 留在收件箱里，等 agent 自己收取。写入原有三处：改名（POST /api/department/name）经 ops.save_department_name
@@ -57,11 +57,12 @@ http 服务：只监听 127.0.0.1；令牌用 secrets 生成，只存在服务�
 http://127.0.0.1:<端口>/#token=<令牌>。GET 只有四条路：/ 返回页面壳（标记＋对样式与脚本的引用，不含任何数据）；
 /api/state 验过令牌后返回 snapshot 的 JSON，读数据出错回 500（原因在终端留一行，连续相同的只打一次）；
 /logo/<harness>.png 返回部门的图标，不需要令牌（图里没有任何数据）；/static/<名字> 返回壳引用的样式或脚本
-文件（静态资产，同样不带任何数据）。POST 有十五条：/api/department/name、十二个写接口（建 agent、建部门、建群、
-删 agent、取消与重发请求，跨机器那期再加删 harness、强删、取消与重试建 harness，连线那期再加连线与拆线）
+文件（静态资产，同样不带任何数据）。POST 有十六条：/api/department/name、十二个写接口（建 agent、建部门、建群、
+删 agent、取消与重发请求，跨机器那期再加删 harness、强删、取消与重试建 harness，连线那期再加连线与拆线，
+熔断那期再加值守的「刷新」）
 都收一个 JSON 请求体——Host、路径、令牌依次验过之后才读（最多 MAX_BODY 字节）与解析（_read_json_body，改名与
 写接口共用）；/api/router/start 与 /api/router/stop——同样验过之后启停 router，都不接收请求体
-（带了就 400）。十五条都回 200，或出错时一句说明（JSON）——旧写接口是固定的一句，五条 harness 路由带具体
+（带了就 400）。十六条都回 200，或出错时一句说明（JSON）——旧写接口是固定的一句，五条 harness 路由带具体
 原因（见上面那段）；处理函数里 ops 抛的意外异常都回 500 固定正文（不枚举异常类型），原因经 report_state_error
 在终端留一行。
 启动与停止 router 共用一把锁（UiServer.start_lock）：同一时刻只许一个请求在启停 router，其余回 409。
@@ -92,7 +93,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from link import anomaly, blobs, dept, machines, ops, remote, router, transfer, wake
+from link import anomaly, blobs, breaker, dept, machines, ops, remote, router, transfer, wake
 from link.ported import now, read_json, read_text_retry, valid_key
 from link.store import Store
 
@@ -334,25 +335,35 @@ def _messages(store, members) -> tuple[list[dict], bool]:
 
 
 def _doorkeeper(store, key, ts, errors, clock_offset=0.0) -> dict:
-    """部门标题栏的三个字段：registered、last_patrol、stale；key 是部门的键 (harness, machine)。
+    """部门标题栏的字段：registered、last_patrol、stale、breaker、probe；key 是部门的键 (harness, machine)。
 
     值守登记按部门 ID 存（doorkeeper_of）：key 里的 machine 是显示名，本机（machine 就是这台
     机器的名字）部门的 ID 是 harness 名，对面是 机器__harness。last_patrol 不是时间戳
     （_time_or_none）按空值。读登记、判失联出错（文件读不出、不是 JSON、记录不是字典、
     last_patrol 不是数字）时只报 'doorkeepers/<部门 ID>.json'，按未登记处理。clock_offset
     是对面机器的时钟差（中心 − 对面）：登记是对面写的正本、巡检章按对面时钟盖，失联判定
-    先补差（R38）；last_patrol 照原值下发——页面的相对时间自己补差，不双重修正。"""
-    info = {'registered': False, 'last_patrol': None, 'stale': False}
+    先补差（R38）；last_patrol 照原值下发——页面的相对时间自己补差，不双重修正。
+
+    breaker（值守自己的模型连续失败时的熔断）：有效的那笔由 breaker.view 给出，四个时刻已按
+    clock_offset 补成本机时钟；登记里有这笔却不成的按没有熔断显示，并把登记文件名报进 errors。
+    probe 为 True 才渲染「刷新」按钮：登记是本机写的才改得动，对面部门的正本在那台机器上。"""
+    info = {'registered': False, 'last_patrol': None, 'stale': False, 'breaker': None, 'probe': False}
     # 部门 ID 从 (harness, machine) 拼：本机的 machine 在 key 里是显示名，先归回 'local'
     did = dept.dept_id(dept.LOCAL if key[1] == ops.this_machine() else key[1], key[0])
     try:
         rec = store.doorkeeper_of(did)
         if isinstance(rec, dict) and rec:
-            # 先判失联再改 info：判失联要再读一次登记，可能抛错；它抛错时 info 还是"未登记"，不会被改了一半
+            # 先把三样都算出来再改 info：任何一步抛错时 info 还是"未登记"，不会被改了一半
             stale = wake.patrol_stale(store, did, ts, clock_offset)
-            info.update(registered=True, last_patrol=_time_or_none(rec.get('last_patrol')), stale=stale)
+            tripped = breaker.view(store, did, clock_offset)
+            broken = tripped is None and breaker.malformed(store, did)
+            info.update(registered=True, last_patrol=_time_or_none(rec.get('last_patrol')), stale=stale,
+                        breaker=tripped)
+            if broken:
+                errors.append('doorkeepers/%s.json' % did)
     except (OSError, ValueError, TypeError, AttributeError):
         errors.append('doorkeepers/%s.json' % did)
+    info['probe'] = key[1] == ops.this_machine()
     return info
 
 
@@ -661,12 +672,14 @@ DRAIN_MAX = 65536
 # 是总时长而不是单次读的超时：对端慢慢发，循环也要在时限内自己停
 DRAIN_SECONDS = 0.5
 # POST 只认这些路径，其余 404（前三个是改名与 router 的启停；中间六个是第三期的写接口；
-# 再四条是跨机器那期的 harness 流程——删、强删、取消、重试；最后两条是连线那期的连线与拆线）
+# 再四条是跨机器那期的 harness 流程——删、强删、取消、重试；再两条是连线那期的连线与拆线；
+# 最后一条是熔断那期值守的「刷新」）
 POST_ROUTES = ('/api/department/name', '/api/router/start', '/api/router/stop',
                '/api/agent/create', '/api/harness/create', '/api/group/create',
                '/api/agent/delete', '/api/request/cancel', '/api/request/resend',
                '/api/harness/delete', '/api/harness/delete/force', '/api/harness/cancel',
-               '/api/harness/retry', '/api/wire/create', '/api/wire/delete')
+               '/api/harness/retry', '/api/wire/create', '/api/wire/delete',
+               '/api/doorkeeper/probe')
 # GET /logo/<harness>.png 只认这个形状，其余 404：harness 是图标文件的文件名，只许 1 到 64 个字母、数字、下划线、
 # 连字符——名字里有别的字符的 harness 永远没有 logo（logo_url 用的是同一条）。不做百分号解码，%2F、%20 都不认。
 # 用 \A...\Z 而不是 ^...$：$ 还会放过尾随换行（同 _LENGTH_RE）
@@ -676,10 +689,10 @@ LOGO_PATH_RE = re.compile(r'\A/logo/([A-Za-z0-9_-]{1,64})\.png\Z')
 class _Handler(BaseHTTPRequestHandler):
     """只处理十九个请求：GET /（页面壳，不含任何数据）、GET /api/state（验过令牌后的快照 JSON）、
     GET /logo/<harness>.png（部门的图标，不需要令牌）、GET /static/<名字>（壳引用的样式与脚本文件，
-    不需要令牌）；十五条 POST——/api/department/name（验过令牌后给
+    不需要令牌）；十六条 POST——/api/department/name（验过令牌后给
     部门改名）、/api/router/start 与 /api/router/stop（验过令牌后启动、停止 router），与十二个收 JSON 请求体的
     写接口（验过令牌后才读：建 agent、建部门、建群、删 agent、取消与重发请求、删 harness、强删、取消与重试建
-    harness、连线与拆线）。
+    harness、连线与拆线、值守熔断的「刷新」）。
     其余一律拒绝；拿不准的请求（头缺失、畸形、对不上）也一律拒绝。
 
     带着没读完的请求体关连接，Windows 会发 RST，客户端有一定概率收不到刚发出的回应。所以 POST 与被拒的其它方法
@@ -739,7 +752,8 @@ class _Handler(BaseHTTPRequestHandler):
                      '/api/harness/cancel': self._harness_cancel,
                      '/api/harness/retry': self._harness_retry,
                      '/api/wire/create': self._wire_create,
-                     '/api/wire/delete': self._wire_delete}.get(path)
+                     '/api/wire/delete': self._wire_delete,
+                     '/api/doorkeeper/probe': self._doorkeeper_probe}.get(path)
             if route is None:
                 self._reply(404, _NOT_FOUND)        # POST_ROUTES 里有、却没有处理函数的路径
             else:
@@ -1353,6 +1367,45 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self.server.last_state_error = None   # 成功：同一个错下次再出现要重新打
         self._json(200, {'ok': True})
+
+    def _doorkeeper_probe(self) -> None:
+        """POST /api/doorkeeper/probe：让本机某个部门的值守下一轮巡检就放一条试探（页面上的「刷新」）。
+        请求体 {harness, machine}（与改名同一个部门键）。200 回 {'ok': True}；这个部门没有值守登记
+        404 '没有这个值守'；登记在但没有熔断 409 '值守没有在熔断，不需要刷新'；对面机器上的部门
+        409 '对面机器上的值守请在那台机器上刷新'（那边的登记是对面的正本，这边写不进去）。
+        harness 是外部请求里的字符串，马上要经 dept_id 进 store.doorkeeper_of／update_harness_doorkeeper
+        拼 doorkeepers/<dept>.json 的路径——按仓库纪律（同 store.cancel_request：不合法的名字不拿去拼路径），
+        先过 valid_key，不过就与「字段不是字符串」同一句 404。
+        没有 ops 包装，处理函数直接调 breaker.request_probe。"""
+        req, problem = self._read_json_body()
+        if problem is not None:
+            return
+        if 'harness' not in req or 'machine' not in req:
+            self._json(400, {'error': '请求体不是 JSON 对象'})
+            return
+        harness, machine = req['harness'], req['machine']
+        if not (isinstance(harness, str) and isinstance(machine, str)):
+            self._json(404, {'error': '没有这个值守'})
+            return
+        if not valid_key(harness):
+            self._json(404, {'error': '没有这个值守'})
+            return
+        if machine != ops.this_machine():
+            self._json(409, {'error': '对面机器上的值守请在那台机器上刷新'})
+            return
+        try:
+            outcome = breaker.request_probe(self.server.store, dept.dept_id(dept.LOCAL, harness))
+        except Exception as e:  # noqa: BLE001  接任何异常，同其余写接口
+            self.server.report_state_error(e)
+            self._json(500, {'error': '处理失败，稍后重试'})
+            return
+        if outcome == breaker.NO_DOORKEEPER:
+            self._json(404, {'error': '没有这个值守'})
+        elif outcome == breaker.NO_BREAKER:
+            self._json(409, {'error': '值守没有在熔断，不需要刷新'})
+        else:
+            self.server.last_state_error = None   # 成功：同一个错下次再出现要重新打
+            self._json(200, {'ok': True})
 
     def _reply(self, status, body, content_type='text/plain; charset=utf-8', csp=False):
         """发一个响应：状态行、Content-Type、Content-Length、Cache-Control: no-store，页面另带 CSP 头。
