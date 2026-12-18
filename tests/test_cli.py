@@ -1244,7 +1244,7 @@ class TestCliWake(_CliTestBase):
         t0 = now()
         self.store.set_harness_doorkeeper('zcode', 'sess_dk')
         self.store.update_harness_doorkeeper('zcode', last_patrol=t0, breaker={
-            'session_id': 'sess_dk', 'since': t0 - 1250.0, 'fails': 2,
+            'session_id': 'sess_dk', 'since': t0 - 1230.0, 'fails': 2,   # 余量放宽到 30 秒，慢机器不出假红
             'reason': 'server_error（HTTP 500）：litellm.InternalServerError', 'failed_at': t0 - 650.0,
             'next_probe': t0 + 650.0, 'probe_now': False, 'probe_sent': None})
         self.store.set_harness_doorkeeper('wb', 'sess_wb')            # 对照：没有熔断的部门那一行一字不加

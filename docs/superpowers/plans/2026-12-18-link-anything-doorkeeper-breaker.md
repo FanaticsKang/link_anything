@@ -1638,3 +1638,15 @@ Expected: `breaker 现在是： None`；「成功的回合」≥ 1。这同时�
 | §6 验收 4–6（真机） | Task 7 Step 5–7 |
 | §7 裁定 9 的三条评审问 | ① Task 7 Step 4；② Task 1 `admit` 的在途分支＋Task 3；③ Task 7 Step 5 |
 | §8 清行不做 | 无任务（设计已裁定） |
+
+## 实现期修订（2026-12-18，终审修复波）
+
+- Task 5 的 `_doorkeeper_probe` 代码块没有 `valid_key(harness)` 那一道：终审在类型检查之后、判远端
+  机器之前补上（不过回 404 '没有这个值守'，docstring 写明缘由）——harness 是外部请求字符串，按仓库
+  纪律拼 doorkeepers 路径前先验；`test_doorkeeper_probe_route` 补 '../../x' 用例与 doorkeepers 目录
+  文件名前后一致的断言。
+- 旧文案失真不止计划点到的 ui.py 第 2、6 行：模块 docstring 正文两处「十五条」、`_Handler` 类
+  docstring 一处、`POST_ROUTES` 注释的「最后两条是连线那期的连线与拆线」一并改成十六条、末条为值守
+  熔断的「刷新」；test_ui.py 里一处同款行内注释顺手改了。
+- Task 4 的 `test_status_reports_the_breaker_per_department` 计划与实现用的都是 `t0 - 1250.0`
+  （时间余量约 10 秒，慢机器偶发假红），终审改为 `t0 - 1230.0`（余量放宽到 30 秒），断言文字不变。
