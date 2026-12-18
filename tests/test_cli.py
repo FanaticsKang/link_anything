@@ -1240,6 +1240,23 @@ class TestCliWake(_CliTestBase):
         b = self.store.doorkeeper_of('zcode')['breaker']
         self.assertEqual((b['probe_now'], b['probe_sent'] is not None), (False, True))
 
+    def test_status_reports_the_breaker_per_department(self):
+        t0 = now()
+        self.store.set_harness_doorkeeper('zcode', 'sess_dk')
+        self.store.update_harness_doorkeeper('zcode', last_patrol=t0, breaker={
+            'session_id': 'sess_dk', 'since': t0 - 1250.0, 'fails': 2,
+            'reason': 'server_error（HTTP 500）：litellm.InternalServerError', 'failed_at': t0 - 650.0,
+            'next_probe': t0 + 650.0, 'probe_now': False, 'probe_sent': None})
+        self.store.set_harness_doorkeeper('wb', 'sess_wb')            # 对照：没有熔断的部门那一行一字不加
+        self.store.update_harness_doorkeeper('wb', last_patrol=t0)
+        rc, out, _ = self._run(['status'], sid=None)
+        zcode_line = [l for l in out.splitlines() if l.startswith('值守 zcode：')][0]
+        wb_line = [l for l in out.splitlines() if l.startswith('值守 wb：')][0]
+        self.assertTrue(zcode_line.endswith(
+            '；模型故障（server_error（HTTP 500）：litellm.InternalServerError，已暂停派活 20 分钟，'
+            '下次试探在 10 分钟后）'), zcode_line)
+        self.assertNotIn('模型故障', wb_line)
+
     def test_status_remote_row_carries_the_machine(self):
         # G：同一个 harness 的本机与对面两行标签原来相同，人读分不出哪行是哪台——
         # 对面那行带 @ 机器；本机那行一字不变（「以下几行格式固定，测试与手动验收按它核对」）
