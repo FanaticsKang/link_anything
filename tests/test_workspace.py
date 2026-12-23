@@ -1,0 +1,201 @@
+"""工作台只使用本机授权，长轮询和输入不经过旧消息管道。"""
+import http.client
+import importlib.util
+import json
+import sys
+import tempfile
+import threading
+import unittest
+import uuid
+from pathlib import Path
+from unittest.mock import patch
+
+from link import sessions, ui
+from tests.uichrome import UiChromeCase, cdp
+
+HAS_TERMINAL = sys.platform == 'win32' and importlib.util.find_spec('winpty') is not None
+
+
+class WorkspaceCase(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.project = self.root / '项目 a'
+        self.project.mkdir()
+        self.server = ui.make_server(self.root / 'data', token='local')
+        self.store = self.server.store
+        threading.Thread(target=self.server.serve_forever, args=(0.03,), daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def call(self, path, body=None, expected=200, **headers):
+        con = http.client.HTTPConnection(*self.server.server_address, timeout=7)
+        headers = {'Authorization': 'Bearer local', 'Content-Type': 'application/json', **headers}
+        try:
+            if body is None:
+                con.request('GET', path, headers=headers)
+            else:
+                con.request('POST', path, json.dumps(body), headers=headers)
+            response = con.getresponse()
+            data = response.read()
+            self.assertEqual(expected, response.status, (path, data[:300]))
+            if 'application/json' in response.getheader('Content-Type', ''):
+                return json.loads(data)
+            return data
+        finally:
+            con.close()
+
+    def project_id(self):
+        return self.call('/api/project/add', {'root': str(self.project)})['project_id']
+
+    def test_terminal_local_only(self):
+        path = '/api/terminal/read'
+        data = dict(terminal_id='missing', client_id='a', after=0)
+        self.call(path, data, 403, Host='tester.invalid')
+        self.call(path, data, 403, Authorization='')
+        self.call(path, data, 403, Origin='https://example.com')
+        self.call(path, data, 404)
+        self.call('/api/workspace', None, 403, Authorization='bad')
+        self.call('/api/project/add', {'root': '.'}, 400)
+        self.call('/api/terminal/open', dict(project_id=self.project_id(), client_id='a',
+                  runtime='cmd', cols=80, rows=24), 400)
+
+    def test_project_paths(self):
+        pid = self.project_id()
+        self.assertEqual(pid, self.project_id())
+        other = self.root / 'b' / self.project.name
+        other.mkdir(parents=True)
+        self.assertNotEqual(pid, self.call('/api/project/add', {'root': str(other)})['project_id'])
+        self.project.rmdir()
+        self.call('/api/terminal/open', dict(project_id=pid, runtime='claude', client_id='x',
+                  cols=80, rows=24), 400)
+        state = self.call('/api/workspace')
+        self.assertEqual(len(state['cli_projects']), 2)
+        self.assertFalse(state['cli_projects'][0]['available'])
+
+    def open_child(self, runtime='codex'):
+        argv = [sys.executable, '-u', '-c', "print('READY');input()"]
+        with patch('link.terminal.launch_argv', return_value=argv):
+            return self.call('/api/terminal/open', dict(project_id=self.project_id(), runtime=runtime,
+                             cols=96, rows=26, client_id='writer'))
+
+    @unittest.skipUnless(HAS_TERMINAL, '需要 Windows ConPTY')
+    def test_terminal_tab_reconnect(self):
+        self.assertIn(b'xterm.js', self.call('/workspace'))
+        a, b = self.open_child(), self.open_child()
+        self.assertNotEqual(a['pid'], b['pid'])
+        data = dict(terminal_id=a['terminal_id'], client_id='writer')
+        self.call('/api/terminal/input', dict(data, data='example', seq=1))
+        self.call('/api/terminal/input', dict(data, data='example', seq=1))
+        self.call('/api/terminal/input', dict(data, client_id='other', data='oops', seq=2), 403)
+        self.assertEqual(a['pid'], self.call('/api/workspace')['terminals'][0]['pid'])
+        other = self.call('/api/terminal/read', dict(data, terminal_id=b['terminal_id'], after=0))
+        self.assertNotIn('example', other['data'])
+        self.call('/api/terminal/close', {'terminal_id': a['terminal_id']})
+        self.assertEqual(len(self.call('/api/workspace')['terminals']), 1)
+
+    def test_external_leave_keeps_process(self):
+        project = self.project_id()
+        command = self.call('/api/session/join-ticket', dict(project_id=project, runtime='codex'))['prompt']
+        ticket = command.split(' join ')[1].split()[0]
+        session = sessions.join_session(self.store, ticket, {'CODEX_THREAD_ID': 'original'}, self.project)
+        self.assertNotIn(ticket, str(self.call('/api/state')))
+        with patch.object(self.server.terminals, 'close') as close:
+            self.call('/api/session/leave', dict(agent_id=session['agent_id']))
+            close.assert_not_called()
+        self.assertEqual([], sessions.list_sessions(self.store))
+
+    @unittest.skipUnless(HAS_TERMINAL, '需要 Windows ConPTY')
+    def test_publish_freezes_owner_input(self):
+        item = self.open_child()
+        tid = item['terminal_id']
+        ticket = sessions.issue_join(self.store, self.project_id(), 'codex', tid)
+        agent = sessions.join_session(self.store, ticket, {'CODEX_THREAD_ID': str(uuid.uuid4()),
+                                      'LINK_TERMINAL_ID': tid}, self.project)
+        aid = agent['agent_id']
+        self.store.write_heartbeat()
+        with patch('link.adapters.codex.available', return_value=True):
+            self.call('/api/session/publish', dict(agent_id=aid, name='标定', capabilities=['extrinsics']))
+        self.assertTrue(self.call('/api/workspace')['terminals'][0]['read_only'])
+        data = dict(terminal_id=tid, client_id='writer', seq=1, data='task')
+        self.call('/api/terminal/input', data, 403)
+        self.call('/api/terminal/input', dict(data, client_id='second'), 403)
+        self.assertEqual(self.server.terminals.info(tid)['seq'], 0)
+        self.call('/api/session/unpublish', dict(agent_id=aid))
+        self.call('/api/terminal/input', data)
+
+    def test_assets(self):
+        self.call('/static/../ui.py', None, 404)
+        for name in ui.workspace.ASSETS:
+            content = self.call('/static/' + name)
+            self.assertTrue(content)
+            if name in ('sessions.js', 'terminal.js'):
+                self.assertLess(len(content.splitlines()), 800)
+                for unsafe in (b'innerHTML', b'insertAdjacentHTML', b'fetch(', b'eval('):
+                    self.assertNotIn(unsafe, content)
+
+    @unittest.skipUnless(HAS_TERMINAL, '需要 Windows ConPTY')
+    def test_exit_without_browser_releases_session(self):
+        import time
+        item = self.open_child()
+        tid = item['terminal_id']
+        ticket = sessions.issue_join(self.store, self.project_id(), 'codex', tid)
+        sessions.join_session(self.store, ticket, {'CODEX_THREAD_ID': 'original',
+                              'LINK_TERMINAL_ID': tid}, self.project)
+        self.call('/api/terminal/input', dict(terminal_id=tid, client_id='writer', seq=1, data='x\r'))
+        deadline = time.monotonic() + 8
+        while sessions.list_sessions(self.store) and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertEqual(sessions.list_sessions(self.store), [])
+
+    def test_input_does_not_block_another_terminal(self):
+        entered, done = threading.Event(), threading.Event()
+
+        def hold(*args):
+            entered.set()
+            done.wait(6)
+            return 1
+
+        with patch.object(self.server.terminals, 'write', side_effect=hold):
+            worker = threading.Thread(target=self.call, args=('/api/terminal/input',
+                                      dict(terminal_id='a', client_id='alice', seq=1, data='x')))
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(3))
+                self.assertTrue(self.server.workspace_lock.acquire(timeout=1))
+                self.server.workspace_lock.release()
+            finally:
+                done.set()
+                worker.join(4)
+
+
+@unittest.skipUnless(HAS_TERMINAL, '需要 Windows ConPTY')
+class TestWorkspacePage(UiChromeCase):
+    def test_project_with_three_terminals(self):
+        self.start_ui()
+        self.page = cdp.CDPPage(cdp.find_page(self.port, '', timeout=10), timeout=10)
+        self.addCleanup(self.page.close)
+        self.page.send('Page.navigate', {'url': self.server.workspace_url})
+        self.wait("document.querySelectorAll('.runtime').length === 3")
+        self.click('#pick')
+        self.js("document.querySelector('#fields input').value = " + json.dumps(self._tmp.name))
+        self.click('#apply')
+        self.wait("!document.querySelector('#dialog').open && !!document.querySelector('.root')")
+        argv = [sys.executable, '-u', '-c', "print('READY');input()"]
+        with patch('link.terminal.launch_argv', return_value=argv):
+            for idx, runtime in enumerate(('claude', 'codex', 'dsh'), 1):
+                self.click('[data-runtime=' + runtime + ']')
+                self.wait(f"document.querySelectorAll('.tab').length === {idx} && !!document.querySelector('.xterm')")
+                self.wait("document.querySelector('#foot').textContent.includes('可输入')")
+                self.wait("document.querySelector('.xterm-rows').textContent.includes('READY')")
+                if idx < 3:
+                    self.click('.new')
+        before = [t['pid'] for t in self.server.terminals.list_terminals()]
+        self.assertEqual(3, len(set(before)))
+        self.page.send('Page.reload')
+        self.wait("document.querySelectorAll('.leaf').length === 3 && document.querySelectorAll('.tab').length === 3 && !!document.querySelector('.xterm')")
+        self.click('.leaf.claude')
+        self.wait("document.querySelector('.tab.selected.claude') !== null")
+        self.click('.selected .close')
+        self.assertEqual(before, [t['pid'] for t in self.server.terminals.list_terminals()])

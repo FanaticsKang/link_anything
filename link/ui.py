@@ -96,6 +96,7 @@ from pathlib import Path
 from link import anomaly, blobs, breaker, dept, machines, ops, remote, router, transfer, wake
 from link.ported import now, read_json, read_text_retry, valid_key
 from link.store import Store
+from link import workspace
 
 # http 服务只监听本机回环地址：别的机器连不上
 HOST = '127.0.0.1'
@@ -711,6 +712,11 @@ class _Handler(BaseHTTPRequestHandler):
         logo = LOGO_PATH_RE.match(path)
         if path == '/':
             self._reply(200, INDEX.read_bytes(), 'text/html; charset=utf-8', csp=True)
+        elif path == '/workspace':
+            self._reply(200, (STATIC_DIR / 'workspace.html').read_bytes(),
+                        'text/html; charset=utf-8', csp='workspace')
+        elif path == '/api/workspace':
+            self._state(native=True)
         elif path == '/api/state':
             self._state()
         elif logo:
@@ -731,13 +737,16 @@ class _Handler(BaseHTTPRequestHandler):
                 self._reply(403, _DENIED)
                 return
             path = self._path()
-            if path not in POST_ROUTES:
+            if path not in POST_ROUTES and path not in workspace.ROUTES:
                 self._reply(404, _NOT_FOUND)
                 return
             if not self._auth_ok():
                 self._reply(403, _DENIED)
                 return
             self.close_connection = True   # 本就会关（HTTP/1.0 一问一答）：重复保险，见类 docstring
+            if path in workspace.ROUTES:
+                self._workspace(path)
+                return
             route = {'/api/department/name': self._rename,
                      '/api/router/start': self._router_start,
                      '/api/router/stop': self._router_stop,
@@ -793,7 +802,30 @@ class _Handler(BaseHTTPRequestHandler):
         auths = self.headers.get_all('Authorization') or []
         return len(auths) == 1 and auths[0] == 'Bearer ' + self.server.token
 
-    def _state(self):
+    def _workspace(self, path):
+        origins = self.headers.get_all('Origin') or []
+        if origins and origins != ['http://' + self.headers['Host']]:
+            self._reply(403, _DENIED)
+            return
+        data, problem = self._read_json_body()
+        if problem:
+            return
+        try:
+            result = workspace.handle(self.server, path, data)
+        except PermissionError:
+            self._json(403, {'error': '只读或无操作权限'})
+        except KeyError:
+            self._json(404, {'error': '未找到项目、终端或会话'})
+        except (ValueError, TypeError) as exc:
+            self._json(400, {'error': str(exc) if type(exc) is ValueError else '参数无效'})
+        except RuntimeError as exc:
+            self._json(409, {'error': str(exc)})
+        except OSError:
+            self._json(500, {'error': '本机操作失败，请检查目录和权限'})
+        else:
+            self._json(200, result)
+
+    def _state(self, native=False):
         """验过令牌（_auth_ok）再读快照。snapshot 抛任何异常、或快照序列化不成合法的 JSON
         （allow_nan=False：混进了 NaN 或 Infinity），都回 500，正文是固定的一句，不带异常内容；原因交给
         UiServer.report_state_error 在终端留一行。"""
@@ -801,7 +833,9 @@ class _Handler(BaseHTTPRequestHandler):
             self._reply(403, _DENIED)
             return
         try:
-            state = snapshot(self.server.store)
+            state = {} if native else snapshot(self.server.store)
+            if native or (self.server.store.root / 'cli_projects.json').exists():
+                state.update(workspace.snapshot(self.server))
             # allow_nan=False：混进 NaN 或 Infinity 时这里抛 ValueError，走下面 500 的路——
             # 不能回一份浏览器解析不了的 JSON（那样页面会把整份快照丢掉）
             body = json.dumps(state, ensure_ascii=False, allow_nan=False).encode('utf-8')
@@ -830,6 +864,8 @@ class _Handler(BaseHTTPRequestHandler):
         静态资产，不带任何数据。名字不在 STATIC_TYPES 里（多写一个字母、大小写不同、想越界拿别的文件）一律 404；
         在名单里但读不出（刚好被删了、被占用）也 404：拿不准一律拒绝。"""
         ctype = STATIC_TYPES.get(name)
+        if name in workspace.ASSETS:
+            ctype = workspace.ASSETS[name] + '; charset=utf-8'
         if ctype is None:
             self._reply(404, _NOT_FOUND)
             return
@@ -1417,7 +1453,10 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(body)))
         self.send_header('Cache-Control', 'no-store')
         if csp:
-            self.send_header('Content-Security-Policy', CSP)
+            # xterm 按终端实时尺寸生成行高、字体和颜色样式，脚本仍只接受本机资源。
+            policy = CSP.replace("style-src 'self'", "style-src 'self' 'unsafe-inline'") if csp == 'workspace' else CSP
+            self.send_header('Content-Security-Policy', policy + "; frame-ancestors 'none'")
+        self.send_header('X-Content-Type-Options', 'nosniff')
         self.end_headers()
         self.wfile.write(body)
 
@@ -1451,8 +1490,26 @@ class UiServer(ThreadingHTTPServer):
         # 上一次处理请求出错时打到终端的那一行（None：那之后成功过一次）；report_state_error 拿它去重
         self.last_state_error = None
         self.start_lock = threading.Lock()
+        workspace.init(self)
         # 绑定失败抛 OSError，原样交给调用方（run 据此报"端口被占用"）
         super().__init__((HOST, port), _Handler)
+
+    @property
+    def workspace_url(self):
+        return self.url.replace('/#', '/workspace#')
+
+    def service_actions(self):
+        super().service_actions()
+        try:
+            workspace.reap(self)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.report_state_error(exc)
+
+    def server_close(self):
+        try:
+            workspace.close(self)
+        finally:
+            super().server_close()
 
     @property
     def url(self):
@@ -1513,19 +1570,21 @@ def run(data_root, port=0):
     except OSError as e:
         print('错误：界面服务起不来（端口可能已被占用，换一个端口再试）：%s' % e, file=sys.stderr)
         return 1
-    print('link 界面：%s（Ctrl+C 停止）' % server.url)
+    native = os.environ.get('LINK_WORKSPACE') == '1'
+    url = server.workspace_url if native else server.url
+    print('link 界面：%s（Ctrl+C 停止）' % url)
     from link import flows   # 函数内 import：flows 的函数里 import ops，顶层互 import 会成环
-    rids = flows.resume(server.store)   # 上次界面退出时没做完的：监视重起、中断的标失败、收尾补做
+    rids = [] if native else flows.resume(server.store)
     if rids:
         print('续做：%s' % '，'.join(rids))
     try:
         try:
-            opened = webbrowser.open(server.url)
+            opened = webbrowser.open(url)
         except Exception as e:  # noqa: BLE001  打不开浏览器不算服务的错：留一行原因，照常服务
-            print('没能自动打开浏览器（%s），请手动访问：%s' % (_exc_brief(e), server.url), file=sys.stderr)
+            print('没能自动打开浏览器（%s），请手动访问：%s' % (_exc_brief(e), url), file=sys.stderr)
         else:
             if not opened:
-                print('没能自动打开浏览器，请手动访问：%s' % server.url, file=sys.stderr)
+                print('没能自动打开浏览器，请手动访问：%s' % url, file=sys.stderr)
         server.serve_forever()
     except KeyboardInterrupt:
         pass

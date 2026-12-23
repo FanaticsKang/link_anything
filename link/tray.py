@@ -223,10 +223,12 @@ class Tray:
     断的名单进悬停文字）、四项菜单（动作转给 start／stop，"退出"停图标）。
     怎么起服务、怎么启停 router 都不在这里——这里只管显示什么、点了调谁。"""
 
-    def __init__(self, libs, *, connection, url, start, stop, clock=time.monotonic, poll=POLL):
+    def __init__(self, libs, *, connection, url, start, stop, clock=time.monotonic, poll=POLL,
+                 confirm_quit=None):
         pystray, Image, ImageDraw = libs
         self._connection, self._url, self._start, self._stop = connection, url, start, stop
         self._clock, self._poll = clock, poll
+        self._exiting = threading.Event()
         self._icons = make_icons(Image, ImageDraw)
         self._shown = ('off', ())       # 上一次刷出来的（状态，断的机器名单）：全都没变就不动托盘
         self._last_open = None          # 上一次开网页的时刻：连点只开一次
@@ -239,7 +241,8 @@ class Tray:
                 pystray.MenuItem(MENU_START, lambda icon, item: self.background(self._do_start)),
                 pystray.MenuItem(MENU_STOP, lambda icon, item: self.background(self._do_stop)),
                 pystray.Menu.SEPARATOR,
-                pystray.MenuItem(MENU_QUIT, lambda icon, item: self.background(self._icon.stop)),
+                pystray.MenuItem(MENU_QUIT, lambda icon, item: self.background(
+                    lambda: self._icon.stop() if confirm_quit is None or confirm_quit() else None)),
             ))
 
     def run(self) -> None:
@@ -248,6 +251,7 @@ class Tray:
         try:
             self._icon.run(setup=self._setup)
         finally:
+            self._exiting.set()
             deadline = self._clock() + JOIN_WAIT
             for worker in list(self._workers):
                 worker.join(max(0.0, deadline - self._clock()))
@@ -294,8 +298,7 @@ class Tray:
         threading.Thread(target=self._refresh_loop, daemon=True, name='link-tray-refresh').start()
 
     def _refresh_loop(self) -> None:
-        while True:
-            time.sleep(self._poll)
+        while not self._exiting.wait(self._poll):
             self.refresh()
 
     def _open(self, icon, item) -> None:
@@ -351,6 +354,15 @@ def _run(root, port) -> int:
         log.close()
 
 
+def _confirm_quit(server):
+    live = [t for t in server.terminals.list_terminals() if not t['exited']]
+    if not live:
+        return True
+    names = '\n'.join(f"{t['runtime']}  ·  PID {t['pid']}" for t in live)
+    message = f'退出会结束以下内嵌进程。外部终端保持运行。\n\n{names}\n\n确定退出？'
+    return ctypes.windll.user32.MessageBoxW(None, message, APP_TITLE, 0x124) == 6
+
+
 def _serve(root, port, log) -> int:
     """启动序列的后半段：装库、起界面服务、起托盘，阻塞到退出。调用方保证日志已起、标准输出与标准错误已接好。"""
     try:
@@ -364,14 +376,20 @@ def _serve(root, port, log) -> int:
     threading.Thread(target=server.serve_forever, name='link-tray-ui', daemon=True).start()
     try:
         from link import flows   # 函数内 import（同 ui.run：flows 的函数里 import ops，顶层互 import 会成环）
-        rids = flows.resume(server.store)
+        native = os.environ.get('LINK_WORKSPACE') == '1'
+        rids = [] if native else flows.resume(server.store)
         _log('已启动：界面服务 http://%s:%d（令牌只在本进程内存里），数据根 %s%s' % (
             ui.HOST, server.server_address[1], root, '；续做：%s' % '，'.join(rids) if rids else ''))
         control = RouterControl(server)
-        tray = Tray(libs, connection=lambda: _connection(server.store), url=server.url,
-                    start=control.start, stop=control.stop)
+        tray = Tray(libs, connection=lambda: _connection(server.store),
+                    url=server.workspace_url if native else server.url,
+                    start=control.start, stop=control.stop, confirm_quit=lambda: _confirm_quit(server))
+        if native:
+            tray.background(lambda: tray._open(None, None))
         tray.background(control.start)      # 启动时 router 不在线就拉起：放后台，不挡图标出现
     except Exception:  # noqa: BLE001  日志还开着：先把整段记进 tray.log，再交给 run() 的兜底弹窗
+        server.shutdown()
+        server.server_close()
         _log('启动失败：\n%s' % traceback.format_exc())
         raise
     try:

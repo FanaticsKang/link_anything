@@ -1,0 +1,225 @@
+"""工作台的本机接口。权限由 UI 服务校验，任何终端操作都不进入中转协议。"""
+import threading
+import uuid
+from pathlib import Path
+
+from link import sessions
+from link.ported import locked, read_json, valid_key, write_json
+from link.terminal import TerminalManager
+
+ROUTES = {
+    '/api/project/add', '/api/terminal/open', '/api/terminal/read',
+    '/api/terminal/input', '/api/terminal/resize', '/api/terminal/close',
+    '/api/session/join-ticket', '/api/session/publish', '/api/session/unpublish',
+    '/api/session/leave', '/api/relay/config',
+}
+ASSETS = {
+    'workspace.css': 'text/css', 'xterm.css': 'text/css',
+    'xterm.js': 'text/javascript', 'addon_fit.js': 'text/javascript',
+    'terminal.js': 'text/javascript', 'sessions.js': 'text/javascript',
+}
+
+
+def projects(store):
+    return read_json(store.root / 'cli_projects.json', {})
+
+
+def add_project(store, root):
+    if not isinstance(root, str) or not root.strip():
+        raise ValueError('请填写已有项目的绝对路径')
+    path = Path(root)
+    if not path.is_absolute() or not path.is_dir():
+        raise ValueError('请填写已有项目的绝对路径')
+    path = path.resolve(strict=True)
+    with locked(store.root / 'cli_projects'):
+        entries = projects(store)
+        for entry in entries.values():
+            if Path(entry['root']) == path:
+                return entry
+        pid = uuid.uuid4().hex
+        entries[pid] = dict(project_id=pid, root=str(path), name=path.name or str(path))
+        write_json(store.root / 'cli_projects.json', entries)
+        return entries[pid]
+
+
+def _key(data, field):
+    value = data.get(field)
+    if not isinstance(value, str) or not valid_key(value):
+        raise ValueError('标识无效')
+    return value
+
+
+def _project(store, data):
+    project = projects(store)[_key(data, 'project_id')]
+    root = Path(project['root'])
+    if not root.is_absolute() or not root.is_dir() or root.resolve() != root:
+        raise ValueError('项目目录已失效，请检查原路径')
+    if data.get('runtime') not in ('claude', 'codex', 'dsh'):
+        raise ValueError('请选择受支持的 CLI')
+    return project
+
+
+def _join(server, data):
+    from link import native_cli
+
+    project = _project(server.store, data)
+    pid, runtime = project['project_id'], data['runtime']
+    tid = data.get('terminal_id')
+    if tid is not None:
+        info = server.terminals.info(_key(data, 'terminal_id'))
+        if info['exited'] or (pid, runtime) != (info['project_id'], info['runtime']):
+            raise ValueError('终端已退出或与项目、运行时不匹配')
+    prefix = native_cli.prefix(server.store, runtime)
+    ticket = sessions.issue_join(server.store, pid, runtime, tid)
+    prompt = ('请在当前会话的项目根目录执行以下本机接入命令，然后按命令输出的说明使用 Link。'
+              '保留当前上下文，不启动新会话。不要把口令转发给其他人。\n'
+              f'{prefix} join {ticket}\n')
+    return {'prompt': prompt}
+
+
+def _release(store, session):
+    if session['role'] != 'private':
+        from link import native_wake
+        native_wake.unpublish(store, session['agent_id'])
+    sessions.leave_session(store, session['agent_id'])
+
+
+def _sync_terminals(server, *, shutdown=False):
+    """进程退出时回收内嵌绑定。外部进程由其原终端持有。"""
+    store = server.store
+    owned = {t['terminal_id']: t for t in server.terminals.list_terminals()}
+    if not owned:
+        return
+    for session in sessions.list_sessions(store):
+        tid = session['terminal_id']
+        if tid not in owned:
+            continue
+        if shutdown or owned[tid]['exited']:
+            _release(store, session)
+            continue
+        readonly = session['role'] != 'private'
+        if readonly != owned[tid]['read_only']:
+            server.terminals.set_read_only(tid, readonly)
+
+
+def init(server):
+    server.terminals = TerminalManager(server.store.root)
+    server.workspace_lock = threading.Lock()
+
+
+def reap(server):
+    """即便主人已经关掉浏览器，内嵌进程退出后也要撤回发布。"""
+    if not any(item['exited'] for item in server.terminals.list_terminals()):
+        return
+    if not server.workspace_lock.acquire(blocking=False):
+        return
+    try:
+        _sync_terminals(server)
+    finally:
+        server.workspace_lock.release()
+
+
+def close(server):
+    with server.workspace_lock:
+        try:
+            _sync_terminals(server, shutdown=True)
+        finally:
+            server.terminals.shutdown()
+
+
+def snapshot(server):
+    from link import native_ask, native_wake, peers
+
+    store = server.store
+    with server.workspace_lock:
+        _sync_terminals(server)
+        terminals = server.terminals.list_terminals()
+        agents = sessions.list_sessions(store)
+    for agent in agents:
+        agent['listener'] = native_wake.status(store, agent['agent_id'])
+    return {
+        'cli_projects': [dict(p, available=Path(p['root']).is_dir()) for p in projects(store).values()],
+        'terminals': terminals, 'sessions': agents,
+        'shared_agents': peers.directory(store), 'relay': peers.state(store),
+        'consultations': native_ask.summary(store)[-100:],
+        'router_online': store.router_alive(),
+    }
+
+
+def _session_op(server, action, data):
+    from link import native_wake
+
+    store = server.store
+    aid = _key(data, 'agent_id')
+    agent = sessions.get_session(store, aid)
+    if not agent:
+        raise KeyError(aid)
+    tid = agent['terminal_id']
+    if action == 'leave':
+        if agent['role'] != 'private':
+            raise ValueError('请先撤销共享')
+        _release(store, agent)
+        return
+    if action == 'unpublish':
+        native_wake.unpublish(store, aid)
+        if tid:
+            server.terminals.set_read_only(tid, False)
+        return
+    if agent['role'] != 'private':
+        raise ValueError('请先撤销当前发布')
+    if not store.router_alive():
+        raise ValueError('请先启动路由')
+    if tid:
+        if server.terminals.info(tid)['exited']:
+            raise ValueError('终端已退出')
+        server.terminals.set_read_only(tid, True)
+    try:
+        native_wake.publish(store, aid, name=data.get('name'), description=data.get('description', ''),
+                            capabilities=data.get('capabilities'), users=data.get('users', []))
+    except Exception:
+        if tid and (sessions.get_session(store, aid) or {}).get('role', 'private') == 'private':
+            server.terminals.set_read_only(tid, False)
+        raise
+
+
+def handle(server, path, data):
+    store, manager = server.store, server.terminals
+    if path == '/api/project/add':
+        return add_project(store, data.get('root'))
+    if path == '/api/relay/config':
+        from link import peers
+        peers.configure(store, data.get('url'), data.get('token'))
+        return {}
+    # 读写可能阻塞，只使用目标终端自己的输入锁。实际写入时管理器会再次检查只读状态。
+    if path == '/api/terminal/read':
+        return manager.read(_key(data, 'terminal_id'), data.get('after'), _key(data, 'client_id'))
+    if path in ('/api/terminal/input', '/api/terminal/resize'):
+        tid = _key(data, 'terminal_id')
+        client = _key(data, 'client_id')
+        if path == '/api/terminal/resize':
+            manager.resize(tid, data.get('cols'), data.get('rows'), client)
+            return {}
+        if any(s['terminal_id'] == tid and s['role'] != 'private' for s in sessions.list_sessions(store)):
+            raise PermissionError('共享期间终端只读')
+        return {'seq': manager.write(tid, data.get('data'), data.get('seq'), client)}
+    with server.workspace_lock:
+        if path == '/api/session/join-ticket':
+            return _join(server, data)
+        if path.startswith('/api/session/'):
+            _session_op(server, path.rsplit('/', 1)[1], data)
+            return {}
+        if path == '/api/terminal/open':
+            project = _project(store, data)
+            tid = manager.open_terminal(Path(project['root']), data['runtime'], data.get('cols'),
+                                        data.get('rows'), project_id=project['project_id'],
+                                        client_id=_key(data, 'client_id'))
+            return manager.info(tid)
+        tid = _key(data, 'terminal_id')
+        if path == '/api/terminal/close':
+            manager.info(tid)
+            for session in sessions.list_sessions(store):
+                if session['terminal_id'] == tid:
+                    _release(store, session)
+            manager.close(tid)
+            return {}
+        raise KeyError(path)

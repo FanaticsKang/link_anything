@@ -589,6 +589,16 @@ class TestTrayIcon(_TrayCase):
                 gate.set()
                 self.assertTrue(_wait(lambda: t._icon.icon.fill == color))
 
+    def test_tray_quit_with_live_sessions(self):
+        confirm = mock.Mock(return_value=False)
+        t = self.make_tray(confirm_quit=confirm)
+        t._icon.choose(tray.MENU_QUIT)
+        self.assertTrue(_wait(lambda: confirm.called))
+        self.assertFalse(t._icon.stopped)
+        confirm.return_value = True
+        t._icon.choose(tray.MENU_QUIT)
+        self.assertTrue(_wait(lambda: t._icon.stopped))
+
     def test_quit_stops_the_icon_without_touching_the_router(self):
         t = self.make_tray()
         t._icon.choose(tray.MENU_QUIT)
