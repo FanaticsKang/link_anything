@@ -142,9 +142,8 @@ def waiting_for_watch(store, session):
 
 def matches_question(store, agent_id, question, event):
     """领取方持有 native 锁。排队通知仅对其原始授权和问题生效。"""
-    session = sessions.get_session(store, agent_id)
     state = read_json(_path(store, agent_id), {})
-    if session['runtime'] != 'codex' or not state:
+    if not state:
         return event is None
     return bool(event and state.get('event') == event and state.get('sent')
                 and state.get('question') == question['ask']
@@ -159,7 +158,7 @@ def take_probe(store, agent_id, event=None) -> bool:
             return False
         path = _path(store, agent_id)
         state = read_json(path, {})
-        if session['runtime'] == 'codex' and (not event or event != state.get('event')):
+        if not event or event != state.get('event'):
             return False
         if (state.get('revision') != session['revision'] or not state.get('sent')
                 or state['deadline'] <= now() or state.get('taken')):

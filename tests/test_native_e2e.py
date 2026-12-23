@@ -98,7 +98,7 @@ class TestProjection(unittest.TestCase):
         output, error = watcher.communicate(timeout=25)
         self.assertEqual(watcher.returncode, 0, error)
         self.assertRegex(output.decode().strip(), r'^ready [a-f0-9]{32}$')
-        return self.result(self.command(self.bob, 'take', '--json'))
+        return self.result(self.command(self.bob, 'take', '--event', output.decode().split()[1], '--json'))
 
     def test_projection_consults_calibration(self):
         self.assertFalse(peers.directory(self.alice))
@@ -115,6 +115,9 @@ class TestProjection(unittest.TestCase):
         answers = []
         ids = set()
         for question, answer in [('请确认外参的变换方向。', 'LiDAR -> Camera'), ('平移的单位是什么？', 'mm')]:
+            # 重挂已在乙端完成，还需等甲端目录收到相同版本恢复就绪的通知。
+            self.wait_for(lambda: any(agent['agent_id'] == self.target and agent['availability'] == 'ready'
+                                      and agent['revision'] == target['revision'] for agent in peers.directory(self.alice)))
             options = ['--conversation', conversation] if conversation else ['--to', self.target]
             pending = self.command(self.alice, 'ask', 'extrinsics', *options, '--body', question,
                                    '--timeout', '30', '--json')

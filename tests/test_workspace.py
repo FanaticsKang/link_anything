@@ -135,6 +135,17 @@ class WorkspaceCase(unittest.TestCase):
                 for unsafe in (b'innerHTML', b'insertAdjacentHTML', b'fetch(', b'eval('):
                     self.assertNotIn(unsafe, content)
 
+    def test_local_card_busy_during_rearm(self):
+        from link.ported import write_json
+        ticket = sessions.issue_join(self.store, self.project_id(), 'dsh')
+        agent = sessions.join_session(self.store, ticket, {'DSH_SESSION_ID': 'waiting'}, self.project)
+        aid = agent['agent_id']
+        sessions.update_session(self.store, aid, role='serving', revision='a' * 32,
+                                capabilities=['extrinsics'])
+        write_json(self.store.root / 'native' / 'listeners' / (aid + '.json'),
+                   dict(revision='a' * 32, rearming=True, until=0))
+        self.assertEqual(self.call('/api/workspace')['sessions'][0]['availability'], 'busy')
+
     @unittest.skipUnless(HAS_TERMINAL, '需要 Windows ConPTY')
     def test_exit_without_browser_releases_session(self):
         import time

@@ -148,13 +148,19 @@ def snapshot(server):
         _sync_terminals(server)
         terminals = server.terminals.list_terminals()
         agents = sessions.list_sessions(store)
+    consultations = native_ask.summary(store)
+    busy = {q['agent_id'] for q in consultations
+            if q['direction'] != 'outgoing' and q['status'] == 'processing'}
     for agent in agents:
         agent['listener'] = native_wake.status(store, agent['agent_id'])
+        if agent['role'] == 'serving':
+            unavailable = agent['agent_id'] in busy or native_wake.waiting_for_watch(store, agent)
+            agent['availability'] = 'busy' if unavailable else 'ready'
     return {
         'cli_projects': [dict(p, available=Path(p['root']).is_dir()) for p in projects(store).values()],
         'terminals': terminals, 'sessions': agents,
         'shared_agents': peers.directory(store), 'relay': peers.state(store),
-        'consultations': native_ask.summary(store)[-100:],
+        'consultations': consultations[-100:],
         'router_online': store.router_alive(),
     }
 
