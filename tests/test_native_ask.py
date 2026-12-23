@@ -210,3 +210,55 @@ class TestNativeAsk(unittest.TestCase):
             native_ask.answer(self.store, self.first, q['id'], '回答')
             self.assertEqual(result.result()['answer'], '回答')
         self.assertEqual(len(native_ask.summary(self.store)), 1)
+
+    def test_first_ask_requires_rediscovery_after_identity_change(self):
+        card = dict(agent_id='remote', owner_id='bob', name='标定', description='V3',
+                    revision='r1', availability='ready', capabilities=['axis'])
+        state = {'connected': True, 'user_id': 'alice', 'url': 'https://example.test'}
+        with mock.patch('link.peers.directory', return_value=[card]), \
+                mock.patch('link.peers.state', return_value=state):
+            self.assertEqual(native_ask.discover(self.store, self.caller, 'axis'), [card])
+            for source, change in [(card, {'owner_id': 'carol'}), (card, {'revision': 'r2'}),
+                                   (state, {'user_id': 'eve'}), (state, {'url': 'https://other.test'})]:
+                with self.subTest(change=change), mock.patch.dict(source, change), \
+                        self.assertRaisesRegex(ValueError, 'discover'):
+                    native_ask.ask(self.store, self.caller, 'axis', '方向？', to='remote')
+            self.assertEqual(native_ask.records(self.store), [])
+            card.update(owner_id='carol', revision='r2')
+            native_ask.discover(self.store, self.caller, 'axis')
+            native_ask.ask(self.store, self.caller, 'axis', '方向？', to='remote')
+            sent, = native_ask.records(self.store)
+            self.assertEqual((sent['remote_user'], sent['revision']), ('carol', 'r2'))
+
+    def test_discovery_persists_per_caller_and_only_updates_matches(self):
+        from link import peers
+
+        card = dict(agent_id='remote', owner_id='bob', name='标定', description='V3',
+                    revision='r1', availability='ready', capabilities=['axis'])
+        peers.configure(self.store, 'https://example.test', 'x' * 43)
+        settings = peers.config(self.store)
+        peers.update(self.store, settings, 'alice', [card])
+        self.assertEqual(self.run_cli('codex', 'projection', 'discover', 'axis'), [card])
+        changed = card | {'owner_id': 'carol'}
+        other = card | {'agent_id': 'other', 'capabilities': ['units']}
+        peers.update(self.store, settings, 'alice', [changed, other])
+        self.assertEqual(native_ask.discover(self.store, self.caller, 'units'), [other])
+        stranger = self.join('codex', 'other')
+        native_ask.ask(self.store, stranger, 'axis', '直接提问', to='remote')
+        native_ask.discover(self.store, stranger, 'axis')
+        with self.assertRaisesRegex(ValueError, 'discover'):
+            native_ask.ask(self.store, self.caller, 'axis', '禁止改投', to='remote')
+        sent, = native_ask.records(self.store)
+        self.assertEqual(sent['caller'], stranger)
+
+    def test_duplicate_discovered_id_cannot_silently_switch_to_remote(self):
+        card = dict(agent_id=self.first, owner_id='bob', name='标定', description='V3',
+                    revision='r1', availability='ready', capabilities=['extrinsics'])
+        state = {'connected': True, 'user_id': 'alice', 'url': 'https://example.test'}
+        with mock.patch('link.peers.directory', return_value=[card]), \
+                mock.patch('link.peers.state', return_value=state):
+            native_ask.discover(self.store, self.caller, 'extrinsics')
+            sessions.set_role(self.store, self.first, 'private')
+            with self.assertRaisesRegex(ValueError, 'discover'):
+                self.question()
+            self.assertEqual(native_ask.records(self.store), [])

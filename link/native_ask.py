@@ -52,11 +52,35 @@ def _cards(store, caller):
     return cards + peers.directory(store)
 
 
+def _discovery_path(store, caller):
+    return store.root / 'native' / 'discovered' / (caller + '.json')
+
+
+def _identity(card, state):
+    binding = dict(owner_id=card['owner_id'], revision=card['revision'])
+    if card['owner_id']:
+        binding.update(center_url=state['url'], user_id=state['user_id'])
+    return binding
+
+
 def discover(store, caller: str, query: str = '') -> list[dict]:
     with locked(store.root / 'native'):
         query = query.strip().casefold()
-        return [card for card in _cards(store, caller) if any(
+        matches = [card for card in _cards(store, caller) if any(
             query in text.casefold() for text in (card['name'], card['description'], *card['capabilities']))]
+        if not matches:
+            return []
+        # 仅更新本次展示过的名片。查询其他能力时保留原来选中的目标。
+        path = _discovery_path(store, caller)
+        known = read_json(path, {})
+        state = peers.state(store) if any(card['owner_id'] for card in matches) else {}
+        current = {}
+        for card in matches:
+            agent_id = card['agent_id']
+            # 同一编号对应多张名片时不可依靠返回顺序选人。
+            current[agent_id] = None if agent_id in current else _identity(card, state)
+        write_json(path, known | current)
+        return matches
 
 
 def _check_body(body, limit):
@@ -86,6 +110,12 @@ def ask(store, caller, cap, body, *, to=None, conversation=None, timeout=0) -> d
             return {'status': 'ambiguous', 'candidates': choices}
         target = choices[0]
         owner = target['owner_id']
+        state = peers.state(store) if owner else {}
+        if first is None:
+            known = read_json(_discovery_path(store, caller), {})
+            agent_id = target['agent_id']
+            if agent_id in known and known[agent_id] != _identity(target, state):
+                raise ValueError('Target changed. Run discover again before asking.')
         if owner and target['availability'] != 'ready':
             raise ValueError('Target is busy.')
         rec = dict(ask=uuid.uuid4().hex, id=uuid.uuid4().hex, caller=caller, cap=cap,
@@ -93,7 +123,6 @@ def ask(store, caller, cap, body, *, to=None, conversation=None, timeout=0) -> d
                    revision=target['revision'], direction='local', body=body.strip(), answer='',
                    ts=now(), status='queued')
         if owner:
-            state = peers.state(store)
             if not state['connected'] or not state['user_id']:
                 raise ValueError('Center disconnected.')
             rec.update(direction='outgoing', status='sending', reply_id=uuid.uuid4().hex,
