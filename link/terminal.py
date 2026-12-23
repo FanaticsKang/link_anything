@@ -1,8 +1,8 @@
 """由本机 UI 服务持有的 ConPTY 终端。项目目录只作工作目录，输入只写伪终端。"""
 from collections import deque
+from contextlib import contextmanager
 import ctypes
 from itertools import islice
-import json
 import os
 from pathlib import Path
 import secrets
@@ -10,55 +10,22 @@ import subprocess
 import threading
 import time
 
+from link.adapters import RUNTIMES, child_env
+
 
 MAX_CHARS = 1024 * 1024
 LEASE_SECONDS = 5
-RUNTIMES = ('claude', 'codex', 'dsh')
-
-
-def _dsh_profile() -> str:
-    """保留已安装交互插件的配置名，不调用重建或覆盖配置的启动参数。"""
-    profiles = Path(os.environ.get('DSH_HOME') or Path.home() / '.dsh') / 'profiles'
-    if (profiles / 'tui').is_dir():
-        return 'tui'
-    for package in sorted(profiles.glob('*/package.json')):
-        try:
-            config = json.loads(package.read_text(encoding='utf-8'))
-        except (OSError, ValueError):
-            continue
-        deps = config.get('dependencies') if isinstance(config, dict) else None
-        if isinstance(deps, dict) and '@deepseek-harness-tui/dsh-tui' in deps:
-            return package.parent.name
-    raise RuntimeError('没有找到 dsh 交互配置')
 
 
 def launch_argv(runtime: str) -> list[str]:
     """只找用户和系统安装目录，不经项目目录、命令解释器或 npm 的 cmd 包装。"""
-    if runtime not in RUNTIMES:
+    if not isinstance(runtime, str) or runtime not in RUNTIMES:
         raise ValueError('未知终端类型')
-    if runtime == 'claude':
-        args = [Path.home() / '.local/bin/claude.exe']
-    else:
-        npm = Path(os.environ.get('APPDATA') or Path.home() / 'AppData/Roaming') / 'npm'
-        node = npm / 'node.exe'
-        if not node.is_file():
-            node = Path(os.environ.get('PROGRAMFILES') or r'C:\Program Files') / 'nodejs/node.exe'
-        script = '@openai/codex/bin/codex.js' if runtime == 'codex' else '@deepseek-ai/dsh/lib/bin.js'
-        args = [node, npm / 'node_modules' / script]
-    if any(not path.is_absolute() or not path.is_file() for path in args):
-        raise RuntimeError(f'未找到 {runtime} 所需的本机程序')
-    argv = [str(path) for path in args]
-    if runtime == 'dsh':
-        argv.extend(['--profile', _dsh_profile()])
-    return argv
+    return RUNTIMES[runtime].launch_argv()
 
 
 def _environment(tid, data_root):
-    # 排除外层 CLI 的身份、管理凭据和父会话管道，保留模型客户端自己的配置。
-    inherited = ('CLAUDE_CODE_SESSION_ID', 'CLAUDECODE', 'DSH_SESSION_ID', 'ZCODE_SESSION_ID')
-    env = {key: value for key, value in os.environ.items()
-           if key.upper() not in inherited and not key.upper().startswith(
-               ('LINK_', 'CENTER_', 'CODEX_THREAD_', 'CODEX_SESSION_', 'CODEX_APP_', 'CODEX_MCP_PARENT_'))}
+    env = child_env()
     env.update(TERM='xterm-256color', LINK_TERMINAL_ID=tid)
     if data_root is not None:
         env['LINK_DATA'] = str(data_root.resolve())
@@ -175,6 +142,17 @@ class _Terminal:
             raise PermissionError('其他页面正在操作终端')
         self.lease_until = time.monotonic() + LEASE_SECONDS
 
+    @contextmanager
+    def input_channel(self):
+        # 控制台背压期间不能发布，也不能让其他 HTTP 请求继续排队写入。
+        # close 和 shutdown 不占用这把锁，用户仍可结束阻塞中的进程树。
+        if not self.input_lock.acquire(timeout=.1):
+            raise RuntimeError('终端输入尚未完成，请稍后重试')
+        try:
+            yield
+        finally:
+            self.input_lock.release()
+
     def stop(self):
         if self.job:
             kernel = ctypes.windll.kernel32
@@ -197,7 +175,7 @@ class TerminalManager:
     def open_terminal(self, root: Path, runtime: str, cols: int, rows: int,
                       *, project_id='', client_id='') -> str:
         _check_size(cols, rows)
-        if runtime not in RUNTIMES or not root.is_dir():
+        if not isinstance(runtime, str) or runtime not in RUNTIMES or not root.is_dir():
             raise ValueError('终端类型或项目目录无效')
         root = root.resolve()
         tid = secrets.token_hex(16)
@@ -232,7 +210,7 @@ class TerminalManager:
         if type(seq) is not int or seq <= 0 or not isinstance(data, str) or not data:
             raise ValueError('终端输入或序号无效')
         item = self._get(terminal_id)
-        with item.input_lock:
+        with item.input_channel():
             with item.changed:
                 item.check_writer(client_id)
                 if item.read_only:
@@ -252,7 +230,7 @@ class TerminalManager:
     def resize(self, terminal_id, cols, rows, client_id=''):
         _check_size(cols, rows)
         item = self._get(terminal_id)
-        with item.input_lock:
+        with item.input_channel():
             with item.changed:
                 item.check_writer(client_id)
             try:
@@ -262,7 +240,7 @@ class TerminalManager:
 
     def set_read_only(self, terminal_id, read_only: bool):
         item = self._get(terminal_id)
-        with item.input_lock, item.changed:
+        with item.input_channel(), item.changed:
             item.read_only = read_only
             item.changed.notify_all()
 

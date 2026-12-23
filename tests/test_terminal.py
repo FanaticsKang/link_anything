@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -12,6 +13,52 @@ from link import terminal
 
 
 class TestLaunch(unittest.TestCase):
+    def test_stalled_input_cannot_block_sharing_or_other_terminals(self):
+        started = threading.Event()
+        release = threading.Event()
+        writes = []
+
+        class StalledPty:
+            pid = 1
+
+            def read(self, blocking):
+                release.wait(4)
+                return ''
+
+            def iseof(self):
+                return True
+
+            def write(self, data):
+                writes.append(data)
+                started.set()
+                release.wait(4)
+
+        manager = terminal.TerminalManager()
+        self.addCleanup(manager.shutdown)
+        self.addCleanup(release.set)
+        with patch.object(terminal, 'launch_argv', return_value=['test']), \
+                patch.object(terminal, '_spawn', return_value=(StalledPty(), None)):
+            tid = manager.open_terminal(Path.cwd(), 'claude', 80, 30)
+            other = manager.open_terminal(Path.cwd(), 'claude', 80, 30)
+        worker = threading.Thread(target=manager.write, args=(tid, 'first', 1))
+        worker.start()
+        self.assertTrue(started.wait(1))
+        try:
+            before = time.monotonic()
+            with self.assertRaises(RuntimeError):
+                manager.set_read_only(tid, True)
+            with self.assertRaises(RuntimeError):
+                manager.write(tid, 'retry', 1)
+            manager.set_read_only(other, True)
+            self.assertTrue(manager.info(other)['read_only'])
+            self.assertLess(time.monotonic() - before, 1)
+            self.assertEqual(writes, ['first'])
+        finally:
+            release.set()
+            worker.join(2)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(manager.info(tid)['seq'], 1)
+
     def test_launch_rejects_unknown_runtime(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
