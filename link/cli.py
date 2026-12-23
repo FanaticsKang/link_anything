@@ -23,7 +23,7 @@ _PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
 if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
-from link import ask, blobs, dept, remote, wake
+from link import ask, blobs, dept, remote, sessions, wake
 from link.ported import new_id, now, read_text_retry, replace_retry, valid_key, write_json
 from link.router import CHANNEL_CN
 from link.store import DEFAULT_HARNESS, MARKER_TTL, Store
@@ -416,9 +416,13 @@ def _cmd_register(args):
 def _body_of(args) -> str:
     """--body 的内容：- 读标准输入；没给 --body 时，带了 --file 就当空串（不去读标准输入——发个文件不该卡在等输入上），
     否则照旧读标准输入。"""
-    if args.body is None:
-        return '' if args.file else sys.stdin.read()
-    return sys.stdin.read() if args.body == '-' else args.body
+    if args.body is None and getattr(args, 'file', None):
+        return ''
+    if args.body not in (None, '-'):
+        return args.body
+    if hasattr(sys.stdin, 'buffer') and not sys.stdin.isatty():
+        return sys.stdin.buffer.read().decode('utf-8-sig').replace('\r\n', '\n')
+    return sys.stdin.read()
 
 
 def _attach(paths):
@@ -810,9 +814,12 @@ def _cmd_collect(args) -> int:
 # ---- 操作者侧 ----
 
 def require_operator_terminal():
-    """操作者命令防线：在 zcode 会话内执行一律拒绝。"""
+    """会话内禁止执行操作者命令，尚未接入的内嵌终端也受限制。"""
     if os.environ.get('ZCODE_SESSION_ID'):
         print('操作者命令，请在自己的终端执行。', file=sys.stderr)
+        raise SystemExit(2)
+    if os.environ.get('LINK_TERMINAL_ID') or any(os.environ.get(k) for k in sessions.SESSION_ENV.values()):
+        print('Operator command. Run it outside the CLI session.', file=sys.stderr)
         raise SystemExit(2)
 
 
@@ -1316,13 +1323,58 @@ def _cmd_blob_send(args):
     return 0
 
 
+def _native_command(argv, data_root):
+    """仅在原生入口解析身份。原生 ID 不传给旧命令，也不作为管理员凭据。"""
+    store = Store(data_root)
+    if argv[0] == 'join':
+        if len(argv) != 2:
+            raise ValueError('Usage: link join <ticket>')
+        from link.native_cli import instructions
+        session = sessions.join_session(store, argv[1], os.environ, Path.cwd())
+        print('Joined ' + session['agent_id'])
+        print(instructions(store, session))
+        return 0
+    session = sessions.session_for(store, os.environ)
+    if not session:
+        raise ValueError('No unique native session. Join this session first.')
+    if argv[0] == 'leave':
+        if len(argv) != 1:
+            raise ValueError('Usage: link leave')
+        sessions.leave_session(store, session['agent_id'])
+        print('Left Link.')
+        return 0
+    from link import native_cli
+    return native_cli.main(argv, store, session)
+
+
 def main(argv):
     try:
         sys.stdout.reconfigure(encoding='utf-8')
         sys.stderr.reconfigure(encoding='utf-8')
     except Exception:  # noqa: BLE001  非 UTF-8 终端不致命
         pass
-    parser = argparse.ArgumentParser(prog='link', description='link_anything 命令行')
+    argv = list(sys.argv[1:] if argv is None else argv)
+    explicit = argv[:1] == ['--data-root']
+    if explicit:
+        if len(argv) < 3 or not Path(argv[1]).is_absolute():
+            print('Expected --data-root <absolute path> <command>.', file=sys.stderr)
+            return 2
+        data_root, argv = Path(argv[1]), argv[2:]
+    cmd = argv[0] if argv else ''
+    operator_cmds = ('agents', 'connect', 'disconnect', 'graph',
+                     'status', 'serve', 'install', 'hooks', 'doorkeeper', 'ui', 'tray')
+    if cmd in operator_cmds:
+        require_operator_terminal()
+    native = ('join', 'leave', 'discover', 'take', 'watch')
+    shared = cmd in ('ask', 'answer', 'collect') and not os.environ.get('ZCODE_SESSION_ID')
+    if explicit or cmd in native or shared and any(os.environ.get(k) for k in sessions.SESSION_ENV.values()):
+        try:
+            return _native_command(argv, data_root if explicit else _data_root())
+        except (ValueError, OSError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+    parser = argparse.ArgumentParser(prog='link', description='link_anything 命令行',
+                                     epilog='Native sessions: [--data-root PATH] join TICKET / leave / discover / ask / take / answer / collect / watch')
     sub = parser.add_subparsers(dest='cmd', required=True)
     h = sub.add_parser('hook', help='hook 入口（zcode 调用，勿手工使用）')
     h.add_argument('event')
@@ -1433,11 +1485,6 @@ def main(argv):
     bs.add_argument('--sha', required=True, help='文件的指纹（64 位十六进制）')
     bs.add_argument('--url', required=True, help='上传地址（经反向隧道）')
     args = parser.parse_args(argv)
-
-    operator_cmds = ('agents', 'connect', 'disconnect', 'graph',
-                     'status', 'serve', 'install', 'hooks', 'doorkeeper', 'ui', 'tray')
-    if args.cmd in operator_cmds:
-        require_operator_terminal()
 
     if args.cmd == 'hook':
         return _cmd_hook(args)
