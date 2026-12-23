@@ -264,11 +264,17 @@ def serve():
     store = Store(root)
     store.clear_stop()  # 上一次没被消费的停止标记：不清掉，循环第一轮就会退出
     store.reclaim_processing()
+    from link import native_ask, native_wake, relaylink
+    native_mode = os.environ.get('LINK_WORKSPACE') == '1'
+    native_ask.interrupt(store)
+    relay = relaylink.Supervisor(store)
+    next_check = 0.0
     from link import sync as sync_mod   # 懒加载：钩子热路径不付重链（见模块头）
     syncer = sync_mod.Supervisor(store)   # 同步总管：每台 ready 的对面机器一个对账线程
     syncer.start()
     xfer = transfer.Scheduler(store)      # 专线传送的调度：带附件的消息等它把文件送到目标那台电脑
     xfer.start()
+    relay.start()
     last_hb = 0.0
     sweep_state = {}
     notify_state = {}
@@ -284,14 +290,19 @@ def serve():
                         store.write_heartbeat()
                         last_hb = now()
                     run_once(store)
-                    maybe_sweep(store, sweep_state)
-                    maybe_notify(store, notify_state)
-                    maybe_scan(store, scan_state)
+                    if time.monotonic() >= next_check:
+                        next_check = time.monotonic() + 1
+                        native_wake.sweep(store)
+                    if not native_mode:
+                        maybe_sweep(store, sweep_state)
+                        maybe_notify(store, notify_state)
+                        maybe_scan(store, scan_state)
                 except Exception:  # noqa: BLE001  serve 不因单轮异常退出
                     _log_router_error(store, 'serve 循环异常（已继续）')
                 time.sleep(SCAN_INTERVAL)
         except KeyboardInterrupt:
             pass
     finally:
+        relay.stop()
         xfer.stop()     # 专线最先收：杀掉在途的 ssh，暂存的记录留在盘上、下次启动接着传
         syncer.stop()   # 然后是总管：不再起新的对账线程、手上的也停

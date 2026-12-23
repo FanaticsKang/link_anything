@@ -110,24 +110,24 @@ class TestInstall(_Home):
         remote.install_local(self.cfg)
         self.assertFalse((self.home / 'start.cmd').exists())
 
-    def test_start_cmd_is_the_six_line_launcher(self):
-        # 双击启动的批处理：纯 ASCII（cmd 按系统代码页读文件）、恰好六行、CRLF 落盘（cmd 对
-        # LF-only 的批处理有历史坑）、进到自己所在的目录、钉死 LINK_DATA 到安装根的数据根
-        # （数据根跟着代码走，不钉就起一套空仓库 data/ 的托盘）、用写死的 pythonw 绝对路径
-        # 直调 %~dp0link\cli.py tray——PATH 上排第一的 pythonw 不一定是装了 pystray 的那个；
-        # cli.py 用绝对路径，进程表里才分得清哪个托盘是哪份代码的
+    def test_start_cmd_launches_native_workspace(self):
+        # 双击用 ASCII 和 CRLF。按本机环境定位解释器，优先使用仓库虚拟环境。
+        # 显式指定的数据根优先，否则落到当前用户的数据根，避免读写仓库目录。
         raw = (Path(remote.__file__).resolve().parent.parent / 'start.cmd').read_bytes()
         self.assertTrue(raw.isascii(), raw)
-        self.assertEqual(raw.count(b'\r\n'), 6)
         self.assertNotIn(b'\n', raw.replace(b'\r\n', b''))
         self.assertEqual(raw.decode('ascii').splitlines(), [
             '@echo off',
-            'rem The only launcher on this machine: starts the tray of THIS checkout with the real data root.',
-            'rem cli.py resolves its data root next to the code copy, so LINK_DATA is pinned here.',
-            'set "LINK_DATA=%USERPROFILE%\\.link_anything\\data"',
+            'setlocal',
             'cd /d "%~dp0"',
-            'start "" "C:\\Users\\kang\\AppData\\Local\\Programs\\Python\\Python312\\pythonw.exe" '
-            '"%~dp0link\\cli.py" tray'])
+            r'if not defined LINK_DATA set "LINK_DATA=%USERPROFILE%\.link_anything\data"',
+            'set "LINK_WORKSPACE=1"',
+            'set "PYTHONUTF8=1"',
+            r'if exist "%~dp0.venv\Scripts\pythonw.exe" (',
+            r'    start "" "%~dp0.venv\Scripts\pythonw.exe" "%~dp0link\cli.py" tray',
+            ') else (',
+            r'    start "" pyw.exe -3.12 "%~dp0link\cli.py" tray',
+            ')'])
 
 
 class TestIsOurs(_Home):

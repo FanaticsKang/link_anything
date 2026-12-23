@@ -685,6 +685,13 @@ class TestRun(_TrayCase):
         self.assertEqual(hits, [])                             # 令牌不写进任何文件——日志也不行
         self.assertNotIn('#token=', self.log_text())
 
+    def test_native_tray_opens_workspace_without_legacy_resume(self):
+        with mock.patch.dict('os.environ', LINK_WORKSPACE='1'):
+            self.assertEqual(self.run_tray(), 0)
+        self.open_browser.assert_called_once_with(self.servers[0].workspace_url)
+        self.resume.assert_not_called()
+        self.assertNotIn('#token=', self.log_text())
+
     def test_resumed_work_is_named_in_the_log(self):
         self.resume.return_value = ['r-1', 'r-2']
         self.assertEqual(self.run_tray(), 0)

@@ -1,0 +1,71 @@
+# Link 原生 CLI 工作台
+
+本版面向 Windows 11、Python 3.12。每个人的项目、原会话、模型账号和 CLI 进程留在自己的电脑上。跨员工问答使用独立的 Center V2，员工电脑只需主动访问 Center。使用本机问答时不需要 Center。
+
+## 准备工作台
+
+1. 在普通 PowerShell 窗口进入 Link 仓库。请勿从已有 Agent 的工具终端启动管理服务。已准备好虚拟环境时可直接双击仓库根目录的 `start.cmd`。
+2. 在每台员工电脑上按需安装 Claude Code、Codex CLI 或 dsh，先用已有的内网模型配置确认 CLI 可以交互。Link 不改模型、登录、工具授权和 ZCode 配置。
+3. 若是新检出，先建立独立的 Python 环境。离线部署时从内网镜像取包，或将可用的依赖包放到本机后在第二条命令的 `install` 后加 `--no-index --find-links D:\wheels`。
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-terminal.txt pystray Pillow
+.\start.cmd
+```
+
+启动器会启动托盘、本机路由并打开带本机令牌的工作台。默认数据目录为 `%USERPROFILE%\.link_anything\data`。设置 `LINK_DATA` 为另一个绝对路径即可隔离试用数据。运行旧版时应先停掉旧路由、退出旧托盘，或给本版指定独立数据目录。相同数据目录只运行一个托盘和一个路由。浏览器断开后可点击托盘重新打开。
+
+| 运行时 | 本版内嵌启动入口 | 发布前需要的能力 |
+| --- | --- | --- |
+| Claude Code | `%USERPROFILE%\.local\bin\claude.exe` | 工具环境提供 `CLAUDE_CODE_SESSION_ID`，可在 Monitor 或 Bash 后台运行监听，完成时通知原会话 |
+| Codex CLI | 用户 npm 目录下的 `@openai/codex` | 工具环境提供 `CODEX_THREAD_ID`，本机 `codex queue` 能向此线程发送通知 |
+| dsh | 用户 npm 目录下的 `@deepseek-ai/dsh` | 工具环境提供 `DSH_SESSION_ID`，交互 profile 支持能通知原会话的后台任务 |
+
+用户 npm 目录按 `%APPDATA%\npm` 查找，Node 取自该目录或 `%ProgramFiles%\nodejs`。dsh 优先使用现有 `tui`，也会查找包含 `@deepseek-harness-tui/dsh-tui` 的 profile。其他安装布局仍可在原终端接入，Codex 的共享功能还需要能定位到本机队列程序。
+
+## 从启动到共享
+
+1. 点击“添加项目”，输入实际项目根目录的绝对路径。新建会话时点击 CLI 名称，启动的是真实终端。可以开多个标签，关闭标签后仍可从项目树打开。刷新后输入权最多约 5 秒切换一次。同一终端同时只有一个页面能输入。
+2. 在内嵌终端点“接入 Link”，或在左栏点“接入已有会话”并选对项目、运行时。将生成的说明粘贴到该 CLI 的对话输入框一次。让原会话在项目根目录执行命令，并读完命令返回的工具说明。口令 5 分钟有效，限定项目、运行时和内嵌终端。外部会话继续使用原来的进程、窗口和已有上下文。
+3. 接入后默认私有。任务 Agent 可以主动发现和提问。Claude 和 dsh 共享前要按说明在原会话后台执行 `watch --once`，收到通知、作答或等待到期后重新挂起。缺少身份、权限或后台能力时，解决原客户端的配置问题再接入，不要伪造身份，也不要放开全部工具权限。
+4. 准备共享的会话先结束主人任务，处理完主动发出的咨询。点击“共享答疑”，填写名称、能力标识（例如 `extrinsics`）、说明和授权用户 ID。授权留空时只有本机可用。跨人时双方先连接同一个 Center。不同车型和版本请写在说明中。
+5. 发布时内嵌终端锁定输入。Link 只向原会话发送固定取件通知。原会话须执行 `take` 确认转入专职答疑。后台监听型会话还需恢复监听，才会出现在可咨询目录里。通知发出并不代表收件成功。未领取探测、监听失效或长时间未回复会触发撤回。外部窗口无法由 Link 锁住物理键盘，主人需停止向它派任务。
+6. 任务 Agent 根据缺少的依据，自行调用 `discover`、`ask` 和 `collect`。提供方按顺序每次 `take` 一个问题，用 `answer` 回复。等待超时得到 `pending` 时使用原 `ask` 编号继续收取。追问带原 `conversation_id`。同名、同能力的候选可以明确指定 `agent_id`。发布人、版本或授权有变时重新发现并核实目标。
+7. “撤销共享”会中断未完成的答疑并恢复私有。“解除绑定”保留原会话。“结束进程”只作用于选中的内嵌终端。退出托盘前会列出仍运行的内嵌进程并确认。路由是独立进程，要停止外部会话的收件与中转连接，可在退出前先停路由并撤销共享。
+
+## 配置跨员工通信
+
+使用独立 Center 仓库的 `native-center` 分支。将凭据文件放在仓库外，限制为服务账号可读。文件为 UTF-8 JSON 对象，每个用户 ID 对应一个独立的 32 至 256 位可见 ASCII 随机凭据。下例在 PowerShell 中为两个试用用户创建新文件，已有同名文件会拒绝覆盖。只将每个人自己的凭据通过公司批准的渠道交给本人。
+
+```powershell
+py -3.12 -c "import json,secrets; f=open('users.json','x',encoding='utf-8'); json.dump({u:secrets.token_urlsafe(32) for u in ('alice','bob')},f); f.close()"
+```
+
+在 Center 服务器上把路径换成实际安装目录、凭据文件和内网证书。需使用客户端信任的证书，服务器主机名与证书匹配。指定 `--users` 才启用 V2 身份认证并关闭匿名入口。只在本机回环测试时可以省略证书并用 `--host 127.0.0.1`。
+
+```powershell
+py -3.12 D:\center\center.py --host 0.0.0.0 --port 18790 --users D:\private\users.json --cert D:\private\chain.pem --key D:\private\key.pem
+```
+
+员工在工作台右上角点“连接 Center”，输入 `https://服务器域名:18790` 和自己的凭据。一个用户同时只允许一个 Link 实例在线。更换地址或凭据会撤销原有跨人授权。管理员移除凭据后重启 Center 生效。目录从客户端重新发布，未确认的问答按本地记录重传。
+
+## 共享边界
+
+- 终端只在本机回环地址开放。Center 能读取获授权转发的问答正文和必要的目录、回执字段。终端画面、键盘、文件、原生会话 ID、项目路径和一次性接入口令不进入中转协议。不要在公开名片及答复中填写秘密。
+- 同一答疑会话保留历史，多位获授权者的问题可能相互影响。正式共享前检查已有上下文和工具权限，优先使用仅含允许披露内容的会话。只读限制拦截的是主人通过 Link 输入的任务。模型仍拥有原 CLI 的工具权限，提示词不能代替系统访问控制。
+- 本机 `center.json` 存放个人凭据，`cli_sessions.json` 存放绑定，`native` 目录存放问答和监听记录。应限制数据目录的读写范围。与 Link 同一系统账号、能任意读取本机文件的程序仍能访问这些数据。跨人不转发附件。撤销不能收回已送出的内容。
+- 新数据与原有 ZCode 注册、值守和 SSH 消息隔离。原生启动跳过旧部署自动续做、旧唤醒和旧日志扫描。需要兼容入口时，先退出原生托盘并停止路由，再在没有设置 `LINK_WORKSPACE` 的普通终端使用原来的 `link\cli.py ui` 或 `tray`。
+
+## 验证
+
+```powershell
+$env:LINK_CENTER_DIR = (Resolve-Path ..\native-center).Path
+$env:PYTHONUTF8 = '1'
+.\.venv\Scripts\python.exe -B -m unittest tests.test_workspace tests.test_native_e2e tests.test_relay_live -v
+.\.venv\Scripts\python.exe -B -m unittest discover -s tests -t . -q
+```
+
+`LINK_CENTER_DIR` 指向独立 Center 检出目录。无此变量会跳过真实中转联调。页面回归需要 Chrome。终端回归需要 Windows 和 pywinpty。工作台随包提供 `@xterm/xterm 6.0.0` 和 `@xterm/addon-fit 0.11.0`，许可证在 `link/static/xterm.LICENSE` 和 `link/static/addon_fit.LICENSE`。运行时不需要从公网加载脚本。
+
+投影测试使用两个本机 Router、一个真实 Center 和合成会话，分别询问方向与单位，按两条回复完成坐标变换。该测试验证协议和转发。公司内网试点还要分别验证三种真实模型能在原会话里完成接入、空闲收件、答复、再次监听和关联追问，重点核验只存在于接入前对话里的信息。遇到逐次审批、原生身份缺失或后台不可用时，不能将会话视为已具备无人值守答疑能力。

@@ -29,7 +29,7 @@ def instructions(store, session) -> str:
     if runtime == 'codex':
         listener = 'Wait for the fixed local take notification.'
     else:
-        tool = 'Monitor' if runtime == 'claude' else 'a background task'
+        tool = ('Monitor or Bash with run_in_background' if runtime == 'claude' else 'a background task')
         listener = (f'Use {tool} to run Link watch --once now. On readiness run Link take --json. '
                     'Restart the background watch after each notification, answer or timeout. '
                     'If blocked, report this and do not claim readiness.')
