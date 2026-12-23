@@ -10,7 +10,6 @@ import unittest
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from types import SimpleNamespace
 from unittest import mock
 
 from link import cli, sessions
@@ -134,12 +133,9 @@ class TestSessions(unittest.TestCase):
         ticket = sessions.issue_join(self.store, 'p', 'codex')
         prefix = ['--data-root', str(self.store.root)]
         out = io.StringIO()
-        # 收件说明由另一模块负责，接入本身不应读旧应用日志或启动值守。
-        native = SimpleNamespace(instructions=lambda store, session: 'Ready')
         with mock.patch.dict(os.environ, env, clear=True), contextlib.chdir(self.cwd), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), \
-                mock.patch('link.applog.scan', side_effect=AssertionError), \
-                mock.patch.dict(sys.modules, {'link.native_cli': native}):
+                mock.patch('link.applog.scan', side_effect=AssertionError):
             self.assertEqual(cli.main(prefix + ['join', ticket]), 0)
             self.assertEqual(cli.main(prefix + ['join', ticket]), 1)
             rec = sessions.session_for(self.store, env)

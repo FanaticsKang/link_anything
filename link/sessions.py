@@ -6,9 +6,9 @@ import socket
 import uuid
 from pathlib import Path
 
+from link.adapters import SESSION_ENV
 from link.ported import locked, now, read_json, valid_key, write_json
 
-SESSION_ENV = {'claude': 'CLAUDE_CODE_SESSION_ID', 'dsh': 'DSH_SESSION_ID', 'codex': 'CODEX_THREAD_ID'}
 JOIN_TTL = 300
 ROLES = ('private', 'probing', 'serving', 'retiring')
 PROFILE_FIELDS = {'name', 'description', 'users', 'capabilities', 'revision', 'role'}
@@ -165,9 +165,12 @@ def set_role(store, agent_id: str, role: str) -> None:
 
 
 def leave_session(store, agent_id: str) -> None:
-    with locked(store.root / 'cli_sessions'):
+    from link import native_ask
+
+    with locked(store.root / 'native'), locked(store.root / 'cli_sessions'):
         state = _state(store)
         if _agent(state, agent_id)['role'] != 'private':
             raise ValueError('Stop sharing before leaving.')
+        native_ask.cancel_caller(store, agent_id)
         del state['agents'][agent_id]
         write_json(store.root / 'cli_sessions.json', state)
