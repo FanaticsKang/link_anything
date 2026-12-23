@@ -169,10 +169,25 @@ class WorkspaceCase(unittest.TestCase):
                 done.set()
                 worker.join(4)
 
+    @unittest.skipUnless(HAS_TERMINAL, '需要 Windows ConPTY')
+    def test_recover_only_dead_embedded_sessions(self):
+        tid = self.open_child()['terminal_id']
+        for native, terminal_id in (('live', tid), ('external', None), ('missing', 'abc123')):
+            env = {'CODEX_THREAD_ID': native}
+            if terminal_id:
+                env['LINK_TERMINAL_ID'] = terminal_id
+            ticket = sessions.issue_join(self.store, self.project_id(), 'codex', terminal_id)
+            agent = sessions.join_session(self.store, ticket, env, self.project)
+            if native == 'missing':
+                sessions.update_session(self.store, agent['agent_id'], role='serving', revision='a' * 32,
+                                        capabilities=['extrinsics'], users=['alice'])
+        ui.workspace.recover_orphans(self.store)
+        self.assertEqual({s['terminal_id'] for s in sessions.list_sessions(self.store)}, {None, tid})
+
 
 @unittest.skipUnless(HAS_TERMINAL, '需要 Windows ConPTY')
 class TestWorkspacePage(UiChromeCase):
-    def test_project_with_three_terminals(self):
+    def open_project(self):
         self.start_ui()
         self.page = cdp.CDPPage(cdp.find_page(self.port, '', timeout=10), timeout=10)
         self.addCleanup(self.page.close)
@@ -182,6 +197,43 @@ class TestWorkspacePage(UiChromeCase):
         self.js("document.querySelector('#fields input').value = " + json.dumps(self._tmp.name))
         self.click('#apply')
         self.wait("!document.querySelector('#dialog').open && !!document.querySelector('.root')")
+
+    def test_switch_during_long_paste(self):
+        self.open_project()
+        argv = [sys.executable, '-u', '-c',
+                "import pathlib; print('READY'); pathlib.Path('text').write_text(input(), encoding='utf-8')"]
+        with patch('link.terminal.launch_argv', return_value=argv):
+            self.click('[data-runtime=codex]')
+            self.wait("document.querySelector('#foot').textContent.includes('可输入')")
+            self.wait("document.querySelector('.xterm-rows').textContent.includes('READY')")
+            self.js(r"""active_screen.term.paste('x'.repeat(2300)); document.querySelector('.new').click()""")
+            self.click('.leaf.codex')
+            self.wait("document.querySelector('#foot').textContent.includes('可输入')")
+            self.js(r"""active_screen.term.paste('end\r')""")
+            self.wait("document.querySelector('#foot').textContent.includes('已退出')")
+        self.assertEqual((Path(self._tmp.name) / 'text').read_text(), 'x' * 2300 + 'end')
+
+    def test_consultation_history_groups_turns_by_participant(self):
+        self.open_project()
+        self.js("""
+            const test_entry = {caller:'alice', agent_id:'provider', direction:'incoming',
+              remote_user:'alice', conversation_id:'shared', cap:'extrinsics', status:'answered'};
+            state.consultations = [
+              {...test_entry, id:'one', body:'direction?', answer:'forward'},
+              {...test_entry, id:'two', body:'units?', answer:'mm'},
+              {...test_entry, id:'three', caller:'bob', remote_user:'bob', body:'other'},
+              {...test_entry, id:'four', direction:'outgoing', remote_user:'carol', status:'queued', body:'another'}
+            ];
+            paint_history();
+        """)
+        self.assertEqual(len(self.texts('#questions details')), 3)
+        self.assertIn('已送达', self.texts('#questions summary')[0])
+        self.assertIn('bob', self.texts('#questions details')[1])
+        self.assertIn('alice', self.texts('#questions details')[2])
+        self.assertEqual(self.texts('#questions details:last-child p'), ['direction?', 'forward', 'units?', 'mm'])
+
+    def test_project_with_three_terminals(self):
+        self.open_project()
         argv = [sys.executable, '-u', '-c', "print('READY');input()"]
         with patch('link.terminal.launch_argv', return_value=argv):
             for idx, runtime in enumerate(('claude', 'codex', 'dsh'), 1):
@@ -193,8 +245,11 @@ class TestWorkspacePage(UiChromeCase):
                     self.click('.new')
         before = [t['pid'] for t in self.server.terminals.list_terminals()]
         self.assertEqual(3, len(set(before)))
+        self.js('window.before_reload = true')
         self.page.send('Page.reload')
-        self.wait("document.querySelectorAll('.leaf').length === 3 && document.querySelectorAll('.tab').length === 3 && !!document.querySelector('.xterm')")
+        self.wait("!window.before_reload && document.querySelectorAll('.leaf').length === 3 "
+                  "&& document.querySelectorAll('.tab').length === 3 && !!document.querySelector('.xterm')",
+                  timeout=30)
         self.click('.leaf.claude')
         self.wait("document.querySelector('.tab.selected.claude') !== null")
         self.click('.selected .close')

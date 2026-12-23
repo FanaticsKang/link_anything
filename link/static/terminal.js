@@ -2,6 +2,8 @@
 
 // 每个页面使用不同的输入租约。切换标签只销毁本地渲染器，进程和回放缓存归 UI 服务。
 const client_id = crypto.randomUUID();
+// 一个终端共用一个写入队列。切换并重新打开标签时，已接收的粘贴仍按原顺序提交。
+const input_queues = new Map();
 let active_screen = null;
 
 async function api(path, body) {
@@ -19,11 +21,22 @@ function close_screen() {
   $('screen').replaceChildren();
 }
 
-function freeze_screen() {
-  if (!active_screen) return;
-  active_screen.generation++;
-  active_screen.writable = false;
-  active_screen.term.options.disableStdin = true;
+function freeze_screen(queue = active_screen?.queue) {
+  if (!queue) return;
+  queue.generation++;
+  queue.writable = false;
+  if (active_screen?.queue === queue) {
+    active_screen.writable = false;
+    active_screen.term.options.disableStdin = true;
+  }
+}
+
+function sync_queues(terminals) {
+  for (const [id, queue] of input_queues) {
+    const item = terminals.find(t => t.terminal_id === id);
+    if (!item || item.exited || item.read_only) freeze_screen(queue);
+    if (!item) input_queues.delete(id);
+  }
 }
 
 function terminal_request(screen, action, params) {
@@ -39,20 +52,20 @@ function fit_terminal(screen, force = false) {
   terminal_request(screen, 'resize', { cols, rows }).catch(() => { screen.size = ''; });
 }
 
-async function send_keys(screen, value, generation) {
+async function send_keys(queue, value, generation) {
   const chars = Array.from(value);
   for (let start = 0; start < chars.length; start += 1024) {
-    if (screen !== active_screen || !screen.writable || generation !== screen.generation) return;
-    const params = { data: chars.slice(start, start + 1024).join(''), seq: screen.seq + 1 };
+    if (!queue.writable || generation !== queue.generation) return;
+    const params = { data: chars.slice(start, start + 1024).join(''), seq: queue.seq + 1 };
     // 重试沿用同一序号。若服务端已接收但应答丢失，重试不会重复打字。
     let result;
     try {
-      result = await terminal_request(screen, 'input', params);
+      result = await terminal_request(queue, 'input', params);
     } catch (error) {
-      if (screen !== active_screen || !screen.writable || generation !== screen.generation) return;
-      result = await terminal_request(screen, 'input', params);
+      if (!queue.writable || generation !== queue.generation) return;
+      result = await terminal_request(queue, 'input', params);
     }
-    screen.seq = Math.max(screen.seq, result.seq);
+    queue.seq = Math.max(queue.seq, result.seq);
   }
 }
 
@@ -71,8 +84,9 @@ async function read_output(screen) {
       if (active_screen !== screen) return;
       after = res.next;
       const writable = res.writable && !screen.locked;
-      if (screen.writable && !writable) freeze_screen();
-      screen.seq = Math.max(screen.seq, res.seq);
+      if (screen.queue.writable && !writable) freeze_screen();
+      screen.queue.seq = Math.max(screen.queue.seq, res.seq);
+      screen.queue.writable = writable;
       const redraw = writable && (!screen.writable || res.gap);
       screen.writable = writable;
       term.options.disableStdin = !writable;
@@ -109,19 +123,22 @@ function show_terminal(item, locked) {
   term.loadAddon(fit);
   // 忽略终端输出携带的超链接、剪贴板和通知指令。
   for (const code of [8, 9, 52, 777]) term.parser.registerOscHandler(code, () => true);
-  const screen = { id: item.terminal_id, term, fit, locked, writable: false, seq: 0, generation: 0 };
+  const id = item.terminal_id;
+  if (!input_queues.has(id)) {
+    input_queues.set(id, { id, seq: item.seq, generation: 0, writable: false, writes: Promise.resolve() });
+  }
+  const queue = input_queues.get(id);
+  const screen = { id, term, fit, locked, writable: false, queue };
   active_screen = screen;
   term.open($('screen'));
   screen.observer = new ResizeObserver(() => fit_terminal(screen));
   screen.observer.observe($('screen'));
   fit_terminal(screen);
-  let writes = Promise.resolve();
   term.onData(data => {
     if (!screen.writable || screen.locked) return;
-    const generation = screen.generation;
-    writes = writes.then(() => send_keys(screen, data, generation)).catch(error => {
-      if (active_screen !== screen) return;
-      freeze_screen();
+    const generation = queue.generation;
+    queue.writes = queue.writes.then(() => send_keys(queue, data, generation)).catch(error => {
+      freeze_screen(queue);
       toast(error.message);
     });
   });

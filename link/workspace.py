@@ -5,7 +5,7 @@ from pathlib import Path
 
 from link import sessions
 from link.ported import locked, read_json, valid_key, write_json
-from link.terminal import TerminalManager
+from link.terminal import TerminalManager, host_alive
 
 ROUTES = {
     '/api/project/add', '/api/terminal/open', '/api/terminal/read',
@@ -78,10 +78,23 @@ def _join(server, data):
 
 
 def _release(store, session):
-    if session['role'] != 'private':
-        from link import native_wake
-        native_wake.unpublish(store, session['agent_id'])
-    sessions.leave_session(store, session['agent_id'])
+    try:
+        if session['role'] != 'private':
+            from link import native_wake
+            native_wake.unpublish(store, session['agent_id'])
+        sessions.leave_session(store, session['agent_id'])
+    except ValueError:
+        # 进程退出时 UI 与路由可能同时回收。仅忽略对方已经完成的解绑。
+        if sessions.get_session(store, session['agent_id']):
+            raise
+
+
+def recover_orphans(store):
+    """恢复时保留其他活跃宿主的终端，以及所有由原窗口持有的外部会话。"""
+    for session in sessions.list_sessions(store):
+        tid = session['terminal_id']
+        if tid and not host_alive(tid):
+            _release(store, session)
 
 
 def _sync_terminals(server, *, shutdown=False):

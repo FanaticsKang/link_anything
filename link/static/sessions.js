@@ -322,16 +322,29 @@ function paint_history() {
   const container = $('questions');
   const opened = new Set(Array.from(container.querySelectorAll('[open]'), detail => detail.dataset.id));
   container.replaceChildren();
+  const groups = new Map();
   for (const q of [...state.consultations].reverse()) {
+    const key = JSON.stringify([q.conversation_id, q.caller, q.agent_id, q.remote_user]);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).unshift(q);
+  }
+  for (const [key, turns] of groups) {
+    const q = turns.at(-1);
     const detail = el('details');
-    detail.dataset.id = q.id;
-    detail.open = opened.has(q.id);
-    const label = el('summary', '', q.cap);
-    label.append(el('small', '', stages[q.status] || q.status));
+    detail.dataset.id = key;
+    detail.open = opened.has(key);
+    const label = el('summary', '', q.cap + (turns.length > 1 ? ' · ' + turns.length + ' 轮' : ''));
+    const stage = q.direction === 'outgoing' && q.status === 'queued' ? '已送达' : stages[q.status] || q.status;
+    label.append(el('small', '', stage));
+    const caller = state.sessions.find(a => a.agent_id === q.caller);
     const provider = [...state.sessions, ...state.shared_agents].find(a => a.agent_id === q.agent_id);
-    detail.append(label, el('small', '', (provider?.name || q.agent_id) + ' · ' + q.conversation_id.slice(0, 8)),
-      el('p', '', q.body));
-    if (q.answer || q.reason) detail.append(el('p', 'answer', q.answer || q.reason));
+    const from = q.direction === 'incoming' ? q.remote_user : caller?.name || q.caller.slice(0, 8);
+    const to = (q.direction === 'outgoing' ? q.remote_user + ' / ' : '') + (provider?.name || q.agent_id.slice(0, 8));
+    detail.append(label, el('small', '', from + ' → ' + to + ' · ' + q.conversation_id.slice(0, 8)));
+    for (const turn of turns) {
+      detail.append(el('p', '', turn.body));
+      if (turn.answer || turn.reason) detail.append(el('p', 'answer', turn.answer || turn.reason));
+    }
     container.append(detail);
   }
   if (!container.childElementCount) container.append(el('p', 'empty', 'Agent 发起咨询后，问题、进度和回答会显示在这里。'));
@@ -339,6 +352,7 @@ function paint_history() {
 
 function paint() {
   if (!state) return;
+  sync_queues(state.terminals);
   items = state.terminals.map(t => ({ ...t, id: t.terminal_id, agent: state.sessions.find(a => a.terminal_id === t.terminal_id) }));
   for (const agent of state.sessions.filter(s => !s.terminal_id)) items.push({ ...agent, id: agent.agent_id, agent });
   for (const item of items) item.label = item.agent?.name || runtimes[item.runtime] + ' · ' + item.pid;

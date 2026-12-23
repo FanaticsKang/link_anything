@@ -79,6 +79,33 @@ def _spawn(root, argv, cols, rows, env):
         raise
 
 
+def _host_marker(tid, *, create=False):
+    """命名事件由宿主持有。进程异常退出时系统关闭句柄，路由可据此撤回失联终端。"""
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    name = 'Local\\link_anything_pty_' + tid
+    if create:
+        kernel.CreateEventW.restype = ctypes.c_void_p
+        handle = kernel.CreateEventW(None, 1, 0, ctypes.c_wchar_p(name))
+    else:
+        kernel.OpenEventW.restype = ctypes.c_void_p
+        handle = kernel.OpenEventW(0x100000, 0, ctypes.c_wchar_p(name))
+        if not handle and ctypes.get_last_error() == 2:
+            return None
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return ctypes.c_void_p(handle)
+
+
+def host_alive(tid):
+    if os.name != 'nt':
+        return True
+    handle = _host_marker(tid)
+    if handle is None:
+        return False
+    ctypes.windll.kernel32.CloseHandle(handle)
+    return True
+
+
 class _Terminal:
     def __init__(self, tid, project_id, runtime, client_id, pty, job):
         self.identity = dict(terminal_id=tid, project_id=project_id, runtime=runtime, pid=pty.pid)
@@ -90,10 +117,11 @@ class _Terminal:
         self.read_only = self.exited = False
         self.seq = self.cursor = self.chars = 0
         self.chunks = deque()
-        self.reader = threading.Thread(target=self._drain, daemon=True)
+        marker = _host_marker(tid, create=True) if os.name == 'nt' else None
+        self.reader = threading.Thread(target=self._drain, args=(marker,), daemon=True)
         self.reader.start()
 
-    def _drain(self):
+    def _drain(self, marker):
         try:
             while True:
                 data = self.pty.read(blocking=True)
@@ -111,6 +139,8 @@ class _Terminal:
             # ConPTY 的管道断开也可能表现为读取异常，不把终端内容写进日志。
             pass
         finally:
+            if marker:
+                ctypes.windll.kernel32.CloseHandle(marker)
             with self.changed:
                 self.exited = True
                 self.changed.notify_all()

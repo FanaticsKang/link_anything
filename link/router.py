@@ -264,9 +264,10 @@ def serve():
     store = Store(root)
     store.clear_stop()  # 上一次没被消费的停止标记：不清掉，循环第一轮就会退出
     store.reclaim_processing()
-    from link import native_ask, native_wake, relaylink
+    from link import native_ask, native_wake, relaylink, workspace
     native_mode = os.environ.get('LINK_WORKSPACE') == '1'
     native_ask.interrupt(store)
+    workspace.recover_orphans(store)
     relay = relaylink.Supervisor(store)
     next_check = 0.0
     from link import sync as sync_mod   # 懒加载：钩子热路径不付重链（见模块头）
@@ -292,6 +293,7 @@ def serve():
                     run_once(store)
                     if time.monotonic() >= next_check:
                         next_check = time.monotonic() + 1
+                        workspace.recover_orphans(store)
                         native_wake.sweep(store)
                     if not native_mode:
                         maybe_sweep(store, sweep_state)
