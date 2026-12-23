@@ -89,7 +89,8 @@ def card(store, user):
         if not users:
             continue
         fields = {key: session[key] for key in native_ask.CARD_FIELDS}
-        fields.update(allowed_users=users, availability='busy' if session['agent_id'] in busy else 'ready')
+        unavailable = session['agent_id'] in busy or native_ask.waiting_for_watch(store, session)
+        fields.update(allowed_users=users, availability='busy' if unavailable else 'ready')
         result.append(fields)
     return result
 

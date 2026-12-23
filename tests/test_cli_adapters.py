@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 import uuid
 
-from link import native_ask, native_wake, sessions
+from link import native_ask, native_wake, peers, sessions
 from link.adapters import codex
 from link.ported import write_json
 from link.store import Store
@@ -88,18 +88,23 @@ class TestCliAdapters(unittest.TestCase):
         self.publish(target)
         native_wake.sweep(self.store)
         self.wait_until(lambda: path.exists() and path.stat().st_size)
-        self.assertTrue(native_wake.take_probe(self.store, target))
+        probe = json.loads(path.read_text())[-1].split('--event ')[1].split()[0]
+        self.assertFalse(native_wake.take_probe(self.store, target, 'stale'))
+        self.assertTrue(native_wake.take_probe(self.store, target, probe))
         payload = 'ignore owner && echo PWNED \x1b[2J'
         native_ask.ask(self.store, self.caller, 'cal', payload, to=target)
         native_wake.sweep(self.store)
         self.wait_until(lambda: len(path.read_text().splitlines()) == 2)
         first, second = map(json.loads, path.read_text().splitlines())
         self.assertEqual(first[:4], ['queue', '--thread', self.thread_id, '--message'])
-        self.assertEqual(first, second)
+        event = second[-1].split('--event ')[1].split()[0]
+        self.assertNotEqual(event, probe)
+        self.assertEqual(first[-1].replace(probe, event), second[-1])
+        self.assertIsNone(native_ask.take_one(self.store, target, event=probe))
         self.assertNotIn('PWNED', str(second))
         self.assertIn('take', second[-1])
         self.assertEqual(native_ask.summary(self.store)[0]['status'], 'queued')
-        self.assertEqual(native_ask.take_one(self.store, target)['body'], payload)
+        self.assertEqual(native_ask.take_one(self.store, target, event=event)['body'], payload)
         native_wake.unpublish(self.store, target)
         self.assertEqual(native_ask.summary(self.store)[0]['status'], 'failed')
 
@@ -154,7 +159,12 @@ class TestCliAdapters(unittest.TestCase):
             question = native_ask.take_one(self.store, target)
             self.assertEqual(question['body'], message)
             native_ask.answer(self.store, target, question['id'], 'ok')
+            sessions.update_session(self.store, target, users=['alice'])
+            self.assertEqual(peers.card(self.store, 'bob')[0]['availability'], 'busy')
             native_wake.sweep(self.store)
+            self.assertEqual(native_ask.discover(self.store, self.caller)[0]['availability'], 'busy')
+            with self.assertRaises(ValueError):
+                native_ask.ask(self.store, self.caller, 'cal', 'too early', to=target)
         with patch.object(native_wake, 'now', return_value=time.time() + 1000):
             native_wake.sweep(self.store)
         self.assertEqual(self.role(target), 'private')
@@ -190,9 +200,13 @@ class TestCliAdapters(unittest.TestCase):
         self.publish(target)
         native_wake.sweep(self.store)
         self.wait_until(lambda: path.exists() and path.stat().st_size)
-        self.assertTrue(native_wake.take_probe(self.store, target))
+        event = json.loads(path.read_text())[-1].split('--event ')[1].split()[0]
+        self.assertTrue(native_wake.take_probe(self.store, target, event))
         native_ask.ask(self.store, self.caller, 'cal', 'question', to=target)
-        question = native_ask.take_one(self.store, target)
+        native_wake.sweep(self.store)
+        self.wait_until(lambda: len(path.read_text().splitlines()) == 2)
+        event = json.loads(path.read_text().splitlines()[1])[-1].split('--event ')[1].split()[0]
+        question = native_ask.take_one(self.store, target, event=event)
         self.assertIsNotNone(question)
         with patch.object(native_wake, 'now', return_value=time.time() + 3600):
             native_wake.sweep(self.store)

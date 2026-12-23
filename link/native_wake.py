@@ -133,7 +133,25 @@ def watch(store, agent_id: str, timeout: float, *, once: bool = False) -> str:
                 write_json(path, state)
 
 
-def take_probe(store, agent_id) -> bool:
+def waiting_for_watch(store, session):
+    if not session or session['runtime'] == 'codex':
+        return False
+    state = read_json(_path(store, session['agent_id']), {})
+    return bool(state and not _listening(state))
+
+
+def matches_question(store, agent_id, question, event):
+    """领取方持有 native 锁。排队通知仅对其原始授权和问题生效。"""
+    session = sessions.get_session(store, agent_id)
+    state = read_json(_path(store, agent_id), {})
+    if session['runtime'] != 'codex' or not state:
+        return event is None
+    return bool(event and state.get('event') == event and state.get('sent')
+                and state.get('question') == question['ask']
+                and state.get('revision') == question['revision'] and state['deadline'] > now())
+
+
+def take_probe(store, agent_id, event=None) -> bool:
     """只能由已绑定的会话执行。后台任务必须再次上线，才可发布名片。"""
     with locked(store.root / 'native'):
         session = sessions.get_session(store, agent_id)
@@ -141,6 +159,8 @@ def take_probe(store, agent_id) -> bool:
             return False
         path = _path(store, agent_id)
         state = read_json(path, {})
+        if session['runtime'] == 'codex' and (not event or event != state.get('event')):
+            return False
         if (state.get('revision') != session['revision'] or not state.get('sent')
                 or state['deadline'] <= now() or state.get('taken')):
             return False
@@ -159,7 +179,7 @@ def _queue(store, agent_id, revision, event):
         if state.get('revision') != revision or state.get('event') != event:
             return
         thread_id = sessions.native_id(store, agent_id)
-    if codex.notify(thread_id, prefix(store, 'codex')) != 'notified':
+    if codex.notify(thread_id, prefix(store, 'codex'), event) != 'notified':
         _withdraw(store, agent_id, '原线程通知失败，请检查 Codex 队列及权限', revision)
 
 

@@ -38,6 +38,11 @@ def _private(store, caller):
         raise ValueError('A private task session is required.')
 
 
+def waiting_for_watch(store, session):
+    from link import native_wake
+    return native_wake.waiting_for_watch(store, session)
+
+
 def _cards(store, caller):
     _private(store, caller)
     busy = {r['agent_id'] for r in records(store)
@@ -47,7 +52,8 @@ def _cards(store, caller):
         if target['role'] != 'serving':
             continue
         card = {k: target[k] for k in CARD_FIELDS}
-        card.update(owner_id='', availability='busy' if target['agent_id'] in busy else 'ready')
+        unavailable = target['agent_id'] in busy or waiting_for_watch(store, target)
+        card.update(owner_id='', availability='busy' if unavailable else 'ready')
         cards.append(card)
     return cards + peers.directory(store)
 
@@ -68,19 +74,23 @@ def discover(store, caller: str, query: str = '') -> list[dict]:
         query = query.strip().casefold()
         matches = [card for card in _cards(store, caller) if any(
             query in text.casefold() for text in (card['name'], card['description'], *card['capabilities']))]
-        if not matches:
-            return []
-        # 仅更新本次展示过的名片。查询其他能力时保留原来选中的目标。
-        path = _discovery_path(store, caller)
-        known = read_json(path, {})
-        state = peers.state(store) if any(card['owner_id'] for card in matches) else {}
-        current = {}
-        for card in matches:
-            agent_id = card['agent_id']
-            # 同一编号对应多张名片时不可依靠返回顺序选人。
-            current[agent_id] = None if agent_id in current else _identity(card, state)
-        write_json(path, known | current)
+        _remember(store, caller, matches)
         return matches
+
+
+def _remember(store, caller, matches):
+    if not matches:
+        return
+    # 仅更新本次展示过的名片。查询其他能力时保留原来选中的目标。
+    path = _discovery_path(store, caller)
+    known = read_json(path, {})
+    state = peers.state(store) if any(card['owner_id'] for card in matches) else {}
+    current = {}
+    for card in matches:
+        agent_id = card['agent_id']
+        # 同一编号对应多张名片时不可依靠返回顺序选人。
+        current[agent_id] = None if agent_id in current else _identity(card, state)
+    write_json(path, known | current)
 
 
 def _check_body(body, limit):
@@ -107,6 +117,7 @@ def ask(store, caller, cap, body, *, to=None, conversation=None, timeout=0) -> d
         if not choices:
             raise ValueError('Target or capability unavailable.')
         if len(choices) > 1:
+            _remember(store, caller, choices)
             return {'status': 'ambiguous', 'candidates': choices}
         target = choices[0]
         owner = target['owner_id']
@@ -116,7 +127,8 @@ def ask(store, caller, cap, body, *, to=None, conversation=None, timeout=0) -> d
             agent_id = target['agent_id']
             if agent_id in known and known[agent_id] != _identity(target, state):
                 raise ValueError('Target changed. Run discover again before asking.')
-        if owner and target['availability'] != 'ready':
+        if target['availability'] != 'ready' and (owner or waiting_for_watch(
+                store, sessions.get_session(store, target['agent_id']))):
             raise ValueError('Target is busy.')
         rec = dict(ask=uuid.uuid4().hex, id=uuid.uuid4().hex, caller=caller, cap=cap,
                    conversation_id=conversation or uuid.uuid4().hex, agent_id=target['agent_id'],
@@ -165,10 +177,13 @@ def pending(store, agent_id) -> bool:
         return next_pending(store, agent_id) is not None
 
 
-def take_one(store, agent_id: str) -> dict | None:
+def take_one(store, agent_id: str, event=None) -> dict | None:
     with locked(store.root / 'native'):
         rec = next_pending(store, agent_id)
         if not rec:
+            return None
+        from link import native_wake
+        if not native_wake.matches_question(store, agent_id, rec, event):
             return None
         # 不同远端用户可以使用相同的消息编号，给本机回答命令分配独立编号。
         claim_id = uuid.uuid4().hex if rec['direction'] == 'incoming' else rec['id']

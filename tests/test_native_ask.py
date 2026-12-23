@@ -262,3 +262,16 @@ class TestNativeAsk(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'discover'):
                 self.question()
             self.assertEqual(native_ask.records(self.store), [])
+
+    def test_ambiguous_candidates_pin_remote_identity(self):
+        card = dict(agent_id='remote', owner_id='bob', name='标定', description='V3',
+                    revision='r1', availability='ready', capabilities=['extrinsics'])
+        state = {'connected': True, 'user_id': 'alice', 'url': 'https://example.test'}
+        with mock.patch('link.peers.directory', return_value=[card]), \
+                mock.patch('link.peers.state', return_value=state):
+            answer = native_ask.ask(self.store, self.caller, 'extrinsics', '方向？')
+            self.assertEqual(answer['status'], 'ambiguous')
+            card['owner_id'] = 'carol'
+            with self.assertRaisesRegex(ValueError, 'discover'):
+                native_ask.ask(self.store, self.caller, 'extrinsics', '方向？', to='remote')
+            self.assertEqual(native_ask.records(self.store), [])

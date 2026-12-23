@@ -123,3 +123,40 @@ class TestRelayLink(unittest.TestCase):
         self.assertEqual(ack['ref'], retry['id'])
         remote_ask.receive(self.b, [ack | {'from': 'alice'}])
         self.assertEqual(remote_ask.pending(self.b), [])
+
+    def test_lost_ack_after_leave(self):
+        answer = self.deliver()
+        remote_ask.receive(self.a, [answer])
+        remote_ask.confirm(self.a, remote_ask.pending(self.a))
+        sessions.leave_session(self.a, self.caller)
+        remote_ask.receive(self.a, [answer | {'body': 'wrong'}, answer | {'ticket': 'bad'}])
+        self.assertEqual(remote_ask.pending(self.a), [])
+        remote_ask.receive(self.a, [answer])
+        ack, = remote_ask.pending(self.a)
+        self.assertEqual((ack['kind'], ack['ref']), ('ack', answer['id']))
+        self.assertNotIn('body', ack)
+        self.assertEqual(len(native_ask.records(self.a)), 1)
+
+    def test_busy_watcher_preserves_reply_and_refuses_new_request(self):
+        from link.ported import write_json
+        answer = self.deliver()
+        write_json(self.b.root / 'native' / 'listeners' / (self.target + '.json'),
+                   dict(revision=self.ask['revision'], rearming=True, until=0))
+        remote_ask.receive(self.b, [self.ask | {'id': 'q2', 'ticket': 'q2.proof'}])
+        self.assertEqual(len(native_ask.records(self.b)), 1)
+        self.assertTrue(any(msg['id'] == answer['id'] for msg in remote_ask.pending(self.b)))
+
+    def test_lost_rejection_ack_after_leave(self):
+        remote_ask.receive(self.b, [self.ask])
+        native_ask.take_one(self.b, self.target)
+        native_ask.interrupt(self.b)
+        reply = next(m for m in remote_ask.pending(self.b) if m['kind'] == 'reject') | {'from': 'bob'}
+        remote_ask.receive(self.a, [reply])
+        remote_ask.confirm(self.a, remote_ask.pending(self.a))
+        sessions.leave_session(self.a, self.caller)
+        remote_ask.receive(self.a, [reply | {'reason': 'different'}, reply | {'revision': 'old'}])
+        self.assertEqual(remote_ask.pending(self.a), [])
+        remote_ask.receive(self.a, [reply])
+        ack, = remote_ask.pending(self.a)
+        self.assertEqual((ack['kind'], ack['ref']), ('ack', reply['id']))
+        self.assertNotIn('body', ack)

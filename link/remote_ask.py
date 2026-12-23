@@ -47,7 +47,8 @@ def _receive_ask(store, state, item, records):
     if rec is None:
         rec = dict(fields, direction='incoming', remote_user=sender, caller=sender, ask=uuid.uuid4().hex,
                    user_id=state['user_id'], center_url=state['url'], ts=now(), status='queued', answer='')
-        if not _serving(store, rec):
+        if not _serving(store, rec) or native_ask.waiting_for_watch(
+                store, sessions.get_session(store, rec['agent_id'])):
             return
         records.append(rec)
     elif (not _same_account(rec, state) or not _serving(store, rec)
@@ -74,15 +75,16 @@ def _receive_reply(store, state, item, records, directory):
         if (not item['ticket'].startswith(rec['id'] + '.') or rec.get('ticket', item['ticket']) != item['ticket']
                 or item.get('ref', rec['id']) != rec['id']):
             continue
-        caller = sessions.get_session(store, rec['caller'])
-        if not caller or caller['role'] != 'private' or not _visible(rec, directory):
-            return
         if rec['status'] not in native_ask.ACTIVE:
             repeated = (kind == 'answer' and rec.get('answer_id') == item['id'] and rec['answer'] == item['body']
-                        or kind == 'reject' and rec.get('reject_id') == item['id'])
-            if repeated:
+                        or kind == 'reject' and rec.get('reject_id') == item['id']
+                        and rec['reason'] == item['reason'])
+            if repeated and rec.get('ticket') == item['ticket']:
                 rec['ack_id'] = uuid.uuid4().hex
                 native_ask.save(store, rec)
+            return
+        caller = sessions.get_session(store, rec['caller'])
+        if not caller or caller['role'] != 'private' or not _visible(rec, directory):
             return
         rec['ticket'] = item['ticket']
         if kind == 'answer':
@@ -149,7 +151,8 @@ def _messages(store, rec, directory):
     if incoming:
         if not _serving(store, rec):
             return
-    elif not _outgoing(store, rec, directory):
+    # 已持久化回件的确认与提问者是否仍在线无关，重发确认不再交付正文。
+    elif rec['status'] in native_ask.ACTIVE and not _outgoing(store, rec, directory):
         return
     base = dict(to=rec['remote_user'], agent_id=rec['agent_id'],
                 revision=rec['revision'], reply_id=rec['reply_id'])

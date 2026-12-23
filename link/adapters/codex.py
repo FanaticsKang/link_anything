@@ -18,11 +18,11 @@ def available(thread_id):
         return False
 
 
-def notify(thread_id, command):
+def notify(thread_id, command, event):
     if not available(thread_id):
         return 'unavailable'
     message = ('Only after owner work has ended, check the local Link inbox in this session. '
-               f'Run in PowerShell: {command} take --json')
+               f'Run in PowerShell: {command} take --event {event} --json')
     try:
         result = subprocess.run(
             [*launch_argv(), 'queue', '--thread', thread_id, '--message', message],
