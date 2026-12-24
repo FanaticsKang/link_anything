@@ -48,15 +48,25 @@ def _codex_catalog():
     if not isinstance(entries, dict) or not isinstance(current, str):
         raise ValueError('Codex 供应商配置格式错误')
 
-    def option(key, label, provider, model, extra=None):
+    def option(key, label, provider, model, profile=None):
+        profile = profile or {}
+        extra = profile.get('model_providers', {}).get(provider)
         entry = entries.get(provider, {})
         if not isinstance(entry, dict) or not isinstance(extra or {}, dict):
             raise ValueError('Codex 供应商定义格式错误')
         entry = {**entry, **(extra or {})}
         if not isinstance(model, str):
             raise ValueError('Codex 模型格式错误')
+        account = None
+        if provider == 'openai' or entry.get('requires_openai_auth'):
+            try:
+                auth = read_json(root / 'auth.json', {})
+                account = (auth.get('tokens') or {}).get('account_id')
+            except (ValueError, OSError, AttributeError):
+                raise ValueError('无法核对 Codex 账号') from None
         identity = [str(root), entry.get('base_url'), entry.get('env_key'), entry.get('wire_api'),
-                    entry.get('requires_openai_auth'), config.get('openai_base_url')]
+                    entry.get('requires_openai_auth'), profile.get('openai_base_url', config.get('openai_base_url')),
+                    account, os.environ.get('OPENAI_BASE_URL')]
         return _option(key, label, provider, model, identity)
 
     yield option('default', 'CLI 默认', current, config.get('model', ''))
@@ -71,9 +81,8 @@ def _codex_catalog():
             profile = tomllib.loads(path.read_text(encoding='utf-8-sig'))
             provider = profile.get('model_provider', current)
             model = profile.get('model', config.get('model', '') if provider == current else '')
-            extra = profile.get('model_providers', {}).get(provider)
             if isinstance(provider, str) and MODEL_ID.fullmatch(provider):
-                yield option('profile:' + name, name + ' · ' + provider, provider, model, extra)
+                yield option('profile:' + name, name + ' · ' + provider, provider, model, profile)
         except (OSError, ValueError, TypeError, AttributeError):
             continue
 
@@ -147,7 +156,30 @@ def resolve(runtime, choice, entries=None):
     raise ValueError('供应商配置已更改或删除，请检查原配置')
 
 
-def _claude_args(folder, selection, env):
+def check_claude(selection, project=None):
+    """Claude 会合并各层设置。阻止不匹配的旧凭据或模型别名流入目标进程。"""
+    if not selection or selection['id'] == 'default':
+        return
+    root = _home('CLAUDE_CONFIG_DIR', '.claude')
+    path = root / (selection['label'] + '.settings.json')
+    files = [root / 'settings.json']
+    if project:
+        files.extend(project / '.claude' / name for name in ('settings.json', 'settings.local.json'))
+    try:
+        values = read_json(path)['env']
+        for file in files:
+            data = read_json(file, {})
+            existing = data.get('env', {})
+            if (data.get('apiKeyHelper') or any(existing.get(k) for k in CLAUDE_CLOUD)
+                    or any(existing.get(k) and not values.get(k) for k in CLAUDE_KEYS)
+                    or any(existing.get(k) and k not in values for k in CLAUDE_ENV if k != CLAUDE_MODEL)):
+                raise ValueError()
+    except (ValueError, OSError, AttributeError, TypeError, KeyError):
+        raise ValueError('Claude Code 设置冲突，请检查认证类型、云服务和模型别名') from None
+    return path
+
+
+def _claude_args(folder, selection, env, project):
     model = ''
     args = []
     if selection and selection['id'] != 'default':
@@ -158,8 +190,7 @@ def _claude_args(folder, selection, env):
         if any(env.get(k) == '1' for k in CLAUDE_CLOUD):
             raise ValueError('Claude Code 当前云服务与所选接口冲突')
         # Claude 用户设置的 env 可覆盖继承值，目标文件需同时作为本次命令行设置。
-        root = _home('CLAUDE_CONFIG_DIR', '.claude')
-        args.extend(['--settings', str(root / (selection['label'] + '.settings.json'))])
+        args.extend(['--settings', str(check_claude(selection, project))])
         for key in CLAUDE_ENV:
             env[key] = source.get(key, '')
         model = selection['model']
@@ -179,7 +210,7 @@ def _claude_args(folder, selection, env):
     return args
 
 
-def prepare(runtime, argv, env, folder, selection, resume_id):
+def prepare(runtime, argv, env, folder, selection, resume_id, project=None):
     """组装本次启动参数。原生 UUID 始终作为单独参数传给 CLI。"""
     args = list(argv)
     if selection:
@@ -192,7 +223,7 @@ def prepare(runtime, argv, env, folder, selection, resume_id):
         if selection['model']:
             args.extend(['--model', selection['model']])
     elif runtime == 'claude':
-        args.extend(_claude_args(folder, selection, env))
+        args.extend(_claude_args(folder, selection, env, project))
     elif runtime == 'dsh':
         from link.adapters import dsh_provider
         args.extend(dsh_provider.prepare(folder, selection if selection and selection['provider'] else None))

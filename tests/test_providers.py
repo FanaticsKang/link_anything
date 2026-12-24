@@ -74,6 +74,24 @@ class ProviderConfigTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             providers.resolve('claude', dict(choice, id='../work'))
 
+    def test_conflicting_claude_user_settings(self):
+        for key in ('ANTHROPIC_API_KEY', 'CLAUDE_CODE_USE_VERTEX', 'ANTHROPIC_DEFAULT_OPUS_MODEL'):
+            (self.root / 'settings.json').write_text(json.dumps({'env': {key: '1'}}))
+            with self.assertRaisesRegex(ValueError, '冲突'):
+                providers.prepare('claude', ['claude'], {}, self.root, providers.catalog('claude')[1], '')
+
+    def test_codex_account_or_profile_moved(self):
+        profile = self.root / 'work.config.toml'
+        profile.write_text('openai_base_url="https://one.invalid"')
+        old = providers.catalog('codex')[-1]
+        profile.write_text('openai_base_url="https://two.invalid"')
+        with self.assertRaises(ValueError):
+            providers.resolve('codex', old)
+        old = providers.catalog('codex')[-1]
+        (self.root / 'auth.json').write_text('{"tokens":{"account_id":"other"}}')
+        with self.assertRaises(ValueError):
+            providers.resolve('codex', old)
+
     def test_broken_config_does_not_leak(self):
         self.settings.write_text('{"env": "secret"}')
         self.assertEqual(len(providers.catalog('claude')), 1)
