@@ -133,6 +133,125 @@ function launch(runtime) {
   return open_terminal('open', { project_id, runtime });
 }
 
+function provider_label(choice, runtime) {
+  if (!choice) return 'CLI 默认';
+  if (choice.id === 'default' && runtime === 'codex' && choice.provider) return '默认 · ' + choice.provider;
+  return choice.label;
+}
+
+async function switch_provider(item, action, request_id, choice) {
+  const queue = input_queues.get(item.id);
+  if (action === 'switch') await queue.writes;
+  if (queue !== active_screen?.queue || queue.process_generation !== item.generation) {
+    throw new Error('终端状态已更新，请重新选择');
+  }
+  if (action === 'switch') {
+    if (!active_screen.writable) throw new Error('当前页面没有输入权');
+    if (terminal_menu(chat_lines(active_screen))) throw new Error('请先到终端完成授权或选择');
+    freeze_screen(queue);
+  }
+  await terminal_request(queue, 'switch', { action, request_id, choice, seq: queue.seq, confirmed: true });
+  if (action === 'switch') $('dialog').close();
+  await refresh();
+}
+
+async function provider_menu(runtime, item) {
+  if (!active_project()) return add_project(() => provider_menu(runtime));
+  const pid = project_id, focus = current;
+  const params = item ? { terminal_id: item.id, client_id } : { runtime };
+  const { choices, reason, hint } = await api('terminal/providers', params);
+  if (pid !== project_id || focus !== current || $('dialog').open) return;
+  if (reason || !choices.length) return toast(reason || '没有可用的供应商');
+  const selected = item?.selection;
+  if (selected && !choices.some(c => c.id === selected.id && c.stamp === selected.stamp)) {
+    return toast('原供应商配置已变更，请先恢复原配置');
+  }
+  const request_id = crypto.randomUUID();
+  let model;
+  function get_choice() {
+    const { id, stamp } = choices.find(c => c.id === provider.value);
+    return { id, stamp, model: model.value.trim() };
+  }
+  function unchanged(choice) {
+    return selected && choice.id === selected.id && choice.stamp === selected.stamp && choice.model === selected.model;
+  }
+  modal(runtimes[runtime] + ' · ' + (item ? '切换供应商' : '新建会话'), item ? '切换' : '启动', async () => {
+    const choice = get_choice();
+    if (unchanged(choice)) return $('dialog').close();
+    if (item && !agree.checked) {
+      update_confirmation();
+      throw new Error('请确认终端状态后再切换');
+    }
+    if (item) return switch_provider(item, 'switch', request_id, choice);
+    await open_terminal('open', { project_id: pid, runtime, choice });
+    $('dialog').close();
+  });
+  if (item) explain('当前使用 ' + [provider_label(selected, runtime), selected?.model].filter(Boolean).join(' · '));
+  if (hint) explain(hint);
+  const provider = field('供应商', selected?.id || choices[0].id, '', '',
+    choices.map(c => [c.id, provider_label(c, runtime)]));
+  provider.id = 'provider-choice';
+  if (item && runtime === 'codex') {
+    for (const option of provider.options) option.disabled = option.value !== selected?.id;
+  }
+  const slot = el('div');
+  $('fields').append(slot);
+  const confirmation = el('div', 'provider-confirm');
+  const agree = el('input');
+  function update_confirmation() {
+    confirmation.hidden = unchanged(get_choice());
+    agree.checked = false;
+    agree.required = !confirmation.hidden;
+    setText($('apply'), confirmation.hidden ? '完成' : '切换');
+  }
+  provider.onchange = () => {
+    const target = choices.find(c => c.id === provider.value);
+    const value = target.id === selected?.id ? selected.model : target.model;
+    const options = target.models.length ? target.models.map(id => [id, id]) : null;
+    if (options && value && !target.models.includes(value)) options.unshift([value, value]);
+    model = field('模型', value, '填写模型 ID', 'text', options);
+    model.id = 'provider-model';
+    slot.replaceChildren(model.parentElement);
+    slot.hidden = target.id === 'default' && runtime !== 'codex' && !options;
+    model.required = target.id !== 'default' || !!target.model;
+    if (!model.required) model.placeholder = '留空使用 CLI 默认模型';
+    if (item) {
+      model.oninput = update_confirmation;
+      update_confirmation();
+    }
+  };
+  if (item) {
+    const note = (runtime === 'dsh' ? '在原进程中切换。' : '将重启此终端并恢复原会话。') +
+      '后续请求和相关对话上下文将发往所选供应商。';
+    const label = el('label', 'check');
+    agree.type = 'checkbox';
+    label.append(agree, '已完成终端授权和选择，原生输入框已清空' + (runtime === 'dsh' ? '' : '，本轮已结束'));
+    confirmation.append(el('p', '', note), label);
+    $('fields').append(confirmation);
+  }
+  provider.onchange();
+  provider.focus();
+}
+
+function provider_tools(tools, item, busy) {
+  if (!item.switching && !item.exited) {
+    const title = [provider_label(item.selection, item.runtime), item.selection?.model,
+      !item.verified && item.selection ? '待确认' : ''].filter(Boolean).join(' · ');
+    const menu = button('供应商 · ' + title, () => provider_menu(item.runtime, item), 'provider-menu');
+    menu.id = 'session-provider';
+    menu.disabled = busy || item.read_only;
+    menu.title = menu.disabled ? '共享期间不可切换供应商' : title;
+    tools.append(menu);
+  }
+  if (item.switch_state === 'waiting') {
+    tools.append(button('取消等待', () => switch_provider(item, 'cancel', item.request_id)));
+  }
+  if (item.switch_state === 'recovery_failed') {
+    tools.append(button('重试恢复原会话', () => switch_provider(item, 'retry', crypto.randomUUID()), 'accent'),
+      button('移除终端', () => end_session({ ...item, exited: true }), 'danger'));
+  }
+}
+
 function restart_terminal(item, resume_id = '') {
   return open_terminal('restart', { terminal_id: item.terminal_id, resume_id });
 }
@@ -257,7 +376,7 @@ function end_session(item) {
   const action = external ? '解除绑定' : item.exited ? '移除终端' : '结束进程';
   modal(action, action, async () => {
     if (external) await manage('leave', item.agent);
-    else await api('terminal/close', { terminal_id: item.terminal_id });
+    else await api('terminal/close', { terminal_id: item.terminal_id, generation: item.generation });
     $('dialog').close();
     close_tab(item.id);
     await refresh();
@@ -322,11 +441,17 @@ function paint_start() {
     project.available ? '选择 Agent 开始对话' : '项目目录已失效，请检查原路径';
   $('runtimes').replaceChildren();
   for (const [id, title] of Object.entries(runtimes)) {
+    const group = el('div', 'runtime-row');
     const btn = button(title, () => launch(id), 'runtime ' + id, id);
     btn.append(icon('arrow'));
-    btn.disabled = !!project && !project.available;
+    const menu = button('供应商', () => provider_menu(id), 'provider-menu');
+    menu.dataset.provider = id;
+    menu.title = '为新的 ' + title + ' 会话选择供应商';
+    menu.setAttribute('aria-label', menu.title);
+    btn.disabled = menu.disabled = !!project && !project.available;
     btn.dataset.runtime = id;
-    $('runtimes').append(btn);
+    group.append(btn, menu);
+    $('runtimes').append(group);
   }
 }
 
@@ -336,9 +461,10 @@ function paint_session(item) {
   const tools = $('tools');
   tools.replaceChildren(el('span', 'badge ' + (agent?.role || ''), item.exited ? '已退出' : agent ? roles[agent.role] : '未接入'),
     el('span', 'path', active_project()?.name || ''), el('span', 'spacer'));
+  if (item.terminal_id) provider_tools(tools, item, busy);
   if (item.exited && item.terminal_id) {
     tools.append(button('重启并恢复会话', () => resume_terminal(item), 'accent'));
-  } else {
+  } else if (!item.switching) {
     if (!agent) {
       tools.append(button('接入 Link', () => join_instructions({ project_id, terminal_id: item.terminal_id,
         runtime: item.runtime }), 'accent'));
@@ -352,8 +478,14 @@ function paint_session(item) {
       if (item.terminal_id) tools.append(button('解除绑定', () => manage('leave', agent)));
     }
   }
-  if (!busy) tools.append(button(item.exited ? '移除终端' : item.terminal_id ? '结束进程' : '解除绑定',
+  if (!busy && !item.switching) tools.append(button(item.exited ? '移除终端' : item.terminal_id ? '结束进程' : '解除绑定',
     () => end_session(item), 'danger'));
+  if (item.switch_message) {
+    const note = el('div', 'provider-note', item.switch_message);
+    note.setAttribute('role', 'status');
+    note.classList.toggle('warn', ['failed', 'restored', 'recovery_failed'].includes(item.switch_state));
+    tools.append(note);
+  }
   const reason = agent?.listener?.reason;
   if (reason || busy) {
     const count = state.consultations.filter(q => q.agent_id === agent.agent_id && q.status === 'queued').length;
@@ -362,7 +494,7 @@ function paint_session(item) {
   $('screen').hidden = !item.terminal_id;
   $('views').hidden = !item.terminal_id;
   $('outside').hidden = !!item.terminal_id;
-  if (item.terminal_id) return show_terminal(item, busy || item.read_only);
+  if (item.terminal_id) return show_terminal(item, busy || item.read_only || item.switching);
   close_screen();
   $('outside').replaceChildren(icon('external'), el('h2', '', item.label),
     el('p', '', '在原终端操作'), el('p', '', active_project()?.root || ''));

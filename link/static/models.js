@@ -49,7 +49,10 @@ function current_model(runtime, rows) {
   // 窄窗口会在分隔点后换行。只取提示符下面的首个状态字段，防止把路径当成模型。
   const footer = rows.slice(prompt + 1, prompt + 5).find(row => row.trim() && !/^\s*(?:[─╰]|\d+\/[\d.]+[KM])/i.test(row));
   if (!footer || !footer.includes(' ·') || /for shortcuts|^\s*(?:~|[A-Za-z]:\\|\/)/.test(footer)) return;
-  const model = footer.split(' ·')[0].trim();
+  const [first, second] = footer.trim().split(/\s+·\s*/);
+  // 工作台用「会话 ID · 模型」核验 Codex 恢复。保留原生「模型 · 目录」的识别。
+  if (runtime === 'codex' && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(first)) return second || undefined;
+  const model = first;
   if (runtime === 'dsh') return model;
   return model.replace(/ (default|minimal|low|medium|high|xhigh|extra high|max|ultra)$/i, '');
 }

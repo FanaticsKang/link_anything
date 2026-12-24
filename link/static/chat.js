@@ -112,7 +112,23 @@ function chat_turns(chat, lines) {
     output.push(line.replace(/^\s*[●•]\s+/, ''));
   }
   flush();
+  if (chat.previous?.length) {
+    // 恢复后的 CLI 可能回放历史。只拼接尚未显示的部分，不把旧对话写回终端。
+    const previous = chat.previous;
+    for (let i = 0; i < previous.length; i++) {
+      if (previous.length - i > turns.length) continue;
+      if (previous.slice(i).every((turn, j) =>
+        turn.role === turns[j].role && turn.text === turns[j].text)) {
+        return previous.concat(turns.slice(previous.length - i));
+      }
+    }
+    return previous.concat(turns);
+  }
   return turns;
+}
+
+function terminal_menu(lines) {
+  return lines.slice(-4).some(line => /\bEnter\b.*\bEsc\b|\bEsc\b.*\bEnter\b|\bEnter to confirm\b/i.test(line));
 }
 
 function render_chat(screen) {
@@ -126,9 +142,12 @@ function render_chat(screen) {
   const log = $('transcript');
   const pinned = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
   const lines = chat_lines(screen);
-  screen.menu = lines.slice(-4).some(line => /\bEnter\b.*\bEsc\b|\bEsc\b.*\bEnter\b|\bEnter to confirm\b/i.test(line));
+  screen.menu = terminal_menu(lines);
   update_composer(screen);
-  const turns = chat_turns(screen.queue.chat, lines);
+  const chat = screen.queue.chat;
+  // 等待期间继续显示回答，只有正在退出的旧进程可能清屏，此时保留最后展示的内容。
+  const turns = screen.retiring && chat.displayed ? chat.displayed : chat_turns(chat, lines);
+  chat.displayed = turns.slice(-200);
   const runtime = screen.runtime;
   const rows = turns.map(({ role, text }, index) => [index, role + text, () => {
     const row = el('div', 'chat-row chat-' + role);
@@ -256,6 +275,7 @@ async function submit_chat() {
   try {
     if (!await queue_input(screen.queue, data, () => confirm_paste(screen, text))) return;
     chat.history = chat_turns(chat, before).slice(-199);
+    chat.previous = null;
     chat.history.push({ role: 'user', text });
     chat.before = before;
     chat.draft = '';

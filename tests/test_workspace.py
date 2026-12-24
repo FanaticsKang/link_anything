@@ -95,6 +95,23 @@ sys.stdin.read()
                 info.update(read_only=False)
                 self.assertEqual(self.call(route, data), {'quota': '本周 剩余 51%'})
 
+    def test_codex_quota_respects_provider_and_generation(self):
+        route = '/api/terminal/codex-quota'
+        data = dict(terminal_id='demo', generation=1)
+        info = dict(runtime='codex', exited=False, read_only=False, generation=1, switching=False)
+        with patch.object(self.server.terminals, 'info', return_value=info), \
+                patch.object(codex, 'read_quota', return_value='default') as account:
+            for key in ('provider:work', 'profile:work', 'default'):
+                info['selection'] = dict(id=key, provider='work')
+                self.assertEqual(self.call(route, data), {'quota': ''})
+            info['selection'] = dict(id='default', provider='openai')
+            self.call(route, dict(data, generation=0), 409)
+            info['switching'] = True
+            self.call(route, data, 409)
+            account.assert_not_called()
+            info['switching'] = False
+            self.assertEqual(self.call(route, data), {'quota': 'default'})
+
     def test_codex_quota_windows_and_credits(self):
         bucket = dict(primary=dict(windowDurationMins=300, usedPercent=100),
                       secondary=dict(windowDurationMins=10080, usedPercent=0),
@@ -342,6 +359,132 @@ class TestWorkspacePage(UiChromeCase):
         # 页面用例默认走终端回退路径，绝不读取测试机上的真实账号。
         self.account_quota = self.enterContext(patch.object(codex, 'read_quota', return_value=''))
 
+    def test_provider_menu(self):
+        self.open_project()
+        self.assertEqual(len(self.texts('[data-provider]')), 3)
+        home = Path(self._tmp.name)
+        (home / 'config.toml').write_text('model="base"\n[model_providers.work]\nname="Work"')
+        script = "import sys; print('ARGS|' + '|'.join(sys.argv[1:])); input()"
+        with patch.dict('os.environ', {'CODEX_HOME': str(home)}), \
+                patch('link.terminal.launch_argv', return_value=[sys.executable, '-u', '-c', script]):
+            self.click('[data-provider=codex]')
+            self.wait("!!$('provider-choice')")
+            self.js("$('provider-choice').value = 'provider:work'; $('provider-choice').onchange()")
+            self.js("$('provider-model').value = 'work-model'")
+            self.click('#apply')
+            self.wait("$('transcript').innerText.includes('work-model') && !$('dialog').open")
+            self.assertIn('待确认', self.js("$('session-provider').textContent"))
+            self.assertEqual(self.server.terminals.list_terminals()[0]['selection']['provider'], 'work')
+            self.click('.new')
+            self.click('[data-runtime=codex]')
+            self.wait("$('transcript').innerText.includes('ARGS|') && tabs.length === 2")
+            self.assertNotIn('work-model', self.js("$('transcript').innerText"))
+            self.server.terminals.set_read_only(self.js('current'), True)
+            self.js('run_action(refresh)')
+            self.wait("$('session-provider').disabled && $('compose').disabled")
+
+    def start_provider_session(self, mode=''):
+        from link import providers
+
+        self.open_project()
+        home = Path(self._tmp.name)
+        for name in ('first', 'second'):
+            env = dict(ANTHROPIC_BASE_URL='https://example.invalid/' + name,
+                       ANTHROPIC_MODEL=name, ANTHROPIC_AUTH_TOKEN='fake')
+            (home / (name + '.settings.json')).write_text(json.dumps({'env': env}))
+        self.enterContext(patch.dict('os.environ', {'CLAUDE_CONFIG_DIR': str(home)}))
+        routes = {c['model']: c['route'] for c in providers.catalog('claude') if c['id'] != 'default'}
+        script = rf"""
+import json, msvcrt, sys, time
+from pathlib import Path
+model = sys.argv[sys.argv.index('--model') + 1]
+path = Path(sys.argv[sys.argv.index('--plugin-dir') + 1]) / 'status.json'
+if model == 'second':
+    time.sleep(0.8)
+record = dict(model=model, session_id='{uuid.uuid4()}', source='resume' if '--resume' in sys.argv else 'startup',
+              route={routes!r}[model], busy=model == 'first' and '{mode}' == 'waiting')
+path.write_text(json.dumps(record))
+print('READY', model)
+if record['busy']:
+    while not Path('reply').exists():
+        time.sleep(.05)
+    print('Final reply')
+    while not Path('finish').exists():
+        time.sleep(.05)
+    record['busy'] = False
+    path.write_text(json.dumps(record))
+if model == 'first' and '{mode}' == 'menu':
+    msvcrt.getwch()
+    print('\x1b[2J\x1b[HEnter Confirm · Esc Cancel')
+    msvcrt.getwch()
+    print('\x1b[2J\x1b[HApproved')
+while msvcrt.getwch() != '\x04':
+    pass
+print('\x1b[2J\x1b[HClosed')
+"""
+        self.enterContext(patch('link.terminal.launch_argv', return_value=[sys.executable, '-u', '-c', script]))
+        self.click('[data-provider=claude]')
+        self.wait("!!$('provider-choice')")
+        self.js("$('provider-choice').value = 'settings:first'; $('provider-choice').onchange()")
+        self.click('#apply')
+        self.wait("$('transcript').innerText.includes('READY first') && !$('compose').disabled")
+
+    def switch_provider(self):
+        self.click('#session-provider')
+        self.wait("!!$('provider-choice')")
+        self.js("$('provider-choice').value = 'settings:second'; $('provider-choice').onchange()")
+        self.click('#fields input[type=checkbox]')
+        self.click('#apply')
+
+    def test_switch_keeps_draft(self):
+        self.start_provider_session()
+        self.js("$('compose').value = 'unsent'; $('compose').dispatchEvent(new Event('input'))")
+        before = self.js('tabs.slice()')
+        self.click('#session-provider')
+        self.wait("!!$('provider-choice')")
+        self.assertEqual(self.js("$('apply').textContent"), '完成')
+        self.click('#apply')
+        self.wait("!$('dialog').open")
+        self.assertEqual(self.server.terminals.list_terminals()[0]['request_id'], '')
+        self.switch_provider()
+        self.wait("$('compose').disabled && $('tools').innerText.includes('正在切换')")
+        self.wait("$('transcript').innerText.includes('READY second') && !$('compose').disabled")
+        self.assertEqual(self.js('tabs'), before)
+        self.assertEqual(self.js("$('compose').value"), 'unsent')
+        self.assertIn('READY first', self.js("$('transcript').innerText"))
+        self.assertEqual(self.server.terminals.list_terminals()[0]['seq'], 0)
+
+    def test_switch_reads_current_terminal_menu(self):
+        self.start_provider_session('menu')
+        self.click('#show-terminal')
+        self.js("active_screen.term.paste('x')")
+        self.wait("$('screen').innerText.includes('Esc Cancel')")
+        self.switch_provider()
+        self.wait("$('problem').innerText.includes('授权')")
+        self.click('#cancel')
+        self.click('#show-chat')
+        self.wait("active_screen.menu")
+        self.click('#show-terminal')
+        self.js("active_screen.term.paste('x')")
+        self.wait("$('screen').innerText.includes('Approved')")
+        self.switch_provider()
+        self.wait("$('screen').innerText.includes('READY second')")
+
+    def test_switch_includes_replies_during_wait(self):
+        self.start_provider_session('waiting')
+        self.switch_provider()
+        self.wait("$('tools').innerText.includes('取消等待')")
+        self.js("$('tools').querySelector('button').click()")
+        self.wait("$('tools').innerText.includes('已取消') && !$('compose').disabled")
+        self.assertFalse(self.js('active_screen.retiring'))
+        self.switch_provider()
+        self.wait("$('tools').innerText.includes('取消等待')")
+        (Path(self._tmp.name) / 'reply').touch()
+        self.wait("$('transcript').innerText.includes('Final reply')")
+        (Path(self._tmp.name) / 'finish').touch()
+        self.wait("$('transcript').innerText.includes('READY second')")
+        self.assertIn('Final reply', self.js("$('transcript').innerText"))
+
     def test_attach_defaults_to_resume_in_selected_project(self):
         self.open_project()
         other = Path(self._tmp.name) / 'other'
@@ -585,6 +728,14 @@ input()
         self.wait("!$('compose').disabled && !$('model').disabled", 12)
         self.assertEqual(self.js("$('compose').value"), 'draft')
         self.assertTrue(second.evaluate("$('compose').disabled && $('model').disabled"))
+
+    def test_codex_provider_footer_displays_model(self):
+        self.start_chat("print('READY');input()")
+        sid = str(uuid.uuid4())
+        self.show_cli_panel('\x1b[?2004h› Ask Codex to do anything\n\n  ' + sid +
+                            ' · glm-5\n  ? for shortcuts\x1b[1;3H')
+        self.wait("!$('model').disabled")
+        self.assertEqual(self.js("$('model-name').textContent"), 'glm-5')
 
     def test_codex_account_quota_without_terminal_input(self):
         self.account_quota.return_value = '本周 剩余 51%'
@@ -857,6 +1008,23 @@ input()
     def show_cli_panel(self, text):
         self.js(r"active_screen.term.write('\x1b[2J\x1b[H'+" + json.dumps(text.replace('\n', '\r\n'))
                 + ", () => render_chat(active_screen))")
+
+    def test_dsh_same_model_provider_switch_clears_balance(self):
+        self.start_chat("print('READY');input()", 'dsh')
+        self.js("""
+          const item = state.terminals.find(t => t.terminal_id === current);
+          const selection = { provider: 'first', model: 'common' };
+          sync_queues([{ ...item, selection }]);
+          const chat = active_screen.queue.chat;
+          chat.model = 'common';
+          chat.quota = '余额 ¥12.36';
+          chat.quota_due = Infinity;
+          render_models(active_screen);
+        """)
+        self.assertIn('12.36', self.js("$('quota').innerText"))
+        self.js("sync_queues([{ ...item, selection: { ...selection, provider: 'second' } }])")
+        self.assertNotIn('12.36', self.js("$('quota').innerText"))
+        self.assertTrue(self.js("chat.quota_due == null && chat.model === 'common'"))
 
     def test_dsh_model_provider_and_balance_are_distinct_from_cost(self):
         self.start_chat("print('READY');input()", 'dsh')
