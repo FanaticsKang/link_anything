@@ -37,6 +37,8 @@ function chat_lines({ term, runtime }) {
   const result = [];
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
+    // Claude 的模型选择器会回显内部命令。保留切换结果，不产生一条虚假的用户消息。
+    if (runtime === 'claude' && /^❯\s*\/model$/.test(line) && /^\s*⎿\s*Set model to /i.test(lines[i + 1])) continue;
     if (/^\s*>_ OpenAI Codex\b/.test(line)) {
       if (/^\s{4,}/.test(lines[i + 1])) i++;
       continue;
@@ -92,6 +94,12 @@ function chat_turns(chat, lines) {
 
 function render_chat(screen) {
   if (screen !== active_screen || screen.queue.chat.raw) return;
+  render_models(screen);
+  if (screen.panel || screen.controlling) {
+    screen.menu = !!screen.panel;
+    update_composer(screen);
+    return;
+  }
   const log = $('transcript');
   const pinned = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
   const lines = chat_lines(screen);
@@ -129,10 +137,12 @@ function schedule_chat(screen) {
 function update_composer(screen) {
   const chat = screen.queue.chat;
   const input = $('compose');
-  input.disabled = !screen.writable || screen.locked || screen.menu;
+  update_model_controls(screen);
+  input.disabled = !screen.writable || screen.locked || screen.menu || !!screen.controlling;
   input.readOnly = chat.sending;
   $('composer').setAttribute('aria-busy', String(chat.sending));
-  input.placeholder = screen.menu ? '请切到终端完成选择' :
+  input.placeholder = screen.controlling ? '正在等待 CLI 响应…' : screen.panel ? '请先完成上方操作' :
+    screen.menu ? '请切到终端完成选择' :
     input.disabled ? '当前会话只读' : '给 ' + runtimes[screen.runtime] + ' 发送消息…';
   $('send').disabled = input.disabled || chat.sending || !input.value.trim();
 }
@@ -204,7 +214,7 @@ function chat_input(runtime, text, paste) {
 
 async function submit_chat() {
   const screen = active_screen;
-  if (!screen?.writable || screen.locked || screen.menu || screen.queue.chat.raw) return;
+  if (!screen?.writable || screen.locked || screen.menu || screen.controlling || screen.queue.chat.raw) return;
   const chat = screen.queue.chat;
   const text = $('compose').value;
   if (chat.sending || !text.trim()) return;

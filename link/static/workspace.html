@@ -64,9 +64,24 @@
        <div id="chat" hidden>
          <div id="transcript" role="log" aria-label="对话记录"></div>
          <form id="composer">
+           <section id="model-panel" aria-labelledby="model-heading" hidden>
+             <div class="model-top">
+               <strong id="model-heading"></strong>
+               <button type="button" id="close-model" aria-label="返回或关闭"><svg><use href="#i-close"/></svg></button>
+             </div>
+             <div id="model-options"></div>
+             <div id="model-nav"></div>
+           </section>
            <textarea id="compose" rows="2" aria-label="发送消息" placeholder="输入消息…" disabled></textarea>
            <div class="compose-actions">
              <span id="recipient"></span>
+             <button type="button" id="model" aria-controls="model-panel" aria-label="选择模型" disabled>
+               <span id="model-name">选择模型</span><svg><use href="#i-arrow"/></svg>
+             </button>
+             <button type="button" id="quota" aria-live="polite" disabled>
+               <svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 1 2 5M4 6v6h6"/></svg>
+               <span id="quota-value">查询额度</span>
+             </button>
              <small>Enter 发送 · Shift + Enter 换行</small>
              <button id="send" class="primary" aria-label="发送" title="发送 (Enter)" disabled><svg><use href="#i-send"/></svg></button>
            </div>
@@ -100,6 +115,7 @@
 <script src="/static/xterm.js"></script>
 <script src="/static/addon_fit.js"></script>
 <script src="/static/terminal.js"></script>
+<script src="/static/models.js"></script>
 <script src="/static/chat.js"></script>
 <script src="/static/sessions.js"></script>
 </body>

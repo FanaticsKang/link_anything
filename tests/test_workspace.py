@@ -227,7 +227,7 @@ class WorkspaceCase(unittest.TestCase):
         for name in ui.workspace.ASSETS:
             content = self.call('/static/' + name)
             self.assertTrue(content)
-            if name in ('sessions.js', 'terminal.js', 'chat.js'):
+            if name in ('sessions.js', 'terminal.js', 'chat.js', 'models.js'):
                 self.assertLess(len(content.splitlines()), 800)
                 for unsafe in (b'innerHTML', b'insertAdjacentHTML', b'fetch(', b'eval('):
                     self.assertNotIn(unsafe, content)
@@ -445,9 +445,9 @@ for i in range(1, 4):
         before = self.server.terminals.list_terminals()[0]['pid']
         self.js("$('compose').value = 'hello'; $('compose').dispatchEvent(new Event('input'))")
         self.click('#send')
-        self.wait("$('chat').innerText.includes('Reply 1 HELLO')")
+        # 终端可能分块送达同一行，等到消息尾部再检查转义。
+        self.wait("$('chat').innerText.includes('Reply 1 HELLO <b>ok</b>')")
         self.assertEqual(self.texts('.chat-user .message-body'), ['hello'])
-        self.assertIn('<b>ok</b>', self.js("$('chat').innerText"))
         self.assertFalse(self.js("!!$('chat').querySelector('.message-body b')"))
         self.js("$('compose').value = 'next'; $('compose').dispatchEvent(new Event('input'))")
         self.click('#show-terminal')
@@ -475,13 +475,129 @@ for i in range(1, 4):
         self.assertNotIn('READY', self.js("$('chat').innerText"))
         tid = self.server.terminals.list_terminals()[0]['terminal_id']
         self.server.terminals.set_read_only(tid, True)
+        # ConPTY 启动时可能已收到 xterm 的设备属性和焦点应答。只读后不应再有写入。
+        locked_seq = self.server.terminals.info(tid)['seq']
         self.click('.leaf.codex')
         self.wait("$('chat').innerText.includes('READY') && $('compose').disabled && $('send').disabled")
         self.assertEqual(self.js("$('compose').value"), 'private')
+        self.assertTrue(self.js("$('model').disabled && $('quota').disabled"))
+        self.click('#model')
+        self.click('#quota')
         self.click('#send')
-        self.assertEqual(self.server.terminals.info(tid)['seq'], 0)
+        self.assertEqual(self.server.terminals.info(tid)['seq'], locked_seq)
         self.server.terminals.set_read_only(tid, False)
         self.wait("!$('compose').disabled && !$('send').disabled")
+
+    def test_codex_model_and_limits_use_the_live_prompt(self):
+        self.start_chat(r"""
+import ctypes, msvcrt
+kernel = ctypes.windll.kernel32
+kernel.SetConsoleMode(kernel.GetStdHandle(-10), 0x0200)
+def show(text):
+    print('\x1b[?2004h\x1b[2J\x1b[HREADY\n' + text, end='', flush=True)
+def prompt(model):
+    show('› Ask Codex to do anything\n\n  ' + model + ' · ~\\work\n  ? for shortcuts\x1b[2;3H')
+def expect(keys):
+    for key in keys:
+        actual = msvcrt.getwch()
+        assert actual == key, (repr(actual), repr(key))
+def command(name):
+    expect(name)
+    show('› ' + name + '\n\n  gpt-5 default ·\n  ~\\work\x1b[2;' + str(len(name)+3) + 'H')
+    expect('\r')
+prompt('gpt-5 default')
+command('/model')
+show('Select Model and Effort\n› 1. Model A   First\n  2. Model B   Second\nenter select · esc back')
+# ConPTY 将下方向键交给 Windows 控制台，getwch 分两次读出扩展键。
+expect('\xe0P')
+show('Select Model and Effort\n  1. Model A   First\n› 2. Model B   Second\nenter select · esc back\x1b[4;3H')
+expect('\r')
+show('Select Reasoning Level for Model B\n› 1. Low (default)   Fast\nenter default · s session · esc back')
+expect('s')
+prompt('Model B low')
+command('/status')
+show('>_ Session status\n  Model: Model B\n  Context window: 91% left\n  5h limit: [====] 73% left\n  Weekly limit: [=] 20% left\n  ←→  ↑/↓/j/k  c all  esc')
+expect('\x1b')
+prompt('Model B low')
+input()
+""")
+        self.assertTrue(self.js("!!$('model') && !!$('quota')"))
+        self.wait("$('model').innerText.includes('gpt-5') && !$('model').disabled")
+        self.js("$('compose').value='draft'; $('compose').dispatchEvent(new Event('input'))")
+        self.click('#model')
+        self.wait("document.querySelectorAll('#model-options button:enabled').length === 2")
+        self.click('#model-options button:nth-child(2)')
+        self.wait("$('model-options').innerText.includes('Low') && !$('close-model').disabled")
+        self.click('#model-options button')
+        self.wait("$('model').innerText.includes('Model B') && !$('quota').disabled")
+        self.click('#quota')
+        self.wait("$('quota').innerText.includes('73%') && $('quota').innerText.includes('20%') && !$('close-model').disabled")
+        self.assertNotIn('91%', self.js("$('quota').innerText"))
+        self.assertEqual(self.js("[...$('model-options').querySelectorAll('progress')].map(p=>p.value)"), [73, 20])
+        self.click('#close-model')
+        self.wait("$('model-panel').hidden && !$('compose').disabled")
+        self.assertEqual(self.js("$('compose').value"), 'draft')
+        self.assertEqual(self.texts('.chat-user'), [])
+        self.assertIn('73%', self.js("$('quota').innerText"))
+        self.page.send('Emulation.setDeviceMetricsOverride', dict(width=390, height=840, deviceScaleFactor=1, mobile=False))
+        try:
+            self.assertTrue(self.js("['model-name','quota-value'].every(id=>$(id).scrollWidth <= $(id).clientWidth)"))
+            self.assertTrue(self.js("$('send').getBoundingClientRect().right <= window.innerWidth"))
+        finally:
+            self.page.send('Emulation.clearDeviceMetricsOverride', {})
+        self.show_cli_panel('› Ask Codex to do anything\n\n  Model B low ·\n  ~\\project · task\n  ? for shortcuts\x1b[1;3H')
+        self.wait("$('transcript').innerText.indexOf('READY') === -1")
+        self.assertEqual(self.js("$('model').innerText"), 'Model B')
+        self.assertIn('73%', self.js("$('quota').innerText"))
+
+    def test_claude_usage_and_protected_model_picker(self):
+        self.start_chat("print('READY');input()", 'claude')
+        self.assertTrue(self.js("!!$('model') && !!$('quota')"))
+        self.js(r"""active_screen.term.write('\x1b[?2004h\n────────\n❯ pending\n────────\x1b[3;10H', () => render_chat(active_screen))""")
+        self.assertTrue(self.js("$('model').disabled && $('quota').disabled"))
+        self.show_cli_panel('❯ /model\n  ⎿  Set model to Sonnet for this session only\n────────\n❯\n────────\x1b[4;3H')
+        self.wait("$('model').innerText.includes('Sonnet')")
+        self.assertEqual(self.texts('.chat-user'), [])
+        self.show_cli_panel('Select model\n  ❯ 1. Example\nenter to save · esc to cancel\n────────\n❯\n────────\x1b[5;3H')
+        self.wait("$('transcript').innerText.includes('Example')")
+        self.assertTrue(self.js("$('model-panel').hidden"))
+        self.show_cli_panel('Settings  Status   Config   Usage   Stats\n  Current session\n  Context window: 42% left\n  Estimated cost: $0.0001\n  ←/→ to switch · esc to close')
+        self.wait("$('quota').innerText.includes('不可用')")
+        self.show_cli_panel('Settings  Status   Config   Usage   Stats\n  Current session\n  ███ 34% used\n  Current week (all models)\n  ██ 8% used\n  ←/→ to switch · esc to close')
+        self.wait("$('quota').innerText.includes('66%') && $('quota').innerText.includes('92%')")
+        self.show_cli_panel('Select model\n    1. Default    Opus\n  ❯ 2. Sonnet ✔   Fast\n  s to use this session only · enter to save · esc to cancel')
+        self.wait("$('model-options').innerText.includes('Sonnet')")
+        tid = self.server.terminals.list_terminals()[0]['terminal_id']
+        self.server.terminals.set_read_only(tid, True)
+        locked_seq = self.server.terminals.info(tid)['seq']
+        self.wait("$('model-options').querySelector('button').disabled")
+        self.assertTrue(self.js("$('close-model').disabled"))
+        self.click('#model-options button')
+        self.click('#close-model')
+        self.assertEqual(self.server.terminals.info(tid)['seq'], locked_seq)
+
+    def show_cli_panel(self, text):
+        self.js(r"active_screen.term.write('\x1b[2J\x1b[H'+" + json.dumps(text.replace('\n', '\r\n'))
+                + ", () => render_chat(active_screen))")
+
+    def test_dsh_model_provider_and_balance_are_distinct_from_cost(self):
+        self.start_chat("print('READY');input()", 'dsh')
+        self.assertTrue(self.js("!!$('model') && !!$('quota')"))
+        box = '\n  ╭──────────────────╮\n  ⌸ ❯                ⛶\n  ╰──────────────────╯\n    35/1.0M 0.0%\n    deepseek-flash · max · ≈¥0.50 · ctx 25%'
+        self.show_cli_panel('  模型\n  Tab / Shift+Tab 提供商 · ↑/↓ 模型 · Enter 选择 · Esc 取消\n\n'
+                            '   最近使用   DeepSeek API\n\n  ❯ DeepSeek Flash ✓\n    DeepSeek Pro\n    Stronger agentic coding…\n\n  推理强度  ←/→ 调整' + box)
+        self.wait("document.querySelectorAll('#model-options button').length === 2")
+        self.assertIn('提供商', self.js("$('model-panel').innerText"))
+        self.assertTrue(self.js("$('compose').disabled"))
+        self.show_cli_panel('   DeepSeek 余额 ¥12.36 · 可用' + box)
+        self.wait("$('quota').innerText.includes('¥12.36') && $('model').innerText.includes('deepseek-flash')")
+        self.assertNotIn('0.50', self.js("$('quota').innerText"))
+        self.show_cli_panel('   DeepSeek 余额 · 查询失败' + box)
+        self.wait("$('quota').innerText.includes('不可用')")
+        self.assertNotIn('12.36', self.js("$('quota').innerText"))
+        self.show_cli_panel('  ● Example\n   DeepSeek 余额 ¥88.88 · 可用\n   More text\n   End\n   Answer' + box)
+        self.wait("$('transcript').innerText.includes('Answer')")
+        self.assertNotIn('88.88', self.js("$('quota').innerText"))
 
     def test_chat_filters_redrawn_cli_prompt(self):
         self.start_chat(r"""
