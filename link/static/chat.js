@@ -168,7 +168,8 @@ function update_composer(screen) {
   $('composer').setAttribute('aria-busy', String(chat.sending));
   input.placeholder = blocking ? '正在等待 CLI 响应…' : screen.panel ? '请先完成上方操作' :
     screen.menu ? '请切到终端完成选择' :
-    screen.control_prompt ? '请点击下方模型或额度按钮继续，或在终端取消命令' :
+    screen.control_prompt === '/model' ? '请点击下方模型按钮继续，或在终端取消命令' :
+    screen.control_prompt ? '请切到终端完成或取消 ' + screen.control_prompt :
     input.disabled ? '当前会话只读' : '给 ' + runtimes[screen.runtime] + ' 发送消息…';
   $('send').disabled = input.disabled || !!screen.controlling || !!screen.control_prompt || chat.sending || !input.value.trim();
 }

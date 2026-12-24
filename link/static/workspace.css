@@ -131,11 +131,9 @@ aside { background: var(--panel); min-height: 0; min-width: 0; }
 .compose-actions { display: flex; align-items: center; gap: 6px; padding: 6px 10px 10px 14px; }
 #recipient { color: #becad1; font-weight: 500; margin-right: 4px; white-space: nowrap; }
 .compose-actions small { margin-left: auto; white-space: nowrap; }
-#model, #quota { padding: 4px 7px; gap: 5px; font-size: 12px; }
-#model { color: var(--accent); background: var(--tint); max-width: 32%; }
-#model svg { transform: rotate(90deg); }
-#model svg, #quota svg { width: 14px; height: 14px; }
-#quota { color: #b9c6cc; margin-right: auto; }
+#model { padding: 4px 7px; gap: 5px; font-size: 12px; color: var(--accent); background: var(--tint); max-width: 32%; }
+#model svg { width: 14px; height: 14px; transform: rotate(90deg); }
+#quota { color: #b9c6cc; margin-right: auto; min-width: 0; padding-left: 6px; font-size: 12px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 #model-panel { position: absolute; bottom: calc(100% + 8px); left: 0; width: min(380px, 100%); background: var(--lift); padding: 8px; border: 1px solid #3b464e; border-radius: 12px; box-shadow: 0 10px 36px #0006; font-size: 13px; }
 .model-top, #model-nav { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .model-top { padding: 0 0 6px 10px; }
