@@ -24,7 +24,7 @@ def main():
     output = folder / 'status.json'
     if event == 'SessionStart':
         record = dict(session_id=session_id, model=payload.get('model') or os.getenv('ANTHROPIC_MODEL', ''),
-                      route=route_stamp(os.environ),
+                      route=route_stamp(os.environ), resumable=payload.get('source') == 'resume',
                       source=payload.get('source'), busy=False)
     else:
         if not output.exists():
@@ -33,6 +33,8 @@ def main():
         if record['session_id'] != session_id:
             return
         record['busy'] = event == 'UserPromptSubmit'
+        if event == 'Stop':
+            record['resumable'] = True
     tmp = folder / f'{os.getpid()}.tmp'
     tmp.write_text(json.dumps(record), encoding='utf8')
     tmp.replace(output)

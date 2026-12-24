@@ -5,13 +5,14 @@ import threading
 import uuid
 from pathlib import Path
 
-from link import sessions
+from link import native_ask, provider_switch, sessions
 from link.ported import locked, read_json, valid_key, write_json
 from link.terminal import TerminalManager, host_alive, session_uuid
 
 ROUTES = {
     '/api/project/add', '/api/project/pick', '/api/terminal/open', '/api/terminal/resume', '/api/terminal/read',
     '/api/terminal/input', '/api/terminal/resize', '/api/terminal/close', '/api/terminal/restart',
+    '/api/terminal/providers', '/api/terminal/switch',
     '/api/session/join-ticket', '/api/session/publish', '/api/session/unpublish',
     '/api/session/leave', '/api/relay/config',
 }
@@ -105,6 +106,8 @@ def _join(server, data):
     tid = data.get('terminal_id')
     if tid is not None:
         info = server.terminals.info(_key(data, 'terminal_id'))
+        if info['switching']:
+            raise RuntimeError('请等待供应商切换结束')
         if info['exited'] or (pid, runtime) != (info['project_id'], info['runtime']):
             raise ValueError('终端已退出或与项目、运行时不匹配')
     prefix = native_cli.prefix(server.store, runtime)
@@ -144,6 +147,8 @@ def _sync_terminals(server, *, shutdown=False):
     for session in sessions.list_sessions(store):
         tid = session['terminal_id']
         if tid not in owned:
+            continue
+        if not shutdown and owned[tid]['switching']:
             continue
         try:
             server.terminals.remember_session(tid, sessions.native_id(store, session['agent_id']))
@@ -216,6 +221,8 @@ def _session_op(server, action, data):
     if not agent:
         raise KeyError(aid)
     tid = agent['terminal_id']
+    if tid and server.terminals.info(tid)['switching']:
+        raise RuntimeError('请等待供应商切换结束')
     if action == 'leave':
         if agent['role'] != 'private':
             raise ValueError('请先撤销共享')
@@ -265,10 +272,45 @@ def _open_terminal(server, path, data):
     project = _project(store, source)
     tid = manager.open_terminal(Path(project['root']), source['runtime'], data.get('cols'), data.get('rows'),
                                 project_id=project['project_id'], client_id=_key(data, 'client_id'),
-                                resume_id=resume_id)
+                                resume_id=resume_id, choice=data.get('choice') if not resume_id else None)
     if previous:
         manager.close(previous)
     return manager.info(tid)
+
+
+def _check_binding(store, item, sid):
+    tid = item.identity['terminal_id']
+    for agent in sessions.list_sessions(store):
+        if agent['terminal_id'] != tid:
+            continue
+        aid = agent['agent_id']
+        if agent['role'] != 'private':
+            raise PermissionError('请先撤销共享再切换供应商')
+        if (agent['runtime'] != item.identity['runtime'] or agent['project_id'] != item.identity['project_id']
+                or session_uuid(sessions.native_id(store, aid)) != sid):
+            raise RuntimeError('当前原生会话与 Link 绑定不一致')
+        if any(q['status'] in native_ask.ACTIVE and aid in (q.get('agent_id'), q.get('caller'))
+               for q in native_ask.summary(store)):
+            raise RuntimeError('请先完成当前咨询再切换供应商')
+
+
+def _provider_menu(server, data):
+    if 'terminal_id' not in data:
+        return provider_switch.menu(data.get('runtime'))
+    item = server.terminals._get(_key(data, 'terminal_id'))
+    client_id = _key(data, 'client_id')
+    reason = ''
+    with server.workspace_lock:
+        info = item.info()
+        try:
+            _check_binding(server.store, item, item.provider.sid)
+            if item.owner != client_id:
+                reason = '其他页面正在操作终端'
+            elif info['exited'] or info['switching'] or info['read_only']:
+                reason = '当前终端暂不可切换供应商'
+        except (PermissionError, RuntimeError) as exc:
+            reason = str(exc)
+    return provider_switch.menu(info['runtime'], item, reason)
 
 
 def handle(server, path, data):
@@ -282,17 +324,21 @@ def handle(server, path, data):
         peers.configure(store, data.get('url'), data.get('token'))
         return {}
     # 读写可能阻塞，只使用目标终端自己的输入锁。实际写入时管理器会再次检查只读状态。
+    generation = data.get('generation', 0)
+    if path == '/api/terminal/providers':
+        return _provider_menu(server, data)
     if path == '/api/terminal/read':
-        return manager.read(_key(data, 'terminal_id'), data.get('after'), _key(data, 'client_id'))
+        return manager.read(_key(data, 'terminal_id'), data.get('after'), _key(data, 'client_id'),
+                            generation=generation)
     if path in ('/api/terminal/input', '/api/terminal/resize'):
         tid = _key(data, 'terminal_id')
         client = _key(data, 'client_id')
         if path == '/api/terminal/resize':
-            manager.resize(tid, data.get('cols'), data.get('rows'), client)
+            manager.resize(tid, data.get('cols'), data.get('rows'), client, generation)
             return {}
         if any(s['terminal_id'] == tid and s['role'] != 'private' for s in sessions.list_sessions(store)):
             raise PermissionError('共享期间终端只读')
-        return {'seq': manager.write(tid, data.get('data'), data.get('seq'), client)}
+        return {'seq': manager.write(tid, data.get('data'), data.get('seq'), client, generation)}
     with server.workspace_lock:
         if path == '/api/session/join-ticket':
             return _join(server, data)
@@ -302,8 +348,14 @@ def handle(server, path, data):
         if path in ('/api/terminal/open', '/api/terminal/resume', '/api/terminal/restart'):
             return _open_terminal(server, path, data)
         tid = _key(data, 'terminal_id')
+        if path == '/api/terminal/switch':
+            _key(data, 'client_id')
+            item = manager._get(tid)
+            return provider_switch.submit(manager, item, data, lambda sid: _check_binding(store, item, sid))
         if path == '/api/terminal/close':
-            manager.info(tid)
+            info = manager.info(tid)
+            if info['switching'] and info['switch_state'] != 'recovery_failed':
+                raise RuntimeError('请等待供应商切换结束')
             for session in sessions.list_sessions(store):
                 if session['terminal_id'] == tid:
                     _release(store, session)

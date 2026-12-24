@@ -7,7 +7,6 @@ import re
 import shlex
 import sqlite3
 import sys
-import tomllib
 from urllib.parse import urlsplit
 
 from link.adapters.provider_hook import route_stamp
@@ -37,6 +36,10 @@ def _home(variable, subdir):
 
 
 def _codex_catalog():
+    try:
+        import tomllib
+    except ImportError:
+        raise RuntimeError('读取 Codex 配置需要 Python 3.11 及以上版本') from None
     root = _home('CODEX_HOME', '.codex')
     base = root / 'config.toml'
     try:
@@ -199,7 +202,10 @@ def _claude_args(folder, selection, env, project):
         model = selection['model']
     # 钩子只报告当前进程的会话身份、模型和忙闲状态，不接收浏览器提供的命令。
     hook = Path(__file__).parent / 'adapters' / 'provider_hook.py'
-    command = shlex.join([Path(sys.executable).as_posix(), '-I', hook.as_posix(), folder.as_posix()])
+    python = Path(sys.executable)
+    if python.name.lower() == 'pythonw.exe':
+        python = python.with_name('python.exe')
+    command = shlex.join([python.as_posix(), '-I', hook.as_posix(), folder.as_posix()])
     handler = [{'hooks': [{'type': 'command', 'command': command}]}]
     config = folder / 'hooks' / 'hooks.json'
     write_json(folder / '.claude-plugin' / 'plugin.json', {'name': 'link-status', 'version': '1.0.0'})
@@ -210,11 +216,11 @@ def _claude_args(folder, selection, env, project):
     return args
 
 
-def prepare(runtime, argv, env, folder, selection, resume_id, project=None):
+def prepare(runtime, argv, env, folder, selection, resume_id, project=None, entries=None):
     """组装本次启动参数。原生 UUID 始终作为单独参数传给 CLI。"""
     args = list(argv)
     if selection:
-        selection = resolve(runtime, selection)
+        selection = resolve(runtime, selection, entries)
     if runtime == 'codex' and selection:
         if selection['id'].startswith('profile:'):
             args.extend(['--profile', selection['id'].split(':', 1)[1]])
@@ -252,7 +258,7 @@ def codex_status(root, session_id, model):
         finally:
             con.close()
         if row and Path(row[0]).samefile(root):
-            return dict(session_id=session_id, provider=row[1], model=model, busy=False)
+            return dict(session_id=session_id, provider=row[1], model=model)
     except (OSError, ValueError, sqlite3.Error):
         pass
     return {}

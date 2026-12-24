@@ -12,6 +12,7 @@ import threading
 import time
 import uuid
 
+from link import provider_switch
 from link.adapters import RUNTIMES, child_env
 
 
@@ -42,8 +43,9 @@ def launch_argv(runtime: str) -> list[str]:
     return RUNTIMES[runtime].launch_argv()
 
 
-def _environment(tid, data_root):
-    env = child_env()
+def _environment(tid, data_root, env=None):
+    if env is None:
+        env = child_env()
     # 托盘可能从无色宿主启动，内嵌终端本身支持 ANSI 真彩色。
     env.pop('NO_COLOR', None)
     env.update(TERM='xterm-256color', COLORTERM='truecolor', LINK_TERMINAL_ID=tid)
@@ -127,7 +129,7 @@ def host_alive(tid):
 
 
 class _Terminal:
-    def __init__(self, tid, project_id, runtime, client_id, pty, job, resume_id=''):
+    def __init__(self, tid, project_id, runtime, client_id, pty, job, resume_id, provider):
         self.identity = dict(terminal_id=tid, project_id=project_id, runtime=runtime, pid=pty.pid)
         self.pty, self.job = pty, job
         self.changed = threading.Condition()
@@ -138,6 +140,7 @@ class _Terminal:
         self.seq = self.cursor = self.chars = 0
         self.chunks = deque()
         self.resume_id = resume_id
+        self.provider = provider
         marker = _host_marker(tid, create=True) if os.name == 'nt' else None
         self.reader = threading.Thread(target=self._drain, args=(marker,), daemon=True)
         self.reader.start()
@@ -148,6 +151,8 @@ class _Terminal:
                 data = self.pty.read(blocking=True)
                 if data:
                     with self.changed:
+                        if self.identity['runtime'] == 'codex':
+                            self.provider.observe_codex(data)
                         self.chunks.append(data)
                         self.cursor += 1
                         self.chars += len(data)
@@ -175,26 +180,33 @@ class _Terminal:
 
     def info(self):
         with self.changed:
-            return dict(self.identity, read_only=self.read_only, exited=self.exited, seq=self.seq,
-                        can_resume=bool(self.resume_id))
+            self.provider.refresh(self)
+            return dict(self.identity, read_only=self.read_only, exited=self.exited and not self.provider.locked,
+                        seq=self.seq, can_resume=bool(self.resume_id), **self.provider.snapshot())
 
-    def read(self, after, client_id, timeout):
+    def read(self, after, client_id, timeout, generation):
         with self.changed:
+            self.provider.check_generation(generation)
             if type(after) is not int or not 0 <= after <= self.cursor:
                 raise ValueError('终端游标无效')
             now = time.monotonic()
             if self.owner == client_id or self.lease_until <= now:
                 self.owner = client_id
                 self.lease_until = now + LEASE_SECONDS
-            self.changed.wait_for(lambda: self.cursor > after or self.exited, timeout)
+            self.changed.wait_for(lambda: self.cursor > after or self.exited and not self.provider.locked, timeout)
             # 游标按完整块计数。只遍历本次需回放的后缀。
             pending = self.cursor - after
             parts = list(islice(reversed(self.chunks), pending))
             return dict(next=self.cursor, data=''.join(reversed(parts)), gap=pending > len(parts),
-                        exited=self.exited, seq=self.seq,
-                        writable=self.owner == client_id and not self.read_only and not self.exited)
+                        switch_state=self.provider.state,
+                        exited=self.exited and not self.provider.locked, seq=self.seq, generation=generation,
+                        writable=self.owner == client_id and not self.read_only and not self.exited
+                        and not self.provider.locked)
 
-    def check_writer(self, client_id):
+    def check_writer(self, client_id, generation):
+        self.provider.check_generation(generation)
+        if self.provider.locked:
+            raise RuntimeError('正在切换供应商，请稍候')
         if self.exited:
             raise RuntimeError('终端已经退出')
         if self.owner != client_id:
@@ -213,13 +225,20 @@ class _Terminal:
             self.input_lock.release()
 
     def stop(self):
-        if self.job:
+        with self.changed:
+            self.provider.closed.set()
+            self.provider.release_marker()
+            self.changed.notify_all()
+            job, self.job = self.job, None
+        if job:
             kernel = ctypes.windll.kernel32
-            kernel.TerminateJobObject(self.job, 1)
-            kernel.CloseHandle(self.job)
+            kernel.TerminateJobObject(job, 1)
+            kernel.CloseHandle(job)
         self.reader.join(2)
         if self.reader.is_alive():
             self.pty.cancel_io()
+            self.reader.join(1)
+        self.provider.cleanup()
 
 
 class TerminalManager:
@@ -232,7 +251,7 @@ class TerminalManager:
         self._closed = False
 
     def open_terminal(self, root: Path, runtime: str, cols: int, rows: int,
-                      *, project_id='', client_id='', resume_id='') -> str:
+                      *, project_id='', client_id='', resume_id='', choice=None) -> str:
         _check_size(cols, rows)
         if not isinstance(runtime, str) or runtime not in RUNTIMES or not root.is_dir():
             raise ValueError('终端类型或项目目录无效')
@@ -245,20 +264,41 @@ class TerminalManager:
                 resume_id = session_uuid(resume_id)
                 if not resume_id:
                     raise ValueError('请输入有效的原会话 UUID')
-                if any(t.identity['runtime'] == runtime and t.resume_id == resume_id and not t.exited
+                if any(t.identity['runtime'] == runtime and t.resume_id == resume_id
+                       and (not t.exited or t.provider.locked)
                        for t in self._terminals.values()):
                     raise ValueError('此会话已在工作台运行，请从项目列表打开')
-            argv = launch_argv(runtime)
-            if resume_id:
-                argv = [*argv, 'resume' if runtime == 'codex' else '--resume', resume_id]
-            try:
-                pty, job = _spawn(root, argv, cols, rows, _environment(tid, self.data_root))
-            except RuntimeError:
-                raise
-            except Exception as exc:
-                raise RuntimeError(f'无法启动 {runtime} 终端') from exc
-            self._terminals[tid] = _Terminal(tid, project_id, runtime, client_id, pty, job, resume_id)
+                choice = provider_switch.saved(self.data_root, project_id, runtime, resume_id)
+            item = self.start_process(tid, project_id, runtime, root, cols, rows, client_id, resume_id, choice)
+            self._terminals[tid] = item
+            item.provider.start(item)
         return tid
+
+    def start_process(self, tid, project_id, runtime, root, cols, rows, client_id, resume_id, choice):
+        argv = launch_argv(runtime)
+        provider = provider_switch.ProviderSession(self.data_root, root, runtime, cols, rows, choice)
+        try:
+            env = child_env()
+            argv = provider.prepare(argv, env, resume_id)
+            pty, job = _spawn(root, argv, cols, rows, _environment(tid, self.data_root, env))
+            return _Terminal(tid, project_id, runtime, client_id, pty, job, resume_id, provider)
+        except Exception as exc:
+            provider.cleanup()
+            if isinstance(exc, (ValueError, RuntimeError)):
+                raise
+            raise RuntimeError(f'无法启动 {runtime} 终端') from exc
+
+    def replace(self, previous, candidate):
+        tid = previous.identity['terminal_id']
+        with self._lock, previous.changed:
+            if self._closed or self._terminals.get(tid) is not previous:
+                raise RuntimeError('终端已关闭')
+            candidate.owner, candidate.lease_until = previous.owner, previous.lease_until
+            candidate.provider.generation = previous.provider.generation + 1
+            candidate.provider.request_id = previous.provider.request_id
+            candidate.provider.requests = previous.provider.requests
+            self._terminals[tid] = candidate
+        previous.stop()
 
     def remember_session(self, terminal_id, session_id):
         session_id = session_uuid(session_id)
@@ -271,7 +311,7 @@ class TerminalManager:
     def resume_session_id(self, terminal_id):
         item = self._get(terminal_id)
         with item.changed:
-            if not item.exited:
+            if not item.exited or item.provider.locked:
                 raise ValueError('会话仍在运行')
             return item.resume_id
 
@@ -286,16 +326,16 @@ class TerminalManager:
         with self._lock:
             return [item.info() for item in self._terminals.values()]
 
-    def read(self, terminal_id, after, client_id='', timeout=1.0):
-        return self._get(terminal_id).read(after, client_id, timeout)
+    def read(self, terminal_id, after, client_id='', timeout=1.0, generation=0):
+        return self._get(terminal_id).read(after, client_id, timeout, generation)
 
-    def write(self, terminal_id, data, seq, client_id=''):
+    def write(self, terminal_id, data, seq, client_id='', generation=0):
         if type(seq) is not int or seq <= 0 or not isinstance(data, str) or not data:
             raise ValueError('终端输入或序号无效')
         item = self._get(terminal_id)
         with item.input_channel():
             with item.changed:
-                item.check_writer(client_id)
+                item.check_writer(client_id, generation)
                 if item.read_only:
                     raise PermissionError('共享终端只读')
                 if seq <= item.seq:
@@ -310,14 +350,15 @@ class TerminalManager:
                 item.seq = seq
                 return item.seq
 
-    def resize(self, terminal_id, cols, rows, client_id=''):
+    def resize(self, terminal_id, cols, rows, client_id='', generation=0):
         _check_size(cols, rows)
         item = self._get(terminal_id)
         with item.input_channel():
             with item.changed:
-                item.check_writer(client_id)
+                item.check_writer(client_id, generation)
             try:
                 item.pty.set_size(cols, rows)
+                item.provider.size = cols, rows
             except Exception as exc:
                 raise RuntimeError('终端尺寸调整失败') from exc
 
