@@ -1105,7 +1105,8 @@ input()
 """, runtime)
         self.js(r"""$('compose').value = 'first\nsecond'; $('compose').dispatchEvent(new Event('input'))""")
         self.click('#send')
-        self.wait("$('transcript').innerText.includes('Received')")
+        # ConPTY 可能先送达 Received 前缀，等 repr 的结束引号显示后再检查换行按键。
+        self.wait(r"""$('transcript').innerText.includes("Received '") && $('transcript').innerText.includes("second'")""")
         self.assertIn(expected, self.js("$('transcript').innerText"))
         self.assertEqual(self.texts('.chat-user .message-body'), ['first\nsecond'])
 
