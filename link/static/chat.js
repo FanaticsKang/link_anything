@@ -161,14 +161,16 @@ function update_composer(screen) {
   const chat = screen.queue.chat;
   const input = $('compose');
   update_model_controls(screen);
-  input.disabled = !screen.writable || screen.locked || screen.menu || !!screen.controlling;
+  // 自动查询占用原生输入时，仍可在对话框中编辑草稿，等查询结束再提交。
+  const blocking = screen.controlling && screen.controlling !== 'quota';
+  input.disabled = !screen.writable || screen.locked || screen.menu || !!blocking;
   input.readOnly = chat.sending;
   $('composer').setAttribute('aria-busy', String(chat.sending));
-  input.placeholder = screen.controlling ? '正在等待 CLI 响应…' : screen.panel ? '请先完成上方操作' :
+  input.placeholder = blocking ? '正在等待 CLI 响应…' : screen.panel ? '请先完成上方操作' :
     screen.menu ? '请切到终端完成选择' :
     screen.control_prompt ? '请点击下方模型或额度按钮继续，或在终端取消命令' :
     input.disabled ? '当前会话只读' : '给 ' + runtimes[screen.runtime] + ' 发送消息…';
-  $('send').disabled = input.disabled || !!screen.control_prompt || chat.sending || !input.value.trim();
+  $('send').disabled = input.disabled || !!screen.controlling || !!screen.control_prompt || chat.sending || !input.value.trim();
 }
 
 function resize_composer() {

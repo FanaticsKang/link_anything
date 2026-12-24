@@ -544,6 +544,70 @@ input()
         self.assertEqual(self.js("$('compose').value"), 'draft')
         self.assertTrue(second.evaluate("$('compose').disabled && $('model').disabled && $('quota').disabled"))
 
+    def test_codex_quota_refreshes_on_idle(self):
+        self.start_chat(r"""
+import msvcrt, time
+def show(text, cursor):
+    print('\x1b[?2004h\x1b[2J\x1b[HREADY\n' + text + '\x1b[' + cursor + 'H', end='', flush=True)
+def expect(keys):
+    for key in keys:
+        actual = msvcrt.getwch()
+        assert actual == key, (repr(actual), repr(key))
+footer = '\n\n  GPT-6.2 Sol medium · ~\\work\n  ? for shortcuts'
+for left in (52, 48):
+    show('› Ask Codex to do anything' + footer, '2;3')
+    expect('/status')
+    show('› /status' + footer, '2;10')
+    expect('\r')
+    show('>_ Session status\n  Loading...\n  esc close', '4;1')
+    time.sleep(.6)
+    show(f'>_ Session status\n  Weekly limit: {left}% left\n  esc close', '4;1')
+    expect('\x1b')
+show('› Ask Codex to do anything' + footer, '2;3')
+input()
+""")
+        self.wait("!$('model').disabled")
+        self.js("$('compose').focus()")
+        self.wait("$('screen').textContent.includes('Loading...')")
+        self.assertTrue(self.js("$('model-panel').hidden && document.activeElement === $('compose')"))
+        self.js("$('compose').value='draft'; $('compose').dispatchEvent(new Event('input'))")
+        self.wait("$('quota').innerText.includes('52%') && !$('model').disabled")
+        self.assertTrue(self.js("$('model-panel').hidden && !$('send').disabled && $('compose').value==='draft'"))
+        self.assertEqual(self.texts('.chat-user'), [])
+        self.assertNotIn('Session status', self.js("$('transcript').innerText"))
+        # 提前到期，验证有草稿时暂停，清空后无需操作额度按钮就能再次查询。
+        self.assertTrue(self.js("active_screen.queue.chat.quota_due - performance.now() > 290000"))
+        self.js("active_screen.queue.chat.quota_due = 0; refresh_quota()")
+        self.assertFalse(self.js("!!active_screen.controlling"))
+        self.js("$('compose').value=''; $('compose').dispatchEvent(new Event('input'))")
+        self.wait("$('quota').innerText.includes('48%') && !$('model').disabled && $('model-panel').hidden")
+        self.assertEqual(self.texts('.chat-user'), [])
+
+    def test_quota_refresh_skips_busy_or_read_only_terminals(self):
+        self.start_chat("print('READY');input()")
+        self.assertTrue(self.js("typeof refresh_quota === 'function'"))
+        self.js("const requests = []; open_model_control = command => requests.push(command)")
+        footer = '\n\n  GPT-6.2 Sol medium · ~\\work\n  ? for shortcuts'
+        self.show_cli_panel('\x1b[?2004h› /model' + footer + '\x1b[1;9H')
+        self.wait("active_screen.control_prompt === '/model'")
+        self.js("active_screen.queue.chat.quota_due = 0; refresh_quota()")
+        self.show_cli_panel('› Ask Codex to do anything' + footer + ' · esc to interrupt\x1b[1;3H')
+        self.wait("active_screen.control_prompt === undefined")
+        self.js("refresh_quota()")
+        self.show_cli_panel('  Approve action?\n› 1. Yes\n  Enter to confirm · Esc to cancel\n'
+                            '› Ask Codex to do anything' + footer + '\x1b[4;3H')
+        self.wait("active_screen.menu")
+        self.js("refresh_quota(); active_screen.queue.chat.quota_due = Infinity")
+        self.show_cli_panel('› Ask Codex to do anything' + footer + '\x1b[1;3H')
+        self.wait("!$('model').disabled")
+        self.click('#show-terminal')
+        self.js("active_screen.queue.chat.quota_due = 0; refresh_quota()")
+        self.server.terminals.set_read_only(self.server.terminals.list_terminals()[0]['terminal_id'], True)
+        self.wait("!active_screen.writable")
+        self.click('#show-chat')
+        self.js("refresh_quota()")
+        self.assertEqual(self.js('requests'), [])
+
     def test_codex_model_and_limits_use_the_live_prompt(self):
         self.start_chat(r"""
 import ctypes, msvcrt
