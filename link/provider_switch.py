@@ -164,6 +164,14 @@ class ProviderSession:
         if self.locked or self.closed.is_set() or self.runtime == 'codex' and self.verified:
             return
         record = self.report()
+        observed = self.codex_line[0] if self.runtime == 'codex' else record.get('session_id')
+        if self.sid and observed and observed != self.sid:
+            # CLI 内部打开了另一条会话，原绑定不能为新会话提供恢复依据。
+            if item.resume_id == self.sid:
+                item.resume_id = ''
+            self.verified = False
+            self.message = '原生会话已变更，请重新核对会话身份'
+            return
         if not record:
             return
         target = self.selection
@@ -275,6 +283,7 @@ def submit(manager, item, data, guard):
             if not isinstance(target, dict):
                 raise ValueError('请选择目标供应商')
             if all(target.get(k) == p.selection[k] for k in ('id', 'stamp', 'model')):
+                p.requests.add(request_id)
                 return item.info()
             record = p.report()
             if not record.get('busy') and record.get('resumable') is False:
@@ -312,7 +321,7 @@ def _validate(item, choice):
 def _finish(item, state, message):
     with item.changed:
         item.provider.state, item.provider.message = state, message
-        if state != 'recovery_failed':
+        if state not in PENDING:
             item.provider.release_marker()
         item.changed.notify_all()
 
@@ -338,10 +347,7 @@ def _wait_idle(item):
 
 
 def _exit_original(item):
-    from link.terminal import _host_marker
     p = item.provider
-    if os.name == 'nt':
-        p.marker = _host_marker(item.identity['terminal_id'], create=True)
     # 用户已确认原生输入为空。只向 CLI 请求退出，绝不强制终止原进程。
     item.pty.write('\x04')
     if p.runtime == 'claude' and not p.closed.wait(.35) and not item.exited:
@@ -355,7 +361,7 @@ def _activate(manager, item, target, state, message):
     p = item.provider
     if p.closed.is_set():
         raise RuntimeError('终端已关闭')
-    if p.runtime == 'dsh':
+    if p.runtime == 'dsh' and not item.exited:
         target = providers.resolve(p.runtime, target)
         report = dsh_provider.switch(p.folder, p.sid, target, DSH_TIMEOUT)
         with item.changed:
@@ -363,6 +369,8 @@ def _activate(manager, item, target, state, message):
             p.accept(item, sid, target)
             _finish(item, state, message)
         return
+    if p.runtime == 'dsh' and state != 'restored':
+        raise RuntimeError('dsh 在切换期间已退出')
     if not item.exited or item.pty.isalive():
         raise RuntimeError('原进程尚未退出')
     if p.unclosed and (p.unclosed.reader.is_alive() or p.unclosed.pty.isalive()):
@@ -398,6 +406,9 @@ def _run(manager, item, choice, guard, retry):
                 return
             original = _wait_idle(item)
             guard(p.sid)
+            if os.name == 'nt':
+                from link.terminal import _host_marker
+                p.marker = _host_marker(item.identity['terminal_id'], create=True)
             if p.runtime != 'dsh':
                 _exit_original(item)
         except Exception as exc:

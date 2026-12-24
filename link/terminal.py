@@ -168,6 +168,8 @@ class _Terminal:
             if marker:
                 ctypes.windll.kernel32.CloseHandle(marker)
             with self.changed:
+                if self.provider.sid:
+                    self.provider.refresh(self)
                 if not self.resume_id:
                     # 原生 CLI 退出时会打印恢复命令，只提取最后一条命令中的 UUID。
                     tail = ANSI_CSI.sub('', ''.join(list(self.chunks)[-16:])).rstrip()
@@ -306,6 +308,8 @@ class TerminalManager:
             return
         item = self._get(terminal_id)
         with item.changed:
+            if item.provider.sid and not item.provider.verified:
+                return
             item.resume_id = session_id
 
     def resume_session_id(self, terminal_id):

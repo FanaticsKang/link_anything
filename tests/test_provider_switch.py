@@ -197,3 +197,43 @@ class TestProviderSwitch(unittest.TestCase):
         self.call('switch', **self.params)
         self.assertEqual(self.result()['switch_state'], 'failed')
         self.assertFalse(self.events[0].is_set())
+
+    def test_recovery_keeps_host_marker(self):
+        store = self.server.store
+        ticket = sessions.issue_join(store, self.options['project_id'], 'claude', self.tid)
+        agent = sessions.join_session(store, ticket, dict(CLAUDE_CODE_SESSION_ID=self.sid,
+                                      LINK_TERMINAL_ID=self.tid), self.root)
+        self.reject.update((2, 3))
+        self.call('switch', **self.params)
+        self.assertEqual(self.result('recovery_failed')['switch_state'], 'recovery_failed')
+        workspace.recover_orphans(store)
+        self.assertIsNotNone(sessions.get_session(store, agent['agent_id']))
+
+    def test_changed_native_id_invalidates_restart(self):
+        write_json(self.folder / 'status.json', dict(self.record, session_id=str(uuid.uuid4())))
+        for _ in range(2):
+            self.assertFalse(self.manager.info(self.tid)['verified'])
+            self.manager.remember_session(self.tid, self.sid)
+        self.events[0].set()
+        self.manager._get(self.tid).reader.join(1)
+        with self.assertRaisesRegex(ValueError, 'UUID'):
+            self.call('restart', terminal_id=self.tid, client_id='me', cols=90, rows=30)
+
+    def test_noop_cannot_replay(self):
+        self.call('switch', **dict(self.params, choice=self.targets[0]))
+        self.call('switch', **self.params)
+        self.assertEqual(self.result()['pid'], 1)
+
+    def test_exited_dsh_restores_by_uuid(self):
+        from link import provider_switch
+        item = self.manager._get(self.tid)
+        item.provider.runtime = item.identity['runtime'] = 'dsh'
+        item.provider.selection = dict(id='one', label='one', provider='one', model='common',
+                                       models=['common'], stamp='old')
+        self.events[0].set()
+        item.reader.join(1)
+        with patch.object(self.manager, 'start_process', side_effect=RuntimeError('已尝试恢复')) as start, \
+                patch('link.adapters.dsh_provider.switch', side_effect=RuntimeError('进程已退出')):
+            with self.assertRaisesRegex(RuntimeError, '已尝试恢复'):
+                provider_switch._activate(self.manager, item, item.provider.selection, 'restored', '')
+        self.assertEqual(start.call_args.args[-2:], (self.sid, item.provider.selection))
