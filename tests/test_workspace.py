@@ -295,6 +295,76 @@ class WorkspaceCase(unittest.TestCase):
 
 @unittest.skipUnless(HAS_TERMINAL, '需要 Windows ConPTY')
 class TestWorkspacePage(UiChromeCase):
+    def test_provider_menu(self):
+        self.open_project()
+        self.assertEqual(len(self.texts('[data-provider]')), 3)
+        home = Path(self._tmp.name)
+        (home / 'config.toml').write_text('model="base"\n[model_providers.work]\nname="Work"')
+        script = "import sys; print('ARGS|' + '|'.join(sys.argv[1:])); input()"
+        with patch.dict('os.environ', {'CODEX_HOME': str(home)}), \
+                patch('link.terminal.launch_argv', return_value=[sys.executable, '-u', '-c', script]):
+            self.click('[data-provider=codex]')
+            self.wait("!!$('provider-choice')")
+            self.js("$('provider-choice').value = 'provider:work'; $('provider-choice').onchange()")
+            self.js("$('provider-model').value = 'work-model'")
+            self.click('#apply')
+            self.wait("$('transcript').innerText.includes('work-model') && !$('dialog').open")
+            self.assertIn('待确认', self.js("$('session-provider').textContent"))
+            self.assertEqual(self.server.terminals.list_terminals()[0]['selection']['provider'], 'work')
+            self.click('.new')
+            self.click('[data-runtime=codex]')
+            self.wait("$('transcript').innerText.includes('ARGS|') && tabs.length === 2")
+            self.assertNotIn('work-model', self.js("$('transcript').innerText"))
+            self.server.terminals.set_read_only(self.js('current'), True)
+            self.js('run_action(refresh)')
+            self.wait("$('session-provider').disabled && $('compose').disabled")
+
+    def test_switch_keeps_draft(self):
+        from link import providers
+
+        self.open_project()
+        home = Path(self._tmp.name)
+        for name in ('first', 'second'):
+            env = dict(ANTHROPIC_BASE_URL='https://example.invalid/' + name,
+                       ANTHROPIC_MODEL=name, ANTHROPIC_AUTH_TOKEN='fake')
+            (home / (name + '.settings.json')).write_text(json.dumps({'env': env}))
+        self.enterContext(patch.dict('os.environ', {'CLAUDE_CONFIG_DIR': str(home)}))
+        routes = {c['model']: c['route'] for c in providers.catalog('claude') if c['id'] != 'default'}
+        script = rf"""
+import json, msvcrt, sys, time
+from pathlib import Path
+model = sys.argv[sys.argv.index('--model') + 1]
+path = Path(sys.argv[sys.argv.index('--plugin-dir') + 1]) / 'status.json'
+if model == 'second':
+    time.sleep(0.8)
+record = dict(model=model, session_id='{uuid.uuid4()}', source='resume' if '--resume' in sys.argv else 'startup',
+              route={routes!r}[model], busy=False)
+path.write_text(json.dumps(record))
+print('READY', model)
+while msvcrt.getwch() != '\x04':
+    pass
+print('\x1b[2J\x1b[HClosed')
+"""
+        with patch('link.terminal.launch_argv', return_value=[sys.executable, '-u', '-c', script]):
+            self.click('[data-provider=claude]')
+            self.wait("!!$('provider-choice')")
+            self.js("$('provider-choice').value = 'settings:first'; $('provider-choice').onchange()")
+            self.click('#apply')
+            self.wait("$('transcript').innerText.includes('READY first') && !$('compose').disabled")
+            self.js("$('compose').value = 'unsent'; $('compose').dispatchEvent(new Event('input'))")
+            before = self.js('tabs.slice()')
+            self.click('#session-provider')
+            self.wait("!!$('provider-choice')")
+            self.js("$('provider-choice').value = 'settings:second'; $('provider-choice').onchange()")
+            self.click('#fields input[type=checkbox]')
+            self.click('#apply')
+            self.wait("$('compose').disabled && $('tools').innerText.includes('正在切换')")
+            self.wait("$('transcript').innerText.includes('READY second') && !$('compose').disabled")
+            self.assertEqual(self.js('tabs'), before)
+            self.assertEqual(self.js("$('compose').value"), 'unsent')
+            self.assertIn('READY first', self.js("$('transcript').innerText"))
+            self.assertEqual(self.server.terminals.list_terminals()[0]['seq'], 0)
+
     def test_attach_defaults_to_resume_in_selected_project(self):
         self.open_project()
         other = Path(self._tmp.name) / 'other'

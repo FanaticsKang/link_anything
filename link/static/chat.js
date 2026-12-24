@@ -87,6 +87,18 @@ function chat_turns(chat, lines) {
     output.push(line.replace(/^\s*[●•]\s+/, ''));
   }
   flush();
+  if (chat.previous?.length) {
+    // 恢复后的 CLI 可能回放历史。只拼接尚未显示的部分，不把旧对话写回终端。
+    const previous = chat.previous;
+    for (let i = 0; i < previous.length; i++) {
+      if (previous.length - i > turns.length) continue;
+      if (previous.slice(i).every((turn, j) =>
+        turn.role === turns[j].role && turn.text === turns[j].text)) {
+        return previous.concat(turns.slice(previous.length - i));
+      }
+    }
+    return previous.concat(turns);
+  }
   return turns;
 }
 
@@ -98,6 +110,7 @@ function render_chat(screen) {
   screen.menu = lines.slice(-4).some(line => /\bEnter\b.*\bEsc\b|\bEsc\b.*\bEnter\b|\bEnter to confirm\b/i.test(line));
   update_composer(screen);
   const turns = chat_turns(screen.queue.chat, lines);
+  screen.queue.chat.displayed = turns.slice(-200);
   const runtime = screen.runtime;
   const rows = turns.map(({ role, text }, index) => [index, role + text, () => {
     const row = el('div', 'chat-row chat-' + role);
@@ -218,6 +231,7 @@ async function submit_chat() {
   try {
     if (!await queue_input(screen.queue, data, () => confirm_paste(screen, text))) return;
     chat.history = chat_turns(chat, before).slice(-199);
+    chat.previous = null;
     chat.history.push({ role: 'user', text });
     chat.before = before;
     chat.draft = '';

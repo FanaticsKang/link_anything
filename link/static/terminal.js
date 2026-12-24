@@ -44,13 +44,26 @@ function freeze_screen(queue = active_screen?.queue) {
 function sync_queues(terminals) {
   for (const [id, queue] of input_queues) {
     const item = terminals.find(t => t.terminal_id === id);
-    if (!item || item.exited || item.read_only) freeze_screen(queue);
+    if (!item || item.exited || item.read_only || item.switching) freeze_screen(queue);
     if (!item) input_queues.delete(id);
+    if (!item || item.generation === queue.process_generation) continue;
+    // 进程替换后旧队列只可结束，迟到的响应不能更新新进程的序号或草稿。
+    freeze_screen(queue);
+    if (active_screen?.queue === queue) close_screen();
+    const { draft, raw, displayed, previous, history } = queue.chat;
+    input_queues.set(id, new_queue(item, { draft, raw, sending: false, history: [],
+      previous: queue.before_switch || displayed || previous || history }));
   }
 }
 
+function new_queue(item, chat) {
+  return { id: item.terminal_id, seq: item.seq, generation: 0, process_generation: item.generation,
+    writable: false, writes: Promise.resolve(), chat };
+}
+
 function terminal_request(screen, action, params) {
-  return api('terminal/' + action, { terminal_id: screen.id, client_id, ...params });
+  const generation = (screen.queue || screen).process_generation;
+  return api('terminal/' + action, { terminal_id: screen.id, client_id, generation, ...params });
 }
 
 function fit_terminal(screen, force = false) {
@@ -102,7 +115,7 @@ async function read_output(screen) {
   while (active_screen === screen) {
     try {
       const res = await terminal_request(screen, 'read', { after });
-      if (active_screen !== screen) return;
+      if (active_screen !== screen || res.generation !== screen.queue.process_generation) return;
       if (res.gap) {
         term.reset();
         screen.truncated = true;
@@ -118,8 +131,8 @@ async function read_output(screen) {
       const redraw = writable && (!screen.writable || res.gap);
       screen.writable = writable;
       term.options.disableStdin = !writable;
-      const status = res.exited ? '进程已退出' : screen.locked ? '共享期间只读' :
-        writable ? '可输入' : '另一页面正在操作 · 只读';
+      const status = res.exited ? '进程已退出' : screen.progress || (screen.locked ? '共享期间只读' :
+        writable ? '可输入' : '另一页面正在操作 · 只读');
       setText($('foot'), status + (screen.truncated ? '  ·  历史输出已截断' : ''));
       update_composer(screen);
       if (res.exited) return;
@@ -137,9 +150,11 @@ async function read_output(screen) {
 }
 
 function show_terminal(item, locked) {
+  const progress = item.switching ? item.switch_message : '';
   if (active_screen?.id === item.terminal_id) {
     if (locked && !active_screen.locked) freeze_screen();
     active_screen.locked = locked;
+    active_screen.progress = progress;
     update_composer(active_screen);
     return;
   }
@@ -154,11 +169,9 @@ function show_terminal(item, locked) {
   // 忽略终端输出携带的超链接、剪贴板和通知指令。
   for (const code of [8, 9, 52, 777]) term.parser.registerOscHandler(code, () => true);
   const id = item.terminal_id;
-  if (!input_queues.has(id)) {
-    input_queues.set(id, { id, seq: item.seq, generation: 0, writable: false, writes: Promise.resolve() });
-  }
+  if (!input_queues.has(id)) input_queues.set(id, new_queue(item));
   const queue = input_queues.get(id);
-  const screen = { id, term, fit, locked, writable: false, queue, runtime: item.runtime };
+  const screen = { id, term, fit, locked, progress, writable: false, queue, runtime: item.runtime };
   active_screen = screen;
   term.open($('screen'));
   init_chat(screen);
