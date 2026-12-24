@@ -495,8 +495,9 @@ kernel = ctypes.windll.kernel32
 kernel.SetConsoleMode(kernel.GetStdHandle(-10), 0x0200)
 def show(text):
     print('\x1b[?2004h\x1b[2J\x1b[HREADY\n' + text, end='', flush=True)
-def prompt(model):
-    show('› Ask Codex to do anything\n\n  ' + model + ' · ~\\work\n  ? for shortcuts\x1b[2;3H')
+def prompt(model, notice=''):
+    row = 2 + notice.count('\n')
+    show(notice + '› Ask Codex to do anything\n\n  ' + model + ' · ~\\work\n  ? for shortcuts\x1b[' + str(row) + ';3H')
 def expect(keys):
     for key in keys:
         actual = msvcrt.getwch()
@@ -514,7 +515,9 @@ show('Select Model and Effort\n  1. Model A   First\n› 2. Model B   Second\nen
 expect('\r')
 show('Select Reasoning Level for Model B\n› 1. Low (default)   Fast\nenter default · s session · esc back')
 expect('s')
-prompt('Model B low')
+# 模型切换完成后，Codex 可能在可编辑的输入框上方展示非阻塞通知。
+prompt('Model B low', '  Your 2026 Codex Recap\n\n› Watch now\n  Don’t ask again for 2026\n\n'
+       '  ↑↓ choose · enter select · esc dismiss · type to continue\n\n\n')
 command('/status')
 show('>_ Session status\n  Model: Model B\n  Context window: 91% left\n  5h limit: [====] 73% left\n  Weekly limit: [=] 20% left\n  ←→  ↑/↓/j/k  c all  esc')
 expect('\x1b')
@@ -529,7 +532,11 @@ input()
         self.click('#model-options button:nth-child(2)')
         self.wait("$('model-options').innerText.includes('Low') && !$('close-model').disabled")
         self.click('#model-options button')
-        self.wait("$('model').innerText.includes('Model B') && !$('quota').disabled")
+        self.wait("$('model').innerText.includes('Model B') && !active_screen.controlling")
+        self.assertTrue(self.js("!$('compose').disabled && !$('model').disabled && !$('quota').disabled"))
+        self.assertNotIn('Watch now', self.js("$('transcript').innerText"))
+        self.assertIn('READY', self.js("$('transcript').innerText"))
+        self.assertIn('Codex Recap', self.js("$('screen').textContent"))
         self.click('#quota')
         self.wait("$('quota').innerText.includes('73%') && $('quota').innerText.includes('20%') && !$('close-model').disabled")
         self.assertNotIn('91%', self.js("$('quota').innerText"))
@@ -549,6 +556,19 @@ input()
         self.wait("$('transcript').innerText.indexOf('READY') === -1")
         self.assertEqual(self.js("$('model').innerText"), 'Model B')
         self.assertIn('73%', self.js("$('quota').innerText"))
+
+    def test_codex_optional_notice_keeps_controls_but_confirmation_blocks(self):
+        self.start_chat("print('READY');input()")
+        prompt = '\n\n› Ask Codex to do anything\n\n  GPT-6.2 Sol medium · ~\\work\n  ? for shortcuts'
+        self.show_cli_panel('\x1b[?2004h• Done\n  Your 2027 Codex Recap\n\n  Watch now\n› Don’t ask again for 2027\n\n'
+                            '  ↑↓ choose · enter select · esc dismiss ·\n  type to continue' + prompt + '\x1b[10;3H')
+        self.wait("$('model').innerText.includes('GPT-6.2 Sol')")
+        self.assertEqual(self.texts('.chat-user'), [])
+        self.assertEqual(self.texts('.chat-agent .message-body'), ['Done'])
+        self.assertTrue(self.js("!$('compose').disabled && !$('model').disabled && !$('quota').disabled"))
+        self.show_cli_panel('  Approve action?\n› 1. Yes\n  2. No\n  Enter to confirm · Esc to cancel' + prompt + '\x1b[6;3H')
+        self.wait("$('transcript').innerText.includes('Approve action?')")
+        self.assertTrue(self.js("$('compose').disabled && $('model').disabled && $('quota').disabled"))
 
     def test_codex_controls_recover_an_unsubmitted_command(self):
         # 模拟 Codex 启动、命令补全和返回原输入框，让真实终端验证没有重复键入命令。

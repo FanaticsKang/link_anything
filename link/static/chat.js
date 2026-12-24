@@ -3,6 +3,21 @@
 // ConPTY 下 Codex 读取 Win32 按键。用 Ctrl+J 的按下和释放表示换行，避免回车提前提交。
 const CODEX_NEWLINE = '\x1b[74;36;10;1;8;1_\x1b[74;36;10;0;8;1_';
 
+// Codex 的可忽略通知在编辑框上方也有 › 选项和 Enter / Esc 提示。
+// 只在编辑框可用且明确允许继续输入时过滤，不向终端发送任何确认或取消键。
+function trim_codex_notice(lines) {
+  const hint = lines.findLastIndex(line => /^\s*↑↓\s+choose\b/i.test(line));
+  if (hint < 0) return;
+  const help = lines.slice(hint).join(' ').replace(/\s+/g, ' ').trim();
+  if (!/^↑↓ choose · enter select · esc dismiss · type to continue$/i.test(help)) return;
+  // 通知依次为标题、空行、选项、空行和按键说明，选中行可以是任一选项。
+  let first = lines.findLastIndex(line => /^› /.test(line));
+  if (first < 0 || hint - first > 6 || lines[hint - 1]) return;
+  while (first > 0 && /^  \S/.test(lines[first - 1])) first--;
+  const title = first >= 2 && !lines[first - 1] && /^  \S/.test(lines[first - 2]);
+  lines.length = title ? first - 2 : first;
+}
+
 // 对话只读取当前终端已经渲染的文字。光标移动、清屏和颜色序列均由 xterm 处理。
 function chat_lines({ term, runtime, control_prompt }) {
   const buffer = term.buffer.active;
@@ -37,7 +52,10 @@ function chat_lines({ term, runtime, control_prompt }) {
       const suggestion = lines.findLastIndex((line, i) =>
         i < prompt && i >= prompt - 6 && line.startsWith('› ' + control_prompt + '  '));
       lines.length = suggestion < 0 ? prompt : suggestion;
-    } else if (bordered || codex || /^› Ask Codex to do anything$/.test(lines[prompt])) lines.length = prompt;
+    } else if (bordered || codex || /^› Ask Codex to do anything$/.test(lines[prompt])) {
+      lines.length = prompt;
+      if (runtime === 'codex' && control_prompt === '') trim_codex_notice(lines);
+    }
   }
   const result = [];
   for (let i = 0; i < lines.length; i++) {
