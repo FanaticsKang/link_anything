@@ -201,14 +201,37 @@ function refresh_quota() {
   return open_model_control(QUOTA_COMMAND[screen.runtime], true);
 }
 
-function open_model_control(command, automatic = false) {
+async function open_model_control(command, automatic = false) {
   const screen = active_screen;
-  if (!screen || screen.menu) return;
+  if (!screen || screen.menu || screen.controlling || !can_control(screen)) return;
   const pending = control_prompt(screen, cli_rows(screen));
   if (pending === undefined || (automatic && pending !== '')) return;
+  const chat = screen.queue.chat;
+  if (command !== '/model') chat.quota_due = performance.now() + QUOTA_REFRESH_MS;
+  // 新会话的 /status 可能一直没有额度。先独立读取当前 CLI 账户，不占用输入队列。
+  if (command === '/status' && !pending) {
+    if (screen.reading_quota) return;
+    const seq = screen.queue.seq;
+    screen.reading_quota = true;
+    render_models(screen);
+    update_model_controls(screen);
+    const result = await terminal_request(screen, 'codex-quota').catch(() => null);
+    screen.reading_quota = false;
+    if (result?.quota) chat.quota = result.quota;
+    if (active_screen !== screen || chat.raw) return;
+    render_chat(screen);
+    // 等待期间可能已经开始任务、切换模型或输入新内容。禁止向新状态补发按键。
+    if (!can_control(screen) || screen.menu || screen.controlling || screen.queue.seq !== seq ||
+        screen.control_prompt !== '' || $('dialog').open || document.hidden || (automatic && $('compose').value)) return;
+    if (result?.quota) {
+      if (!automatic) {
+        display_panel(screen, { heading: '套餐与余额', details: result.quota, account: true });
+        render_chat(screen);
+      }
+      return;
+    }
+  }
   return control_cli(screen, async () => {
-    const chat = screen.queue.chat;
-    if (command !== '/model') chat.quota_due = performance.now() + QUOTA_REFRESH_MS;
     if (automatic && !chat.quota) setText($('quota-value'), '查询中…');
     // 上次回显后被打断时，同一命令只补回车。切换命令先逐字退格，确认清空后再输入。
     if (pending && pending !== command) {
@@ -313,6 +336,10 @@ function display_panel(screen, panel) {
 
 function panel_key(screen, key) {
   if (!screen?.panel) return;
+  if (screen.panel.account) {
+    display_panel(screen, null);
+    return render_chat(screen);
+  }
   return control_cli(screen, () => {
     const rows = cli_rows(screen);
     const panel = native_panel(screen, rows);
@@ -340,15 +367,17 @@ function render_models(screen) {
   if (panel?.quota) chat.quota = panel.quota;
   if (screen.runtime === 'dsh') chat.quota = dsh_balance(rows) || chat.quota;
   setText($('model-name'), chat.model || '选择模型');
-  const label = chat.quota || (screen.runtime === 'dsh' ? '余额待查询' : '额度待查询');
+  const label = screen.reading_quota ? '查询中…' : chat.quota || (screen.runtime === 'dsh' ? '余额待查询' : '额度待查询');
   setText($('quota-value'), label);
-  display_panel(screen, panel);
+  const account = screen.panel?.account && screen.control_prompt === '' ? screen.panel : null;
+  display_panel(screen, panel || account);
 }
 
 function update_model_controls(screen) {
   const disabled = !can_control(screen) || screen.controlling;
   const blocked = disabled || screen.menu || screen.control_prompt === undefined;
-  $('model').disabled = $('quota').disabled = !!blocked;
+  $('model').disabled = !!blocked;
+  $('quota').disabled = !!blocked || !!screen.reading_quota;
   $('model').setAttribute('aria-expanded', String(!!screen.panel?.options));
   const reason = !screen.writable || screen.locked ? '当前会话只读' :
     screen.controlling === 'quota' ? '正在自动查询，请稍候' : '请等待 CLI 空闲，并清空终端输入';

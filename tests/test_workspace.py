@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from link import sessions, ui
+from link.adapters import codex
 from tests.uichrome import UiChromeCase, cdp
 
 HAS_TERMINAL = sys.platform == 'win32' and importlib.util.find_spec('winpty') is not None
@@ -61,6 +62,48 @@ class WorkspaceCase(unittest.TestCase):
         self.call('/api/project/add', {'root': '.'}, 400)
         self.call('/api/terminal/open', dict(project_id=self.project_id(), client_id='a',
                   runtime='cmd', cols=80, rows=24), 400)
+
+    def test_codex_account_quota_is_local_and_filtered(self):
+        route = '/api/terminal/codex-quota'
+        data = {'terminal_id': 'demo'}
+        script = r"""
+import json, sys
+assert sys.argv[1:] == ['app-server', '--listen', 'stdio://']
+init = json.loads(input())
+assert init['method'] == 'initialize'
+print(json.dumps({'id': init['id'], 'result': {}}), flush=True)
+assert json.loads(input())['method'] == 'initialized'
+request = json.loads(input())
+assert request['method'] == 'account/rateLimits/read'
+print(json.dumps({'method': 'configWarning', 'params': {}}))
+bucket = dict(primary=dict(usedPercent=49, windowDurationMins=10080), secondary=None,
+              credits=dict(hasCredits=False, balance='0'))
+result = dict(accountId='private', rateLimitsByLimitId=dict(codex=bucket), rateLimits={})
+print(json.dumps({'id': request['id'], 'result': result}), flush=True)
+sys.stdin.read()
+"""
+        with patch.object(codex, 'launch_argv', return_value=[sys.executable, '-u', '-c', script]) as launch:
+            self.call(route, data, 403, Authorization='')
+            self.call(route, data, 403, Origin='https://example.com')
+            self.call(route, data, 404)
+            info = dict(runtime='dsh', exited=False, read_only=False)
+            with patch.object(self.server.terminals, 'info', return_value=info):
+                self.call(route, data, 400)
+                info.update(runtime='codex', read_only=True)
+                self.call(route, data, 403)
+                launch.assert_not_called()
+                info.update(read_only=False)
+                self.assertEqual(self.call(route, data), {'quota': '本周 剩余 51%'})
+
+    def test_codex_quota_windows_and_credits(self):
+        bucket = dict(primary=dict(windowDurationMins=300, usedPercent=100),
+                      secondary=dict(windowDurationMins=10080, usedPercent=0),
+                      credits=dict(hasCredits=True, balance='12.50'))
+        self.assertEqual(codex.format_quota(dict(rateLimits=bucket)), '5 小时 剩余 0% · 本周 剩余 100% · 剩余点数 12.50')
+        self.assertEqual(codex.format_quota(dict(rateLimits=dict(primary=dict(usedPercent=-10)))), '')
+        self.assertEqual(codex.format_quota({'rateLimitsByLimitId': {'other': bucket}}), '')
+        with patch.object(codex, 'launch_argv', side_effect=RuntimeError('missing')):
+            self.assertEqual(codex.read_quota(), '')
 
     def test_project_paths(self):
         pid = self.project_id()
@@ -295,6 +338,10 @@ class WorkspaceCase(unittest.TestCase):
 
 @unittest.skipUnless(HAS_TERMINAL, '需要 Windows ConPTY')
 class TestWorkspacePage(UiChromeCase):
+    def setUp(self):
+        # 页面用例默认走终端回退路径，绝不读取测试机上的真实账号。
+        self.account_quota = self.enterContext(patch.object(codex, 'read_quota', return_value=''))
+
     def test_attach_defaults_to_resume_in_selected_project(self):
         self.open_project()
         other = Path(self._tmp.name) / 'other'
@@ -543,6 +590,50 @@ input()
         self.wait("!$('compose').disabled && !$('model').disabled && !$('quota').disabled", 12)
         self.assertEqual(self.js("$('compose').value"), 'draft')
         self.assertTrue(second.evaluate("$('compose').disabled && $('model').disabled && $('quota').disabled"))
+
+    def test_codex_account_quota_without_terminal_input(self):
+        self.account_quota.return_value = '本周 剩余 51%'
+        self.start_chat("print('READY');input()")
+        self.show_cli_panel('\x1b[?2004h› Ask Codex to do anything\n\n  GPT-6.2 Sol medium · ~\\work\n  ? for shortcuts\x1b[1;3H')
+        self.wait("!$('model').disabled")
+        tid = self.server.terminals.list_terminals()[0]['terminal_id']
+        seq = self.server.terminals.info(tid)['seq']
+        self.wait("$('quota').innerText.includes('51%') && $('model-panel').hidden")
+        self.account_quota.return_value = '5 小时 剩余 87% · 本周 剩余 50%'
+        self.click('#quota')
+        self.wait("!$('model-panel').hidden && $('model-options').innerText.includes('50%')")
+        self.assertEqual(self.js("[...$('model-options').querySelectorAll('progress')].map(p=>p.value)"), [87, 50])
+        self.js("render_chat(active_screen)")
+        self.assertFalse(self.js("$('model-panel').hidden"))
+        self.click('#close-model')
+        self.wait("$('model-panel').hidden && !$('compose').disabled && !$('model').disabled")
+        self.assertEqual(self.server.terminals.info(tid)['seq'], seq)
+        self.assertEqual(self.account_quota.call_count, 2)
+
+    def test_codex_quota_failure_does_not_interrupt_new_input(self):
+        started = threading.Event()
+        resume = threading.Event()
+        self.addCleanup(resume.set)
+
+        def slow_query():
+            started.set()
+            resume.wait(5)
+            return ''
+
+        self.account_quota.side_effect = slow_query
+        self.start_chat("print('READY');input()")
+        self.show_cli_panel('\x1b[?2004h› Ask Codex to do anything\n\n  GPT-6.2 Sol medium · ~\\work\n  ? for shortcuts\x1b[1;3H')
+        self.wait("!$('model').disabled")
+        self.js("active_screen.queue.chat.quota_due = 0")
+        self.assertTrue(started.wait(4))
+        self.assertTrue(self.js("!$('compose').disabled && !$('model').disabled && $('quota').disabled"))
+        self.js("$('compose').value='new'; $('compose').dispatchEvent(new Event('input'))")
+        tid = self.server.terminals.list_terminals()[0]['terminal_id']
+        seq = self.server.terminals.info(tid)['seq']
+        resume.set()
+        self.wait("!$('quota').disabled && !$('send').disabled")
+        self.assertEqual(self.js("$('compose').value"), 'new')
+        self.assertEqual(self.server.terminals.info(tid)['seq'], seq)
 
     def test_codex_quota_refreshes_on_idle(self):
         self.start_chat(r"""

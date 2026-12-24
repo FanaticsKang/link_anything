@@ -12,6 +12,7 @@ from link.terminal import TerminalManager, host_alive, session_uuid
 ROUTES = {
     '/api/project/add', '/api/project/pick', '/api/terminal/open', '/api/terminal/resume', '/api/terminal/read',
     '/api/terminal/input', '/api/terminal/resize', '/api/terminal/close', '/api/terminal/restart',
+    '/api/terminal/codex-quota',
     '/api/session/join-ticket', '/api/session/publish', '/api/session/unpublish',
     '/api/session/leave', '/api/relay/config',
 }
@@ -282,6 +283,14 @@ def handle(server, path, data):
         from link import peers
         peers.configure(store, data.get('url'), data.get('token'))
         return {}
+    if path == '/api/terminal/codex-quota':
+        from link.adapters import codex
+        info = manager.info(_key(data, 'terminal_id'))
+        if info['runtime'] != 'codex' or info['exited']:
+            raise ValueError('请选择运行中的 Codex 会话')
+        if info['read_only']:
+            raise PermissionError('共享期间终端只读')
+        return {'quota': codex.read_quota()}
     # 读写可能阻塞，只使用目标终端自己的输入锁。实际写入时管理器会再次检查只读状态。
     if path == '/api/terminal/read':
         return manager.read(_key(data, 'terminal_id'), data.get('after'), _key(data, 'client_id'))
