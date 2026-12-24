@@ -115,6 +115,22 @@ class DshProviderTests(unittest.TestCase):
             dsh_provider.switch(self.folder, SESSION_ID, TARGET, 2)
         self.assertEqual(dsh_provider.status(self.folder)['provider'], 'first')
 
+    def test_retry_busy_request_file(self):
+        self.launch()
+        replace = os.replace
+        attempts = []
+
+        def replace_after_read(src, dst):
+            attempts.append(dst)
+            if len(attempts) == 1:
+                raise PermissionError()
+            return replace(src, dst)
+
+        with patch('os.replace', side_effect=replace_after_read):
+            selected = dsh_provider.switch(self.folder, SESSION_ID, TARGET, 2)
+        self.assertEqual(selected['provider'], 'second')
+        self.assertEqual(len(attempts), 2)
+
     def test_start_and_reject_unlisted_or_failed_model(self):
         state = self.launch(TARGET)
         self.assertEqual((state['provider'], state['model']), ('second', 'common'))

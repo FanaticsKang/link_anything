@@ -6,6 +6,7 @@ import time
 from uuid import uuid4
 
 from link.adapters import child_env, dsh
+from link.ported import replace_retry
 
 
 PLUGIN = Path(__file__).resolve().with_suffix('.mjs')
@@ -71,7 +72,8 @@ def switch(folder: Path, session_id: str, selection: dict, timeout: float) -> di
     try:
         temp = folder / f'{request_id}.tmp'
         temp.write_text(json.dumps(request), encoding='utf-8')
-        temp.replace(folder / 'request.json')
+        # Windows 上插件可能正在读取上一条请求，只重试同一编号的原子替换。
+        replace_retry(temp, folder / 'request.json')
     except OSError:
         raise RuntimeError('无法联系 dsh 主会话') from None
     while time.monotonic() < deadline:
