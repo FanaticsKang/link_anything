@@ -19,6 +19,7 @@
  <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6m0-6L10 14M9 5H5q-1 0-1 1v13h14v-5"/></symbol>
  <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
  <symbol id="i-arrow" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+ <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7" stroke-width="2.2"/></symbol>
  <symbol id="i-claude" viewBox="0 0 24 24"><path d="m12 2 1 20M2 13l20-2M7 3l11 17M3 7l18 10M6 20 18 4M3 17 21 7" stroke-width="2.4"/></symbol>
  <symbol id="i-codex" viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7zM8 9l3 3-3 3m5 0h3"/></symbol>
  <symbol id="i-dsh" viewBox="0 0 24 24"><path d="M3 7q4 6 9 2l2-2q4-4 7-1M3 12q4 6 9 2l2-2q4-4 7-1M3 17q4 6 9 2l2-2q4-4 7-1" stroke-width="2.3"/></symbol>
@@ -41,19 +42,38 @@
    <div id="tabs" role="tablist"></div>
    <div id="start">
     <div class="welcome">
-     <div class="eyebrow"><svg><use href="#i-terminal"/></svg> CLI 工作台</div>
+     <div class="eyebrow"><svg><use href="#i-message"/></svg> 新建对话</div>
      <h1 id="title">打开一个项目</h1>
-     <p id="subtitle">选择本机的仓库目录，在这里启动和管理 CLI 会话。</p>
+     <p id="subtitle">选择本机项目，与 Agent 对话，随时切换到原终端。</p>
      <button id="pick" class="primary"><svg><use href="#i-folder"/></svg>添加项目</button>
-     <div class="line" id="runtime-label">可用的 CLI 类型</div>
+     <div class="line" id="runtime-label">选择 Agent</div>
      <div id="runtimes"></div>
      <button id="attach" class="text-link">恢复或接入已有会话 <svg><use href="#i-external"/></svg></button>
     </div>
    </div>
    <section id="session" hidden>
-     <div id="tools"></div>
-     <div id="screen"></div>
-     <div id="outside" hidden></div>
+     <div class="session-bar">
+       <div id="views" role="group" aria-label="会话视图" hidden>
+         <button id="show-chat" aria-pressed="true"><svg><use href="#i-message"/></svg>对话</button>
+         <button id="show-terminal" aria-pressed="false"><svg><use href="#i-terminal"/></svg>终端</button>
+       </div>
+       <div id="tools"></div>
+     </div>
+     <div class="session-body">
+       <div id="screen"></div>
+       <div id="chat" hidden>
+         <div id="transcript" role="log" aria-label="对话记录"></div>
+         <form id="composer">
+           <textarea id="compose" rows="2" aria-label="发送消息" placeholder="输入消息…" disabled></textarea>
+           <div class="compose-actions">
+             <span id="recipient"></span>
+             <small>Enter 发送 · Shift + Enter 换行</small>
+             <button id="send" class="primary" aria-label="发送" title="发送 (Enter)" disabled><svg><use href="#i-send"/></svg></button>
+           </div>
+         </form>
+       </div>
+       <div id="outside" hidden></div>
+     </div>
      <div id="foot"></div>
    </section>
  </section>
@@ -80,6 +100,7 @@
 <script src="/static/xterm.js"></script>
 <script src="/static/addon_fit.js"></script>
 <script src="/static/terminal.js"></script>
+<script src="/static/chat.js"></script>
 <script src="/static/sessions.js"></script>
 </body>
 </html>

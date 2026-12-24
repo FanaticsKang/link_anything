@@ -227,7 +227,7 @@ class WorkspaceCase(unittest.TestCase):
         for name in ui.workspace.ASSETS:
             content = self.call('/static/' + name)
             self.assertTrue(content)
-            if name in ('sessions.js', 'terminal.js'):
+            if name in ('sessions.js', 'terminal.js', 'chat.js'):
                 self.assertLess(len(content.splitlines()), 800)
                 for unsafe in (b'innerHTML', b'insertAdjacentHTML', b'fetch(', b'eval('):
                     self.assertNotIn(unsafe, content)
@@ -426,6 +426,135 @@ class TestWorkspacePage(UiChromeCase):
             self.wait("document.querySelector('#foot').textContent.includes('已退出')")
             self.wait("document.querySelector('#tools').textContent.includes('重启并恢复会话')")
         self.assertEqual((Path(self._tmp.name) / 'text').read_text(), 'x' * 2300 + 'end')
+
+    def start_chat(self, script, runtime='codex'):
+        self.open_project()
+        with patch('link.terminal.launch_argv', return_value=[sys.executable, '-u', '-c', script]):
+            self.click('[data-runtime=' + runtime + ']')
+            self.wait("document.querySelector('.xterm-rows').textContent.includes('READY')")
+        self.assertTrue(self.js("document.querySelector('#compose')?.checkVisibility() === true"))
+        self.wait("!$('compose').disabled")
+
+    def test_chat_and_terminal_use_same_process(self):
+        self.start_chat(r"""
+print('READY')
+for i in range(1, 4):
+    line = input()
+    print('\x1b[32mReply', i, line.upper(), '<b>ok</b>\x1b[0m')
+""")
+        before = self.server.terminals.list_terminals()[0]['pid']
+        self.js("$('compose').value = 'hello'; $('compose').dispatchEvent(new Event('input'))")
+        self.click('#send')
+        self.wait("$('chat').innerText.includes('Reply 1 HELLO')")
+        self.assertEqual(self.texts('.chat-user .message-body'), ['hello'])
+        self.assertIn('<b>ok</b>', self.js("$('chat').innerText"))
+        self.assertFalse(self.js("!!$('chat').querySelector('.message-body b')"))
+        self.js("$('compose').value = 'next'; $('compose').dispatchEvent(new Event('input'))")
+        self.click('#show-terminal')
+        self.assertFalse(self.js("$('compose').checkVisibility()"))
+        self.assertTrue(self.js("$('screen').checkVisibility({visibilityProperty:true})"))
+        self.js(r"active_screen.term.paste('terminal\r')")
+        self.wait("document.querySelector('.xterm-rows').textContent.includes('Reply 2 TERMINAL')")
+        self.click('#show-chat')
+        self.wait("$('chat').innerText.includes('Reply 2 TERMINAL')")
+        self.assertEqual(self.js("$('compose').value"), 'next')
+        self.js("$('compose').dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', isComposing:true}))")
+        self.assertEqual(self.js("$('compose').value"), 'next')
+        self.js("$('compose').dispatchEvent(new KeyboardEvent('keydown', {key:'Enter'}))")
+        self.wait("$('chat').innerText.includes('Reply 3 NEXT') && $('compose').disabled")
+        self.assertEqual([t['pid'] for t in self.server.terminals.list_terminals()], [before])
+
+    def test_chat_draft_and_read_only_are_per_terminal(self):
+        self.start_chat("print('READY');input()")
+        self.js("$('compose').value = 'private'; $('compose').dispatchEvent(new Event('input'))")
+        self.click('.new')
+        with patch('link.terminal.launch_argv', return_value=[sys.executable, '-u', '-c', "print('SECOND');input()"]):
+            self.click('[data-runtime=dsh]')
+            self.wait("$('chat').innerText.includes('SECOND')")
+        self.assertEqual(self.js("$('compose').value"), '')
+        self.assertNotIn('READY', self.js("$('chat').innerText"))
+        tid = self.server.terminals.list_terminals()[0]['terminal_id']
+        self.server.terminals.set_read_only(tid, True)
+        self.click('.leaf.codex')
+        self.wait("$('chat').innerText.includes('READY') && $('compose').disabled && $('send').disabled")
+        self.assertEqual(self.js("$('compose').value"), 'private')
+        self.click('#send')
+        self.assertEqual(self.server.terminals.info(tid)['seq'], 0)
+        self.server.terminals.set_read_only(tid, False)
+        self.wait("!$('compose').disabled && !$('send').disabled")
+
+    def test_chat_filters_redrawn_cli_prompt(self):
+        self.start_chat(r"""
+print('READY')
+print('─' * 32 + '\n› Ask Codex to do anything\n' + '─' * 32)
+line = input()
+print('\x1b[2J\x1b[H› ' + line + '\n• Done\n\n› Ask Codex to do anything\n\n  gpt-5 default · ~\\project')
+print('  ← for agents · ? for shortcuts')
+input()
+""")
+        self.js("$('compose').value = 'check'; $('compose').dispatchEvent(new Event('input'))")
+        self.click('#send')
+        self.wait("$('transcript').innerText.includes('Done')")
+        self.assertEqual(self.texts('.chat-user .message-body'), ['check'])
+        self.assertEqual(self.texts('.chat-agent .message-body'), ['READY', 'Done'])
+        self.click('#show-terminal')
+        self.assertIn('Ask Codex', self.js("$('screen').innerText"))
+
+    def test_chat_dsh_leaves_menu_to_terminal(self):
+        self.start_chat(r"""
+print('READY')
+input()
+print('   ❯ Setup\n    ←/→ Switch · Enter Confirm · Esc Cancel')
+input()
+print('\x1b[2J\x1b[H✦ dsh-TUI  v0.21.3\n  ███▀▀▄▄▄ ███▀▀▀▀▀\n  deepseek-flash')
+print('  ❯ Question\n  ● Result\n  ╭──────────────────╮\n  ⌸ ❯                ⛶')
+print('  ╰──────────────────╯\n    deepseek-flash · max · ctx 0.0%')
+input()
+""", 'dsh')
+        self.js(r"active_screen.term.paste('\r')")
+        self.wait("$('transcript').innerText.includes('Setup')")
+        self.assertEqual(self.texts('.chat-user'), [])
+        self.assertTrue(self.js("$('compose').disabled"))
+        self.click('#show-terminal')
+        self.js(r"active_screen.term.paste('\r')")
+        self.wait("document.querySelector('.xterm-rows').textContent.includes('Result')")
+        self.click('#show-chat')
+        self.wait("!$('compose').disabled")
+        self.assertEqual(self.texts('.chat-user .message-body'), ['Question'])
+        self.assertEqual(self.texts('.chat-agent .message-body'), ['Result'])
+
+    def check_multiline(self, runtime, expected):
+        # Codex 读取 Windows 按键，另外两种 CLI 读取虚拟终端输入序列。
+        self.start_chat(rf"""
+import ctypes, msvcrt
+codex = {runtime == 'codex'}
+if not codex:
+    kernel = ctypes.windll.kernel32
+    kernel.SetConsoleMode(kernel.GetStdHandle(-10), 0x0200)
+print('\x1b[?2004hREADY')
+data = ''
+while not data.endswith('second'):
+    data += msvcrt.getwch()
+print('› first\n  second')
+if codex:
+    input()
+print('Received', repr(data))
+input()
+""", runtime)
+        self.js(r"""$('compose').value = 'first\nsecond'; $('compose').dispatchEvent(new Event('input'))""")
+        self.click('#send')
+        self.wait("$('transcript').innerText.includes('Received')")
+        self.assertIn(expected, self.js("$('transcript').innerText"))
+        self.assertEqual(self.texts('.chat-user .message-body'), ['first\nsecond'])
+
+    def test_chat_bracketed_paste_keeps_line_breaks(self):
+        self.check_multiline('claude', r"first\rsecond")
+
+    def test_chat_codex_newline_does_not_submit_first_line(self):
+        self.check_multiline('codex', r"first\nsecond")
+
+    def test_chat_dsh_multiline_opens_editor(self):
+        self.check_multiline('dsh', r"first\x1b[13;2usecond")
 
     def test_consultation_history_groups_turns_by_participant(self):
         self.open_project()

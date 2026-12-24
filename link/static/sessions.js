@@ -316,10 +316,10 @@ function paint_tabs() {
 function paint_start() {
   const project = active_project();
   $('title').textContent = project ? project.name : '打开一个项目';
-  $('subtitle').textContent = project ? project.root : '选择本机的仓库目录，在这里启动和管理 CLI 会话。';
+  $('subtitle').textContent = project ? project.root : '选择本机项目，与 Agent 对话，随时切换到原终端。';
   $('pick').hidden = !!project;
-  $('runtime-label').textContent = !project ? '选择 CLI 并添加项目' :
-    project.available ? '在此项目中启动' : '项目目录已失效，请检查原路径';
+  $('runtime-label').textContent = !project ? '选择 Agent 并添加项目' :
+    project.available ? '选择 Agent 开始对话' : '项目目录已失效，请检查原路径';
   $('runtimes').replaceChildren();
   for (const [id, title] of Object.entries(runtimes)) {
     const btn = button(title, () => launch(id), 'runtime ' + id, id);
@@ -360,8 +360,9 @@ function paint_session(item) {
     tools.append(el('div', 'reason', [reason, busy ? '排队 ' + count : ''].filter(Boolean).join('  ·  ')));
   }
   $('screen').hidden = !item.terminal_id;
+  $('views').hidden = !item.terminal_id;
   $('outside').hidden = !!item.terminal_id;
-  if (item.terminal_id) return show_terminal(item, busy);
+  if (item.terminal_id) return show_terminal(item, busy || item.read_only);
   close_screen();
   $('outside').replaceChildren(icon('external'), el('h2', '', item.label),
     el('p', '', '在原终端操作'), el('p', '', active_project()?.root || ''));

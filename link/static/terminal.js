@@ -19,6 +19,10 @@ async function api(path, body) {
 
 function close_screen() {
   if (!active_screen) return;
+  clearTimeout(active_screen.chat_timer);
+  $('chat').hidden = true;
+  $('compose').value = '';
+  clearList($('transcript'));
   active_screen.writable = false;
   active_screen.observer.disconnect();
   active_screen.term.dispose();
@@ -33,6 +37,7 @@ function freeze_screen(queue = active_screen?.queue) {
   if (active_screen?.queue === queue) {
     active_screen.writable = false;
     active_screen.term.options.disableStdin = true;
+    update_composer(active_screen);
   }
 }
 
@@ -72,6 +77,23 @@ async function send_keys(queue, value, generation) {
     }
     queue.seq = Math.max(queue.seq, result.seq);
   }
+  return true;
+}
+
+// 两种视图共用写队列。粘贴与提交之间不允许插入其他键，切换标签后仍写入原进程。
+function queue_input(queue, data, submit) {
+  const generation = queue.generation;
+  const write = queue.writes.then(async () => {
+    if (!await send_keys(queue, data, generation)) return false;
+    if (!submit) return true;
+    if (!await submit()) return false;
+    return send_keys(queue, '\r', generation);
+  });
+  queue.writes = write.catch(error => {
+    freeze_screen(queue);
+    toast(error.message);
+  });
+  return write;
 }
 
 async function read_output(screen) {
@@ -87,6 +109,7 @@ async function read_output(screen) {
       }
       if (res.data) await new Promise(done => term.write(res.data, done));
       if (active_screen !== screen) return;
+      if (res.data || res.gap) schedule_chat(screen);
       after = res.next;
       const writable = res.writable && !screen.locked;
       if (screen.queue.writable && !writable) freeze_screen();
@@ -98,10 +121,11 @@ async function read_output(screen) {
       const status = res.exited ? '进程已退出' : screen.locked ? '共享期间只读' :
         writable ? '可输入' : '另一页面正在操作 · 只读';
       setText($('foot'), status + (screen.truncated ? '  ·  历史输出已截断' : ''));
+      update_composer(screen);
       if (res.exited) return;
       if (redraw) {
         fit_terminal(screen, true);
-        if (!$('dialog').open && document.activeElement === document.body) term.focus();
+        if (!$('dialog').open && document.activeElement === document.body) focus_view(screen);
       }
     } catch (error) {
       if (active_screen !== screen) return;
@@ -116,6 +140,7 @@ function show_terminal(item, locked) {
   if (active_screen?.id === item.terminal_id) {
     if (locked && !active_screen.locked) freeze_screen();
     active_screen.locked = locked;
+    update_composer(active_screen);
     return;
   }
   close_screen();
@@ -133,19 +158,16 @@ function show_terminal(item, locked) {
     input_queues.set(id, { id, seq: item.seq, generation: 0, writable: false, writes: Promise.resolve() });
   }
   const queue = input_queues.get(id);
-  const screen = { id, term, fit, locked, writable: false, queue };
+  const screen = { id, term, fit, locked, writable: false, queue, runtime: item.runtime };
   active_screen = screen;
   term.open($('screen'));
+  init_chat(screen);
   screen.observer = new ResizeObserver(() => fit_terminal(screen));
   screen.observer.observe($('screen'));
   fit_terminal(screen);
   term.onData(data => {
     if (!screen.writable || screen.locked) return;
-    const generation = queue.generation;
-    queue.writes = queue.writes.then(() => send_keys(queue, data, generation)).catch(error => {
-      freeze_screen(queue);
-      toast(error.message);
-    });
+    queue_input(queue, data);
   });
   setText($('foot'), '连接本机终端…');
   read_output(screen);

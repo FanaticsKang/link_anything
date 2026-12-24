@@ -18,7 +18,7 @@ ROUTES = {
 ASSETS = {
     'workspace.css': 'text/css', 'xterm.css': 'text/css',
     'xterm.js': 'text/javascript', 'addon_fit.js': 'text/javascript',
-    'terminal.js': 'text/javascript', 'sessions.js': 'text/javascript',
+    'terminal.js': 'text/javascript', 'chat.js': 'text/javascript', 'sessions.js': 'text/javascript',
 }
 FOLDER_PICKER_LOCK = threading.Lock()
 
