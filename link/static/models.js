@@ -23,7 +23,9 @@ function cli_prompt(screen, rows) {
     if (!/^›/.test(line) || /^›\s*\d+[.)]\s/.test(line)) return;
     if (!rows.slice(y + 1).some(row => / ·|for shortcuts/.test(row))) return;
     const text = line.slice(1).trim();
-    if (x === 2 && /^(Ask Codex to do anything|Write tests for @filename|Explain this codebase)$/.test(text)) return '';
+    // 占位提示可能随 Codex 版本和项目变化。实际输入不会带占位提示的淡色样式。
+    const cell = term.buffer.active.getLine(term.buffer.active.baseY + y)?.getCell(2);
+    if (x === 2 && (cell?.isDim() || /^(Ask Codex to do anything|Write tests for @filename|Explain this codebase)$/.test(text))) return '';
     return text;
   }
   const box = line.match(/^\s*[│⌸]\s*[❯⌘]\s*(.*?)\s*[│⛶]$/);
@@ -47,6 +49,19 @@ function current_model(runtime, rows) {
   const model = footer.split(' ·')[0].trim();
   if (runtime === 'dsh') return model;
   return model.replace(/ (default|minimal|low|medium|high|xhigh|extra high|max|ultra)$/i, '');
+}
+
+// 空串表示可输入，完整的控制命令可以继续提交。其他草稿、启动页和菜单一律不写入。
+function control_prompt(screen, rows) {
+  const text = cli_prompt(screen, rows);
+  if (screen.runtime !== 'codex') return text === '' ? '' : undefined;
+  // “? for shortcuts” 在加载期间就会出现，等到模型状态栏就绪再接受操作。
+  if (text === undefined || !current_model('codex', rows)) return;
+  const { cursorX: x, cursorY: y } = screen.term.buffer.active;
+  if (rows[y + 1] && !/^─+$/.test(rows[y + 1])) return;
+  if (!text) return '';
+  if (text !== '/model' && text !== '/status') return;
+  if (rows[y] === '› ' + text && x === text.length + 2) return text;
 }
 
 function model_menu(runtime, rows) {
@@ -173,9 +188,16 @@ async function control_cli(screen, action) {
 
 function open_model_control(command) {
   const screen = active_screen;
-  if (!screen || screen.menu || cli_prompt(screen, cli_rows(screen)) !== '') return;
+  if (!screen || screen.menu) return;
+  const pending = control_prompt(screen, cli_rows(screen));
+  if (pending === undefined) return;
   return control_cli(screen, async () => {
-    const sent = await queue_input(screen.queue, command, async () => {
+    // 上次回显后被打断时，同一命令只补回车。切换命令先逐字退格，确认清空后再输入。
+    if (pending && pending !== command) {
+      if (!await queue_input(screen.queue, '\x7f'.repeat(pending.length))) return;
+      if (!await wait_cli(screen, rows => control_prompt(screen, rows) === '')) return;
+    }
+    const sent = await queue_input(screen.queue, pending === command ? '' : command, async () => {
       const echoed = rows => cli_prompt(screen, rows) === command;
       if (!await wait_cli(screen, echoed)) return false;
       // Codex 在 Windows 上会把紧邻多字符输入的回车识别为换行。
@@ -272,8 +294,9 @@ function render_models(screen) {
   const rows = cli_rows(screen);
   const chat = screen.queue.chat;
   const panel = native_panel(screen, rows);
-  const prompt = cli_prompt(screen, rows);
-  if (!panel && (prompt === '' || screen.runtime === 'dsh')) {
+  screen.control_prompt = panel ? undefined : control_prompt(screen, rows);
+  // 补全列表重绘时状态栏可能短暂显示旧模型，只在没有已知模型时用它补全名称。
+  if (!panel && (screen.control_prompt === '' || (screen.control_prompt && !chat.model) || screen.runtime === 'dsh')) {
     const model = current_model(screen.runtime, rows);
     if (model) {
       if (chat.model && model !== chat.model) chat.quota = '';
@@ -282,7 +305,6 @@ function render_models(screen) {
   }
   if (panel?.quota) chat.quota = panel.quota;
   if (screen.runtime === 'dsh') chat.quota = dsh_balance(rows) || chat.quota;
-  screen.idle = prompt === '' && !panel;
   setText($('model-name'), chat.model || '选择模型');
   const label = chat.quota || (screen.runtime === 'dsh' ? '查询余额' : '查询额度');
   setText($('quota-value'), label);
@@ -291,7 +313,7 @@ function render_models(screen) {
 
 function update_model_controls(screen) {
   const disabled = !can_control(screen) || screen.controlling;
-  const blocked = disabled || screen.menu || !screen.idle;
+  const blocked = disabled || screen.menu || screen.control_prompt === undefined;
   $('model').disabled = $('quota').disabled = !!blocked;
   $('model').setAttribute('aria-expanded', String(!!screen.panel?.options));
   const reason = !screen.writable || screen.locked ? '当前会话只读' : '请等待 CLI 空闲，并清空终端输入';

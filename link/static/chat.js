@@ -4,7 +4,7 @@
 const CODEX_NEWLINE = '\x1b[74;36;10;1;8;1_\x1b[74;36;10;0;8;1_';
 
 // 对话只读取当前终端已经渲染的文字。光标移动、清屏和颜色序列均由 xterm 处理。
-function chat_lines({ term, runtime }) {
+function chat_lines({ term, runtime, control_prompt }) {
   const buffer = term.buffer.active;
   const lines = [];
   for (let i = 0; i < buffer.length; i++) {
@@ -32,7 +32,12 @@ function chat_lines({ term, runtime }) {
     const footer = lines.slice(prompt + 1);
     const bordered = divider.test(lines[prompt - 1]) && footer.some(line => divider.test(line));
     const codex = lines[prompt].startsWith('›') && footer.some(line => /[?] for shortcuts/.test(line));
-    if (bordered || codex || /^› Ask Codex to do anything$/.test(lines[prompt])) lines.length = prompt;
+    if (runtime === 'codex' && control_prompt && lines[prompt] === '› ' + control_prompt) {
+      // 斜杠命令的补全列表和输入行属于同一编辑区，不能显示成两条对话。
+      const suggestion = lines.findLastIndex((line, i) =>
+        i < prompt && i >= prompt - 6 && line.startsWith('› ' + control_prompt + '  '));
+      lines.length = suggestion < 0 ? prompt : suggestion;
+    } else if (bordered || codex || /^› Ask Codex to do anything$/.test(lines[prompt])) lines.length = prompt;
   }
   const result = [];
   for (let i = 0; i < lines.length; i++) {
@@ -143,8 +148,9 @@ function update_composer(screen) {
   $('composer').setAttribute('aria-busy', String(chat.sending));
   input.placeholder = screen.controlling ? '正在等待 CLI 响应…' : screen.panel ? '请先完成上方操作' :
     screen.menu ? '请切到终端完成选择' :
+    screen.control_prompt ? '请点击下方模型或额度按钮继续，或在终端取消命令' :
     input.disabled ? '当前会话只读' : '给 ' + runtimes[screen.runtime] + ' 发送消息…';
-  $('send').disabled = input.disabled || chat.sending || !input.value.trim();
+  $('send').disabled = input.disabled || !!screen.control_prompt || chat.sending || !input.value.trim();
 }
 
 function resize_composer() {
@@ -215,6 +221,7 @@ function chat_input(runtime, text, paste) {
 async function submit_chat() {
   const screen = active_screen;
   if (!screen?.writable || screen.locked || screen.menu || screen.controlling || screen.queue.chat.raw) return;
+  if (screen.control_prompt) return toast('请先完成或取消终端中的 ' + screen.control_prompt);
   const chat = screen.queue.chat;
   const text = $('compose').value;
   if (chat.sending || !text.trim()) return;

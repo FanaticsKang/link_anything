@@ -550,6 +550,55 @@ input()
         self.assertEqual(self.js("$('model').innerText"), 'Model B')
         self.assertIn('73%', self.js("$('quota').innerText"))
 
+    def test_codex_controls_recover_an_unsubmitted_command(self):
+        # 模拟 Codex 启动、命令补全和返回原输入框，让真实终端验证没有重复键入命令。
+        self.start_chat(r"""
+import msvcrt
+def show(text, cursor):
+    print('\x1b[?2004h\x1b[2J\x1b[HREADY\n' + text + '\x1b[' + cursor + 'H', end='', flush=True)
+def expect(keys):
+    for key in keys:
+        actual = msvcrt.getwch()
+        assert actual == key, (repr(actual), repr(key))
+footer = '\n\n  GPT-6.2 Sol medium · ~\\project'
+def pending():
+    show('› /model  GPT-6.2 Sol · choose model and reasoning effort\n\n› /model' + footer, '4;9')
+show('  >_ OpenAI Codex\n     loading\n────────\n› Ask Codex to do anything\n────────\n  ? for shortcuts', '5;3')
+expect('x')
+pending()
+expect('\r')
+show('Select Model and Effort\n› 1. Model A   First\nenter select · esc back', '4;1')
+expect('\x1b')
+pending()
+expect('\x08' * 6)
+show('› Ask Codex to do anything' + footer, '2;3')
+expect('/status')
+show('› /status' + footer, '2;10')
+expect('\r')
+show('>_ Session status\n  5h limit: 75% left\n  esc close', '4;1')
+expect('\x1b')
+show('› /model custom' + footer, '2;16')
+input()
+""")
+        self.wait("$('transcript').innerText.includes('READY')")
+        self.assertTrue(self.js("$('model').disabled && $('quota').disabled"))
+        self.js(r"active_screen.term.input('x',true)")
+        self.wait("$('model').innerText.includes('GPT-6.2 Sol') && !$('model').disabled && !$('quota').disabled")
+        self.assertNotIn('/model', self.js("$('transcript').innerText"))
+        self.assertNotIn('~\\project', self.js("$('transcript').innerText"))
+        self.js("$('compose').value='draft'; $('compose').dispatchEvent(new Event('input'))")
+        self.assertTrue(self.js("$('send').disabled"))
+        self.click('#model')
+        self.wait("!$('model-panel').hidden && !$('close-model').disabled && $('model-options').innerText.includes('Model A')")
+        self.click('#close-model')
+        self.wait("$('model-panel').hidden && !$('quota').disabled")
+        self.click('#quota')
+        self.wait("$('quota').innerText.includes('75%') && !$('close-model').disabled")
+        self.click('#close-model')
+        self.wait("$('model-panel').hidden && $('model').disabled && $('quota').disabled")
+        self.assertEqual(self.js("$('compose').value"), 'draft')
+        self.assertIn('/model custom', self.js("$('screen').textContent"))
+
     def test_claude_usage_and_protected_model_picker(self):
         self.start_chat("print('READY');input()", 'claude')
         self.assertTrue(self.js("!!$('model') && !!$('quota')"))
