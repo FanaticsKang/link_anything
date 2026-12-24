@@ -6,10 +6,15 @@ const client_id = crypto.randomUUID();
 const input_queues = new Map();
 let active_screen = null;
 
+const WORKSPACE_CONNECTION_HINT = '本机工作台连接已断开，请点击 Windows 托盘中的 Link 图标重新打开';
+
 async function api(path, body) {
   const res = await post('/api/' + path, body);
-  if (!res.ok) throw new Error(res.data?.error || (res.status === 403 ? '请从本机托盘重新打开工作台' : '无法连接本机服务'));
-  return res.data;
+  if (res.ok) return res.data;
+  if (res.data?.error) throw new Error(res.data.error);
+  if (!res.status || res.status === 403) throw new Error(WORKSPACE_CONNECTION_HINT);
+  if (res.status === 404) throw new Error('本机服务版本与页面不一致，请退出 Link 托盘并重新启动当前版本');
+  throw new Error('本机服务请求失败（HTTP ' + res.status + '）');
 }
 
 function close_screen() {
@@ -144,4 +149,24 @@ function show_terminal(item, locked) {
   });
   setText($('foot'), '连接本机终端…');
   read_output(screen);
+}
+
+function displayed_dsh_resume_id(terminal_id) {
+  if (active_screen?.id !== terminal_id) return '';
+  // ConPTY 的原始输出可能在命令之后还有光标或窗口标题控制序列。
+  // 从 xterm 已渲染的行读取退出提示，并拼回窄窗口中的自动折行。
+  const buffer = active_screen.term.buffer.active;
+  const lines = [];
+  const end = buffer.baseY + buffer.cursorY;
+  for (let index = Math.max(0, end - 12); index <= end; index++) {
+    const line = buffer.getLine(index);
+    if (!line) continue;
+    const text = line.translateToString(!buffer.getLine(index + 1)?.isWrapped);
+    if (line.isWrapped && lines.length) lines[lines.length - 1] += text;
+    else lines.push(text);
+  }
+  const match = lines.join('\n').trimEnd().match(
+    /(?:^|\n)Resume with the command below:\s*\n\s*(?:dsh-tui|dsh tui) --resume ([\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})$/i
+  );
+  return match?.[1] || '';
 }

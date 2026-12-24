@@ -94,6 +94,24 @@ function add_project(next) {
   });
   explain('工作台将从这个目录启动 CLI。项目文件和终端输出留在这台电脑上。');
   const path = field('项目根目录', '', '例如 D:\\repos\\projection');
+  const browse = button('浏览文件夹', async () => {
+    browse.disabled = true;
+    setText($('problem'), '');
+    try {
+      const result = await api('project/pick', { root: path.value.trim() });
+      if (result.root && path.isConnected && $('dialog').open) path.value = result.root;
+    } catch (error) {
+      if (path.isConnected && $('dialog').open) setText($('problem'), error.message);
+    } finally {
+      browse.disabled = false;
+      if (path.isConnected && $('dialog').open) path.focus();
+    }
+  }, '', 'folder');
+  browse.id = 'browse-project-folder';
+  const label = path.parentElement;
+  const row = el('div', 'folder-field');
+  label.before(row);
+  row.append(label, browse);
   path.required = true;
   path.focus();
 }
@@ -109,6 +127,34 @@ async function launch(runtime) {
   } finally {
     opening = false;
   }
+}
+
+async function restart_terminal(item, resume_id = '') {
+  if (opening) return;
+  opening = true;
+  try {
+    const restarted = await api('terminal/restart', {
+      terminal_id: item.terminal_id, resume_id, client_id, cols: 100, rows: 30,
+    });
+    await refresh();
+    focus_item(restarted.terminal_id, restarted.project_id);
+  } finally {
+    opening = false;
+  }
+}
+
+async function resume_terminal(item) {
+  if (item.can_resume) return restart_terminal(item);
+  const displayed_id = item.runtime === 'dsh' ? displayed_dsh_resume_id(item.terminal_id) : '';
+  if (displayed_id) return restart_terminal(item, displayed_id);
+  modal('恢复原会话', '恢复会话', async () => {
+    await restart_terminal(item, session_id.value.trim());
+    $('dialog').close();
+  });
+  explain('请填入 CLI 退出提示中提供的原会话编号。');
+  const session_id = field('原会话 UUID', '', '粘贴会话编号');
+  session_id.required = true;
+  session_id.focus();
 }
 
 async function join_instructions(item) {
@@ -189,14 +235,16 @@ function close_tab(id) {
 
 function end_session(item) {
   const external = !item.terminal_id;
-  modal(external ? '解除外部绑定' : '结束内嵌进程', external ? '解除绑定' : '结束进程', async () => {
+  const action = external ? '解除绑定' : item.exited ? '移除终端' : '结束进程';
+  modal(action, action, async () => {
     if (external) await manage('leave', item.agent);
     else await api('terminal/close', { terminal_id: item.terminal_id });
     $('dialog').close();
     close_tab(item.id);
     await refresh();
   });
-  explain(external ? '原终端和对话会继续保留。' : '进程将终止，尚未完成的任务也会中断。只想隐藏时，请关闭标签。');
+  explain(external ? '原终端和对话会继续保留。' : item.exited ? '将移除此终端标签和屏幕记录。' :
+    '进程将终止，尚未完成的任务也会中断。只想隐藏时，请关闭标签。');
 }
 
 function paint_tree() {
@@ -267,9 +315,11 @@ function paint_session(item) {
   const agent = item.agent;
   const busy = !!agent && agent.role !== 'private';
   const tools = $('tools');
-  tools.replaceChildren(el('span', 'badge ' + (agent?.role || ''), agent ? roles[agent.role] : '未接入'),
+  tools.replaceChildren(el('span', 'badge ' + (agent?.role || ''), item.exited ? '已退出' : agent ? roles[agent.role] : '未接入'),
     el('span', 'path', active_project()?.name || ''), el('span', 'spacer'));
-  if (!item.exited) {
+  if (item.exited && item.terminal_id) {
+    tools.append(button('重启并恢复会话', () => resume_terminal(item), 'accent'));
+  } else {
     if (!agent) {
       tools.append(button('接入 Link', () => join_instructions({ project_id, terminal_id: item.terminal_id,
         runtime: item.runtime }), 'accent'));
@@ -283,7 +333,8 @@ function paint_session(item) {
       if (item.terminal_id) tools.append(button('解除绑定', () => manage('leave', agent)));
     }
   }
-  if (!busy) tools.append(button(item.terminal_id ? '结束进程' : '解除绑定', () => end_session(item), 'danger'));
+  if (!busy) tools.append(button(item.exited ? '移除终端' : item.terminal_id ? '结束进程' : '解除绑定',
+    () => end_session(item), 'danger'));
   const reason = agent?.listener?.reason;
   if (reason || busy) {
     const count = state.consultations.filter(q => q.agent_id === agent.agent_id && q.status === 'queued').length;
@@ -385,8 +436,16 @@ function paint() {
 
 async function refresh() {
   const id = ++read_id;
-  const res = await request('/api/workspace');
-  if (!res.ok) throw new Error(res.status === 403 ? '请从本机托盘重新打开工作台' : '读取工作台状态失败');
+  const res = await request('/api/workspace').catch(() => null);
+  if (!res || res.status === 403) {
+    if (id === read_id) {
+      $('router-switch').classList.remove('online');
+      setText($('router-switch').querySelector('span'), '工作台已断开');
+      last_snapshot = '';
+    }
+    throw new Error(WORKSPACE_CONNECTION_HINT);
+  }
+  if (!res.ok) throw new Error('读取工作台状态失败');
   const snapshot = await res.text();
   if (id !== read_id || snapshot === last_snapshot) return;
   state = JSON.parse(snapshot);

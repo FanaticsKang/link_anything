@@ -13,6 +13,15 @@ from link import terminal
 
 
 class TestLaunch(unittest.TestCase):
+    def test_embedded_terminal_supports_color(self):
+        with patch.dict(os.environ, {'NO_COLOR': '1', 'TERM': 'dumb', 'COLORTERM': ''}, clear=True):
+            values = terminal._environment('color-test', None)
+            env = dict(item.split('=', 1) for item in values.split('\0') if item)
+            self.assertFalse('NO_COLOR' in env)
+            self.assertEqual(env['TERM'], 'xterm-256color')
+            self.assertEqual(env['COLORTERM'], 'truecolor')
+            self.assertEqual(os.environ['NO_COLOR'], '1')
+
     def test_stalled_input_cannot_block_sharing_or_other_terminals(self):
         started = threading.Event()
         release = threading.Event()

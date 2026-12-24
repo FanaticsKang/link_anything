@@ -1,4 +1,6 @@
 """工作台的本机接口。权限由 UI 服务校验，任何终端操作都不进入中转协议。"""
+import subprocess
+import sys
 import threading
 import uuid
 from pathlib import Path
@@ -8,8 +10,8 @@ from link.ported import locked, read_json, valid_key, write_json
 from link.terminal import TerminalManager, host_alive
 
 ROUTES = {
-    '/api/project/add', '/api/terminal/open', '/api/terminal/read',
-    '/api/terminal/input', '/api/terminal/resize', '/api/terminal/close',
+    '/api/project/add', '/api/project/pick', '/api/terminal/open', '/api/terminal/read',
+    '/api/terminal/input', '/api/terminal/resize', '/api/terminal/close', '/api/terminal/restart',
     '/api/session/join-ticket', '/api/session/publish', '/api/session/unpublish',
     '/api/session/leave', '/api/relay/config',
 }
@@ -18,10 +20,46 @@ ASSETS = {
     'xterm.js': 'text/javascript', 'addon_fit.js': 'text/javascript',
     'terminal.js': 'text/javascript', 'sessions.js': 'text/javascript',
 }
+FOLDER_PICKER_LOCK = threading.Lock()
 
 
 def projects(store):
     return read_json(store.root / 'cli_projects.json', {})
+
+
+def pick_project_folder(root=''):
+    """弹出本机目录选择器。使用独立进程运行 Tk，避免阻塞终端或跨线程操作界面。"""
+    if not FOLDER_PICKER_LOCK.acquire(blocking=False):
+        raise RuntimeError('文件夹选择器已经打开，请先完成选择')
+    try:
+        initial = Path(root) if isinstance(root, str) and root else Path.home()
+        if not initial.is_absolute() or not initial.is_dir():
+            initial = Path.home()
+        script = """
+import sys
+import tkinter as tk
+from tkinter import filedialog
+
+window = tk.Tk()
+window.withdraw()
+window.attributes('-topmost', True)
+window.update()
+try:
+    folder = filedialog.askdirectory(parent=window, title='选择项目根目录',
+                                     initialdir=sys.argv[1], mustexist=True)
+finally:
+    window.destroy()
+sys.stdout.reconfigure(encoding='utf-8')
+sys.stdout.write(folder)
+"""
+        result = subprocess.run([sys.executable, '-I', '-c', script, str(initial)],
+                                capture_output=True, encoding='utf-8', check=True,
+                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        return result.stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError('无法打开系统文件夹选择器，请手动输入项目路径') from exc
+    finally:
+        FOLDER_PICKER_LOCK.release()
 
 
 def add_project(store, root):
@@ -106,6 +144,10 @@ def _sync_terminals(server, *, shutdown=False):
     for session in sessions.list_sessions(store):
         tid = session['terminal_id']
         if tid not in owned:
+            continue
+        try:
+            server.terminals.remember_session(tid, sessions.native_id(store, session['agent_id']))
+        except ValueError:
             continue
         if shutdown or owned[tid]['exited']:
             _release(store, session)
@@ -203,6 +245,8 @@ def _session_op(server, action, data):
 
 def handle(server, path, data):
     store, manager = server.store, server.terminals
+    if path == '/api/project/pick':
+        return {'root': pick_project_folder(data.get('root', ''))}
     if path == '/api/project/add':
         return add_project(store, data.get('root'))
     if path == '/api/relay/config':
@@ -234,6 +278,18 @@ def handle(server, path, data):
                                         client_id=_key(data, 'client_id'))
             return manager.info(tid)
         tid = _key(data, 'terminal_id')
+        if path == '/api/terminal/restart':
+            _sync_terminals(server)
+            original = manager.info(tid)
+            resume_id = manager.resume_session_id(tid) or data.get('resume_id')
+            if not resume_id:
+                raise ValueError('未找到原会话编号，请填写 CLI 提供的编号')
+            project = _project(store, original)
+            new_id = manager.open_terminal(Path(project['root']), original['runtime'], data.get('cols'),
+                                           data.get('rows'), project_id=project['project_id'],
+                                           client_id=_key(data, 'client_id'), resume_id=resume_id)
+            manager.close(tid)
+            return manager.info(new_id)
         if path == '/api/terminal/close':
             manager.info(tid)
             for session in sessions.list_sessions(store):

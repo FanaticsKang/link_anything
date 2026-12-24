@@ -5,16 +5,31 @@ import ctypes
 from itertools import islice
 import os
 from pathlib import Path
+import re
 import secrets
 import subprocess
 import threading
 import time
+import uuid
 
 from link.adapters import RUNTIMES, child_env
 
 
 MAX_CHARS = 1024 * 1024
 LEASE_SECONDS = 5
+RESUME_HINTS = {
+    'claude': r'claude --resume',
+    'codex': r'codex resume',
+    'dsh': r'(?:dsh-tui|dsh tui) --resume',
+}
+ANSI_CSI = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
+
+
+def _session_uuid(value):
+    try:
+        return str(uuid.UUID(value)) if isinstance(value, str) and len(value) == 36 else ''
+    except ValueError:
+        return ''
 
 
 def launch_argv(runtime: str) -> list[str]:
@@ -26,7 +41,9 @@ def launch_argv(runtime: str) -> list[str]:
 
 def _environment(tid, data_root):
     env = child_env()
-    env.update(TERM='xterm-256color', LINK_TERMINAL_ID=tid)
+    # 托盘可能从无色宿主启动，内嵌终端本身支持 ANSI 真彩色。
+    env.pop('NO_COLOR', None)
+    env.update(TERM='xterm-256color', COLORTERM='truecolor', LINK_TERMINAL_ID=tid)
     if data_root is not None:
         env['LINK_DATA'] = str(data_root.resolve())
     return '\0'.join(f'{key}={value}' for key, value in sorted(env.items())) + '\0'
@@ -107,7 +124,7 @@ def host_alive(tid):
 
 
 class _Terminal:
-    def __init__(self, tid, project_id, runtime, client_id, pty, job):
+    def __init__(self, tid, project_id, runtime, client_id, pty, job, resume_id=''):
         self.identity = dict(terminal_id=tid, project_id=project_id, runtime=runtime, pid=pty.pid)
         self.pty, self.job = pty, job
         self.changed = threading.Condition()
@@ -117,6 +134,7 @@ class _Terminal:
         self.read_only = self.exited = False
         self.seq = self.cursor = self.chars = 0
         self.chunks = deque()
+        self.resume_id = resume_id
         marker = _host_marker(tid, create=True) if os.name == 'nt' else None
         self.reader = threading.Thread(target=self._drain, args=(marker,), daemon=True)
         self.reader.start()
@@ -142,12 +160,20 @@ class _Terminal:
             if marker:
                 ctypes.windll.kernel32.CloseHandle(marker)
             with self.changed:
+                if not self.resume_id:
+                    # 原生 CLI 退出时会打印恢复命令，只提取最后一条命令中的 UUID。
+                    tail = ANSI_CSI.sub('', ''.join(list(self.chunks)[-16:])).rstrip()
+                    hint = RESUME_HINTS[self.identity['runtime']]
+                    match = re.search(r'(?:^|[\r\n])\s*' + hint + r' ([0-9a-fA-F-]{36})$', tail)
+                    if match:
+                        self.resume_id = _session_uuid(match[1])
                 self.exited = True
                 self.changed.notify_all()
 
     def info(self):
         with self.changed:
-            return dict(self.identity, read_only=self.read_only, exited=self.exited, seq=self.seq)
+            return dict(self.identity, read_only=self.read_only, exited=self.exited, seq=self.seq,
+                        can_resume=bool(self.resume_id))
 
     def read(self, after, client_id, timeout):
         with self.changed:
@@ -203,7 +229,7 @@ class TerminalManager:
         self._closed = False
 
     def open_terminal(self, root: Path, runtime: str, cols: int, rows: int,
-                      *, project_id='', client_id='') -> str:
+                      *, project_id='', client_id='', resume_id='') -> str:
         _check_size(cols, rows)
         if not isinstance(runtime, str) or runtime not in RUNTIMES or not root.is_dir():
             raise ValueError('终端类型或项目目录无效')
@@ -213,14 +239,34 @@ class TerminalManager:
             if self._closed:
                 raise RuntimeError('终端服务已关闭')
             argv = launch_argv(runtime)
+            if resume_id:
+                resume_id = _session_uuid(resume_id)
+                if not resume_id:
+                    raise ValueError('请输入有效的原会话 UUID')
+                argv = [*argv, 'resume' if runtime == 'codex' else '--resume', resume_id]
             try:
                 pty, job = _spawn(root, argv, cols, rows, _environment(tid, self.data_root))
             except RuntimeError:
                 raise
             except Exception as exc:
                 raise RuntimeError(f'无法启动 {runtime} 终端') from exc
-            self._terminals[tid] = _Terminal(tid, project_id, runtime, client_id, pty, job)
+            self._terminals[tid] = _Terminal(tid, project_id, runtime, client_id, pty, job, resume_id)
         return tid
+
+    def remember_session(self, terminal_id, session_id):
+        session_id = _session_uuid(session_id)
+        if not session_id:
+            return
+        item = self._get(terminal_id)
+        with item.changed:
+            item.resume_id = session_id
+
+    def resume_session_id(self, terminal_id):
+        item = self._get(terminal_id)
+        with item.changed:
+            if not item.exited:
+                raise ValueError('会话仍在运行')
+            return item.resume_id
 
     def _get(self, terminal_id):
         with self._lock:

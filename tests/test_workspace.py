@@ -5,6 +5,7 @@ import json
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import uuid
 from pathlib import Path
@@ -74,11 +75,60 @@ class WorkspaceCase(unittest.TestCase):
         self.assertEqual(len(state['cli_projects']), 2)
         self.assertFalse(state['cli_projects'][0]['available'])
 
+    def test_pick_project_folder_is_local_and_does_not_add_project(self):
+        route = '/api/project/pick'
+        with patch.object(ui.workspace, 'pick_project_folder',
+                          return_value=str(self.project)) as pick:
+            self.call(route, {}, 403, Authorization='')
+            self.call(route, {}, 403, Origin='https://example.com')
+            pick.assert_not_called()
+            self.assertEqual(self.call(route, {'root': str(self.project)}),
+                             {'root': str(self.project)})
+            pick.assert_called_once_with(str(self.project))
+        self.assertEqual(self.call('/api/workspace')['cli_projects'], [])
+        with patch.object(ui.workspace, 'pick_project_folder', return_value=''):
+            self.assertEqual(self.call(route, {}), {'root': ''})
+
     def open_child(self, runtime='codex'):
         argv = [sys.executable, '-u', '-c', "print('READY');input()"]
         with patch('link.terminal.launch_argv', return_value=argv):
             return self.call('/api/terminal/open', dict(project_id=self.project_id(), runtime=runtime,
                              cols=96, rows=26, client_id='writer'))
+
+    @unittest.skipUnless(HAS_TERMINAL, '需要 Windows ConPTY')
+    def test_restart_exited_dsh_resumes_original_session(self):
+        session_id = str(uuid.uuid4())
+        args = dict(project_id=self.project_id(), runtime='dsh', client_id='writer', cols=90, rows=24)
+        script = f"print('Resume with the command below:\\ndsh-tui --resume {session_id}'); input()"
+        with patch('link.terminal.launch_argv', return_value=[sys.executable, '-u', '-c', script]):
+            previous = self.call('/api/terminal/open', args)
+        tid = previous['terminal_id']
+        restart = dict(terminal_id=tid, cols=90, rows=24, client_id='writer')
+        self.call('/api/terminal/restart', restart, 400)
+        self.call('/api/terminal/close', {'terminal_id': tid})
+        script = f"print('Resume with the command below:\\ndsh-tui --resume {session_id}')"
+        with patch('link.terminal.launch_argv', return_value=[sys.executable, '-u', '-c', script]):
+            previous = self.call('/api/terminal/open', args)
+        restart['terminal_id'] = previous['terminal_id']
+        deadline = time.monotonic() + 8
+        while not self.server.terminals.info(previous['terminal_id'])['exited']:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.03)
+        script = "import sys; print('|'.join(sys.argv[1:])); input()"
+        with patch('link.terminal.launch_argv', return_value=[sys.executable, '-u', '-c', script]):
+            resumed = self.call('/api/terminal/restart', restart)
+        self.assertNotEqual(resumed['terminal_id'], previous['terminal_id'])
+        self.assertEqual(resumed['project_id'], previous['project_id'])
+        self.assertEqual([term['terminal_id'] for term in self.server.terminals.list_terminals()],
+                         [resumed['terminal_id']])
+        deadline = time.monotonic() + 8
+        after, output = 0, ''
+        while '--resume|' + session_id not in output:
+            self.assertLess(time.monotonic(), deadline)
+            block = self.call('/api/terminal/read', dict(terminal_id=resumed['terminal_id'], after=after,
+                                                        client_id='writer'))
+            after = block['next']
+            output += block['data']
 
     @unittest.skipUnless(HAS_TERMINAL, '需要 Windows ConPTY')
     def test_terminal_tab_reconnect(self):
@@ -198,16 +248,81 @@ class WorkspaceCase(unittest.TestCase):
 
 @unittest.skipUnless(HAS_TERMINAL, '需要 Windows ConPTY')
 class TestWorkspacePage(UiChromeCase):
-    def open_project(self):
+    def test_dsh_restart_uses_visible_exit_hint(self):
+        self.open_project()
+        session_id = str(uuid.uuid4())
+        script = f"print('Resume with the command below:\\ndsh-tui --resume {session_id}')"
+        manager = self.server.terminals
+        list_terminals = manager.list_terminals
+        with patch.object(manager, 'list_terminals',
+                          side_effect=lambda: [dict(item, can_resume=False) for item in list_terminals()]), \
+                patch.object(manager, 'resume_session_id', return_value=''):
+            with patch('link.terminal.launch_argv', return_value=[sys.executable, '-u', '-c', script]):
+                self.click('[data-runtime=dsh]')
+                self.wait("document.querySelector('#foot').textContent.includes('进程已退出')")
+                self.wait("document.querySelector('#tools').textContent.includes('重启并恢复会话')")
+            script = "import sys; print('|'.join(sys.argv[1:])); input()"
+            with patch('link.terminal.launch_argv', return_value=[sys.executable, '-u', '-c', script]):
+                self.js("[...document.querySelectorAll('#tools button')]"
+                        ".find(button => button.textContent === '重启并恢复会话').click()")
+                self.wait("document.querySelector('.xterm-rows').textContent.includes('--resume|')")
+            self.assertFalse(self.js("document.querySelector('#dialog').open"))
+            self.assertIn('--resume|' + session_id, self.js("document.querySelector('.xterm-rows').textContent"))
+
+    def open_add_project(self):
         self.start_ui()
         self.page = cdp.CDPPage(cdp.find_page(self.port, '', timeout=10), timeout=10)
         self.addCleanup(self.page.close)
         self.page.send('Page.navigate', {'url': self.server.workspace_url})
         self.wait("document.querySelectorAll('.runtime').length === 3")
         self.click('#pick')
+
+    def open_project(self):
+        self.open_add_project()
         self.js("document.querySelector('#fields input').value = " + json.dumps(self._tmp.name))
         self.click('#apply')
         self.wait("!document.querySelector('#dialog').open && !!document.querySelector('.root')")
+
+    def test_browse_project_folder_then_add(self):
+        self.open_add_project()
+        folder = Path(self._tmp.name) / '项目 a'
+        folder.mkdir()
+        with patch.object(ui.workspace, 'pick_project_folder',
+                          side_effect=[str(folder), '']) as pick:
+            self.click('#browse-project-folder')
+            self.wait("document.querySelector('#fields input').value === " + json.dumps(str(folder)))
+            self.click('#browse-project-folder')
+            self.wait("!document.querySelector('#browse-project-folder').disabled")
+            self.assertEqual(self.js("document.querySelector('#fields input').value"), str(folder))
+            self.assertEqual(pick.call_count, 2)
+        self.click('#apply')
+        self.wait("!document.querySelector('#dialog').open && !!document.querySelector('.root')")
+        self.assertEqual(next(iter(ui.workspace.projects(self.server.store).values()))['root'], str(folder))
+
+    def test_browse_project_reports_stale_service(self):
+        self.open_add_project()
+        self.js("""
+            const original_fetch = window.fetch;
+            let fail_mode = 'old';
+            window.fetch = (url, options) => {
+              if (url !== '/api/project/pick') return original_fetch(url, options);
+              if (fail_mode === 'old') return Promise.resolve(new Response('Not found', {status: 404}));
+              return Promise.reject(new TypeError('Failed to fetch'));
+            };
+        """)
+        self.click('#browse-project-folder')
+        self.wait("document.querySelector('#problem').textContent.includes('版本')")
+        self.js("fail_mode = 'offline'")
+        self.click('#browse-project-folder')
+        self.wait("document.querySelector('#problem').textContent.includes('托盘')")
+        self.js("""
+            window.fetch = (url, options) => {
+              if (url === '/api/workspace') return Promise.reject(new TypeError('Failed to fetch'));
+              return original_fetch(url, options);
+            };
+            run_action(refresh);
+        """)
+        self.wait("document.querySelector('#router-switch').textContent.includes('工作台已断开')")
 
     def test_switch_during_long_paste(self):
         self.open_project()
@@ -222,6 +337,7 @@ class TestWorkspacePage(UiChromeCase):
             self.wait("document.querySelector('#foot').textContent.includes('可输入')")
             self.js(r"""active_screen.term.paste('end\r')""")
             self.wait("document.querySelector('#foot').textContent.includes('已退出')")
+            self.wait("document.querySelector('#tools').textContent.includes('重启并恢复会话')")
         self.assertEqual((Path(self._tmp.name) / 'text').read_text(), 'x' * 2300 + 'end')
 
     def test_consultation_history_groups_turns_by_participant(self):
