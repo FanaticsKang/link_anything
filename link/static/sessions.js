@@ -376,7 +376,7 @@ function end_session(item) {
   const action = external ? '解除绑定' : item.exited ? '移除终端' : '结束进程';
   modal(action, action, async () => {
     if (external) await manage('leave', item.agent);
-    else await api('terminal/close', { terminal_id: item.terminal_id });
+    else await api('terminal/close', { terminal_id: item.terminal_id, generation: item.generation });
     $('dialog').close();
     close_tab(item.id);
     await refresh();

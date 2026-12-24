@@ -9,7 +9,7 @@ import sqlite3
 import sys
 from urllib.parse import urlsplit
 
-from link.adapters.provider_hook import route_stamp
+from link.adapters.provider_hook import CLAUDE_EXTRA_AUTH, route_stamp
 from link.ported import read_json, write_json
 
 
@@ -112,6 +112,8 @@ def _claude_configs():
                 raise ValueError()
             url = env.get(CLAUDE_BASE, '')
             auth = [key for key in CLAUDE_KEYS if key in env]
+            if primary:
+                auth.extend(key for key in CLAUDE_EXTRA_AUTH if values.get(key))
             if not primary:
                 parsed = urlsplit(url)
                 if (set(data) - {'env', 'model', '$schema'} or set(values) - set(CLAUDE_ENV)
@@ -172,8 +174,8 @@ def check_claude(selection, project=None):
         values = read_json(path)['env']
         for file in files:
             data = read_json(file, {})
-            existing = data.get('env', {})
-            if (data.get('apiKeyHelper') or any(existing.get(k) for k in CLAUDE_CLOUD)
+            existing = {key.upper(): value for key, value in data.get('env', {}).items()}
+            if (data.get('apiKeyHelper') or any(existing.get(k) for k in (*CLAUDE_CLOUD, *CLAUDE_EXTRA_AUTH))
                     or any(existing.get(k) and not values.get(k) for k in CLAUDE_KEYS)
                     or any(existing.get(k) and k not in values for k in CLAUDE_ENV if k != CLAUDE_MODEL)):
                 raise ValueError()
@@ -194,6 +196,8 @@ def _claude_args(folder, selection, env, project):
             raise ValueError('Claude Code 当前云服务与所选接口冲突')
         # Claude 用户设置的 env 可覆盖继承值，目标文件需同时作为本次命令行设置。
         args.extend(['--settings', str(check_claude(selection, project))])
+        for key in CLAUDE_EXTRA_AUTH:
+            env.pop(key, None)
         for key in CLAUDE_ENV:
             env[key] = source.get(key, '')
         model = selection['model']

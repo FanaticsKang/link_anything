@@ -6,10 +6,13 @@ from pathlib import Path
 import sys
 import uuid
 
+CLAUDE_EXTRA_AUTH = ('ANTHROPIC_CUSTOM_HEADERS', 'CLAUDE_CODE_OAUTH_TOKEN')
+
 
 def route_stamp(env):
     keys = ['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'CLAUDE_CODE_USE_BEDROCK',
-            'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY', 'CLAUDE_CODE_USE_ANTHROPIC_AWS']
+            'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY', 'CLAUDE_CODE_USE_ANTHROPIC_AWS',
+            *CLAUDE_EXTRA_AUTH]
     route = [env.get('ANTHROPIC_BASE_URL', ''), [k for k in keys if env.get(k)]]
     return hashlib.sha256(json.dumps(route).encode()).hexdigest()
 

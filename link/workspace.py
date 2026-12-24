@@ -353,7 +353,9 @@ def handle(server, path, data):
             item = manager._get(tid)
             return provider_switch.submit(manager, item, data, lambda sid: _check_binding(store, item, sid))
         if path == '/api/terminal/close':
-            info = manager.info(tid)
+            item = manager._get(tid)
+            item.provider.check_generation(generation)
+            info = item.info()
             if info['switching'] and info['switch_state'] != 'recovery_failed':
                 raise RuntimeError('请等待供应商切换结束')
             for session in sessions.list_sessions(store):

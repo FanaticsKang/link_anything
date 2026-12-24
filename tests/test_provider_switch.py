@@ -135,6 +135,23 @@ class TestProviderSwitch(unittest.TestCase):
         workspace.reap(self.server)
         self.assertEqual(sessions.native_id(store, agent['agent_id']), self.sid)
 
+    def test_stale_close_does_not_release_binding(self):
+        store = self.server.store
+        ticket = sessions.issue_join(store, self.options['project_id'], 'claude', self.tid)
+        agent = sessions.join_session(store, ticket, dict(CLAUDE_CODE_SESSION_ID=self.sid,
+                                      LINK_TERMINAL_ID=self.tid), self.root)
+        self.call('switch', **self.params)
+        item = self.result()
+        self.assertEqual(item['switch_state'], 'success')
+        for stale in ({}, {'generation': 0}):
+            with self.assertRaises(RuntimeError):
+                self.call('close', terminal_id=self.tid, **stale)
+            self.assertEqual(sessions.native_id(store, agent['agent_id']), self.sid)
+            self.assertEqual(self.manager.info(self.tid)['pid'], item['pid'])
+        self.events[-1].set()
+        self.call('close', terminal_id=self.tid, generation=item['generation'])
+        self.assertIsNone(sessions.get_session(store, agent['agent_id']))
+
     def test_codex_keeps_running(self):
         from link.provider_switch import ProviderSession
         p = ProviderSession(None, self.root, 'codex', 100, 30, None)

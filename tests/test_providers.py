@@ -74,6 +74,35 @@ class ProviderConfigTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             providers.resolve('claude', dict(choice, id='../work'))
 
+    def test_claude_extra_auth_isolation(self):
+        extra = {'ANTHROPIC_CUSTOM_HEADERS': 'X-Proxy-Auth: old-secret',
+                 'CLAUDE_CODE_OAUTH_TOKEN': 'old-secret'}
+        os.environ.update(extra)
+        default, target = providers.catalog('claude')
+        env = dict(os.environ)
+        providers.prepare('claude', ['claude'], env, self.root, default, '')
+        self.assertEqual(env, dict(os.environ))
+        self.assertEqual(default['route'], providers.route_stamp(env))
+        providers.prepare('claude', ['claude'], env, self.root, target, '')
+        self.assertEqual(providers.route_stamp(env), target['route'])
+        for key, value in extra.items():
+            self.assertNotIn(key, env)
+            self.assertNotEqual(providers.route_stamp({**env, key: value}), target['route'])
+        self.assertNotIn('old-secret', str(providers.catalog('claude')))
+
+    def test_claude_extra_auth_in_settings(self):
+        project = self.root / 'project'
+        folder = project / '.claude'
+        folder.mkdir(parents=True)
+        for path in (self.root / 'settings.json', folder / 'settings.json', folder / 'settings.local.json'):
+            for key in ('ANTHROPIC_CUSTOM_HEADERS', 'CLAUDE_CODE_OAUTH_TOKEN'):
+                with self.subTest(file=path, key=key):
+                    path.write_text(json.dumps({'env': {key: 'old-secret'}}))
+                    with self.assertRaisesRegex(ValueError, '冲突'):
+                        providers.prepare('claude', ['claude'], {}, self.root, providers.catalog('claude')[1],
+                                          '', project)
+                    path.unlink()
+
     def test_conflicting_claude_user_settings(self):
         for key in ('ANTHROPIC_API_KEY', 'CLAUDE_CODE_USE_VERTEX', 'ANTHROPIC_DEFAULT_OPUS_MODEL'):
             (self.root / 'settings.json').write_text(json.dumps({'env': {key: '1'}}))
