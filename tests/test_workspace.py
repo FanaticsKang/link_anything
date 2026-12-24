@@ -488,6 +488,62 @@ for i in range(1, 4):
         self.server.terminals.set_read_only(tid, False)
         self.wait("!$('compose').disabled && !$('send').disabled")
 
+    def test_foreground_workspace_can_use_same_codex_session(self):
+        # 同一个 CLI 留在旧页面时，新页面应能接手输入，旧页面的草稿不应发给终端。
+        self.start_chat(r"""
+import msvcrt
+def show(text, cursor):
+    print('\x1b[?2004h\x1b[2J\x1b[HREADY\n' + text + '\x1b[' + cursor + 'H', end='', flush=True)
+def expect(keys):
+    for key in keys:
+        actual = msvcrt.getwch()
+        assert actual == key, (repr(actual), repr(key))
+footer = '\n\n  GPT-6.2 Sol medium · ~\\work\n  ? for shortcuts'
+def prompt():
+    show('  Your 2026 Codex Recap\n\n› Watch now\n  Don’t ask again for 2026\n\n'
+         '  ↑↓ choose · enter select · esc dismiss · type to continue\n\n\n› Ask Codex to do anything' + footer, '10;3')
+prompt()
+expect('/model')
+show('› /model' + footer, '2;9')
+expect('\r')
+show('Select Model and Effort\n› 1. Model A   First\nenter select · esc back', '4;1')
+expect('\x1b')
+prompt()
+expect('/status')
+show('› /status' + footer, '2;10')
+expect('\r')
+show('>_ Session status\n  Weekly limit: 52% left\n  esc close', '4;1')
+expect('\x1b')
+prompt()
+input()
+""")
+        self.wait("!$('model').disabled")
+        self.js("$('compose').value='draft'; $('compose').dispatchEvent(new Event('input'))")
+        first = self.page
+        target = first.send('Target.createTarget', {'url': 'about:blank'})
+        self.addCleanup(first.send, 'Target.closeTarget', target)
+        second = self.page = cdp.CDPPage(cdp.find_page(self.port, 'about:blank'))
+        self.addCleanup(second.close)
+        second.send('Page.navigate', {'url': self.server.workspace_url})
+        self.wait("document.hasFocus() && !!document.querySelector('.leaf.codex')")
+        self.click('.leaf.codex')
+        self.wait("$('foot').innerText.includes('可输入') && !$('model').disabled && !$('quota').disabled", 12)
+        self.assertTrue(first.evaluate("$('compose').disabled && $('model').disabled && $('quota').disabled"))
+        self.assertEqual(self.js("$('compose').value"), '')
+        self.click('#model')
+        self.wait("$('model-options').innerText.includes('Model A') && !$('close-model').disabled")
+        self.click('#close-model')
+        self.wait("!$('quota').disabled")
+        self.click('#quota')
+        self.wait("$('quota').innerText.includes('52%') && !$('close-model').disabled")
+        self.click('#close-model')
+        self.wait("!$('compose').disabled")
+        self.page = first
+        first.send('Page.bringToFront')
+        self.wait("!$('compose').disabled && !$('model').disabled && !$('quota').disabled", 12)
+        self.assertEqual(self.js("$('compose').value"), 'draft')
+        self.assertTrue(second.evaluate("$('compose').disabled && $('model').disabled && $('quota').disabled"))
+
     def test_codex_model_and_limits_use_the_live_prompt(self):
         self.start_chat(r"""
 import ctypes, msvcrt

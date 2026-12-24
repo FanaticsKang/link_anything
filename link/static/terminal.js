@@ -6,6 +6,14 @@ const client_id = crypto.randomUUID();
 const input_queues = new Map();
 let active_screen = null;
 
+// 前台页面等待输入权时，通知同一工作台的后台页面暂停续租。输入权仍由服务端独占分配。
+const input_requests = new BroadcastChannel('link-terminal-input');
+input_requests.onmessage = ({ data }) => {
+  if (!active_screen || active_screen.id !== data || document.hasFocus()) return;
+  // 前台每次只读轮询都会再次通知。前台关闭或获得输入权后，后台自动恢复读取。
+  active_screen.yield_until = performance.now() + 3000;
+};
+
 const WORKSPACE_CONNECTION_HINT = '本机工作台连接已断开，请点击 Windows 托盘中的 Link 图标重新打开';
 
 async function api(path, body) {
@@ -101,6 +109,17 @@ async function read_output(screen) {
   const term = screen.term;
   while (active_screen === screen) {
     try {
+      // 每次读取都会续租。先等当前粘贴、对话或菜单操作结束，避免在提交中途交接。
+      if (screen.yield_until > performance.now() && !document.hasFocus() &&
+          !screen.controlling && !screen.queue.chat.sending && !screen.locked) {
+        const writes = screen.queue.writes;
+        await writes;
+        if (screen !== active_screen || writes !== screen.queue.writes || document.hasFocus()) continue;
+        if (screen.queue.writable) freeze_screen(screen.queue);
+        setText($('foot'), '已暂停输入，另一页面正在操作');
+        await new Promise(resolve => setTimeout(resolve, 500));
+        continue;
+      }
       const res = await terminal_request(screen, 'read', { after });
       if (active_screen !== screen) return;
       if (res.gap) {
@@ -118,8 +137,10 @@ async function read_output(screen) {
       const redraw = writable && (!screen.writable || res.gap);
       screen.writable = writable;
       term.options.disableStdin = !writable;
+      const waiting = !writable && !screen.locked && !res.exited && document.hasFocus();
+      if (waiting) input_requests.postMessage(screen.id);
       const status = res.exited ? '进程已退出' : screen.locked ? '共享期间只读' :
-        writable ? '可输入' : '另一页面正在操作 · 只读';
+        writable ? '可输入' : waiting ? '正在等待另一页面释放输入权…' : '另一页面正在操作 · 只读';
       setText($('foot'), status + (screen.truncated ? '  ·  历史输出已截断' : ''));
       update_composer(screen);
       if (res.exited) return;
