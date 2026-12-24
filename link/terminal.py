@@ -25,9 +25,12 @@ RESUME_HINTS = {
 ANSI_CSI = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
 
 
-def _session_uuid(value):
+def session_uuid(value):
     try:
-        return str(uuid.UUID(value)) if isinstance(value, str) and len(value) == 36 else ''
+        if not isinstance(value, str) or len(value) != 36:
+            return ''
+        parsed = str(uuid.UUID(value))
+        return parsed if parsed == value.lower() else ''
     except ValueError:
         return ''
 
@@ -166,7 +169,7 @@ class _Terminal:
                     hint = RESUME_HINTS[self.identity['runtime']]
                     match = re.search(r'(?:^|[\r\n])\s*' + hint + r' ([0-9a-fA-F-]{36})$', tail)
                     if match:
-                        self.resume_id = _session_uuid(match[1])
+                        self.resume_id = session_uuid(match[1])
                 self.exited = True
                 self.changed.notify_all()
 
@@ -238,11 +241,15 @@ class TerminalManager:
         with self._lock:
             if self._closed:
                 raise RuntimeError('终端服务已关闭')
-            argv = launch_argv(runtime)
             if resume_id:
-                resume_id = _session_uuid(resume_id)
+                resume_id = session_uuid(resume_id)
                 if not resume_id:
                     raise ValueError('请输入有效的原会话 UUID')
+                if any(t.identity['runtime'] == runtime and t.resume_id == resume_id and not t.exited
+                       for t in self._terminals.values()):
+                    raise ValueError('此会话已在工作台运行，请从项目列表打开')
+            argv = launch_argv(runtime)
+            if resume_id:
                 argv = [*argv, 'resume' if runtime == 'codex' else '--resume', resume_id]
             try:
                 pty, job = _spawn(root, argv, cols, rows, _environment(tid, self.data_root))
@@ -254,7 +261,7 @@ class TerminalManager:
         return tid
 
     def remember_session(self, terminal_id, session_id):
-        session_id = _session_uuid(session_id)
+        session_id = session_uuid(session_id)
         if not session_id:
             return
         item = self._get(terminal_id)

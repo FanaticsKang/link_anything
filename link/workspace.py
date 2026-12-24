@@ -7,10 +7,10 @@ from pathlib import Path
 
 from link import sessions
 from link.ported import locked, read_json, valid_key, write_json
-from link.terminal import TerminalManager, host_alive
+from link.terminal import TerminalManager, host_alive, session_uuid
 
 ROUTES = {
-    '/api/project/add', '/api/project/pick', '/api/terminal/open', '/api/terminal/read',
+    '/api/project/add', '/api/project/pick', '/api/terminal/open', '/api/terminal/resume', '/api/terminal/read',
     '/api/terminal/input', '/api/terminal/resize', '/api/terminal/close', '/api/terminal/restart',
     '/api/session/join-ticket', '/api/session/publish', '/api/session/unpublish',
     '/api/session/leave', '/api/relay/config',
@@ -243,6 +243,34 @@ def _session_op(server, action, data):
         raise
 
 
+def _open_terminal(server, path, data):
+    store, manager = server.store, server.terminals
+    previous = None
+    source = data
+    resume_id = ''
+    if path != '/api/terminal/open':
+        _sync_terminals(server)
+        if path == '/api/terminal/restart':
+            previous = _key(data, 'terminal_id')
+            source = manager.info(previous)
+            resume_id = manager.resume_session_id(previous)
+        resume_id = resume_id or session_uuid(data.get('resume_id'))
+        if not resume_id:
+            raise ValueError('请输入有效的原会话 UUID')
+        for agent in sessions.list_sessions(store):
+            if agent['runtime'] != source.get('runtime'):
+                continue
+            if session_uuid(sessions.native_id(store, agent['agent_id'])) == resume_id:
+                raise ValueError('此会话已接入 Link，请从项目列表打开。如原窗口已退出，请先解除绑定')
+    project = _project(store, source)
+    tid = manager.open_terminal(Path(project['root']), source['runtime'], data.get('cols'), data.get('rows'),
+                                project_id=project['project_id'], client_id=_key(data, 'client_id'),
+                                resume_id=resume_id)
+    if previous:
+        manager.close(previous)
+    return manager.info(tid)
+
+
 def handle(server, path, data):
     store, manager = server.store, server.terminals
     if path == '/api/project/pick':
@@ -271,25 +299,9 @@ def handle(server, path, data):
         if path.startswith('/api/session/'):
             _session_op(server, path.rsplit('/', 1)[1], data)
             return {}
-        if path == '/api/terminal/open':
-            project = _project(store, data)
-            tid = manager.open_terminal(Path(project['root']), data['runtime'], data.get('cols'),
-                                        data.get('rows'), project_id=project['project_id'],
-                                        client_id=_key(data, 'client_id'))
-            return manager.info(tid)
+        if path in ('/api/terminal/open', '/api/terminal/resume', '/api/terminal/restart'):
+            return _open_terminal(server, path, data)
         tid = _key(data, 'terminal_id')
-        if path == '/api/terminal/restart':
-            _sync_terminals(server)
-            original = manager.info(tid)
-            resume_id = manager.resume_session_id(tid) or data.get('resume_id')
-            if not resume_id:
-                raise ValueError('未找到原会话编号，请填写 CLI 提供的编号')
-            project = _project(store, original)
-            new_id = manager.open_terminal(Path(project['root']), original['runtime'], data.get('cols'),
-                                           data.get('rows'), project_id=project['project_id'],
-                                           client_id=_key(data, 'client_id'), resume_id=resume_id)
-            manager.close(tid)
-            return manager.info(new_id)
         if path == '/api/terminal/close':
             manager.info(tid)
             for session in sessions.list_sessions(store):

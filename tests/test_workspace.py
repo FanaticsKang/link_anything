@@ -95,6 +95,53 @@ class WorkspaceCase(unittest.TestCase):
             return self.call('/api/terminal/open', dict(project_id=self.project_id(), runtime=runtime,
                              cols=96, rows=26, client_id='writer'))
 
+    def test_resume_requires_local_access_and_uuid(self):
+        route = '/api/terminal/resume'
+        args = dict(project_id=self.project_id(), runtime='codex', client_id='writer', cols=90, rows=24)
+        self.call(route, args, 403, Authorization='')
+        self.call(route, args, 403, Origin='https://example.com')
+        with patch('link.terminal.launch_argv', return_value=[sys.executable, '-c', 'input()']):
+            self.call(route, args, 400)
+            for value in ('', '  ', 'invalid', '--last', 123):
+                self.call(route, dict(args, resume_id=value), 400)
+        self.assertEqual(self.server.terminals.list_terminals(), [])
+
+    @unittest.skipUnless(HAS_TERMINAL, '需要 Windows ConPTY')
+    def test_resume_uuid_without_previous_terminal(self):
+        route = '/api/terminal/resume'
+        project = self.project_id()
+        script = "import sys; print('ARGS|' + '|'.join(sys.argv[1:])); input()"
+        for runtime, flag in [('claude', '--resume'), ('codex', 'resume'), ('dsh', '--resume')]:
+            with self.subTest(runtime=runtime):
+                session_id = str(uuid.uuid4())
+                args = dict(project_id=project, runtime=runtime, client_id='writer',
+                            cols=90, rows=24, resume_id=session_id)
+                with patch('link.terminal.launch_argv', return_value=[sys.executable, '-u', '-c', script]):
+                    item = self.call(route, args)
+                    self.call(route, args, 400)
+                self.assertEqual((item['project_id'], item['runtime']), (project, runtime))
+                self.assertNotIn(session_id, str(self.call('/api/workspace')))
+                deadline = time.monotonic() + 8
+                after, output = 0, ''
+                while session_id not in output:
+                    self.assertLess(time.monotonic(), deadline)
+                    block = self.call('/api/terminal/read', dict(terminal_id=item['terminal_id'], after=after,
+                                                                client_id='writer'))
+                    after = block['next']
+                    output += block['data']
+                self.assertIn('ARGS|' + flag + '|' + session_id, output)
+        self.assertEqual(sessions.list_sessions(self.store), [])
+
+    def test_resume_rejects_already_bound_external_session(self):
+        project = self.project_id()
+        session_id = str(uuid.uuid4())
+        ticket = sessions.issue_join(self.store, project, 'codex')
+        sessions.join_session(self.store, ticket, {'CODEX_THREAD_ID': session_id}, self.project)
+        with patch('link.terminal.launch_argv', return_value=[sys.executable, '-c', 'input()']):
+            self.call('/api/terminal/resume', dict(project_id=project, runtime='codex', client_id='writer',
+                       cols=90, rows=24, resume_id=session_id.upper()), 400)
+        self.assertEqual(self.server.terminals.list_terminals(), [])
+
     @unittest.skipUnless(HAS_TERMINAL, '需要 Windows ConPTY')
     def test_restart_exited_dsh_resumes_original_session(self):
         session_id = str(uuid.uuid4())
@@ -248,6 +295,46 @@ class WorkspaceCase(unittest.TestCase):
 
 @unittest.skipUnless(HAS_TERMINAL, '需要 Windows ConPTY')
 class TestWorkspacePage(UiChromeCase):
+    def test_attach_defaults_to_resume_in_selected_project(self):
+        self.open_project()
+        other = Path(self._tmp.name) / 'other'
+        other.mkdir()
+        pid = ui.workspace.add_project(self.store, str(other))['project_id']
+        self.js('run_action(refresh)')
+        self.wait('state.cli_projects.length === 2')
+        self.click('#external')
+        self.assertTrue(self.js("!!document.querySelector('#fields input:required')"))
+        self.js(f"document.querySelector('#fields select').value = '{pid}'")
+        self.js("document.querySelectorAll('#fields select')[1].value = 'codex'")
+        self.js("document.querySelector('#fields input').value = 'wrong'")
+        session_id = str(uuid.uuid4())
+        script = "import sys; print('|'.join(sys.argv[1:])); input()"
+        with patch('link.terminal.launch_argv', return_value=[sys.executable, '-u', '-c', script]):
+            self.click('#apply')
+            self.wait("document.querySelector('#problem').textContent.includes('UUID')")
+            self.assertEqual(self.server.terminals.list_terminals(), [])
+            self.js(f"document.querySelector('#fields input').value = ' {session_id} '")
+            self.click('#apply')
+            self.wait("!document.querySelector('#dialog').open && !!document.querySelector('.xterm-rows')")
+            self.wait(f"document.querySelector('.xterm-rows').textContent.includes('resume|{session_id}')")
+        self.assertTrue(self.js(f"project_id === '{pid}' && !!document.querySelector('.tab.codex.selected')"))
+        self.assertEqual(sessions.list_sessions(self.store), [])
+
+    def test_attach_running_window_uses_ticket_without_opening_terminal(self):
+        self.open_project()
+        self.click('#attach')
+        self.assertTrue(self.js("!!document.querySelector('#attach-live')"))
+        self.js("document.querySelectorAll('#fields select')[1].value = 'dsh'")
+        self.click('#attach-live')
+        self.assertFalse(self.js("!!document.querySelector('#fields input:enabled')"))
+        self.click('#apply')
+        self.wait("!!document.querySelector('#fields textarea')")
+        prompt = self.js("document.querySelector('#fields textarea').value")
+        ticket = prompt.split(' join ')[1].split()[0]
+        agent = sessions.join_session(self.store, ticket, {'DSH_SESSION_ID': 'original'}, Path(self._tmp.name))
+        self.assertIsNone(agent['terminal_id'])
+        self.assertEqual(self.server.terminals.list_terminals(), [])
+
     def test_dsh_restart_uses_visible_exit_hint(self):
         self.open_project()
         session_id = str(uuid.uuid4())

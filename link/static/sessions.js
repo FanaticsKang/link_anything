@@ -116,12 +116,11 @@ function add_project(next) {
   path.focus();
 }
 
-async function launch(runtime) {
-  if (!active_project()) return add_project(() => launch(runtime));
+async function open_terminal(action, params) {
   if (opening) return;
   opening = true;
   try {
-    const item = await api('terminal/open', { project_id, runtime, client_id, cols: 100, rows: 30 });
+    const item = await api('terminal/' + action, { ...params, client_id, cols: 100, rows: 30 });
     await refresh();
     focus_item(item.terminal_id, item.project_id);
   } finally {
@@ -129,18 +128,13 @@ async function launch(runtime) {
   }
 }
 
-async function restart_terminal(item, resume_id = '') {
-  if (opening) return;
-  opening = true;
-  try {
-    const restarted = await api('terminal/restart', {
-      terminal_id: item.terminal_id, resume_id, client_id, cols: 100, rows: 30,
-    });
-    await refresh();
-    focus_item(restarted.terminal_id, restarted.project_id);
-  } finally {
-    opening = false;
-  }
+function launch(runtime) {
+  if (!active_project()) return add_project(() => launch(runtime));
+  return open_terminal('open', { project_id, runtime });
+}
+
+function restart_terminal(item, resume_id = '') {
+  return open_terminal('restart', { terminal_id: item.terminal_id, resume_id });
 }
 
 async function resume_terminal(item) {
@@ -172,12 +166,37 @@ async function join_instructions(item) {
 
 function attach() {
   if (!active_project()) return add_project(attach);
-  modal('接入已有会话', '生成接入说明', async () => {
-    await join_instructions({ runtime: runtime.value, project_id: project.value });
+  modal('接入已有会话', '恢复会话', async () => {
+    const target = { runtime: runtime.value, project_id: project.value };
+    if (session_id.disabled) return join_instructions(target);
+    await open_terminal('resume', { ...target, resume_id: session_id.value.trim() });
+    $('dialog').close();
   });
+  const modes = el('div', 'attach-modes');
+  modes.setAttribute('role', 'group');
+  modes.setAttribute('aria-label', '接入方式');
+  const resume = button('按 UUID 恢复', () => select_mode(false));
+  const live = button('接入运行中的原窗口', () => select_mode(true));
+  live.id = 'attach-live';
+  modes.append(resume, live);
+  $('fields').append(modes);
   const project = field('选择原会话所在项目', project_id, '', '', state.cli_projects.map(p => [p.project_id, p.root]));
-  const runtime = field('选择运行中的 CLI', 'claude', '', '', Object.entries(runtimes));
-  explain('原窗口继续运行。接入后可在此管理共享和查看咨询记录，终端操作留在原窗口。');
+  const runtime = field('选择 CLI', 'claude', '', '', Object.entries(runtimes));
+  const session_id = field('原会话 UUID', '', '粘贴原会话 UUID');
+  session_id.required = true;
+  const note = el('p');
+  $('fields').append(note);
+  function select_mode(running) {
+    resume.setAttribute('aria-pressed', String(!running));
+    live.setAttribute('aria-pressed', String(running));
+    session_id.parentElement.hidden = session_id.disabled = running;
+    setText($('problem'), '');
+    setText($('apply'), running ? '生成接入说明' : '恢复会话');
+    setText(note, running ? '将接入说明粘贴到原窗口一次。原会话继续运行，终端操作保留在原窗口。' :
+      '适用于已退出的会话。在工作台中继续本机保存的对话。需要与其他 Agent 通信时，再点“接入 Link”。');
+    if (!running) session_id.focus();
+  }
+  select_mode(false);
 }
 
 function configure() {

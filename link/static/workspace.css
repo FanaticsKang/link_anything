@@ -132,6 +132,8 @@ dialog::backdrop { background: #07090baf; }
 #cancel { margin-right: -10px; }
 #fields { display: grid; gap: 15px; min-width: 0; font-size: 13px; }
 label { color: #c0cbd2; min-width: 0; }
+.attach-modes { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 4px; border-radius: 9px; background: #101417; }
+.attach-modes button[aria-pressed=true] { background: var(--tint); color: var(--accent); }
 .folder-field { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 8px; }
 .folder-field button { background: var(--lift); border-color: #333b42; padding: 9px 11px; }
 .check { display: flex; align-items: center; gap: 8px; }
