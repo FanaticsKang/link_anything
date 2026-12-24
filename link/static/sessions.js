@@ -147,9 +147,7 @@ async function switch_provider(item, action, request_id, choice) {
   }
   if (action === 'switch') {
     if (!active_screen.writable) throw new Error('当前页面没有输入权');
-    if (active_screen.menu) throw new Error('请先到终端完成授权或选择');
-    // 某些 CLI 正常退出时会把终端清空。保留退出前的对话，不受最后一次清屏影响。
-    if (item.runtime !== 'dsh') queue.before_switch = queue.chat.displayed;
+    if (terminal_menu(chat_lines(active_screen))) throw new Error('请先到终端完成授权或选择');
     freeze_screen(queue);
   }
   await terminal_request(queue, 'switch', { action, request_id, choice, seq: queue.seq, confirmed: true });
@@ -170,9 +168,20 @@ async function provider_menu(runtime, item) {
   }
   const request_id = crypto.randomUUID();
   let model;
-  modal(runtimes[runtime] + ' · ' + (item ? '切换供应商' : '新建会话'), item ? '切换' : '启动', async () => {
+  function get_choice() {
     const { id, stamp } = choices.find(c => c.id === provider.value);
-    const choice = { id, stamp, model: model.value.trim() };
+    return { id, stamp, model: model.value.trim() };
+  }
+  function unchanged(choice) {
+    return selected && choice.id === selected.id && choice.stamp === selected.stamp && choice.model === selected.model;
+  }
+  modal(runtimes[runtime] + ' · ' + (item ? '切换供应商' : '新建会话'), item ? '切换' : '启动', async () => {
+    const choice = get_choice();
+    if (unchanged(choice)) return $('dialog').close();
+    if (item && !agree.checked) {
+      update_confirmation();
+      throw new Error('请确认终端状态后再切换');
+    }
     if (item) return switch_provider(item, 'switch', request_id, choice);
     await open_terminal('open', { project_id: pid, runtime, choice });
     $('dialog').close();
@@ -187,6 +196,14 @@ async function provider_menu(runtime, item) {
   }
   const slot = el('div');
   $('fields').append(slot);
+  const confirmation = el('div', 'provider-confirm');
+  const agree = el('input');
+  function update_confirmation() {
+    confirmation.hidden = unchanged(get_choice());
+    agree.checked = false;
+    agree.required = !confirmation.hidden;
+    setText($('apply'), confirmation.hidden ? '完成' : '切换');
+  }
   provider.onchange = () => {
     const target = choices.find(c => c.id === provider.value);
     const value = target.id === selected?.id ? selected.model : target.model;
@@ -198,17 +215,19 @@ async function provider_menu(runtime, item) {
     slot.hidden = target.id === 'default' && runtime !== 'codex' && !options;
     model.required = target.id !== 'default' || !!target.model;
     if (!model.required) model.placeholder = '留空使用 CLI 默认模型';
-    if (item) $('fields').querySelector('input[type=checkbox]').checked = false;
+    if (item) {
+      model.oninput = update_confirmation;
+      update_confirmation();
+    }
   };
   if (item) {
-    explain((runtime === 'dsh' ? '在原进程中切换。' : '将重启此终端并恢复原会话。') +
-      '后续请求和相关对话上下文将发往所选供应商。');
+    const note = (runtime === 'dsh' ? '在原进程中切换。' : '将重启此终端并恢复原会话。') +
+      '后续请求和相关对话上下文将发往所选供应商。';
     const label = el('label', 'check');
-    const agree = el('input');
     agree.type = 'checkbox';
-    agree.required = true;
     label.append(agree, '已完成终端授权和选择，原生输入框已清空' + (runtime === 'dsh' ? '' : '，本轮已结束'));
-    $('fields').append(label);
+    confirmation.append(el('p', '', note), label);
+    $('fields').append(confirmation);
   }
   provider.onchange();
   provider.focus();

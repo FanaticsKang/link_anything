@@ -94,6 +94,7 @@ aside { background: var(--panel); min-height: 0; min-width: 0; }
 #session-provider { max-width: min(100%, 260px); font-size: 12px; }
 .provider-note { width: 100%; overflow-wrap: anywhere; }
 .provider-note:not(.warn) { color: var(--accent); }
+.provider-confirm { display: grid; gap: 12px; }
 .runtime { padding: 13px 16px; border: 1px solid var(--edge); background: var(--panel); border-radius: 9px; color: #e6ebef; font-weight: 500; gap: 13px; }
 .runtime:hover:not(:disabled) { background: var(--lift); border-color: #445059; }
 .runtime svg:first-child { width: 24px; height: 24px; }

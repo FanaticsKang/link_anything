@@ -319,7 +319,7 @@ class TestWorkspacePage(UiChromeCase):
             self.js('run_action(refresh)')
             self.wait("$('session-provider').disabled && $('compose').disabled")
 
-    def test_switch_keeps_draft(self):
+    def start_provider_session(self, mode=''):
         from link import providers
 
         self.open_project()
@@ -338,32 +338,88 @@ path = Path(sys.argv[sys.argv.index('--plugin-dir') + 1]) / 'status.json'
 if model == 'second':
     time.sleep(0.8)
 record = dict(model=model, session_id='{uuid.uuid4()}', source='resume' if '--resume' in sys.argv else 'startup',
-              route={routes!r}[model], busy=False)
+              route={routes!r}[model], busy=model == 'first' and '{mode}' == 'waiting')
 path.write_text(json.dumps(record))
 print('READY', model)
+if record['busy']:
+    while not Path('reply').exists():
+        time.sleep(.05)
+    print('Final reply')
+    while not Path('finish').exists():
+        time.sleep(.05)
+    record['busy'] = False
+    path.write_text(json.dumps(record))
+if model == 'first' and '{mode}' == 'menu':
+    msvcrt.getwch()
+    print('\x1b[2J\x1b[HEnter Confirm · Esc Cancel')
+    msvcrt.getwch()
+    print('\x1b[2J\x1b[HApproved')
 while msvcrt.getwch() != '\x04':
     pass
 print('\x1b[2J\x1b[HClosed')
 """
-        with patch('link.terminal.launch_argv', return_value=[sys.executable, '-u', '-c', script]):
-            self.click('[data-provider=claude]')
-            self.wait("!!$('provider-choice')")
-            self.js("$('provider-choice').value = 'settings:first'; $('provider-choice').onchange()")
-            self.click('#apply')
-            self.wait("$('transcript').innerText.includes('READY first') && !$('compose').disabled")
-            self.js("$('compose').value = 'unsent'; $('compose').dispatchEvent(new Event('input'))")
-            before = self.js('tabs.slice()')
-            self.click('#session-provider')
-            self.wait("!!$('provider-choice')")
-            self.js("$('provider-choice').value = 'settings:second'; $('provider-choice').onchange()")
-            self.click('#fields input[type=checkbox]')
-            self.click('#apply')
-            self.wait("$('compose').disabled && $('tools').innerText.includes('正在切换')")
-            self.wait("$('transcript').innerText.includes('READY second') && !$('compose').disabled")
-            self.assertEqual(self.js('tabs'), before)
-            self.assertEqual(self.js("$('compose').value"), 'unsent')
-            self.assertIn('READY first', self.js("$('transcript').innerText"))
-            self.assertEqual(self.server.terminals.list_terminals()[0]['seq'], 0)
+        self.enterContext(patch('link.terminal.launch_argv', return_value=[sys.executable, '-u', '-c', script]))
+        self.click('[data-provider=claude]')
+        self.wait("!!$('provider-choice')")
+        self.js("$('provider-choice').value = 'settings:first'; $('provider-choice').onchange()")
+        self.click('#apply')
+        self.wait("$('transcript').innerText.includes('READY first') && !$('compose').disabled")
+
+    def switch_provider(self):
+        self.click('#session-provider')
+        self.wait("!!$('provider-choice')")
+        self.js("$('provider-choice').value = 'settings:second'; $('provider-choice').onchange()")
+        self.click('#fields input[type=checkbox]')
+        self.click('#apply')
+
+    def test_switch_keeps_draft(self):
+        self.start_provider_session()
+        self.js("$('compose').value = 'unsent'; $('compose').dispatchEvent(new Event('input'))")
+        before = self.js('tabs.slice()')
+        self.click('#session-provider')
+        self.wait("!!$('provider-choice')")
+        self.assertEqual(self.js("$('apply').textContent"), '完成')
+        self.click('#apply')
+        self.wait("!$('dialog').open")
+        self.assertEqual(self.server.terminals.list_terminals()[0]['request_id'], '')
+        self.switch_provider()
+        self.wait("$('compose').disabled && $('tools').innerText.includes('正在切换')")
+        self.wait("$('transcript').innerText.includes('READY second') && !$('compose').disabled")
+        self.assertEqual(self.js('tabs'), before)
+        self.assertEqual(self.js("$('compose').value"), 'unsent')
+        self.assertIn('READY first', self.js("$('transcript').innerText"))
+        self.assertEqual(self.server.terminals.list_terminals()[0]['seq'], 0)
+
+    def test_switch_reads_current_terminal_menu(self):
+        self.start_provider_session('menu')
+        self.click('#show-terminal')
+        self.js("active_screen.term.paste('x')")
+        self.wait("$('screen').innerText.includes('Esc Cancel')")
+        self.switch_provider()
+        self.wait("$('problem').innerText.includes('授权')")
+        self.click('#cancel')
+        self.click('#show-chat')
+        self.wait("active_screen.menu")
+        self.click('#show-terminal')
+        self.js("active_screen.term.paste('x')")
+        self.wait("$('screen').innerText.includes('Approved')")
+        self.switch_provider()
+        self.wait("$('screen').innerText.includes('READY second')")
+
+    def test_switch_includes_replies_during_wait(self):
+        self.start_provider_session('waiting')
+        self.switch_provider()
+        self.wait("$('tools').innerText.includes('取消等待')")
+        self.js("$('tools').querySelector('button').click()")
+        self.wait("$('tools').innerText.includes('已取消') && !$('compose').disabled")
+        self.assertFalse(self.js('active_screen.retiring'))
+        self.switch_provider()
+        self.wait("$('tools').innerText.includes('取消等待')")
+        (Path(self._tmp.name) / 'reply').touch()
+        self.wait("$('transcript').innerText.includes('Final reply')")
+        (Path(self._tmp.name) / 'finish').touch()
+        self.wait("$('transcript').innerText.includes('READY second')")
+        self.assertIn('Final reply', self.js("$('transcript').innerText"))
 
     def test_attach_defaults_to_resume_in_selected_project(self):
         self.open_project()

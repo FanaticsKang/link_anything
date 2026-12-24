@@ -52,7 +52,7 @@ function sync_queues(terminals) {
     if (active_screen?.queue === queue) close_screen();
     const { draft, raw, displayed, previous, history } = queue.chat;
     input_queues.set(id, new_queue(item, { draft, raw, sending: false, history: [],
-      previous: queue.before_switch || displayed || previous || history }));
+      previous: displayed || previous || history }));
   }
 }
 
@@ -109,6 +109,10 @@ function queue_input(queue, data, submit) {
   return write;
 }
 
+function replacing_process(runtime, state) {
+  return runtime !== 'dsh' && ['switching', 'restoring', 'recovery_failed'].includes(state);
+}
+
 async function read_output(screen) {
   let after = 0;
   const term = screen.term;
@@ -116,13 +120,15 @@ async function read_output(screen) {
     try {
       const res = await terminal_request(screen, 'read', { after });
       if (active_screen !== screen || res.generation !== screen.queue.process_generation) return;
+      const retiring = screen.retiring;
+      screen.retiring = replacing_process(screen.runtime, res.switch_state);
       if (res.gap) {
         term.reset();
         screen.truncated = true;
       }
       if (res.data) await new Promise(done => term.write(res.data, done));
       if (active_screen !== screen) return;
-      if (res.data || res.gap) schedule_chat(screen);
+      if (res.data || res.gap || retiring !== screen.retiring) schedule_chat(screen);
       after = res.next;
       const writable = res.writable && !screen.locked;
       if (screen.queue.writable && !writable) freeze_screen();
@@ -171,7 +177,8 @@ function show_terminal(item, locked) {
   const id = item.terminal_id;
   if (!input_queues.has(id)) input_queues.set(id, new_queue(item));
   const queue = input_queues.get(id);
-  const screen = { id, term, fit, locked, progress, writable: false, queue, runtime: item.runtime };
+  const screen = { id, term, fit, locked, progress, writable: false, queue, runtime: item.runtime,
+    retiring: replacing_process(item.runtime, item.switch_state) };
   active_screen = screen;
   term.open($('screen'));
   init_chat(screen);

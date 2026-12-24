@@ -102,15 +102,21 @@ function chat_turns(chat, lines) {
   return turns;
 }
 
+function terminal_menu(lines) {
+  return lines.slice(-4).some(line => /\bEnter\b.*\bEsc\b|\bEsc\b.*\bEnter\b|\bEnter to confirm\b/i.test(line));
+}
+
 function render_chat(screen) {
   if (screen !== active_screen || screen.queue.chat.raw) return;
   const log = $('transcript');
   const pinned = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
   const lines = chat_lines(screen);
-  screen.menu = lines.slice(-4).some(line => /\bEnter\b.*\bEsc\b|\bEsc\b.*\bEnter\b|\bEnter to confirm\b/i.test(line));
+  screen.menu = terminal_menu(lines);
   update_composer(screen);
-  const turns = chat_turns(screen.queue.chat, lines);
-  screen.queue.chat.displayed = turns.slice(-200);
+  const chat = screen.queue.chat;
+  // 等待期间继续显示回答，只有正在退出的旧进程可能清屏，此时保留最后展示的内容。
+  const turns = screen.retiring && chat.displayed ? chat.displayed : chat_turns(chat, lines);
+  chat.displayed = turns.slice(-200);
   const runtime = screen.runtime;
   const rows = turns.map(({ role, text }, index) => [index, role + text, () => {
     const row = el('div', 'chat-row chat-' + role);
