@@ -1,12 +1,31 @@
-"""Claude Code 的进程级状态钩子，只保存切换所需字段。"""
+"""Claude Code 的进程级钩子，只保存状态和经过核对的原生路径。"""
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import uuid
 
 CLAUDE_EXTRA_AUTH = ('ANTHROPIC_CUSTOM_HEADERS', 'CLAUDE_CODE_OAUTH_TOKEN')
+
+
+def claude_path(cwd, session_id):
+    """Claude 按 UTF-16 码元编码目录名，超长名称带有原始路径的哈希后缀。"""
+    home = Path(os.getenv('CLAUDE_CONFIG_DIR') or Path.home() / '.claude').resolve()
+    units = memoryview(str(cwd).encode('utf-16-le')).cast('H')
+    slug = re.sub('[^A-Za-z0-9]', '-', ''.join(map(chr, units)))
+    if len(slug) > 200:
+        value = 0
+        for unit in units:
+            value = (31 * value + unit) & 0xffffffff
+        value = min(value, 2**32 - value)
+        suffix = ''
+        while value:
+            value, digit = divmod(value, 36)
+            suffix = '0123456789abcdefghijklmnopqrstuvwxyz'[digit] + suffix
+        slug = slug[:200] + '-' + (suffix or '0')
+    return home / 'projects' / slug / (session_id + '.jsonl')
 
 
 def route_stamp(env):
@@ -38,6 +57,11 @@ def main():
         record['busy'] = event == 'UserPromptSubmit'
         if event == 'Stop':
             record['resumable'] = True
+    cwd, path = payload.get('cwd'), payload.get('transcript_path')
+    if isinstance(cwd, str) and isinstance(path, str) and Path(cwd).is_absolute():
+        expected = claude_path(Path(cwd), session_id)
+        if Path(path) == expected and expected.resolve() == expected:
+            record['transcript_path'] = str(expected)
     tmp = folder / f'{os.getpid()}.tmp'
     tmp.write_text(json.dumps(record), encoding='utf8')
     tmp.replace(output)

@@ -1,6 +1,6 @@
 // 本文件既是 dsh 的进程级插件，也是启动前只读的配置解析入口。
 import {createHash} from 'node:crypto'
-import {existsSync, readFileSync, renameSync, writeFileSync} from 'node:fs'
+import {existsSync, readFileSync, renameSync, unlinkSync, writeFileSync} from 'node:fs'
 import {createRequire} from 'node:module'
 import {homedir} from 'node:os'
 import {join, resolve} from 'node:path'
@@ -101,6 +101,46 @@ export function apply(ctx, {folder, selection}) {
   let last_id
   let ready = false
   let auto_recap = false
+  let stream
+  let preview_timer
+
+  // 只在进程独占临时目录里短暂保留公开正文，记录落盘后不再使用预览。
+  function clear_preview() {
+    stream = undefined
+    clearTimeout(preview_timer)
+    preview_timer = undefined
+    for (const name of ['preview.json', 'preview.json.tmp']) {
+      try { unlinkSync(join(folder, name)) } catch {}
+    }
+  }
+
+  ctx.on('agent/assistant-stream', ({agent, frame}) => {
+    if (!ready || agent !== active || !frame?.attemptId) return
+    if (frame.type === 'start') {
+      clear_preview()
+      if (!Number.isSafeInteger(frame.turn) || !Number.isSafeInteger(frame.step)) return
+      stream = {attempt:frame.attemptId, turn:frame.turn, step:frame.step, blocks:new Map(), index:0, size:0}
+      return
+    }
+    if (!stream || stream.attempt !== frame.attemptId) return
+    if (frame.type === 'end' || frame.index !== stream.index++) return clear_preview()
+    const part = frame.chunk
+    if (!Number.isSafeInteger(part?.index)) return
+    const final = part.type === 'block-end' && part.block?.type === 'text'
+    if (!final && part.type !== 'text-delta') return
+    const text = final ? part.block.text : part.text
+    if (typeof text !== 'string') return clear_preview()
+    const previous = stream.blocks.get(part.index) ?? ''
+    stream.size += text.length - (final ? previous.length : 0)
+    if (stream.size > 65536) return clear_preview()
+    stream.blocks.set(part.index, final ? text : previous + text)
+    if (preview_timer) return
+    preview_timer = setTimeout(() => {
+      preview_timer = undefined
+      const {turn, step, blocks} = stream
+      publish(folder, 'preview.json', {session_id:agent.session.id, turn, step, text:[...blocks.values()].join('\n')})
+    }, 80)
+  })
 
   function state() {
     if (!active) return {}
@@ -149,7 +189,8 @@ export function apply(ctx, {folder, selection}) {
 
   ctx.on('agent/created', async ({agent, source}) => {
     const header = agent.session.header
-    if (!header || header.parentSession || header.origin || header.delegationDepth) return
+    if (!header || header.origin === 'subagent' || header.delegationDepth > 0) return
+    clear_preview()
     active = agent
     auto_recap = source === 'resume'
     ready = false
@@ -174,12 +215,14 @@ export function apply(ctx, {folder, selection}) {
   })
   ctx.on('agent/disposed', ({agent}) => {
     if (agent !== active) return
+    clear_preview()
     ready = false
     active = undefined
     publish(folder, 'status.json', {})
   })
   ctx.on('agent/status', ({agent}) => {
     if (!ready || agent !== active) return
+    if (agent.status === 'idle') clear_preview()
     auto_recap = false
     publish(folder, 'status.json', state())
   })
@@ -210,5 +253,8 @@ export function apply(ctx, {folder, selection}) {
     publish(folder, 'reply.json', {...result, id: request.id, error})
   }, 50)
   timer.unref()
-  ctx.on('dispose', () => clearInterval(timer))
+  ctx.on('dispose', () => {
+    clear_preview()
+    clearInterval(timer)
+  })
 }
