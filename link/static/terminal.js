@@ -78,8 +78,8 @@ function sync_queues(terminals) {
         input_queues.delete(id);
         continue;
       }
-      const { draft, raw, displayed, previous, history } = queue.chat;
-      input_queues.set(id, new_queue(item, { draft, raw, sending: false, history: [],
+      const { draft, raw, displayed, previous, history, attachments } = queue.chat;
+      input_queues.set(id, new_queue(item, { draft, raw, attachments: attachments?.slice(), sending: false, history: [],
         previous: displayed || previous || history }));
       continue;
     }
@@ -125,7 +125,9 @@ function queue_input(queue, data, submit) {
   const generation = queue.generation;
   const write = queue.writes.then(async () => {
     if (!queue.writable || generation !== queue.generation) return false;
-    if (!await send_keys(queue, data, generation)) return false;
+    // 文件路径也在队内解析，后续回车必须等到整段写入成功。
+    const value = typeof data === 'function' ? await data() : data;
+    if (!await send_keys(queue, value, generation)) return false;
     if (!submit) return true;
     if (!await submit()) return false;
     return send_keys(queue, '\r', generation);

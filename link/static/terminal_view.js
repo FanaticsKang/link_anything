@@ -282,12 +282,29 @@ async function terminal_paste(screen, transfer, drop) {
   if (!transfer) return;
   const { term, queue } = screen;
   const generation = queue.generation;
-  let text = transfer.getData('text/plain');
   if (transfer.files.length) {
-    const paths = await file_drop_paths(screen, Array.from(transfer.files));
-    if (term !== screen.term || generation !== queue.generation || !terminal_can_type(screen) || !queue.chat.raw) return;
-    text = paths.map(path => '"' + path + '"').join(' ');
-  } else if (drop && /^[a-z]:[\\/][^\r\n"]+$/i.test(text)) {
+    // 事件结束后浏览器会收回文件列表，先取出文件对象再排队。
+    const files = Array.from(transfer.files);
+    try {
+      const sent = await queue_input(queue, async () => {
+        const paths = await file_drop_paths(screen, files);
+        if (term !== screen.term || generation !== queue.generation || !terminal_can_type(screen) || !queue.chat.raw)
+          throw new Error('终端状态已变化');
+        if (paths.length !== files.length || paths.some(path => !path || /["\x00-\x1f\x7f-\x9f]/.test(path)))
+          throw new Error('文件路径无效');
+        term.focus();
+        const text = paths.map(path => '"' + path + '"').join(' ');
+        return chat_input(screen.runtime, text, term.modes.bracketedPasteMode);
+      });
+      if (!sent) throw new Error('终端状态已变化');
+      return true;
+    } catch (error) {
+      toast(error.message + '，已取消后续排队输入');
+      return false;
+    }
+  }
+  let text = transfer.getData('text/plain');
+  if (drop && /^[a-z]:[\\/][^\r\n"]+$/i.test(text)) {
     text = '"' + text + '"';
   }
   if (!text) return;

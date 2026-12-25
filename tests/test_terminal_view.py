@@ -344,6 +344,59 @@ class TestTerminalView(UiChromeCase):
         self.wait("$('toast').textContent.includes('同名')")
         self.assertEqual(self.inputs(), [f'"{path}"'])
 
+    def start_pending_file_paste(self):
+        self.start()
+        self.js("""
+            const files = new DataTransfer();
+            files.items.add(new File(['abc'], 'file name.txt'));
+            let complete, fail;
+            file_drop_paths = () => new Promise((resolve, reject) => { complete = resolve; fail = reject; });
+            terminal.textarea.dispatchEvent(new ClipboardEvent('paste', {clipboardData: files, bubbles: true}));
+            key('Enter', 13);
+        """)
+        self.wait("!!complete")
+
+    def test_enter_waits_for_file_lookup(self):
+        self.start_pending_file_paste()
+        self.js(r"complete(['C:\\project\\file name.txt'])")
+        self.assertEqual(self.inputs(), ['"C:\\project\\file name.txt"', '\r'])
+
+    def test_failed_file_lookup_cancels_queued_enter(self):
+        self.start_pending_file_paste()
+        self.js("fail(new Error('未找到项目文件'))")
+        self.assertEqual(self.inputs(), [])
+        self.assertIn('取消', self.js("$('toast').textContent"))
+
+    def test_file_lookup_invalidated_by_view_change_cancels_enter(self):
+        self.start_pending_file_paste()
+        self.click('#show-chat')
+        self.js(r"complete(['C:\\project\\file name.txt'])")
+        self.assertEqual(self.inputs(), [])
+        self.assertIn('取消', self.js("$('toast').textContent"))
+
+    def test_unsent_large_paste_survives_generation_only_in_same_terminal(self):
+        self.start()
+        self.click('#show-chat')
+        self.js("""
+            const data = new DataTransfer();
+            data.setData('text/plain', '文'.repeat(4500));
+            $('compose').dispatchEvent(new ClipboardEvent('paste', {clipboardData:data, bubbles:true}));
+        """)
+        self.assertEqual(self.js("$('attachments').childElementCount"), 1)
+        item = self.server.terminals._get(self.js('current'))
+        with item.changed:
+            item.provider.generation += 1
+        self.js("run_action(refresh)")
+        self.wait("active_screen?.term !== terminal && active_screen?.writable")
+        self.assertEqual(self.js("$('attachments').childElementCount"), 1)
+        self.assertEqual(self.js("composed_text(active_screen.queue.chat)"), '文' * 4500)
+        self.click('.new')
+        with patch('link.terminal.launch_argv', return_value=[sys.executable, '-u', '-c', "print('SECOND'); input()"]):
+            self.click('[data-runtime=claude]')
+            self.wait("active_screen?.writable && document.querySelector('.xterm-rows').textContent.includes('SECOND')")
+        self.assertEqual(self.js("$('attachments').childElementCount"), 0)
+        self.assertEqual(self.js("composed_text(active_screen.queue.chat)"), '')
+
     def test_link_activation_opens_project_file_only_when_clicked(self):
         self.start()
         self.js("window.opened = []; window.open_project_file = (screen, path, line) => opened.push([path, line])")
