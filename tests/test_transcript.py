@@ -372,6 +372,45 @@ class TranscriptTest(unittest.TestCase):
                                     call, progress))
         self.assertEqual(self.read()['turns'], expected)
 
+    def test_codex_echo_with_id_leaves_anonymous_echo_for_another_id(self):
+        self.codex()
+        for progress, answer, echo in (('commentary', 'final_answer', ''),
+                                       ('commentary', 'commentary', 'commentary'), ('', '', '')):
+            with self.subTest(progress=progress, answer=answer, echo=echo):
+                self.file.write_bytes(lines(
+                    self.header, event('agent_message', message='same', phase=progress),
+                    event('agent_message', message='same', phase=answer, id='f'),
+                    response('message', role='assistant', content='same', phase=echo)))
+                initial = self.read()
+                self.assertEqual(len(initial['turns']), 2)
+                with self.file.open('ab') as stream:
+                    stream.write(lines(response('message', role='assistant', content='same', phase=echo, id='p')))
+                self.assertEqual(self.read(version=initial['version'])['turns'], initial['turns'])
+
+    def test_codex_anonymous_phase_pair_can_match_two_different_unphased_ids(self):
+        self.codex()
+        self.file.write_bytes(lines(
+            self.header, event('agent_message', message='same', phase='commentary'),
+            response('message', role='assistant', content='same', phase='commentary'),
+            event('agent_message', message='same', id='a'),
+            response('message', role='assistant', content='same', id='b')))
+        self.assertEqual(texts(self.read()), [('progress', 'same'), ('progress', 'same')])
+
+    def test_codex_echoes_do_not_reduce_visible_page_capacity(self):
+        self.codex()
+        with self.file.open('wb') as stream:
+            stream.write(lines(self.header))
+            for i in range(100):
+                stream.write(lines(event('task_started', turn_id=str(i)),
+                                   event('user_message', message='question'),
+                                   response('message', role='user', content='question'),
+                                   response('message', role='assistant', content=str(i)),
+                                   event('agent_message', message=str(i))))
+        page = self.read()
+        self.assertEqual(len(page['turns']), 200)
+        self.assertEqual(texts(page), [row for i in range(100) for row in (('user', 'question'), ('agent', str(i)))])
+        self.assertFalse(page['more'])
+
     def test_codex_pairs_oversized_echoes_before_display_truncation(self):
         self.codex()
         text = 'x' * (256 * 1024)

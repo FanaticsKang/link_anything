@@ -1,5 +1,5 @@
 """把已核对归属的本地记录按原始顺序投影为对话，不保留模型内部上下文。"""
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from datetime import datetime
 import difflib
 import hashlib
@@ -103,6 +103,58 @@ def _dsh_id(data):
     return ''
 
 
+def _codex_echoes(events, responses):
+    """在同轮、同角色、同文的两路消息中，找出本次展示可隐藏的回显。"""
+    sides = ((events, responses), (responses, events))
+    # 相同原生编号已在解析时合并。剩余带编号的消息只能和无编号的消息配对。
+    for source, other in sides:
+        for (phase, native), rows in source.items():
+            if not phase or not native:
+                continue
+            echoes = other.get((phase, False))
+            while rows and echoes:
+                yield max(rows.popleft(), echoes.popleft())[1]
+
+    # 暂存同阶段、都无编号的配对，剩余明确阶段的消息优先接收带编号的无阶段回显。
+    paired = []
+    for (phase, native), rows in events.items():
+        if not phase or native:
+            continue
+        echoes = responses.get((phase, False))
+        while rows and echoes:
+            paired.append(max(rows.popleft(), echoes.popleft())[1])
+    for source, other in sides:
+        echoes = other.get(('', True))
+        for (phase, native), rows in source.items():
+            if not phase or native:
+                continue
+            while rows and echoes:
+                rows.popleft()
+                yield echoes.popleft()[1]
+
+    # 两侧各剩一个不同编号时，可拆开一对无编号消息，分别保留它们的明确阶段。
+    left, right = events.get(('', True)), responses.get(('', True))
+    for uid in paired:
+        if left and right:
+            yield left.popleft()[1]
+            yield right.popleft()[1]
+        else:
+            yield uid
+
+    # 最后使用无阶段、无编号的通用回显。同阶段或都无阶段时保留先到的一条。
+    for source, other in sides:
+        echoes = other.get(('', False))
+        for (phase, native), rows in source.items():
+            if not phase and not native:
+                continue
+            while rows and echoes:
+                row, echo = rows.popleft(), echoes.popleft()
+                yield echo[1] if phase else max(row, echo)[1]
+    left, right = events.get(('', False)), responses.get(('', False))
+    while left and right:
+        yield max(left.popleft(), right.popleft())[1]
+
+
 class TranscriptDecoder:
     """对同一文件逐行更新。按消息标识覆盖，顺序由首次出现的位置决定。"""
 
@@ -139,7 +191,9 @@ class TranscriptDecoder:
         self._rows[uid] = row
         self.total_bytes += size - self.sizes.get(uid, 0)
         self.sizes[uid] = size
-        while len(self._rows) > min(self.capacity + ROUND_MARGIN, MAX_ROWS) or self.total_bytes > MAX_CACHE_BYTES:
+        # Codex 每条可见消息最多对应两路原始记录，字节预算仍按实际缓存计算。
+        max_rows = min(self.capacity + ROUND_MARGIN, MAX_ROWS) * (2 if self.runtime == 'codex' else 1)
+        while len(self._rows) > max_rows or self.total_bytes > MAX_CACHE_BYTES:
             self._discard(next(iter(self._rows)))
             self.discarded += 1
 
@@ -303,31 +357,21 @@ class TranscriptDecoder:
 
     @property
     def rows(self):
-        # 无阶段回显只在当前视图配对，后续记录仍可补上真实阶段。
+        # 编号不全时只在当前视图配对，后续记录仍可补上真实阶段或编号。
         if not all(self.pending.values()):
             return self._rows
-        missing = {}
+        groups = {}
         for source, pending in self.pending.items():
             for key, (scope, phase, native, line) in pending.items():
-                if not phase:
-                    missing.setdefault((source, scope), []).append((key, native, line))
-        if not missing:
-            return self._rows
+                group = groups.setdefault(scope, {})
+                queues = group.setdefault(source, {})
+                queues.setdefault((phase, bool(native)), deque()).append((line, key))
         view = self._rows.copy()
-        # 先保留明确阶段的原始位置和编号。剩余无阶段记录再跨来源逐条配对，保留先到的一条。
-        for source, other, phased in (('event_msg', 'response_item', True),
-                                      ('response_item', 'event_msg', True),
-                                      ('event_msg', 'response_item', False)):
-            for key, (scope, phase, native, line) in self.pending[source].items():
-                if bool(phase) != phased or key not in view:
-                    continue
-                candidates = missing.get((other, scope), ())
-                for index, (echo, echo_id, echo_line) in enumerate(candidates):
-                    if native and echo_id:
-                        continue
-                    candidates.pop(index)
-                    del view[echo if phased or line < echo_line else key]
-                    break
+        for group in groups.values():
+            if len(group) < 2:
+                continue
+            for uid in _codex_echoes(group['event_msg'], group['response_item']):
+                del view[uid]
         return view
 
     def codex_message(self, source, data, role, text):
@@ -345,16 +389,9 @@ class TranscriptDecoder:
         # 展示可能截断长文。按原始文本摘要、轮次和角色识别同文，不缓存额外正文。
         scope = self.turn, role, hashlib.sha256(text.encode()).digest()
         other = self.pending['response_item' if source == 'event_msg' else 'event_msg']
-        match = None
-        for key, (prior, stage, native, _) in other.items():
-            if scope[:2] != prior[:2] or (phase and stage and phase != stage):
-                continue
-            if explicit and native:
-                if explicit == native:
-                    match = key
-                    break
-            elif not match and phase and phase == stage and scope == prior:
-                match = key
+        match = explicit and next((key for key, (prior, stage, native, _) in other.items()
+                                   if native == explicit and scope[:2] == prior[:2]
+                                   and (not phase or not stage or phase == stage)), None)
         if match:
             _, stage, _, _ = other.pop(match)
             old = self._rows[match]
