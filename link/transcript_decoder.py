@@ -303,7 +303,7 @@ class TranscriptDecoder:
 
     @property
     def rows(self):
-        # 缺少阶段时只在本次展示中合并，不消耗候选。后续明确的阶段可重新确定归属。
+        # 无阶段回显只在当前视图配对，后续记录仍可补上真实阶段。
         if not all(self.pending.values()):
             return self._rows
         missing = {}
@@ -314,19 +314,19 @@ class TranscriptDecoder:
         if not missing:
             return self._rows
         view = self._rows.copy()
-        for source, pending in self.pending.items():
-            other = 'response_item' if source == 'event_msg' else 'event_msg'
-            for key, (scope, phase, native, line) in pending.items():
-                if not phase:
+        # 先保留明确阶段的原始位置和编号。剩余无阶段记录再跨来源逐条配对，保留先到的一条。
+        for source, other, phased in (('event_msg', 'response_item', True),
+                                      ('response_item', 'event_msg', True),
+                                      ('event_msg', 'response_item', False)):
+            for key, (scope, phase, native, line) in self.pending[source].items():
+                if bool(phase) != phased or key not in view:
                     continue
                 candidates = missing.get((other, scope), ())
                 for index, (echo, echo_id, echo_line) in enumerate(candidates):
                     if native and echo_id:
                         continue
                     candidates.pop(index)
-                    first, second = (key, echo) if line < echo_line else (echo, key)
-                    view[first] = dict(view[key], id=first)
-                    del view[second]
+                    del view[echo if phased or line < echo_line else key]
                     break
         return view
 
@@ -353,15 +353,20 @@ class TranscriptDecoder:
                 if explicit == native:
                     match = key
                     break
-            elif not match and phase == stage and scope == prior:
+            elif not match and phase and phase == stage and scope == prior:
                 match = key
         if match:
-            del other[match]
+            _, stage, _, _ = other.pop(match)
             old = self._rows[match]
+            if phase and not stage:
+                # 原生编号已核实，内容由正式记录提供，位置和展示编号跟随明确阶段。
+                self._discard(match)
+                match = uid
             if source == 'response_item':
                 self.add(match, visible if phase or old.get('state') == 'truncated' else old['role'], text)
-            elif phase and old.get('state') != 'truncated':
-                self.add(match, visible, old['text'])
+            elif phase:
+                role = old['role'] if old.get('state') == 'truncated' else visible
+                self._store(match, dict(old, id=match, role=role))
             return
         self.add(uid, visible, text)
         self.pending[source][uid] = scope, phase, explicit, self.line

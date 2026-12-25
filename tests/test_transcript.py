@@ -1,5 +1,6 @@
 """仅使用临时原生目录，检验记录的归属、增量读取和消息展示。"""
 import json
+from itertools import permutations
 import os
 from pathlib import Path
 import re
@@ -320,6 +321,56 @@ class TranscriptTest(unittest.TestCase):
                 with self.file.open('ab') as stream:
                     stream.write(lines(response('message', role='assistant', content='same', phase=last_phase)))
                 self.assertEqual(self.read()['turns'], initial['turns'])
+
+    def test_codex_late_echo_cannot_reorder_or_reassign_a_phased_message(self):
+        self.codex()
+        self.file.write_bytes(lines(self.header, response('message', role='assistant', content='same'),
+                                    event('agent_message', message='same', phase='commentary'),
+                                    event('agent_message', message='same', phase='final_answer')))
+        initial = self.read()
+        self.assertEqual(texts(initial), [('progress', 'same'), ('agent', 'same')])
+        with self.file.open('ab') as stream:
+            stream.write(lines(response('message', role='assistant', phase='commentary', content='same')))
+        self.assertEqual(self.read(version=initial['version'])['turns'], initial['turns'])
+
+    def test_codex_unphased_records_leave_room_for_both_declared_phases(self):
+        self.codex()
+        self.file.write_bytes(lines(self.header, event('agent_message', message='same', phase='commentary'),
+                                    response('message', role='assistant', content='same')))
+        first = self.read()
+        self.assertEqual(texts(first), [('progress', 'same')])
+        with self.file.open('ab') as stream:
+            stream.write(lines(event('agent_message', message='same')))
+        self.assertEqual(texts(self.read()), [('progress', 'same'), ('agent', 'same')])
+        with self.file.open('ab') as stream:
+            stream.write(lines(response('message', role='assistant', content='same', phase='final_answer')))
+        final = self.read()
+        self.assertEqual(texts(final), [('progress', 'same'), ('agent', 'same')])
+        self.assertEqual(first['turns'][0], final['turns'][0])
+
+    def test_codex_paired_messages_follow_declared_phase_order_in_all_arrival_orders(self):
+        self.codex()
+        messages = [
+            event('agent_message', message='same', phase='commentary'),
+            event('agent_message', message='same'),
+            response('message', role='assistant', content='same'),
+            response('message', role='assistant', content='same', phase='final_answer'),
+        ]
+        for order in permutations(range(4)):
+            with self.subTest(order=order):
+                self.file.write_bytes(lines(self.header, *(messages[i] for i in order)))
+                wanted = ['progress', 'agent'] if order.index(0) < order.index(3) else ['agent', 'progress']
+                self.assertEqual([row['role'] for row in self.read()['turns']], wanted)
+
+    def test_codex_phase_with_native_id_keeps_its_place_after_a_tool(self):
+        self.codex()
+        call = response('function_call', call_id='c', name='run', arguments='dir')
+        progress = event('agent_message', id='p', phase='commentary', message='working')
+        self.file.write_bytes(lines(self.header, call, progress))
+        expected = self.read()['turns']
+        self.file.write_bytes(lines(self.header, response('message', id='p', role='assistant', content='working'),
+                                    call, progress))
+        self.assertEqual(self.read()['turns'], expected)
 
     def test_codex_pairs_oversized_echoes_before_display_truncation(self):
         self.codex()
