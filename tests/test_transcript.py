@@ -193,6 +193,38 @@ class TranscriptTest(unittest.TestCase):
             stream.write(lines(self.claude_row('more', 'user', 'continue', parentUuid='new')))
         self.assertEqual(texts(self.read()), [('user', '0'), ('agent', 'new answer'), ('user', 'continue')])
 
+    def test_claude_returns_to_an_inactive_branch_in_the_same_read(self):
+        self.claude()
+        row = self.claude_row
+        self.file.write_bytes(lines(row('a', 'user', 'first'), row('b', 'assistant', 'reply', parentUuid='a'),
+                                    row('c', 'user', 'second', parentUuid='b'),
+                                    row('d', 'assistant', 'obsolete', parentUuid='c'),
+                                    row('e', 'assistant', 'different branch', parentUuid='a'),
+                                    row('f', 'assistant', 'correct', parentUuid='c')))
+        self.assertEqual(texts(self.read()), [('user', 'first'), ('agent', 'reply'), ('user', 'second'),
+                                              ('agent', 'correct')])
+
+    def test_claude_returns_to_a_tool_result_after_an_intermediate_read(self):
+        self.claude()
+        row = self.claude_row
+        call = dict(type='tool_use', id='r', name='Read', input='file')
+        result = dict(type='tool_result', tool_use_id='r', content='content')
+        self.file.write_bytes(lines(row('a', 'user', 'first'), row('b', 'assistant', [call], parentUuid='a'),
+                                    row('c', 'user', [result], parentUuid='b'),
+                                    row('d', 'assistant', 'obsolete', parentUuid='c'),
+                                    row('e', 'assistant', 'temporary', parentUuid='b')))
+        interim = self.read()
+        self.assertEqual(texts(interim), [('user', 'first'), ('tool', 'file'), ('agent', 'temporary')])
+        self.assertEqual(interim['turns'][1]['output'], '')
+        with self.file.open('ab') as stream:
+            stream.write(lines(row('f', 'assistant', 'correct', parentUuid='c')))
+        page = self.read(version=interim['version'])
+        self.assertEqual(texts(page), [('user', 'first'), ('tool', 'file'), ('agent', 'correct')])
+        self.assertEqual(page['turns'][1]['output'], 'content')
+        with self.file.open('ab') as stream:
+            stream.write(lines(row('g', 'user', 'next', parentUuid='e')))
+        self.assertEqual(texts(self.read()), texts(interim) + [('user', 'next')])
+
     def test_many_calls_in_one_turn_cannot_override_page_size(self):
         self.codex()
         self.file.write_bytes(lines(self.header, event('user_message', message='go'),
@@ -273,6 +305,37 @@ class TranscriptTest(unittest.TestCase):
         self.assertEqual(texts(page), [('agent', 'A'), ('agent', 'B'), ('agent', 'A'),
                                        ('progress', 'same'), ('agent', 'same')])
         self.assertEqual(page['turns'][:3], preview['turns'])
+
+    def test_codex_an_unphased_echo_cannot_consume_a_later_exact_match(self):
+        self.codex()
+        for last_phase in ('commentary', 'final_answer'):
+            with self.subTest(last_phase=last_phase):
+                self.file.write_bytes(lines(
+                    self.header, event('task_started', turn_id='t'),
+                    event('agent_message', message='same', phase='commentary'),
+                    event('agent_message', message='same', phase='final_answer'),
+                    response('message', role='assistant', content='same')))
+                initial = self.read()
+                self.assertEqual(texts(initial), [('progress', 'same'), ('agent', 'same')])
+                with self.file.open('ab') as stream:
+                    stream.write(lines(response('message', role='assistant', content='same', phase=last_phase)))
+                self.assertEqual(self.read()['turns'], initial['turns'])
+
+    def test_codex_pairs_oversized_echoes_before_display_truncation(self):
+        self.codex()
+        text = 'x' * (256 * 1024)
+        for first, second in ((event('agent_message', message=text),
+                               response('message', role='assistant', content=text)),
+                              (response('message', role='assistant', content=text),
+                               event('agent_message', message=text))):
+            self.file.write_bytes(lines(self.header, first, second))
+            result = self.read()
+            self.assertEqual(len(result['turns']), 1)
+            self.assertEqual(result['turns'][0]['state'], 'truncated')
+            with self.file.open('ab') as stream:
+                stream.write(lines(event('agent_message', message=text),
+                                   response('message', role='assistant', content='different' + text)))
+            self.assertEqual(len(self.read()['turns']), 3)
 
     def test_codex_message_ids_prevent_cross_pairing_and_permit_final_updates(self):
         self.codex()

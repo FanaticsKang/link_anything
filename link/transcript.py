@@ -189,7 +189,12 @@ def _load(cache, runtime, root, sid, generation, path, limit):
                 decoder.append(row)
         if decoder.rebuild:
             # Claude 分支可以回到正文缓存以外。仅按本次已验证文件中的行号重建，过滤废弃分支。
-            active = set(decoder.branch.values())
+            branch = decoder.branch
+            active = set()
+            node = next(reversed(branch))
+            while node is not None:
+                node, number = branch[node]
+                active.add(number)
             decoder = TranscriptDecoder(runtime, root, sid, decoder.capacity)
             stream.seek(0)
             for _, line in _plain_lines(stream, offset):
@@ -199,6 +204,7 @@ def _load(cache, runtime, root, sid, generation, path, limit):
                     decoder.append(json.loads(line))
                 else:
                     decoder.line += 1
+            decoder.branch = branch
         cache.update(key=key, stamp=stamp, offset=offset, witness=_witness(stream, offset), decoder=decoder)
         return decoder
 

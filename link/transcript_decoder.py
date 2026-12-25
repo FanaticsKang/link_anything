@@ -2,6 +2,7 @@
 from collections import OrderedDict
 from datetime import datetime
 import difflib
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -109,7 +110,7 @@ class TranscriptDecoder:
         self.runtime, self.root, self.sid = runtime, root, sid
         self.capacity = capacity
         self.discarded = 0
-        self.rows = OrderedDict()
+        self._rows = OrderedDict()
         self.sizes = {}
         self.total_bytes = 0
         self.usage = {}
@@ -122,7 +123,7 @@ class TranscriptDecoder:
         self.rebuild = False
 
     def _discard(self, uid):
-        self.rows.pop(uid, None)
+        self._rows.pop(uid, None)
         self.total_bytes -= self.sizes.pop(uid, 0)
         for pending in self.pending.values():
             pending.pop(uid, None)
@@ -135,16 +136,16 @@ class TranscriptDecoder:
         if size > MAX_ROW_BYTES:
             row = dict(id=uid, role='status', state='truncated', text='单条记录过长，请回到原终端查看完整内容')
             size = len(json.dumps(row)) + 2
-        self.rows[uid] = row
+        self._rows[uid] = row
         self.total_bytes += size - self.sizes.get(uid, 0)
         self.sizes[uid] = size
-        while len(self.rows) > min(self.capacity + ROUND_MARGIN, MAX_ROWS) or self.total_bytes > MAX_CACHE_BYTES:
-            self._discard(next(iter(self.rows)))
+        while len(self._rows) > min(self.capacity + ROUND_MARGIN, MAX_ROWS) or self.total_bytes > MAX_CACHE_BYTES:
+            self._discard(next(iter(self._rows)))
             self.discarded += 1
 
     def add(self, uid, role, text, **fields):
         if isinstance(text, str) and text.strip():
-            if role == 'user' and uid not in self.rows and self.runtime != 'codex':
+            if role == 'user' and uid not in self._rows and self.runtime != 'codex':
                 self.usage = {}
                 self.turn = uid
             self._store(uid, dict(id=uid, role=role, text=text, **fields))
@@ -186,7 +187,7 @@ class TranscriptDecoder:
         if not isinstance(call_id, str) or not call_id:
             return
         uid = 'tool:' + call_id
-        row = self.rows.get(uid, dict(id=uid, role='tool', call_id=call_id, name='', text='', output='', patch=''))
+        row = self._rows.get(uid, dict(id=uid, role='tool', call_id=call_id, name='', text='', output='', patch=''))
         if row.get('state') == 'truncated':
             return
         if isinstance(name, str) and name:
@@ -243,14 +244,15 @@ class TranscriptDecoder:
             return
         uid = row.get('uuid') or f'claude:{self.line}'
         parent = row.get('parentUuid')
-        # 正文淘汰后仍保留当前分支的标识和原文件行号，分叉时只重放有效祖先。
+        # 保留所有已核验分支的父指针和行号。用户可在后续追加中重新接回旧分支。
         if not isinstance(uid, str) or len(uid) > 128 or len(self.branch) >= 131072:
             raise ValueError()
-        if row.get('subtype') != 'compact_boundary' and uid not in self.branch and parent in self.branch:
-            while next(reversed(self.branch)) != parent:
-                self.branch.popitem()
-                self.rebuild = True
-        self.branch[uid] = self.line
+        if uid not in self.branch:
+            previous = next(reversed(self.branch), None)
+            if row.get('subtype') == 'compact_boundary' or parent not in self.branch:
+                parent = previous
+            self.rebuild |= parent != previous
+            self.branch[uid] = parent, self.line
         if role == 'system':
             state = {'compact_boundary': 'compacted', 'resume': 'resumed'}.get(row.get('subtype'))
             if state:
@@ -299,6 +301,35 @@ class TranscriptDecoder:
         if prompts:
             self.add(uid, 'user', '\n'.join(prompts))
 
+    @property
+    def rows(self):
+        # 缺少阶段时只在本次展示中合并，不消耗候选。后续明确的阶段可重新确定归属。
+        if not all(self.pending.values()):
+            return self._rows
+        missing = {}
+        for source, pending in self.pending.items():
+            for key, (scope, phase, native, line) in pending.items():
+                if not phase:
+                    missing.setdefault((source, scope), []).append((key, native, line))
+        if not missing:
+            return self._rows
+        view = self._rows.copy()
+        for source, pending in self.pending.items():
+            other = 'response_item' if source == 'event_msg' else 'event_msg'
+            for key, (scope, phase, native, line) in pending.items():
+                if not phase:
+                    continue
+                candidates = missing.get((other, scope), ())
+                for index, (echo, echo_id, echo_line) in enumerate(candidates):
+                    if native and echo_id:
+                        continue
+                    candidates.pop(index)
+                    first, second = (key, echo) if line < echo_line else (echo, key)
+                    view[first] = dict(view[key], id=first)
+                    del view[second]
+                    break
+        return view
+
     def codex_message(self, source, data, role, text):
         if not text.strip():
             return
@@ -311,25 +342,29 @@ class TranscriptDecoder:
         if source not in self.pending:
             self.add(uid, visible, text)
             return
-        # 两路可能各自成批到达。先找同一消息标识，至少一方缺标识时按轮次、角色和阶段逐个配对。
+        # 展示可能截断长文。按原始文本摘要、轮次和角色识别同文，不缓存额外正文。
+        scope = self.turn, role, hashlib.sha256(text.encode()).digest()
         other = self.pending['response_item' if source == 'event_msg' else 'event_msg']
         match = None
-        for key, (turn, actor, stage, native) in other.items():
-            if turn != self.turn or role != actor or (phase and stage and phase != stage):
+        for key, (prior, stage, native, _) in other.items():
+            if scope[:2] != prior[:2] or (phase and stage and phase != stage):
                 continue
             if explicit and native:
                 if explicit == native:
                     match = key
                     break
-            elif not match and self.rows[key]['text'] == text:
+            elif not match and phase == stage and scope == prior:
                 match = key
         if match:
             del other[match]
-            old = self.rows[match]
-            self.add(match, visible if phase else old['role'], text if source == 'response_item' else old['text'])
+            old = self._rows[match]
+            if source == 'response_item':
+                self.add(match, visible if phase or old.get('state') == 'truncated' else old['role'], text)
+            elif phase and old.get('state') != 'truncated':
+                self.add(match, visible, old['text'])
             return
         self.add(uid, visible, text)
-        self.pending[source][uid] = self.turn, role, phase, explicit
+        self.pending[source][uid] = scope, phase, explicit, self.line
 
     def codex(self, row):
         source = row['type']
@@ -353,8 +388,6 @@ class TranscriptDecoder:
             kind = data.get('type')
         if kind == 'task_started':
             self.turn = data.get('turn_id') or str(self.line)
-            for pending in self.pending.values():
-                pending.clear()
             self.usage = _usage({}, context_window=data.get('model_context_window'))
             return
         if kind in ('model_reroute', 'model_rerouted'):
