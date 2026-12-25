@@ -132,7 +132,20 @@ def _codex_echoes(events, responses):
                 rows.popleft()
                 yield echoes.popleft()[1]
 
-    # 两侧各剩一个不同编号时，可拆开一对无编号消息，分别保留它们的明确阶段。
+    # 通用回显先留给明确阶段的消息，再与无阶段的编号消息配对。
+    for source, other in sides:
+        echoes = other.get(('', False))
+        for (phase, _), rows in source.items():
+            if not phase:
+                continue
+            while rows and echoes:
+                rows.popleft()
+                yield echoes.popleft()[1]
+        rows = source.get(('', True))
+        while rows and echoes:
+            yield max(rows.popleft(), echoes.popleft())[1]
+
+    # 通用回显耗尽后，只有两侧仍各缺一条回显时，拆开同阶段配对才能增加配对数。
     left, right = events.get(('', True)), responses.get(('', True))
     for uid in paired:
         if left and right:
@@ -141,15 +154,6 @@ def _codex_echoes(events, responses):
         else:
             yield uid
 
-    # 最后使用无阶段、无编号的通用回显。同阶段或都无阶段时保留先到的一条。
-    for source, other in sides:
-        echoes = other.get(('', False))
-        for (phase, native), rows in source.items():
-            if not phase and not native:
-                continue
-            while rows and echoes:
-                row, echo = rows.popleft(), echoes.popleft()
-                yield echo[1] if phase else max(row, echo)[1]
     left, right = events.get(('', False)), responses.get(('', False))
     while left and right:
         yield max(left.popleft(), right.popleft())[1]

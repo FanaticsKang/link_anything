@@ -396,6 +396,33 @@ class TranscriptTest(unittest.TestCase):
             response('message', role='assistant', content='same', id='b')))
         self.assertEqual(texts(self.read()), [('progress', 'same'), ('progress', 'same')])
 
+    def test_codex_anonymous_echo_preserves_an_already_paired_progress(self):
+        self.codex()
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
+                def message(other=False, **fields):
+                    if other == reverse:
+                        return event('agent_message', message='same', **fields)
+                    return response('message', role='assistant', content='same', **fields)
+
+                self.file.write_bytes(lines(self.header, message(), message(id='a'), message(phase='commentary')))
+                initial = self.read()
+                self.assertEqual(texts(initial), [('agent', 'same'), ('agent', 'same'), ('progress', 'same')])
+                with self.file.open('ab') as stream:
+                    stream.write(lines(message(True, id='b'), message(True, phase='commentary')))
+                self.assertEqual(self.read(version=initial['version'])['turns'], initial['turns'])
+
+    def test_codex_split_needed_when_another_phase_requires_the_anonymous_echo(self):
+        self.codex()
+        self.file.write_bytes(lines(
+            self.header, event('agent_message', message='same', id='a'),
+            event('agent_message', message='same', phase='commentary'),
+            event('agent_message', message='same', phase='final_answer', id='f'),
+            response('message', role='assistant', content='same', id='b'),
+            response('message', role='assistant', content='same', phase='commentary'),
+            response('message', role='assistant', content='same')))
+        self.assertEqual(texts(self.read()), [('progress', 'same'), ('agent', 'same'), ('progress', 'same')])
+
     def test_codex_echoes_do_not_reduce_visible_page_capacity(self):
         self.codex()
         with self.file.open('wb') as stream:
