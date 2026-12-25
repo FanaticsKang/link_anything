@@ -60,7 +60,9 @@ def _item(s, item, turn_id, history=False):
     elif kind == 'fileChange':
         changes = item.get('changes', [])
         patch = '\n'.join(f"{c.get('path', '')}\n{c.get('diff', '')}" for c in changes)
-        s.tool(ident, kind, ', '.join(c.get('path', '') for c in changes), status=status, patch=patch)
+        paths = [c.get('path') for c in changes]
+        names = ', '.join(paths) if all(isinstance(p, str) and p.strip() for p in paths) else ''
+        s.tool(ident, kind, names, status=status, patch=patch)
     elif kind in ('mcpToolCall', 'dynamicToolCall', 'collabAgentToolCall', 'webSearch'):
         name = item.get('tool', kind)
         result = item.get('error') or item.get('result') or item.get('contentItems')
@@ -202,14 +204,25 @@ def _prompt(s, method, params, uid):
     labels = {'accept': '仅本次允许', 'decline': '拒绝', 'cancel': '取消本轮'}
     options = [(a, labels[a]) for a in actions if isinstance(a, str) and a in labels]
     item = s.items.get(params.get('itemId'), {})
-    details = [params.get('command') or item.get('text'), params.get('cwd'), params.get('grantRoot'),
-               params.get('reason'), item.get('patch')]
+    # 工具没有正文时会回显类型名。类型名、工作目录和理由都不能作为授权范围。
+    kind = method.split('/')[1]
+    if item.get('name') != kind:
+        item = {}
+    target = item.get('text') if item.get('text') != kind else None
+    if kind == 'commandExecution':
+        target = params.get('command') or target
+        network = params.get('networkApprovalContext')
+        scoped = isinstance(network, dict) and all(isinstance(network.get(key), str) and network[key].strip()
+                                                   for key in ('host', 'protocol'))
+    else:
+        scoped = isinstance(params.get('grantRoot'), str) and params['grantRoot'].strip()
+    if not scoped and not (isinstance(target, str) and target.strip()):
+        options = [entry for entry in options if entry[0] != 'accept']
+    details = [target, params.get('cwd'), params.get('grantRoot'), params.get('reason'), item.get('patch')]
     for field in ('networkApprovalContext', 'additionalPermissions'):
         if params.get(field):
             details.append(summary(params[field]))
-    text = '\n'.join(d for d in details if d)
-    if not text:
-        options = [entry for entry in options if entry[0] != 'accept']
+    text = '\n'.join(d for d in details if isinstance(d, str) and d)
     s.prompt(uid, '授权本次操作', text, lambda value: s.post(id=uid, result=dict(decision=value)), options)
 
 

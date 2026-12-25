@@ -181,6 +181,19 @@ function can_control(screen) {
     !screen.queue.chat.raw && !screen.queue.chat.detached && !screen.queue.chat.sending;
 }
 
+// 菜单打开期间屏幕状态可能尚未刷新。原生记录仍在运行时，保留授权答复，禁止切换模型。
+function can_control_model(screen) {
+  return can_control(screen) && !screen.busy && !screen.queue.chat.reported_busy;
+}
+
+function control_model(screen, action) {
+  if (!can_control_model(screen)) return;
+  return control_cli(screen, async () => {
+    await screen.queue.writes;
+    if (can_control_model(screen)) return action();
+  });
+}
+
 async function control_cli(screen, action) {
   if (!can_control(screen) || screen.controlling) return;
   screen.controlling = true;
@@ -223,27 +236,27 @@ function remember_quota(chat, value, source) {
 
 async function open_model_control(command) {
   const screen = active_screen;
-  if (!screen || screen.menu || screen.controlling || !can_control(screen) || command !== '/model') return;
+  if (!screen || screen.menu || screen.controlling || !can_control_model(screen) || command !== '/model') return;
   const pending = control_prompt(screen, cli_rows(screen));
   if (pending === undefined) return;
   if (pending && pending !== command) {
     toast('请先到终端处理未提交的命令，当前草稿已保留');
     return;
   }
-  return control_cli(screen, async () => {
+  return control_model(screen, async () => {
     if (control_prompt(screen, cli_rows(screen)) !== pending) return;
     const sent = await queue_input(screen.queue, pending ? '' : command, async () => {
       const echoed = rows => cli_prompt(screen, rows) === command;
       if (!await wait_cli(screen, echoed)) return false;
       if (screen.runtime === 'codex') await new Promise(resolve => setTimeout(resolve, 220));
-      return can_control(screen) && echoed(cli_rows(screen));
+      return can_control_model(screen) && echoed(cli_rows(screen));
     });
     if (sent) await wait_cli(screen, rows => native_panel(screen, rows)?.options);
   });
 }
 
 function select_model(screen, panel, index) {
-  return control_cli(screen, async () => {
+  return control_model(screen, async () => {
     const menu = rows => native_panel(screen, rows);
     const current_menu = menu(cli_rows(screen));
     if (JSON.stringify(current_menu) !== JSON.stringify(panel)) return;
@@ -258,7 +271,7 @@ function select_model(screen, panel, index) {
       if (!selected) return;
     }
     // 有仅限本会话的快捷键时优先使用，避免修改新会话的默认模型。
-    if (!can_control(screen) || !await queue_input(screen.queue, panel.session ? 's' : '\r')) return;
+    if (!can_control_model(screen) || !await queue_input(screen.queue, panel.session ? 's' : '\r')) return;
     await wait_cli(screen, rows => {
       const next = menu(rows);
       return next?.heading !== panel.heading || next.options.join('\n') !== panel.options.join('\n');
@@ -312,7 +325,7 @@ function display_panel(screen, panel) {
 
 function panel_key(screen, key) {
   if (!screen?.panel) return;
-  return control_cli(screen, () => {
+  return control_model(screen, () => {
     const rows = cli_rows(screen);
     const panel = native_panel(screen, rows);
     if (panel && panel.heading === screen.panel.heading) return queue_input(screen.queue, key);
@@ -351,7 +364,7 @@ function render_models(screen) {
 }
 
 function update_model_controls(screen) {
-  const disabled = !can_control(screen) || screen.controlling;
+  const disabled = !can_control_model(screen) || screen.controlling;
   const blocked = disabled || screen.menu || screen.control_prompt === undefined || screen.control_prompt === '/status';
   $('model').disabled = !!blocked;
   $('model').setAttribute('aria-expanded', String(!!screen.panel?.options));

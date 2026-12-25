@@ -4,14 +4,39 @@
 const native_chats = new Map();
 const native_drafts = new Map();
 const native_reload = performance.getEntriesByType('navigation')[0]?.type === 'reload';
-const native_owner = native_reload && sessionStorage.getItem('link_native_owner') || crypto.randomUUID();
-if (!native_reload) sessionStorage.removeItem('link_native_open');
+let native_owner = crypto.randomUUID();
+const native_ready = claim_native_owner();
+
+// 复制标签也可能被标为刷新。仅在旧页面已释放所有权时恢复，无法验证时使用新标识。
+function hold_native_owner(owner) {
+  if (!navigator.locks) return false;
+  return new Promise(resolve => {
+    navigator.locks.request('link_native_owner:' + owner, {ifAvailable:true}, lock => {
+      resolve(!!lock);
+      if (lock) return new Promise(release => addEventListener('pagehide', event => {
+        if (!event.persisted) release();
+      }));
+    }).catch(() => resolve(false));
+  });
+}
+
+async function claim_native_owner() {
+  const previous = native_reload && sessionStorage.getItem('link_native_owner');
+  if (previous && await hold_native_owner(previous)) {
+    native_owner = previous;
+    return;
+  }
+  sessionStorage.removeItem('link_native_owner');
+  sessionStorage.removeItem('link_native_open');
+  await hold_native_owner(native_owner);
+}
 
 function native_request(action, body = {}) {
   return api('terminal/structured',{action,client_id:native_owner,...body});
 }
 
 async function restore_independent() {
+  await native_ready;
   if (!native_reload || !sessionStorage.getItem('link_native_owner')) return;
   const pending = sessionStorage.getItem('link_native_open');
   try {
@@ -45,6 +70,7 @@ async function recover_open(id, grace = 3) {
 }
 
 async function start_native(action, body) {
+  await native_ready;
   if (sessionStorage.getItem('link_native_open')) throw new Error('正在核对上次启动的会话，请稍候或刷新页面');
   const id = crypto.randomUUID();
   sessionStorage.setItem('link_native_owner',native_owner);

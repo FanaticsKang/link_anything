@@ -220,6 +220,45 @@ class StructuredCase(unittest.TestCase):
         self.assertFalse(card['options'])
         self.assertIn('停止本轮', card['title'])
 
+    def test_approval_requires_command_network_target_or_file_scope(self):
+        from link import structured_codex
+        from link.structured_stream import Stream
+        for kind, fields, item, scope in [
+            ('commandExecution', {}, {}, ''),
+            ('commandExecution', {'command': '   '}, {}, ''),
+            ('commandExecution', {}, {'command': None}, ''),
+            ('commandExecution', {'networkApprovalContext': {'protocol': 'https'}}, {}, ''),
+            ('commandExecution', {'networkApprovalContext': {'host': 'example.org', 'protocol': 'https'}},
+             {}, 'example.org'),
+            ('commandExecution', {}, {'command': 'echo ok'}, 'echo ok'),
+            ('fileChange', {}, {}, ''),
+            ('fileChange', {}, {'changes': []}, ''),
+            ('fileChange', {'grantRoot': 'C:/test/src'}, {}, 'C:/test/src'),
+            ('fileChange', {}, {'changes': [{'path': 'src/main.py', 'diff': '+ok'}]}, 'src/main.py'),
+        ]:
+            with self.subTest(kind=kind, fields=fields, item=item):
+                stream = Stream('codex', self.project, dict(provider='test', model='test'), structured_codex)
+                self.addCleanup(stream.stop)
+                stream.sid, stream.status = 'thread', 'running'
+                stream.finished_turns = set()
+                if item:
+                    structured_codex.receive(stream, dict(method='item/started', params=dict(
+                        threadId='thread', item=dict(id='tool', type=kind, **item))))
+                params = dict(threadId='thread', itemId='tool', cwd='C:/test', reason='pending operation',
+                              availableDecisions=['accept', 'decline'], **fields)
+                structured_codex.receive(stream, dict(method=f'item/{kind}/requestApproval', id=42, params=params))
+                self.assertTrue(stream.outbox.empty())
+                card = stream.cards[0][1]
+                if scope:
+                    self.assertIn(scope, card['text'])
+                else:
+                    with self.assertRaises(ValueError):
+                        stream.answer(dict(card_id=card['id'], option_id='accept'))
+                expected = ['accept', 'decline'] if scope else ['decline']
+                self.assertEqual(expected, [opt['id'] for opt in card['options']])
+                stream.answer(dict(card_id=card['id'], option_id='decline'))
+                self.assertEqual({'id': 42, 'result': {'decision': 'decline'}}, stream.outbox.get_nowait())
+
     def test_scoped_approval_tool_and_question(self):
         self.open()
         self.change('send', request_id='p', text='permission')

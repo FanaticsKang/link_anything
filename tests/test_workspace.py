@@ -731,6 +731,31 @@ print('\x1b[2J\x1b[HClosed')
             self.assertIn('好的！', self.js("$('transcript').innerText"))
             self.assertEqual(self.server.terminals.list_terminals(), [])
 
+    def test_independent_copy_cannot_reload_into_active_owner(self):
+        self.open_project()
+        script = str(Path(__file__).with_name('structured_fixture.py').resolve())
+        with patch('link.terminal.launch_argv', return_value=[sys.executable, '-I', script, 'codex']), \
+                patch.dict('os.environ', {'CODEX_HOME': self._tmp.name}):
+            self.click('[data-independent=codex]')
+            self.wait("active_screen?.independent && active_screen.writable")
+            self.page.send('Runtime.evaluate', dict(expression="window.copy_tab = window.open(location.href)",
+                                                    userGesture=True))
+            self.assertTrue(self.js("!!copy_tab"))
+            self.addCleanup(self.js, "copy_tab.close()")
+            self.wait("!!copy_tab.document.querySelector('.root')")
+            with self.subTest(navigation='navigate'):
+                self.assertIsNone(self.js("copy_tab.sessionStorage.getItem('link_native_owner')"))
+            # 模拟浏览器复制标签时连同旧标识一起恢复，并将此次导航标为刷新。
+            self.js("""copy_tab.sessionStorage.setItem('link_native_owner', native_owner);
+                       copy_tab.location.reload()""")
+            self.wait("""copy_tab.performance.getEntriesByType('navigation')[0]?.type === 'reload' &&
+                         !!copy_tab.document.querySelector('.root')""")
+            self.js("copy_tab.native_request('list').then(result => window.copied_chats = result.chats)")
+            self.wait("'copied_chats' in window")
+            self.assertEqual([], self.js("copied_chats"))
+            self.assertIsNone(self.js("copy_tab.sessionStorage.getItem('link_native_owner')"))
+            self.assertTrue(self.js("active_screen.writable && native_chats.size === 1"))
+
     def test_independent_recovers_initial_response_lost(self):
         self.open_project()
         script = str(Path(__file__).with_name('structured_fixture.py').resolve())
@@ -1249,6 +1274,40 @@ input()
         self.wait("$('model-panel').hidden && $('model').disabled")
         self.assertEqual(self.js("$('compose').value"), 'draft')
         self.assertIn('/model custom', self.js("$('screen').textContent"))
+
+    def test_reported_busy_blocks_models_but_allows_terminal_approval(self):
+        self.start_chat("print('READY');input()", 'claude')
+        self.js("active_screen.queue.chat.preview_only = true")
+        self.show_cli_panel('\x1b[?2004h────────\n❯\n────────\x1b[2;3H')
+        self.wait("!$('model').disabled")
+        self.js("apply_record(active_screen, {status:'ready', busy:true})")
+        self.assertTrue(self.js("active_screen.busy"))
+        self.assertTrue(self.js("$('model').disabled"))
+        self.js("open_model_control('/model')")
+        self.assertFalse(self.js("!!active_screen.controlling"))
+        self.js("apply_record(active_screen, {status:'ready', busy:false})")
+        self.assertFalse(self.js("$('model').disabled"))
+        # 排队期间才收到忙碌状态，先前点击的模型命令也不能写入。
+        self.js("""
+          active_screen.queue.writes = new Promise(resolve => window.resume_writes = resolve);
+          open_model_control('/model');
+          apply_record(active_screen, {status:'ready', busy:true});
+          resume_writes();
+        """)
+        self.wait("active_screen.queue.seq || !active_screen.controlling")
+        self.assertEqual(0, self.js("active_screen.queue.seq"))
+        self.js("apply_record(active_screen, {status:'ready', busy:false})")
+        self.show_cli_panel('Select model\n  ❯ 1. Default\n  2. Sonnet\n  enter to save · esc to cancel')
+        self.wait("!$('model-panel').hidden")
+        self.js("apply_record(active_screen, {status:'ready', busy:true})")
+        self.assertTrue(self.js("$('model-options').querySelector('button').disabled && $('close-model').disabled"))
+        self.js("panel_key(active_screen, '\x1b')")
+        self.assertFalse(self.js("!!active_screen.controlling"))
+        self.show_cli_panel('Run this command?\n❯ 1. Deny\n  2. Allow\n  Enter to confirm · Esc to cancel')
+        self.wait("active_screen.busy && $('request-card').innerText.includes('Deny')")
+        self.assertEqual(self.js("active_screen.queue.seq"), 0)
+        self.click('#request-card button')
+        self.wait("active_screen.queue.seq === 1")
 
     def test_claude_usage_and_protected_model_picker(self):
         self.start_chat("print('READY');input()", 'claude')
