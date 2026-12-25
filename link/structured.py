@@ -100,8 +100,9 @@ def _validate_input(data, caps):
 
 
 class Chat:
-    def __init__(self, owner, project, runtime, sid, request):
+    def __init__(self, owner, project, runtime, sid, request, data_root):
         self.owner, self.runtime, self.sid = owner, runtime, sid
+        self.data_root = data_root
         self.project_id, self.root = project['project_id'], Path(project['root'])
         self.chat_id, self.open_request = key(), request
         self.stream, self.changing = None, True
@@ -109,6 +110,17 @@ class Chat:
         self.requests = set()
         self.preview = None
         self.lock = threading.Lock()
+
+    def remember(self, s):
+        # 只保存已核验的公开选项。普通关闭或意外退出后也要按原模型恢复。
+        if not s.target['provider']:
+            return
+        path = provider_switch._path(self.data_root, self.project_id, self.runtime, s.sid)
+        choice = dict(s.target, model=s.target['model'] or s.model)
+        try:
+            write_json(path, provider_switch.public(choice))
+        except OSError:
+            raise RuntimeError('无法保存会话的供应商配置') from None
 
     def start(self, target, fork=False, before=''):
         if self.root.resolve() != self.root or not self.root.is_dir():
@@ -132,6 +144,8 @@ class Chat:
             with s.changed:
                 if s.exited:
                     raise RuntimeError('CLI 在握手时退出')
+                if not fork:
+                    self.remember(s)
                 s.status = 'ready'
             return s
         except Exception as exc:
@@ -159,7 +173,8 @@ class Chat:
             current = self.generation * 10**9 + s.revision
             if type(revision) is int and revision == current:
                 return dict(unchanged=True, revision=current)
-            state = dict(chat_id=self.chat_id, project_id=self.project_id, runtime=self.runtime,
+            state = dict(chat_id=self.chat_id, open_request=self.open_request,
+                         project_id=self.project_id, runtime=self.runtime,
                          status=s.status, exited=s.exited, selection=provider_switch.public(s.target),
                          provider=s.provider, model=s.model)
             if brief:
@@ -177,17 +192,21 @@ class Chat:
         self.changing = True
         try:
             if self.runtime == 'dsh':
-                with s.changed:
-                    original = s.target
-                    try:
+                original = s.target
+                try:
+                    with s.changed:
                         structured_dsh.select(s, target)
+                        self.remember(s)
                         s.error = ''
-                    except RuntimeError:
-                        try:
-                            structured_dsh.select(s, original)
+                except RuntimeError:
+                    try:
+                        with s.changed:
+                            # 原请求超时后仍可能已生效，不能只相信进程内缓存。
+                            structured_dsh.select(s, original, force=True)
+                            self.remember(s)
                             s.error = '切换失败，已恢复原模型'
-                        except (RuntimeError, ValueError):
-                            s.stop('切换失败，原模型也未能恢复')
+                    except (RuntimeError, ValueError):
+                        s.stop('切换失败，原模型也未能恢复')
                 return
             s.stop()
             try:
@@ -223,9 +242,13 @@ class Chat:
         self.preview = None
         target = providers.resolve(self.runtime, s.target)
         candidate = self.start(target, fork=True, before=before)
-        if before and _turn_ids(candidate) != turns[:-count]:
+        try:
+            if before and _turn_ids(candidate) != turns[:-count]:
+                raise RuntimeError('未能核实分支的回退范围，已保留原会话')
+            self.remember(candidate)
+        except Exception:
             candidate.stop()
-            raise RuntimeError('未能核实分支的回退范围，已保留原会话')
+            raise
         s.stop()
         self.stream, self.sid = candidate, candidate.sid
         self.generation += 1
@@ -242,9 +265,8 @@ class Chat:
                 with s.changed:
                     if not self.capabilities()['resume'] or s.cards:
                         raise RuntimeError('当前会话暂不可转交')
-                    target = providers.resolve(self.runtime, s.target)
-                    path = provider_switch._path(server.store.root, self.project_id, self.runtime, s.sid)
-                    write_json(path, provider_switch.public(dict(target, model=s.model)))
+                    providers.resolve(self.runtime, s.target)
+                    self.remember(s)
             s.stop()
             with REGISTRY_LOCK:
                 _chats(server).pop(self.chat_id, None)
@@ -275,9 +297,8 @@ class Chat:
                     s.finish('failed', '本次输入未发送')
                     raise
             elif action == 'interrupt':
-                s.status = 'interrupting'
-                s.cards.clear()
                 s.protocol.interrupt(s)
+                s.status = 'interrupting'
             elif action == 'answer':
                 s.answer(data)
             elif action not in ('fork', 'rewind', 'switch'):
@@ -315,7 +336,7 @@ def _open(server, owner, data):
                 return c.snapshot()
         if sid:
             _check_free(server, runtime, sid)
-        chat = Chat(owner, project, runtime, sid, request)
+        chat = Chat(owner, project, runtime, sid, request, server.store.root)
         chats[chat.chat_id] = chat
     with chat.lock:
         try:
@@ -324,8 +345,9 @@ def _open(server, owner, data):
             choice = data.get('choice')
             if sid and choice is None:
                 choice = provider_switch.saved(server.store.root, chat.project_id, runtime, sid)
-            chat.stream = chat.start(_selection(runtime, choice))
-            chat.sid, chat.changing = chat.stream.sid, False
+            stream = chat.start(_selection(runtime, choice))
+            with REGISTRY_LOCK:
+                chat.stream, chat.sid, chat.changing = stream, stream.sid, False
             return chat.snapshot()
         except Exception:
             with REGISTRY_LOCK:
@@ -341,7 +363,9 @@ def handle(server, data):
     with REGISTRY_LOCK:
         chats = _chats(server)
         if action == 'list':
-            return dict(chats=[c.snapshot(brief=True) for c in chats.values() if c.owner == owner and c.stream])
+            owned = [c for c in chats.values() if c.owner == owner]
+            return dict(chats=[c.snapshot(brief=True) for c in owned if c.stream],
+                        opening=[c.open_request for c in owned if not c.stream and c.open_request])
         chat = chats[_key(data, 'chat_id')]
     if chat.owner != owner:
         raise PermissionError('此独立对话属于其他页面')

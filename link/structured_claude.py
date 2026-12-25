@@ -48,15 +48,13 @@ def send(s, data, row):
         source = dict(type='base64', media_type=image['mime'], data=image['data'])
         content.append(dict(type='image', source=source))
     s.partial = {}
-    s.post(type='user', uuid=str(uuid.uuid4()), session_id=s.sid, parent_tool_use_id=None,
+    s.turn = str(uuid.uuid4())
+    s.post(type='user', uuid=s.turn, session_id=s.sid, parent_tool_use_id=None,
            message=dict(role='user', content=content))
 
 
 def interrupt(s):
-    def received(packet):
-        if packet.get('error') and s.status == 'interrupting':
-            s.status, s.error = 'running', 'Claude Code 拒绝中断，请等待该轮结束'
-    s.request('interrupt', {}, received)
+    s.request_interrupt('interrupt', {})
 
 
 def _control(s, packet):

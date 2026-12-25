@@ -102,7 +102,7 @@ class StructuredCase(unittest.TestCase):
         sid = str(uuid.uuid4())
         results = []
         with patch.dict(os.environ, TEST_CLI_FAILURE='slow'):
-            worker = threading.Thread(target=lambda: results.append(self.open(resume_id=sid)))
+            worker = threading.Thread(target=lambda: results.append(self.open(resume_id=sid, request_id='opening')))
             worker.start()
             try:
                 deadline = time.monotonic() + 5
@@ -111,12 +111,17 @@ class StructuredCase(unittest.TestCase):
                     time.sleep(.01)
                 self.assertTrue(self.backend.in_use(self.server, 'codex', sid))
                 self.assertFalse(self.server.workspace_lock.locked())
+                self.assertEqual(['opening'], self.call('list').get('opening'))
+                self.assertEqual([], self.call('list', client_id='other').get('opening'))
                 with self.assertRaises(RuntimeError):
                     self.open(resume_id=sid, client_id='other')
             finally:
                 (self.project / 'release').touch()
                 worker.join(6)
         self.assertEqual([sid], [result['sid'] for result in results])
+        self.assertEqual('opening', results[0]['open_request'])
+        self.assertEqual([], self.call('list')['opening'])
+        self.assertEqual('opening', self.call('list')['chats'][0]['open_request'])
         self.backend.close(self.server)
         self.assertFalse(self.backend.in_use(self.server, 'codex', sid))
         with self.assertRaises(RuntimeError):
@@ -148,6 +153,72 @@ class StructuredCase(unittest.TestCase):
         self.assertEqual(2000, state['usage']['context_window'])
         self.assertTrue(state['capabilities']['resume'])
         self.assertFalse(state['busy'])
+
+    def test_late_compaction_completion_does_not_end_next_turn(self):
+        self.open()
+        self.change('send', request_id='first', text='hi')
+        self.wait_for('completed')
+        self.change('send', request_id='compact', text='/compact')
+        self.wait_for('completed')
+        self.change('send', request_id='next', text='late_compact')
+        deadline = time.monotonic() + 3
+        state = self.change('read')
+        while state['busy'] and not state['capabilities']['interrupt']:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.01)
+            state = self.change('read')
+        self.assertEqual('running', state['status'])
+        self.change('interrupt')
+        self.wait_for('interrupted')
+
+    def test_refused_interrupt_preserves_authorization_and_question(self):
+        write_json(self.root / 'settings.json', dict(model='claude-test'))
+        target = providers.catalog('claude')[0]
+        cases = [('codex', 'permission'), ('codex', 'question'), ('claude', 'permission')]
+        for runtime, kind in cases:
+            with self.subTest(runtime=runtime, kind=kind), patch.dict(
+                    os.environ, TEST_CLI_FAILURE='reject', TEST_ROUTE=target['route']):
+                self.open(runtime)
+                self.change('send', request_id='first', text=kind)
+                card = self.wait_for(kind)['card']
+                self.change('interrupt')
+                state = self.wait_for(kind, 'running')
+                self.assertEqual(card, state['card'])
+                self.assertEqual(kind, state['status'])
+                if kind == 'question':
+                    self.change('answer', card_id=card['id'], answers={'q': ['1']})
+                else:
+                    option = 'allow' if runtime == 'claude' else 'decline'
+                    self.change('answer', card_id=card['id'], option_id=option)
+                self.wait_for('completed')
+                self.change('close')
+
+    def test_delayed_interrupt_error_belongs_to_old_turn(self):
+        with patch.dict(os.environ, TEST_CLI_FAILURE='delayed_reject'):
+            self.open()
+        for rid in ('first', 'second'):
+            self.change('send', request_id=rid, text='permission')
+            card = self.wait_for('permission')['card']
+            self.change('interrupt')
+            if rid == 'first':
+                self.wait_for('interrupted')
+        deadline = time.monotonic() + 2
+        state = self.change('read')
+        while state['turns'][-1]['role'] != 'progress':
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.01)
+            state = self.change('read')
+        self.assertEqual('interrupting', state['status'])
+        self.assertEqual(card, state['card'])
+        with self.assertRaises(RuntimeError):
+            self.change('answer', card_id=card['id'], option_id='decline')
+
+    def test_unmapped_permission_requires_stopping_before_transfer(self):
+        self.open()
+        self.change('send', request_id='unknown', text='unknown')
+        card = self.wait_for('permission')['card']
+        self.assertFalse(card['options'])
+        self.assertIn('停止本轮', card['title'])
 
     def test_scoped_approval_tool_and_question(self):
         self.open()
@@ -283,6 +354,45 @@ class StructuredCase(unittest.TestCase):
         self.assertFalse(state['exited'])
         self.assertNotIn('PRIVATE_ERROR', json.dumps(state))
 
+    def test_verified_choice_survives_switch_branch_and_normal_close(self):
+        target = dict(providers.catalog('codex')[0], model='initial')
+        first = self.open(resume_id=str(uuid.uuid4()), choice=target)
+        state = self.change('switch', choice=dict(target, model='other'), request_id='switch')
+        self.current.update(generation=state['generation'])
+        branch = self.change('fork', request_id='branch')
+        self.current.update(sid=branch['sid'], generation=branch['generation'])
+        self.change('close')
+        for sid in (first['sid'], branch['sid']):
+            with self.subTest(sid=sid):
+                self.assertEqual('other', self.open(resume_id=sid)['model'])
+                self.change('close')
+
+    def test_dsh_applied_switch_without_reply_requires_confirmed_rollback(self):
+        for failure in ('lost_reply', 'restore_failed'):
+            with self.subTest(failure=failure), patch.dict(os.environ, TEST_CLI_FAILURE=failure), patch(
+                    'link.structured_dsh.CONFIG_TIMEOUT', new=.25, create=True):
+                self.open('dsh')
+                state = self.change('switch', request_id='switch', choice=dict(id='glm', model='next', stamp='ok'))
+                self.current.update(generation=state['generation'])
+                self.assertTrue(state['error'])
+                if failure == 'restore_failed':
+                    self.assertTrue(state['exited'])
+                    with self.assertRaises(RuntimeError):
+                        self.change('send', request_id='s', text='hello')
+                else:
+                    self.assertEqual('test', state['model'])
+                    self.change('send', request_id='s', text='hello')
+                    self.assertEqual('permission', self.wait_for('permission', 'failed')['status'])
+                self.change('close')
+
+    def test_dsh_late_route_mismatch_disables_writing(self):
+        with patch.dict(os.environ, TEST_CLI_FAILURE='late_config'):
+            self.open('dsh')
+        self.change('send', request_id='a', text='hi')
+        self.assertTrue(self.wait_for('permission', 'failed')['exited'])
+        with self.assertRaises(RuntimeError):
+            self.change('send', request_id='b', text='again')
+
     def test_claude_default_handoff_switches_only_after_completed_turn(self):
         write_json(self.root / 'settings.json', dict(model='claude-test'))
         target = providers.catalog('claude')[0]
@@ -352,6 +462,8 @@ class StructuredCase(unittest.TestCase):
         self.assertFalse(state['capabilities']['fork'])
         state = self.change('switch', request_id='next', choice=dict(id='glm', model='next', stamp='ok'))
         self.assertEqual('next', state['model'])
+        saved = provider_switch.saved(self.server.store.root, self.pid, 'dsh', sid)
+        self.assertEqual('next', (saved or {}).get('model'))
         self.current.update(generation=state['generation'])
         self.change('send', request_id='a', text='你好')
         state = self.wait_for('permission')

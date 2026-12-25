@@ -13,6 +13,7 @@ turn = ''
 model = 'gpt-test'
 prompt = ''
 call_id = None
+old_interrupt = None
 option = '["glm","test"]'
 fake = os.environ.get('TEST_CLI_FAILURE', '')
 
@@ -39,7 +40,7 @@ def thread_info(source='', turns=None):
 
 
 def codex(method, params):
-    global sid, model, turn
+    global sid, model, turn, old_interrupt
     if method == 'initialize':
         reply(userAgent='link_anything/0.180.0')
     elif method == 'thread/read':
@@ -63,6 +64,7 @@ def codex(method, params):
             return
         if method == 'thread/resume':
             sid = params['threadId']
+            turn = '2'
         if fake == 'id':
             sid = str(uuid.uuid4())
         if fake == 'empty':
@@ -81,7 +83,7 @@ def codex(method, params):
         reply(data=[dict(model=model, inputModalities=['text', 'image'],
                          supportedReasoningEfforts=[dict(reasoningEffort='high')])])
     elif method == 'turn/start':
-        turn = str(int(turn or 0) + 1)
+        turn = '3' if turn == 'compress' else str(int(turn or 0) + 1)
         text = params['input'][0]['text']
         if text == 'exit':
             sys.exit(3)
@@ -90,6 +92,8 @@ def codex(method, params):
             return
         if text == 'late':
             emit(method='turn/completed', params=dict(threadId=sid, turn=dict(id='1', status='completed')))
+        if text == 'late_compact':
+            emit(method='turn/completed', params=dict(threadId=sid, turn=dict(id='compress', status='completed')))
         item = dict(id='echo', type='userMessage', content=params['input'])
         send('turn/started', turn=dict(id=turn, status='inProgress'))
         send('item/started', item=item)
@@ -117,7 +121,9 @@ def codex(method, params):
             args = dict(threadId=sid, turnId=turn, questions=[
                 dict(id='q', question='Which?', options=[dict(label='a'), dict(label='b')], isOther=False)])
             emit(method='item/tool/requestUserInput', id=41, params=args)
-        elif text not in ('wait', 'late'):
+        elif text == 'unknown':
+            emit(method='unknown/request', id=45, params=dict(threadId=sid, turnId=turn))
+        elif text not in ('wait', 'late', 'late_compact'):
             emit(method='item/agentMessage/delta', params=dict(threadId='wrong', itemId='a', delta='leak'))
             send('item/agentMessage/delta', itemId='a', delta='好')
             send('item/completed', item=dict(type='agentMessage', id='a', text='好的！'))
@@ -139,6 +145,17 @@ def codex(method, params):
         finish()
     elif method == 'turn/interrupt':
         assert params['turnId'] == turn and params['threadId'] == sid
+        if fake == 'reject':
+            emit(id=packet['id'], error={'code': -1})
+            return
+        if fake == 'delayed_reject':
+            if not old_interrupt:
+                old_interrupt = packet['id']
+                finish('interrupted')
+                return
+            emit(id=old_interrupt, error={'code': -1})
+            send('turn/plan/updated', plan=[dict(step='old rejection', status='completed')])
+            return
         reply()
         finish('interrupted')
     elif not method and packet['id'] == 42:
@@ -159,6 +176,9 @@ def codex(method, params):
 def claude():
     global sid
     if packet['type'] == 'control_request':
+        if packet['request']['subtype'] == 'interrupt' and fake == 'reject':
+            emit(type='control_response', response=dict(subtype='error', request_id=packet['request_id']))
+            return
         if packet['request']['subtype'] == 'initialize':
             requested = '--resume' in flags
             sid = flags[flags.index('--resume' if requested else '--session-id') + 1]
@@ -215,10 +235,21 @@ def dsh(method, params):
         assert params['sessionId'] == sid
         if params['configId'] == 'model':
             option = params['value']
+            if fake in ('lost_reply', 'restore_failed') and json.loads(option)[1] == 'next':
+                return
+            if fake == 'restore_failed':
+                emit(id=packet['id'], error={'code': -1})
+                return
         reply(configOptions=config())
     elif method == 'session/prompt':
         assert params['sessionId'] == sid
         call_id = packet['id']
+        if fake == 'lost_reply':
+            assert json.loads(option)[1] == 'test'
+        if fake == 'late_config':
+            option = '["glm","next"]'
+            emit(method='session/update', params=dict(sessionId=sid, update=dict(
+                sessionUpdate='config_option_update', configOptions=config())))
         emit(method='session/update', params=dict(sessionId=sid, update=dict(
             sessionUpdate='available_commands_update', availableCommands=[dict(name='test'), dict(name='bad cmd')])))
         for part in ['好', '的']:

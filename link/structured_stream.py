@@ -135,6 +135,17 @@ class Stream:
         else:
             self.post(id=uid, method=method, params=params)
 
+    def request_interrupt(self, method, params):
+        turn, status = self.turn, self.status
+
+        def received(packet):
+            if not packet.get('error') or self.status != 'interrupting' or turn != self.turn:
+                return
+            self.status = self.cards[0][1]['kind'] if self.cards else 'tool' if status == 'tool' else 'running'
+            self.error = 'CLI 拒绝中断，请继续处理本轮请求'
+
+        self.request(method, params, received)
+
     def call(self, method, params, timeout=20):
         replies = []
         with self.changed:
@@ -170,15 +181,18 @@ class Stream:
         self.status = 'running' if extra.get('status') in ('completed', 'failed', 'declined') else 'tool'
 
     def prompt(self, wire_id, title, text, answer, options=(), questions=()):
-        if self.status not in BUSY or self.status == 'interrupting':
+        if self.status not in BUSY:
             return
         # 同一请求的选项变化后生成新卡，旧页面不能再回答。
         self.dismiss(wire_id)
         kind = 'question' if questions else 'permission'
+        if not options and not questions:
+            title = '停止本轮后可尝试转回终端'
         card = dict(id=key(), kind=kind, title=title, text=text, questions=list(questions),
                     options=[dict(id=code, label=label) for code, label in options])
         self.cards.append((wire_id, card, answer))
-        self.status = self.cards[0][1]['kind']
+        if self.status != 'interrupting':
+            self.status = self.cards[0][1]['kind']
 
     def dismiss(self, wire_id):
         self.cards = [entry for entry in self.cards if entry[0] != wire_id]
@@ -186,6 +200,8 @@ class Stream:
             self.status = self.cards[0][1]['kind'] if self.cards else 'running'
 
     def answer(self, data):
+        if self.status == 'interrupting':
+            raise RuntimeError('请等待中断结果')
         if not self.cards or self.cards[0][1]['id'] != data.get('card_id'):
             raise RuntimeError('授权或问答已过期')
         wire_id, card, respond = self.cards[0]

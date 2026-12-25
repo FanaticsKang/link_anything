@@ -106,6 +106,8 @@ def start(s, argv, env, resume, fork, before):
     if resume and thread.get('historyMode') == 'paginated' and not turns:
         page = s.call('thread/turns/list', dict(threadId=s.sid, limit=200, sortDirection='desc'))
         turns = list(reversed(page['data']))
+    # 压缩等系统轮次没有用户消息，不能从显示行推断它们是否已结束。
+    s.finished_turns = {old['id'] for old in turns}
     for old in turns:
         s.items.clear()
         for item in old.get('items', []):
@@ -171,10 +173,7 @@ def send(s, data, row):
 
 
 def interrupt(s):
-    def received(packet):
-        if packet.get('error') and s.status == 'interrupting':
-            s.status, s.error = 'running', 'Codex 拒绝中断，请等待该轮结束'
-    s.request('turn/interrupt', dict(threadId=s.sid, turnId=s.turn), received)
+    s.request_interrupt('turn/interrupt', dict(threadId=s.sid, turnId=s.turn))
 
 
 def _prompt(s, method, params, uid):
@@ -221,13 +220,14 @@ def receive(s, packet):
     turn_id = p.get('turnId') or (p.get('turn') or {}).get('id')
     if s.turn and turn_id and s.turn != turn_id:
         return
-    if not s.turn and turn_id and any(row.get('turn_id') == turn_id for row in reversed(s.turns)):
+    if turn_id in s.finished_turns or not turn_id and method in ('turn/started', 'turn/completed'):
         return
     if method == 'turn/started':
         s.turn = turn_id
         if s.current['text'].strip() != '/compact':
             s.current['turn_id'] = turn_id
     elif method == 'turn/completed':
+        s.finished_turns.add(turn_id)
         status = p['turn']['status']
         s.resumable = True
         s.features['commands'] = ['/compact']
