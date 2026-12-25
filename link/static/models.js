@@ -178,7 +178,7 @@ async function wait_cli(screen, check) {
 
 function can_control(screen) {
   return active_screen === screen && screen.writable && !screen.locked &&
-    !screen.queue.chat.raw && !screen.queue.chat.sending;
+    !screen.queue.chat.raw && !screen.queue.chat.detached && !screen.queue.chat.sending;
 }
 
 async function control_cli(screen, action) {

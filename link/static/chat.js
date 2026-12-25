@@ -49,7 +49,7 @@ function chat_lines(screen) {
     if (box >= 0 && !terminal_menu(lines)) {
       // 欢迎区和余额卡片可在回答后重绘。只移除紧贴输入区的已知控件。
       while (lines.length && (!lines.at(-1).trim() ||
-        /^\s*(?:DeepSeek (?:余额|balance).*(?:·.*|failed)|刚刚从 .+ 过来[？?].*\/migrate|.*Ctrl\+P.*已加载上下文|探索未知之境[！!])\s*$/i.test(lines.at(-1)))) lines.pop();
+        /^\s*(?:DeepSeek (?:余额|balance).*(?:·.*|failed)|刚刚从 .+ 过来[？?]\s*\/migrate(?:\s*来快速迁移)?|.*Ctrl\+P.*已加载上下文|探索未知之境[！!])\s*$/i.test(lines.at(-1)))) lines.pop();
       for (let i = 0; i < lines.length; i++) lines[i] = lines[i].replace(/^\s+❯/, '❯');
     }
   }
@@ -161,13 +161,32 @@ function chat_turns(chat, lines) {
 }
 
 function terminal_menu(lines) {
-  return lines.slice(-6).some(line => /\bEnter\b.*\bEsc\b|\bEsc\b.*\bEnter\b|\bEnter to confirm\b/i.test(line));
+  return lines.slice(-6).some(line =>
+    /\bEnter\b.*\bEsc\b|\bEsc\b.*\bEnter\b|\bEnter to confirm\b|[[(]\s*y(?:es)?\s*\/\s*n(?:o)?\s*[\])]|(?:trust (?:this|the)|是否信任).*[?？]|(?:sign in|log in|登录).*(?:continue|继续)/i.test(line));
 }
 
 function apply_record(screen, data) {
   if (screen !== active_screen) return;
   const chat = screen.queue.chat;
-  if (data.detached || chat.sid && data.sid && chat.sid !== data.sid) {
+  const changed = chat.sid && data.sid && chat.sid !== data.sid;
+  if (data.detached || changed) {
+    // 已排队的分块和提交键也必须失效。保留同一原生会话暂时失联前的草稿。
+    screen.queue.generation++;
+    if (chat.sid) chat.held = {sid:chat.sid,draft:chat.draft,attachments:chat.attachments,sent:chat.sent};
+    chat.draft = $('compose').value = '';
+    chat.attachments = [];
+    chat.sent = [];
+    chat.preferences = Object.create(null);
+    chat.model = '';
+    chat.waiting = false;
+    screen.control_prompt = undefined;
+    screen.question = screen.panel = null;
+    $('model-panel').hidden = $('suggestions').hidden = true;
+    $('quota').textContent = '';
+    $('model-name').textContent = '选择模型';
+    show_attachments(screen);
+    clear_saved_draft(screen.id);
+    syncList($('transcript'), []);
     chat.sid = '';
     chat.more = chat.loading_more = false;
     chat.fallback = null;
@@ -181,10 +200,19 @@ function apply_record(screen, data) {
     chat.reported_busy = false;
     chat.manual = [];
   }
-  if (data.detached) chat.detached = true;
+  if (data.detached || changed) chat.detached = true;
   if (data.sid) {
     chat.sid = data.sid;
-    chat.detached = false;
+    if (data.status === 'ready' && data.turns) {
+      if (chat.held?.sid === data.sid) {
+        Object.assign(chat,chat.held);
+        $('compose').value = chat.draft;
+        show_attachments(screen);
+        save_draft(screen);
+      }
+      chat.held = null;
+      chat.detached = false;
+    }
   }
   chat.reason = data.reason;
   chat.source = data.status;
@@ -297,6 +325,9 @@ function update_composer(screen) {
   if (!screen.independent) update_model_controls(screen);
   input.disabled = !screen.writable || screen.locked || !!chat.detached || !!screen.menu || !!screen.controlling;
   input.readOnly = !!chat.sending;
+  if (chat.quote && input.value.slice(chat.quote.start,chat.quote.start+chat.quote.value.length)!==chat.quote.value)
+    chat.quote = null;
+  $('undo-quote').hidden = !chat.quote;
   $('composer').setAttribute('aria-busy', String(!!chat.sending));
   input.placeholder = screen.exited ? '进程已退出' : screen.menu ? '请先完成当前选择' :
     screen.control_prompt ? '请到终端处理 ' + screen.control_prompt :
@@ -363,7 +394,8 @@ function retire_chat(queue, item) {
   const chat = queue.chat;
   if (!item) clear_saved_draft(queue.id);
   if (!item || !chat.outbox?.length) return;
-  chat.draft = [chat.draft, ...chat.outbox].filter(Boolean).join('\n\n');
+  chat.draft = [chat.draft, ...chat.outbox.map(item=>typeof item==='string' ? item : item.text)].filter(Boolean).join('\n\n');
+  chat.attachments.push(...chat.outbox.flatMap(item=>item.attachments || []));
   chat.outbox = [];
   if (active_screen?.queue === queue) {
     $('compose').value = chat.draft;
@@ -374,18 +406,26 @@ function retire_chat(queue, item) {
 }
 
 async function confirm_paste(screen, text) {
+  const chat = screen.queue.chat;
+  const sid = chat.sid;
+  const safe = () => !chat.detached && (!sid || sid===chat.sid) && !screen.menu && !screen.locked;
+  if (!safe()) return false;
   if (screen.runtime !== 'codex' || !screen.term.modes.bracketedPasteMode) return true;
   const expected = text.replace(/\s/g, '');
   const deadline = performance.now() + 20000;
-  while (screen === active_screen && screen.writable && performance.now() < deadline) {
-    const buffer = screen.term.buffer.active;
-    const rows = [];
-    for (let i = buffer.baseY; i < buffer.length; i++) rows.push(buffer.getLine(i).translateToString(true));
+  const echoed = () => {
+    const rows = cli_rows(screen);
+    while (rows.length && !rows.at(-1).trim()) rows.pop();
+    if (terminal_menu(rows)) return false;
     const prompt = rows.findLastIndex(line => /^\s*›/.test(line));
-    const echo = rows.slice(Math.max(0, prompt)).join('').replace(/\s/g, '');
-    if (echo.includes(expected) || /\[Pasted(?:Content|text)/i.test(echo)) {
+    if (prompt<0 || /^\s*›\s*\d+[.)]\s/.test(rows[prompt])) return false;
+    const echo = rows.slice(prompt).join('').replace(/\s/g, '').slice(1);
+    return echo.startsWith(expected) || /^\[Pasted(?:Content|text)/i.test(echo);
+  };
+  while (screen === active_screen && screen.writable && safe() && performance.now() < deadline) {
+    if (echoed()) {
       await new Promise(resolve => setTimeout(resolve, 220));
-      return true;
+      return screen===active_screen && screen.writable && safe() && echoed();
     }
     await new Promise(resolve => setTimeout(resolve, 80));
   }
@@ -408,13 +448,14 @@ async function submit_chat(steer = false) {
   if (screen.control_prompt) return toast('请先完成或取消终端中的 ' + screen.control_prompt);
   if (chat.sending || chat.detached) return;
   const text = composed_text(chat);
+  const typed = $('compose').value;
   const images = chat.attachments.filter(a => a.mime);
   if (!text.trim() && !images.length) return;
   if (/[\x00-\x08\x0b-\x1f\x7f]/.test(text)) return toast('消息包含终端控制字符，请移除后发送');
   if (images.length && !screen.native?.capabilities.images) return toast('当前模式不能发送图片，请移除后重试或改用支持图片的独立对话');
   if (screen.busy && !steer) {
     if (images.length) return toast('任务结束后再发送图片');
-    chat.outbox.push(text);
+    chat.outbox.push({text:typed,attachments:chat.attachments});
     reset_composer(screen);
     render_outbox(screen);
     return;
@@ -451,7 +492,7 @@ async function submit_chat(steer = false) {
       }
       chat.waiting = true;
     }
-    chat.sent = [text, ...chat.sent].slice(0, 40);
+    if (typed) chat.sent = [typed, ...chat.sent].slice(0, 40);
     reset_composer(screen);
     if (active_screen?.queue !== screen.queue) return;
     render_chat(active_screen);

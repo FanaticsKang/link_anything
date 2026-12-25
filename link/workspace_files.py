@@ -1,6 +1,7 @@
 """只为本机工作台提供项目路径补全和用户点击的预览，不执行外部程序。"""
 import base64
 import os
+import re
 from pathlib import Path
 
 SKIP = {'.git', '.hg', '.svn', '.venv', 'node_modules', '__pycache__', '.ssh'}
@@ -31,8 +32,40 @@ def _file(root, name):
     return path
 
 
+def _dsh_skills(root):
+    # ACP 只接收普通提示文本，由 dsh 自己展开技能。这里只取名称，不把技能正文发给页面。
+    home = Path.home()
+    dsh = Path(os.environ.get('DSH_HOME') or home / '.dsh')
+    names = set()
+    for folder in (root/'.dsh', root/'.agents', dsh, home/'.agents'):
+        base = folder/'skills'
+        if not base.is_absolute() or not base.is_dir() or base.resolve() != base:
+            continue
+        for child in base.iterdir():
+            if child.is_symlink() or getattr(child,'is_junction',lambda: False)():
+                continue
+            path = child/'SKILL.md'
+            if path.is_symlink() or not path.is_file():
+                continue
+            try:
+                with path.open('rb') as stream:
+                    head = stream.read(4096).decode('utf-8-sig',errors='ignore').replace('\r\n','\n')
+            except OSError:
+                continue
+            header = head.split('\n---',1)[0] if head.startswith('---\n') else ''
+            match = re.search(r'(?m)^name:\s*(.+)$',header)
+            name = match[1].strip().strip('"\'') if match else child.name
+            if re.fullmatch(r'[\w.-]{1,96}',name) and not name.startswith('.'):
+                names.add('/'+name)
+    return sorted(names)
+
+
 def project_files(root, data):
     try:
+        if data.get('skills'):
+            if data.get('runtime') != 'dsh':
+                raise ValueError('仅 dsh 支持此技能列表')
+            return {'skills': _dsh_skills(root)}
         if 'path' in data:
             path = _file(root, data['path'])
             mime = IMAGE_TYPES.get(path.suffix.lower())

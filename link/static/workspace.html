@@ -66,6 +66,7 @@
        <div id="chat" hidden>
          <div class="chat-strip">
            <span id="chat-status" role="status"></span>
+           <button id="undo-quote" hidden>取消引用</button>
            <button id="older" hidden>更早消息</button>
            <button id="metrics">用量</button>
            <button id="find-chat" title="在对话中查找 Ctrl+F">查找</button>
@@ -74,7 +75,8 @@
          <div id="chat-search" class="chat-strip" hidden>
            <input id="chat-query" type="search" aria-label="搜索已加载的消息" placeholder="搜索已加载的消息">
            <span id="match-count"></span><button id="match-prev">上一条</button>
-           <button id="match-next">下一条</button><button id="find-close">关闭</button>
+           <button id="match-next">下一条</button><button id="match-question">定位提问</button>
+           <button id="match-return">返回原位</button><button id="find-close">关闭</button>
          </div>
          <div id="transcript" role="log" aria-label="对话记录"></div>
          <button id="latest" hidden>回到最新 ↓</button>

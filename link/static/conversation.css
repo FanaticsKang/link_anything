@@ -9,6 +9,8 @@
 .chat-strip button, .message-actions button, #request-card button, #pending-list button, #attachments button,
 .code-top button { font-size: 12px; padding: 3px 8px; }
 #chat-query { min-width: 50px; width: auto; flex: 1; }
+#chat-search { flex-wrap: wrap; }
+#request-card pre { max-height: 28vh; overflow: auto; }
 #transcript { min-height: 64px; scrollbar-gutter: stable both-edges; overscroll-behavior: contain; }
 #transcript:has(.chat-intro) { padding: 0; }
 #transcript .chat-row + .chat-row { margin-top: 16px; }
@@ -23,6 +25,7 @@
 .chat-status .message-body, .chat-progress summary, .chat-tool summary { color: #a7b5c0; font-size: 13px; }
 .chat-status { border-left: 2px solid #586771; padding-left: 12px; }
 .chat-tool details, .chat-progress details { background: var(--panel); border-radius: 8px; padding: 8px 12px; }
+.tool-batch { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
 .chat-row details[open] summary { color: var(--accent); margin-bottom: 8px; }
 .chat-row summary, #fields summary { cursor: pointer; overflow-wrap: anywhere; }
 .message-body > :is(h3,h4,h5,h6) { margin: .6em 0 .25em; line-height: 1.5; }

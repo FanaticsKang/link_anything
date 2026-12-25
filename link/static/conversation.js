@@ -185,7 +185,7 @@ function markdown(body, value, options) {
   }
 }
 
-function build_turn(screen, turn, key) {
+function build_turn(screen, turn, key, tools) {
   const text = turn.text || '';
   const chat = screen.queue.chat;
   const row = el('div','chat-row chat-' + turn.role);
@@ -198,6 +198,16 @@ function build_turn(screen, turn, key) {
     markdown(body, text, prefs.blocks);
     row.append(body);
   } else if (['tool','progress'].includes(turn.role)) {
+    if (tools>1) {
+      const toggle = button('展开或折叠这 ' + tools + ' 次调用',()=>{
+        const details = [];
+        for (let r=row; r?.classList.contains('chat-tool'); r=r.nextElementSibling)
+          details.push(r.querySelector('details'));
+        const expand = details.some(d=>!d.open);
+        for (const d of details) d.open = expand;
+      },'tool-batch');
+      row.append(toggle);
+    }
     const detail = el('details');
     const summary = el('summary','', [turn.name || (turn.role === 'tool' ? '工具调用' : '进度摘要'),
       turn.status, turn.cwd, turn.exit_code != null ? '退出码 ' + turn.exit_code : '',
@@ -224,7 +234,14 @@ function build_turn(screen, turn, key) {
       const selection = document.getSelection();
       const quote = selection && body.contains(selection.anchorNode) && body.contains(selection.focusNode) ?
         selection.toString() || text : text;
-      insert_text(quote.split('\n').map(s=>'> '+s).join('\n') + '\n\n');
+      const input = $('compose');
+      if (input.disabled || input.readOnly) return;
+      const start = input.selectionStart;
+      const replaced = input.value.slice(start,input.selectionEnd);
+      const value = quote.split('\n').map(s=>'> '+s).join('\n') + '\n\n';
+      insert_text(value);
+      chat.quote = {start,value,replaced};
+      $('undo-quote').hidden = false;
     },'reply'));
     row.append(tools);
   }
@@ -244,7 +261,10 @@ function show_turns(screen, turns) {
   const old = log.scrollHeight;
   const rows = turns.map((turn,index) => {
     const key = turn.id ? turn.role + ':' + turn.id : String(index);
-    return [key, JSON.stringify(turn), () => build_turn(screen, turn, key)];
+    let count = 0;
+    if (turn.role==='tool' && turns[index-1]?.role!=='tool')
+      while (turns[index+count]?.role==='tool') count++;
+    return [key, count + JSON.stringify(turn), () => build_turn(screen, turn, key, count)];
   });
   if (!rows.length) rows.push(['intro',screen.runtime,()=>{
     const intro = el('div','chat-intro ' + screen.runtime);
@@ -275,7 +295,35 @@ $('transcript').onscroll = () => {
   $('latest').hidden = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
 };
 $('latest').onclick = () => { $('transcript').scrollTop = $('transcript').scrollHeight; };
-$('find-chat').onclick = () => { $('chat-search').hidden = false; $('chat-query').focus(); };
+$('undo-quote').onclick = () => {
+  const input = $('compose'), quote = active_screen.queue.chat.quote;
+  if (!quote || input.disabled || input.readOnly) return;
+  const end = quote.start + quote.value.length;
+  if (input.value.slice(quote.start,end) !== quote.value) return;
+  input.setSelectionRange(quote.start,end);
+  insert_text(quote.replaced);
+};
+$('find-chat').onclick = () => {
+  if ($('chat-search').hidden) active_screen.queue.chat.search_origin = $('transcript').scrollTop;
+  $('chat-search').hidden = false;
+  $('chat-query').focus();
+};
+$('match-question').onclick = () => {
+  const log = $('transcript');
+  const hit = log.querySelector('.current-hit');
+  let row = hit || Array.from(log.querySelectorAll('.chat-row')).find(node=>
+    node.getBoundingClientRect().bottom > log.getBoundingClientRect().top);
+  while (row && !row.classList.contains('chat-user')) row = row.previousElementSibling;
+  if (!row) return toast('请加载更早的提问');
+  hit?.classList.remove('current-hit');
+  row.classList.add('current-hit');
+  row.scrollIntoView({block:'center'});
+};
+$('match-return').onclick = () => {
+  const origin = active_screen.queue.chat.search_origin;
+  $('find-close').click();
+  $('transcript').scrollTop = origin || 0;
+};
 $('find-close').onclick = () => {
   $('chat-search').hidden = true;
   $('chat-query').value = '';

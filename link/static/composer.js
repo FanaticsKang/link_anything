@@ -176,12 +176,15 @@ async function file_drop_paths(screen, files) {
 function render_outbox(screen) {
   const chat = screen.queue.chat;
   $('pending-list').replaceChildren();
-  chat.outbox.forEach((text,i)=>{
+  chat.outbox.forEach(({text,attachments},i)=>{
     const row = el('div','queued');
-    row.append(el('span','', '排队 ' + (i+1) + '　' + text),button('编辑',()=>{
+    const summary = [...attachments.map(a=>a.name),text].filter(Boolean).join(' · ');
+    row.append(el('span','', '排队 ' + (i+1) + '　' + summary),button('编辑',()=>{
       if ($('compose').disabled || $('compose').readOnly || $('compose').value || chat.attachments.length)
         return toast('请先处理当前草稿或等待会话可编辑');
       chat.outbox.splice(i,1);
+      chat.attachments = attachments;
+      show_attachments(screen);
       insert_text(text);
       render_outbox(screen);
     }),button('撤销',()=>{chat.outbox.splice(i,1); render_outbox(screen);}));
@@ -196,7 +199,10 @@ function send_next(screen) {
       !screen.writable || screen.locked || screen.control_prompt || screen.busy || screen.exited ||
       $('compose').value || chat.attachments.length || screen.controlling || $('dialog').open) return;
   if (!screen.independent && screen.control_prompt !== '') return;
-  insert_text(chat.outbox.shift());
+  const entry = chat.outbox.shift();
+  chat.attachments = entry.attachments;
+  show_attachments(screen);
+  insert_text(entry.text);
   render_outbox(screen);
   run_action(() => submit_chat());
 }
@@ -224,7 +230,7 @@ function terminal_question(screen, rows) {
   }
   if (cursor < 0 || options.length < 2 || options.length>9 || !options.every((o,i)=>+o.id===i+1)) return;
   const prompt = rows.slice(0,first).join('\n').trimEnd();
-  return {id:JSON.stringify(rows), title:'终端待确认',text:prompt.split('\n').slice(-4).join('\n'),prompt,options,cursor};
+  return {id:JSON.stringify(rows), title:'终端待确认',text:prompt,prompt,options,cursor};
 }
 
 async function answer_terminal(screen, card, index) {
@@ -306,9 +312,13 @@ function update_actions(screen) {
   const busy = screen.busy;
   const source = screen.independent ? '独立对话' : chat.source === 'unavailable' ? chat.reason || '记录不可读' :
     chat.records ? '会话记录' : '终端预览';
+  const state = screen.native?.status || chat.records?.at(-1)?.state;
+  const latest = chat.records?.at(-1);
+  const phase = {completed:'已完成',failed:'失败',interrupted:'已停止',compacted:'上下文已压缩'};
   const status = screen.native?.error || screen.progress || (screen.exited ? '进程已退出' :
-    screen.menu ? '等待选择或授权' : !screen.writable ? '只读' : screen.interrupted ? '正在停止' :
-    busy ? '运行中' : chat.sending ? '发送中' : chat.waiting ? '等待回复' : screen.native?.status === 'interrupted' ? '已停止' : '就绪');
+    screen.interrupted ? '正在停止' : screen.menu ? (state==='question' ? '等待回答' : '等待选择或授权') :
+    !screen.writable ? '只读' : busy ? (latest?.role==='tool' && !latest.output ? '正在执行工具' : '运行中') :
+    chat.sending ? '发送中' : chat.waiting ? '等待回复' : phase[state] || '就绪');
   setText($('chat-status'),source + ' · ' + status + (screen.truncated ? ' · 历史有缺口' : ''));
   $('chat-status').title = chat.reason || status;
   $('stop-turn').hidden = !busy || (screen.independent ? !screen.native?.capabilities.interrupt : screen.menu);
@@ -319,7 +329,6 @@ function update_actions(screen) {
   $('send').setAttribute('aria-label',busy ? '加入队列' : '发送');
   $('attach-file').disabled = $('compose').disabled || chat.sending;
   show_card(screen);
-  const state = screen.native?.status || chat.records?.at(-1)?.state;
   if (chat.was_busy && !busy && !screen.menu && !screen.interrupted && !screen.exited &&
       !['failed','interrupted','closed'].includes(state)) queueMicrotask(()=>send_next(screen));
   if (!busy) screen.interrupted = false;
@@ -343,7 +352,12 @@ async function suggestions(screen) {
       dsh:['/model','/balance','/help']};
     const visible = screen.independent ? screen.native?.capabilities.commands || [] :
       cli_rows(screen).map(row=>row.trim().match(/^(\/[\w-]+)\s{2,}/)?.[1]).filter(Boolean);
-    values = [...new Set(visible.length || screen.independent ? visible : known[screen.runtime])]
+    if (screen.runtime==='dsh' && screen.independent) {
+      const {skills} = await project_call(screen,{skills:true});
+      if (active_screen!==screen || input.value.slice(0,input.selectionStart)!==text) return;
+      values = skills;
+    }
+    values = [...new Set(values.concat(visible.length || screen.independent ? visible : known[screen.runtime]))]
       .filter(s=>s.startsWith(text) && s!==text);
   }
   const offset = text.length - match[2].length - 1;

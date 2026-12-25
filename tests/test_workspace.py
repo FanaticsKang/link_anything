@@ -145,6 +145,17 @@ sys.stdin.read()
             self.call(route, dict(data, path=path), 400)
         self.call(route, data, 403, Authorization='')
 
+    def test_dsh_skill_names_are_local_and_separate_from_tui_commands(self):
+        data = dict(project_id=self.project_id(), runtime='dsh', skills=True)
+        with tempfile.TemporaryDirectory() as home, patch.dict('os.environ', {'DSH_HOME':home,'USERPROFILE':home}):
+            folder = Path(home)/'skills'/'example'
+            folder.mkdir(parents=True)
+            (folder/'SKILL.md').write_text('---\nname: build-test\n---\nprivate',encoding='utf8')
+            result = self.call('/api/project/files',data)
+            self.assertIn('/build-test', result['skills'])
+            self.assertNotIn('private',str(result))
+            self.call('/api/project/files',dict(data,runtime='codex'),400)
+
     @unittest.skipUnless(HAS_TERMINAL, '需要 Windows ConPTY')
     def test_transcript_and_takeover_require_same_verified_idle_terminal(self):
         import sqlite3
@@ -943,7 +954,8 @@ input()
         self.show_cli_panel(splash + '  DeepSeek 余额 ¥66.53 · 可用\n  刚刚从 Codex 过来？/migrate 来快速迁移' + box)
         self.wait("$('screen').textContent.includes('66.53')")
         self.assertEqual(self.texts('.chat-agent'), [])
-        self.show_cli_panel(splash + '  ❯ 你好\n  ● 中文回答\n  DeepSeek 余额 ¥66.53 · 可用' + box)
+        self.show_cli_panel(splash + '  ❯ 你好\n  ● 中文回答\n  DeepSeek 余额 ¥66.53 · 可用\n'
+                             '  刚刚从 Codex 过来？ /migrate 来快速迁移' + box)
         self.wait("$('transcript').textContent.includes('中文回答')")
         self.assertEqual(self.texts('.chat-agent .message-body'), ['中文回答'])
         self.assertNotIn('66.53', self.js("$('quota').textContent"))
@@ -967,9 +979,15 @@ input()
         self.assertEqual(self.texts('.chat-user .message-body'), ['你好','你好'])
         self.js("apply_record(active_screen,{...session,turns:[user,answer,{...user,id:'u2'}]})")
         self.assertEqual(self.texts('.chat-user .message-body'), ['你好','你好'])
-        self.js("apply_record(active_screen,{status:'unavailable',reason:'会话变更',detached:true})")
+        self.js("""
+          active_screen.queue.chat.sent=['旧输入'];
+          active_screen.control_prompt='';
+          apply_record(active_screen,{status:'unavailable',reason:'会话变更',detached:true});
+        """)
         self.assertEqual('',self.js("$('transcript').textContent"))
         self.assertTrue(self.js("$('compose').disabled"))
+        self.assertTrue(self.js("$('model').disabled && !can_control(active_screen)"))
+        self.assertEqual([],self.js("active_screen.queue.chat.sent"))
         self.js("apply_record(active_screen,{...session,turns:[user,answer]})")
         self.assertIn('原答复', self.js("$('transcript').textContent"))
         self.js("apply_record(active_screen,{status:'unavailable',reason:'身份已变化',sid:'two'})")
@@ -1010,6 +1028,9 @@ input()
 
     def test_unknown_menu_and_explicit_stop_are_separate(self):
         self.start_chat("print('READY');input()")
+        self.show_cli_panel('Trust this directory? [y/N]')
+        self.wait("$('screen').textContent.includes('directory')")
+        self.assertTrue(self.js("$('compose').disabled"))
         self.show_cli_panel('授权操作\n› 1. Allow\n  2. Deny\n  Enter to confirm · Esc to cancel')
         self.wait("!$('request-card').hidden && $('compose').disabled")
         self.assertIn('Deny', self.js("$('request-card').innerText"))
@@ -1034,17 +1055,46 @@ input()
         body = '## 标题\n\n~~~js\n  /usage\n❯ ▓▒ /migrate\n  <script>alert(1)</script>\n~~~'
         turns = [dict(id=str(i), role=r, text=t) for i, (r,t) in enumerate([
             ('user', '你好'), ('agent', body), ('user', '你好'), ('agent', '结尾'),
-            ('tool', 'run'), ('progress', '进行中')])]
+            ('tool', 'run'), ('tool', 'read'), ('progress', '进行中')])]
         self.js("apply_record(active_screen," + json.dumps(dict(status='ready', turns=turns, sid='id',
                 usage={'input_tokens': 12}, version='v1')) + ")")
         self.assertEqual(self.texts('.chat-user .message-body'), ['你好', '你好'])
         self.assertEqual(self.js("$('transcript').querySelector('pre code').textContent"), body.split('~~~js\n')[1][:-3])
         self.assertFalse(self.js("!!$('transcript').querySelector('script')"))
+        self.click('.tool-batch')
+        self.assertEqual(2, self.js("document.querySelectorAll('.chat-tool details[open]').length"))
+        self.click('.tool-batch')
+        self.assertEqual(0, self.js("document.querySelectorAll('.chat-tool details[open]').length"))
         self.click('#find-chat')
         self.js("$('chat-query').value='你好';$('chat-query').dispatchEvent(new Event('input'))")
         self.assertIn('2',self.js("$('match-count').textContent"))
         self.click('.chat-agent .reply')
         self.assertIn('标题', self.js("$('compose').value"))
+        self.click('#undo-quote')
+        self.assertEqual('', self.js("$('compose').value"))
+        self.js("$('chat-query').value='结尾';$('chat-query').dispatchEvent(new Event('input'))")
+        self.click('#match-question')
+        self.assertTrue(self.js("document.querySelectorAll('.chat-user')[1].classList.contains('current-hit')"))
+        self.click('#match-return')
+
+    def test_queued_attachment_not_saved_in_history(self):
+        self.start_chat("print('READY');input()")
+        self.js("""
+          const screen_for_file=active_screen, draft=screen_for_file.queue.chat;
+          draft.persist=true;
+          draft.attachments=[{name:'example.txt',text:'PRIVATE FILE'}];
+          screen_for_file.busy=true;
+          insert_text('只存这条输入');
+          submit_chat();
+          screen_for_file.busy=false;
+          screen_for_file.control_prompt='';
+          screen_for_file.independent=true;
+          send_independent=async (_screen,text)=>window.sent_payload=text;
+          send_next(screen_for_file);
+        """)
+        self.wait("!draft.sending")
+        self.assertIn('PRIVATE FILE', self.js("window.sent_payload"))
+        self.assertEqual(['只存这条输入'], self.js("JSON.parse(localStorage.getItem('link_chat_draft:'+current)).sent"))
 
     def test_quota_refresh_skips_busy_or_read_only_terminals(self):
         self.start_chat("print('READY');input()")
@@ -1239,6 +1289,20 @@ input()
         self.show_cli_panel('› 第一行\n  第二行\n\n  ? for shortcuts\x1b[2;9H')
         self.wait("cli_rows(active_screen)[0].startsWith('›')")
         self.assertEqual(self.js('draft_in_terminal(active_screen)'), '第一行\n第二行')
+
+    def test_paste_confirmation_cannot_submit_after_prompt_change(self):
+        self.start_chat("print('READY');input()")
+        self.show_cli_panel('\x1b[?2004h› ok\n\n  ? for shortcuts\x1b[1;5H')
+        self.wait("cli_rows(active_screen)[0]==='› ok'")
+        self.js("""
+          const q = active_screen.queue;
+          const sent_keys = [];
+          send_keys=async (_queue,value)=>{sent_keys.push(value);return true;};
+          queue_input(q,'ok',()=>confirm_paste(active_screen,'ok')).then(()=>window.done=true)
+        """)
+        self.show_cli_panel('Grant access?\n› 1. Allow\n  2. Deny\n  Enter to confirm · Esc to cancel')
+        self.wait("!!window.done")
+        self.assertEqual(self.js('sent_keys'), ['ok'])
 
     def show_cli_panel(self, text):
         self.js(r"active_screen.term.write('\x1b[2J\x1b[H'+" + json.dumps(text.replace('\n', '\r\n'))
