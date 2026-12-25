@@ -161,8 +161,10 @@ function chat_turns(chat, lines) {
 }
 
 function terminal_menu(lines) {
-  return lines.slice(-6).some(line =>
-    /\bEnter\b.*\bEsc\b|\bEsc\b.*\bEnter\b|\bEnter to confirm\b|[[(]\s*y(?:es)?\s*\/\s*n(?:o)?\s*[\])]|(?:trust (?:this|the)|是否信任).*[?？]|(?:sign in|log in|登录).*(?:continue|继续)/i.test(line));
+  const tail = lines.slice(-6);
+  const last = tail.findLast(line=>line.trim()) || '';
+  return /[[(]\s*y(?:es)?\s*\/\s*n(?:o)?\s*[\])]\s*[:：]?\s*$|(?:trust (?:this|the)|是否信任).*[?？]|(?:sign in|log in|登录).*(?:continue|继续)/i.test(last) ||
+    tail.some(line=>/\bEnter\b.*\bEsc\b|\bEsc\b.*\bEnter\b|\bEnter to confirm\b/i.test(line));
 }
 
 function apply_record(screen, data) {
@@ -293,7 +295,7 @@ function render_chat(screen) {
     screen.busy = !screen.exited && (chat.reported_busy ||
       visible.slice(-10).some(row => /\besc (?:to (?:interrupt|stop)|中断|停止)/i.test(row)));
     const lines = chat.records ? visible : chat_lines(screen);
-    screen.menu = terminal_menu(lines);
+    screen.menu = terminal_menu(visible);
     if (screen.runtime === 'codex' && screen.control_prompt === '' && screen.menu &&
         /type to continue/i.test(lines.slice(-10).join(' '))) {
       const cleaned = lines.slice();
@@ -418,7 +420,7 @@ async function confirm_paste(screen, text) {
     while (rows.length && !rows.at(-1).trim()) rows.pop();
     if (terminal_menu(rows)) return false;
     const prompt = rows.findLastIndex(line => /^\s*›/.test(line));
-    if (prompt<0 || /^\s*›\s*\d+[.)]\s/.test(rows[prompt])) return false;
+    if (prompt<0) return false;
     const echo = rows.slice(prompt).join('').replace(/\s/g, '').slice(1);
     return echo.startsWith(expected) || /^\[Pasted(?:Content|text)/i.test(echo);
   };

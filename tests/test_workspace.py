@@ -1304,6 +1304,14 @@ input()
         self.wait("!!window.done")
         self.assertEqual(self.js('sent_keys'), ['ok'])
 
+    def test_numbered_prompt_after_quoted_confirmation_is_sendable(self):
+        self.start_chat("print('READY');input()")
+        self.show_cli_panel('\x1b[?2004h● Example: [y/N]\n› 1. 请检查日志\n\n  ? for shortcuts\x1b[2;15H')
+        self.wait("cli_rows(active_screen)[1].includes('请检查日志')")
+        self.assertFalse(self.js('!!active_screen.menu'))
+        self.js("confirm_paste(active_screen,'1. 请检查日志').then(value=>window.paste_confirmed=value)")
+        self.wait('window.paste_confirmed === true', timeout=2)
+
     def show_cli_panel(self, text):
         self.js(r"active_screen.term.write('\x1b[2J\x1b[H'+" + json.dumps(text.replace('\n', '\r\n'))
                 + ", () => render_chat(active_screen))")

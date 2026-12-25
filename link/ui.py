@@ -1485,6 +1485,8 @@ class UiServer(ThreadingHTTPServer):
 
     # Windows 上 SO_REUSEADDR 会让两个进程绑同一个端口、请求被抢：关掉它，端口被占就报错
     allow_reuse_address = False
+    # 工作台首屏并发加载脚本、样式和状态快照，避免突发连接挤满默认等待队列。
+    request_queue_size = 32
 
     def __init__(self, data_root, token, port=0):
         if not token:
