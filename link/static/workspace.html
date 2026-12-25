@@ -6,6 +6,8 @@
 <title>工作台 · Link Anything</title>
 <link rel="stylesheet" href="/static/xterm.css">
 <link rel="stylesheet" href="/static/workspace.css">
+<link rel="stylesheet" href="/static/terminal_view.css">
+<link rel="stylesheet" href="/static/conversation.css">
 </head>
 <body>
 <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -62,8 +64,26 @@
      <div class="session-body">
        <div id="screen"></div>
        <div id="chat" hidden>
+         <div class="chat-strip">
+           <span id="chat-status" role="status"></span>
+           <button id="older" hidden>更早消息</button>
+           <button id="metrics">用量</button>
+           <button id="find-chat" title="在对话中查找 Ctrl+F">查找</button>
+           <button id="chat-actions" aria-label="对话选项">更多</button>
+         </div>
+         <div id="chat-search" class="chat-strip" hidden>
+           <input id="chat-query" type="search" aria-label="搜索已加载的消息" placeholder="搜索已加载的消息">
+           <span id="match-count"></span><button id="match-prev">上一条</button>
+           <button id="match-next">下一条</button><button id="find-close">关闭</button>
+         </div>
          <div id="transcript" role="log" aria-label="对话记录"></div>
+         <button id="latest" hidden>回到最新 ↓</button>
+         <div id="request-card" hidden></div>
          <form id="composer">
+           <div id="pending-list"></div>
+           <div id="suggestions" hidden></div>
+           <div id="attachments"></div>
+           <input type="file" id="attachment-file" multiple hidden>
            <section id="model-panel" aria-labelledby="model-heading" hidden>
              <div class="model-top">
                <strong id="model-heading"></strong>
@@ -78,8 +98,11 @@
              <button type="button" id="model" aria-controls="model-panel" aria-label="选择模型" disabled>
                <span id="model-name">选择模型</span><svg><use href="#i-arrow"/></svg>
              </button>
-             <span id="quota" role="status" aria-live="polite" title="空闲时每分钟自动更新">额度待查询</span>
+             <span id="quota" role="status" aria-live="polite">额度未知</span>
              <small>Enter 发送 · Shift + Enter 换行</small>
+             <button type="button" id="attach-file" aria-label="附加文件" title="附加文件">＋</button>
+             <button type="button" id="stop-turn" hidden>停止</button>
+             <button type="button" id="steer-turn" hidden>补充</button>
              <button id="send" class="primary" aria-label="发送" title="发送 (Enter)" disabled><svg><use href="#i-send"/></svg></button>
            </div>
          </form>
@@ -112,7 +135,11 @@
 <script src="/static/xterm.js"></script>
 <script src="/static/addon_fit.js"></script>
 <script src="/static/terminal.js"></script>
+<script src="/static/terminal_view.js"></script>
 <script src="/static/models.js"></script>
+<script src="/static/conversation.js"></script>
+<script src="/static/composer.js"></script>
+<script src="/static/independent.js"></script>
 <script src="/static/chat.js"></script>
 <script src="/static/sessions.js"></script>
 </body>

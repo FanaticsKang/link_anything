@@ -135,6 +135,76 @@ sys.stdin.read()
         self.assertEqual(len(state['cli_projects']), 2)
         self.assertFalse(state['cli_projects'][0]['available'])
 
+    def test_project_file_preview_confines_paths_and_does_not_open_urls(self):
+        route = '/api/project/files'
+        data = dict(project_id=self.project_id(), runtime='codex')
+        (self.project / '示例.py').write_text('example', encoding='utf8')
+        self.assertEqual(self.call(route, dict(data, query='示例'))['paths'], ['示例.py'])
+        self.assertEqual(self.call(route, dict(data, path='示例.py'))['text'], 'example')
+        for path in ('../outside.py', 'https://invalid.example/a', '.git/config', 'file:stream'):
+            self.call(route, dict(data, path=path), 400)
+        self.call(route, data, 403, Authorization='')
+
+    @unittest.skipUnless(HAS_TERMINAL, '需要 Windows ConPTY')
+    def test_transcript_and_takeover_require_same_verified_idle_terminal(self):
+        import sqlite3
+        from link import providers
+        from contextlib import closing
+        sid = str(uuid.uuid4())
+        pid = self.project_id()
+        client = 'writer'
+        project = str(self.project)
+        self.enterContext(patch.dict('os.environ', {'CODEX_HOME': str(self.root)}))
+        row = self.root / 'sessions' / f'rollout-2026-12-25T00-00-00-{sid}.jsonl'
+        row.parent.mkdir()
+        with closing(sqlite3.connect(self.root / 'state_5.sqlite')) as con:
+            con.execute('CREATE TABLE threads (id, cwd, rollout_path, model_provider, archived)')
+            con.execute('INSERT INTO threads VALUES (?, ?, ?, ?, 0)', (sid, project, str(row), 'openai'))
+            con.commit()
+        rows = [dict(type='session_meta', payload=dict(id=sid, cwd=project)),
+                dict(type='event_msg', payload=dict(type='user_message', message='你好'))]
+        row.write_text(''.join(json.dumps(r)+'\n' for r in rows),encoding='utf8')
+        args = dict(runtime='codex', project_id=pid, client_id=client, cols=80, rows=24)
+        cli = [sys.executable, '-u', '-c', "import msvcrt;print('READY');msvcrt.getwch()"]
+        with patch('link.terminal.launch_argv',return_value=cli):
+            opened = self.call('/api/terminal/open', args)
+        tid = opened['terminal_id']
+        item = self.server.terminals._get(tid)
+        data = dict(terminal_id=tid, client_id=client, generation=0)
+        route = '/api/terminal/transcript'
+        self.assertEqual('waiting', self.call(route, data)['status'])
+        item.provider.selection = providers.catalog('codex')[0]
+        item.provider.codex_line = (sid,'gpt-test')
+        item.provider.codex_busy = False
+        view = self.call(route,data)
+        self.assertEqual(view['turns'][0]['text'],'你好')
+        self.assertNotIn('turns', self.call(route,dict(data,version=view['version'])))
+        with patch.object(item.provider,'report',return_value=dict(session_id=str(uuid.uuid4()))):
+            changed = self.call(route,data)
+            self.assertNotIn('turns',changed)
+            self.assertTrue(changed['detached'])
+        self.call(route,dict(data,generation=1),409)
+        self.call(route,dict(data,limit=-1),400)
+        takeover = dict(data, writer=client, request_id='takeover', action='takeover',sid=sid, confirmed=True,seq=0)
+        native = '/api/terminal/structured'
+        self.call(native, dict(takeover,confirmed=False),409)
+        self.call(native, dict(takeover,sid=str(uuid.uuid4())),409)
+        item.provider.codex_busy = True
+        self.call(native,takeover,409)
+        self.assertFalse(item.exited)
+        item.provider.codex_busy = False
+        fixture = str(Path(__file__).with_name('structured_fixture.py').resolve())
+        with patch('link.terminal.launch_argv',return_value=[sys.executable,'-I',fixture,'codex']):
+            state = self.call(native,takeover)
+            self.assertEqual(sid,state['sid'])
+            self.assertEqual([],self.server.terminals.list_terminals())
+            self.call('/api/terminal/resume', dict(args,resume_id=sid),409)
+            close = {key: state[key] for key in ('chat_id','sid','generation')}
+            self.call(native,dict(close,action='close',client_id=client,handoff=True))
+        with patch('link.terminal.launch_argv',return_value=cli):
+            resumed = self.call('/api/terminal/resume',dict(args,resume_id=sid))
+        self.assertEqual(sid, self.server.terminals._get(resumed['terminal_id']).resume_id)
+
     def test_pick_project_folder_is_local_and_does_not_add_project(self):
         route = '/api/project/pick'
         with patch.object(ui.workspace, 'pick_project_folder',
@@ -356,7 +426,7 @@ sys.stdin.read()
 @unittest.skipUnless(HAS_TERMINAL, '需要 Windows ConPTY')
 class TestWorkspacePage(UiChromeCase):
     def setUp(self):
-        # 页面用例默认走终端回退路径，绝不读取测试机上的真实账号。
+        # 页面用例默认模拟账户额度不可读，绝不读取测试机上的真实账号。
         self.account_quota = self.enterContext(patch.object(codex, 'read_quota', return_value=''))
 
     def test_provider_menu(self):
@@ -625,6 +695,77 @@ print('\x1b[2J\x1b[HClosed')
         self.assertTrue(self.js("document.querySelector('#compose')?.checkVisibility() === true"))
         self.wait("!$('compose').disabled")
 
+    def test_independent_codex_roundtrip_with_permission_and_reload(self):
+        self.open_project()
+        script = str(Path(__file__).with_name('structured_fixture.py').resolve())
+        with patch('link.terminal.launch_argv', return_value=[sys.executable, '-I', script, 'codex']), \
+                patch.dict('os.environ', {'CODEX_HOME': self._tmp.name}):
+            self.click('[data-independent=codex]')
+            self.wait("active_screen?.independent && active_screen.writable")
+            self.js("$('compose').value='你好'; $('compose').dispatchEvent(new Event('input'))")
+            self.click('#send')
+            self.wait("$('transcript').innerText.includes('好的！')")
+            self.assertEqual(self.texts('.chat-user .message-body'), ['你好'])
+            self.js("$('compose').value='permission'; $('compose').dispatchEvent(new Event('input'))")
+            self.click('#send')
+            self.wait("$('request-card').innerText.includes('echo ok') && $('compose').disabled")
+            self.assertFalse(self.js("$('stop-turn').hidden"))
+            self.js("active_screen.effort='obsolete'; apply_native(active_screen,active_screen.native)")
+            self.assertFalse(self.js("!!active_screen.effort"))
+            self.click('#request-card button:last-child')
+            self.wait("$('request-card').hidden && !!document.querySelector('.chat-tool') && !active_screen.busy")
+            self.assertIn('denied', self.js("$('transcript').textContent"))
+            self.page.send('Page.reload')
+            self.wait("!!window.document.querySelector('.chat-tool')")
+            self.assertIn('好的！', self.js("$('transcript').innerText"))
+            self.assertEqual(self.server.terminals.list_terminals(), [])
+
+    def test_independent_recovers_initial_response_lost(self):
+        self.open_project()
+        script = str(Path(__file__).with_name('structured_fixture.py').resolve())
+        with patch('link.terminal.launch_argv', return_value=[sys.executable, '-I', script, 'codex']), \
+                patch.dict('os.environ', {'CODEX_HOME': self._tmp.name}):
+            self.js("""
+              const request_before_drop = native_request;
+              native_request = async (action,body) => {
+                const reply = await request_before_drop(action,body);
+                if (action === 'open') {
+                  window.owner_before_response = sessionStorage.getItem('link_native_owner');
+                  throw new Error('Response lost');
+                }
+                return reply;
+              };
+            """)
+            self.click('[data-independent=codex]')
+            self.wait("'owner_before_response' in window")
+            self.assertTrue(self.js("window.owner_before_response === native_owner"))
+            self.wait("active_screen?.independent && active_screen.writable")
+            self.assertEqual(1,self.js("native_chats.size"))
+
+    def test_independent_reload_during_handshake(self):
+        from link.structured import Chat
+        self.open_project()
+        script = str(Path(__file__).with_name('structured_fixture.py').resolve())
+        entered, release = threading.Event(), threading.Event()
+        start = Chat.start
+
+        def delayed_start(chat, target):
+            entered.set()
+            release.wait(10)
+            return start(chat, target)
+
+        with patch('link.terminal.launch_argv', return_value=[sys.executable, '-I', script, 'codex']), \
+                patch.dict('os.environ', {'CODEX_HOME': self._tmp.name}), patch.object(Chat, 'start', delayed_start):
+            self.click('[data-independent=codex]')
+            try:
+                self.assertTrue(entered.wait(5))
+                self.page.send('Page.reload')
+                self.wait("typeof native_reload !== 'undefined' && native_reload")
+            finally:
+                release.set()
+            self.wait("active_screen?.independent && active_screen.writable")
+            self.assertEqual(1,self.js("native_chats.size"))
+
     def test_chat_and_terminal_use_same_process(self):
         self.start_chat(r"""
 print('READY')
@@ -698,12 +839,6 @@ expect('\r')
 show('Select Model and Effort\n› 1. Model A   First\nenter select · esc back', '4;1')
 expect('\x1b')
 prompt()
-expect('/status')
-show('› /status' + footer, '2;10')
-expect('\r')
-show('>_ Session status\n  Weekly limit: 52% left\n  esc close', '4;1')
-expect('\x1b')
-prompt()
 input()
 """)
         self.wait("!$('model').disabled")
@@ -722,7 +857,7 @@ input()
         self.click('#model')
         self.wait("$('model-options').innerText.includes('Model A') && !$('close-model').disabled")
         self.click('#close-model')
-        self.wait("$('quota').innerText.includes('52%') && $('model-panel').hidden && !$('compose').disabled")
+        self.wait("$('model-panel').hidden && !$('compose').disabled && !active_screen.controlling")
         self.page = first
         first.send('Page.bringToFront')
         self.wait("!$('compose').disabled && !$('model').disabled", 12)
@@ -784,44 +919,132 @@ input()
         self.assertEqual(self.js("$('compose').value"), 'new')
         self.assertEqual(self.server.terminals.info(tid)['seq'], seq)
 
-    def test_codex_quota_refreshes_on_idle(self):
-        self.start_chat(r"""
-import msvcrt, time
-def show(text, cursor):
-    print('\x1b[?2004h\x1b[2J\x1b[HREADY\n' + text + '\x1b[' + cursor + 'H', end='', flush=True)
-def expect(keys):
-    for key in keys:
-        actual = msvcrt.getwch()
-        assert actual == key, (repr(actual), repr(key))
-footer = '\n\n  GPT-6.2 Sol medium · ~\\work\n  ? for shortcuts'
-for left in (52, 48):
-    show('› Ask Codex to do anything' + footer, '2;3')
-    expect('/status')
-    show('› /status' + footer, '2;10')
-    expect('\r')
-    show('>_ Session status\n  Loading...\n  esc close', '4;1')
-    time.sleep(.6)
-    show(f'>_ Session status\n  Weekly limit: {left}% left\n  esc close', '4;1')
-    expect('\x1b')
-show('› Ask Codex to do anything' + footer, '2;3')
-input()
-""")
-        self.wait("!$('model').disabled")
-        self.js("$('compose').focus()")
-        self.wait("$('screen').textContent.includes('Loading...')")
-        self.assertTrue(self.js("$('model-panel').hidden && document.activeElement === $('compose')"))
-        self.js("$('compose').value='draft'; $('compose').dispatchEvent(new Event('input'))")
-        self.wait("$('quota').innerText.includes('52%') && !$('model').disabled")
-        self.assertTrue(self.js("$('model-panel').hidden && !$('send').disabled && $('compose').value==='draft'"))
-        self.assertEqual(self.texts('.chat-user'), [])
-        self.assertNotIn('Session status', self.js("$('transcript').innerText"))
-        # 提前到期，验证有草稿时暂停，清空后自动查询。
-        self.assertTrue(self.js("active_screen.queue.chat.quota_due - performance.now() > 55000"))
-        self.js("active_screen.queue.chat.quota_due = 0; refresh_quota()")
-        self.assertFalse(self.js("!!active_screen.controlling"))
-        self.js("$('compose').value=''; $('compose').dispatchEvent(new Event('input'))")
-        self.wait("$('quota').innerText.includes('48%') && !$('model').disabled && $('model-panel').hidden")
-        self.assertEqual(self.texts('.chat-user'), [])
+    def test_quota_never_types_into_an_idle_prompt(self):
+        self.start_chat("print('READY');input()")
+        prompts = {
+            'codex': '› Ask Codex to do anything\n\n  GPT-6.2 Sol medium · ~\\work\n  ? for shortcuts\x1b[1;3H',
+            'dsh': '  ╭────────────╮\n  ⌸ ❯          ⛶\n  ╰────────────╯\n  glm-5 · high\x1b[2;7H',
+            'claude': '─────────\n❯ \n─────────\x1b[2;3H',
+        }
+        tid = self.server.terminals.list_terminals()[0]['terminal_id']
+        for runtime, prompt in prompts.items():
+            self.js("active_screen.runtime=" + json.dumps(runtime))
+            self.show_cli_panel('\x1b[?2004h' + prompt)
+            self.wait("active_screen.control_prompt === ''")
+            self.js("active_screen.queue.chat.quota_due=0; refresh_quota()")
+            self.wait("!active_screen.reading_quota")
+            self.assertFalse(self.js("!!active_screen.controlling"), runtime)
+            self.assertEqual(self.server.terminals.info(tid)['seq'], 0, runtime)
+
+    def test_launch_art_and_usage_are_not_messages(self):
+        self.start_chat("print('READY');input()", 'dsh')
+        splash = '  ▒▒███▓  ▒█\n ██▓  ██▒\n  glm-5.3-flash\n  C:\\project\n  提示：/tips\n'
+        box = '\n  ╭────── Demo ──╮\n  ⌸ ❯ INSERT       ⛶\n  ╰──────────────╯\n  glm-5 · max'
+        self.show_cli_panel(splash + '  DeepSeek 余额 ¥66.53 · 可用\n  刚刚从 Codex 过来？/migrate 来快速迁移' + box)
+        self.wait("$('screen').textContent.includes('66.53')")
+        self.assertEqual(self.texts('.chat-agent'), [])
+        self.show_cli_panel(splash + '  ❯ 你好\n  ● 中文回答\n  DeepSeek 余额 ¥66.53 · 可用' + box)
+        self.wait("$('transcript').textContent.includes('中文回答')")
+        self.assertEqual(self.texts('.chat-agent .message-body'), ['中文回答'])
+        self.assertNotIn('66.53', self.js("$('quota').textContent"))
+        self.js("active_screen.runtime='claude'")
+        self.show_cli_panel('❯ 你好\n● 你好！\n❯ /usage\n  ⎿  Settings dialog dismissed\n────────\n❯\n────────')
+        self.wait("$('transcript').textContent.includes('你好！')")
+        self.assertEqual(self.texts('.chat-user .message-body'), ['你好'])
+        self.assertEqual(self.texts('.chat-agent .message-body'), ['你好！'])
+        self.js("note_manual_command(active_screen,'/usage');render_chat(active_screen)")
+        self.assertEqual(self.texts('.chat-user .message-body'), ['你好','/usage'])
+
+    def test_record_identity_and_late_delivery(self):
+        self.start_chat("print('READY');input()")
+        self.js("""
+          const answer={id:'a',role:'agent',text:'原答复'}, user={id:'u',role:'user',text:'你好'};
+          const session={status:'ready',sid:'one',version:'v1'};
+          apply_record(active_screen,{...session,turns:[user,answer]});
+          active_screen.queue.chat.pending.push({...user,id:'sending'});
+          apply_record(active_screen,{...session,turns:[user,answer]});
+        """)
+        self.assertEqual(self.texts('.chat-user .message-body'), ['你好','你好'])
+        self.js("apply_record(active_screen,{...session,turns:[user,answer,{...user,id:'u2'}]})")
+        self.assertEqual(self.texts('.chat-user .message-body'), ['你好','你好'])
+        self.js("apply_record(active_screen,{status:'unavailable',reason:'会话变更',detached:true})")
+        self.assertEqual('',self.js("$('transcript').textContent"))
+        self.assertTrue(self.js("$('compose').disabled"))
+        self.js("apply_record(active_screen,{...session,turns:[user,answer]})")
+        self.assertIn('原答复', self.js("$('transcript').textContent"))
+        self.js("apply_record(active_screen,{status:'unavailable',reason:'身份已变化',sid:'two'})")
+        self.assertNotIn('原答复', self.js("$('transcript').textContent"))
+        self.assertIn('身份已变化',self.js("$('chat-status').textContent"))
+
+    def test_composer_queue_drafts_ime_and_attachments(self):
+        self.start_chat("print('READY');input()")
+        self.js("""
+          const input=$('compose');
+          input.value='草稿'; input.dispatchEvent(new Event('input'));
+          input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',isComposing:true}));
+        """)
+        self.assertEqual(self.js("active_screen.queue.seq"), 0)
+        self.assertIsNone(self.js("localStorage.getItem('link_chat_draft:'+current)"))
+        self.click('#chat-actions')
+        self.click('#fields input[type=checkbox]')
+        self.click('#apply')
+        self.wait("JSON.parse(localStorage.getItem('link_chat_draft:'+current))?.draft==='草稿'")
+        self.js("active_screen.busy=true;update_composer(active_screen)")
+        self.click('#send')
+        self.assertIn('草稿',self.js("$('pending-list').textContent"))
+        self.click('.queued button')
+        self.assertEqual(self.js("input.value"), '草稿')
+        self.js("""
+          const buffer=new DataTransfer();
+          buffer.items.add(new File(['first line'], 'example.txt',{type:'text/plain'}));
+          input.dispatchEvent(new ClipboardEvent('paste',{clipboardData:buffer,cancelable:true}));
+        """)
+        self.wait("$('attachments').innerText.includes('example.txt')")
+        self.assertEqual(self.js("composed_text(active_screen.queue.chat)"), '文件 example.txt\nfirst line\n\n草稿')
+        self.click('.attachment button:last-child')
+        self.assertEqual(self.js("input.value"), '草稿')
+        self.click('#chat-actions')
+        self.click('#fields input[type=checkbox]')
+        self.click('#apply')
+        self.assertIsNone(self.js("localStorage.getItem('link_chat_draft:'+current)"))
+
+    def test_unknown_menu_and_explicit_stop_are_separate(self):
+        self.start_chat("print('READY');input()")
+        self.show_cli_panel('授权操作\n› 1. Allow\n  2. Deny\n  Enter to confirm · Esc to cancel')
+        self.wait("!$('request-card').hidden && $('compose').disabled")
+        self.assertIn('Deny', self.js("$('request-card').innerText"))
+        self.js("""
+          const current_question = active_screen.question;
+          const changed_question = terminal_question(active_screen,
+            ['执行另一操作','  1. Allow','› 2. Deny','  Enter to confirm · Esc to cancel']);
+        """)
+        self.assertNotEqual(self.js('current_question.prompt'), self.js('changed_question.prompt'))
+        self.show_cli_panel('Continue? Enter to confirm · Esc to cancel')
+        self.wait("$('request-card').innerText==='到终端操作'")
+        self.assertEqual(self.js('active_screen.queue.seq'),0)
+        self.show_cli_panel('Working · esc to interrupt')
+        self.wait("!$('stop-turn').hidden")
+        self.click('#stop-turn')
+        self.wait("active_screen.queue.seq === 1")
+        self.click('#stop-turn')
+        self.assertEqual(self.js("active_screen.queue.seq"),1)
+
+    def test_transcript_rendering_repeat_code_and_search(self):
+        self.start_chat("print('READY');input()")
+        body = '## 标题\n\n~~~js\n  /usage\n❯ ▓▒ /migrate\n  <script>alert(1)</script>\n~~~'
+        turns = [dict(id=str(i), role=r, text=t) for i, (r,t) in enumerate([
+            ('user', '你好'), ('agent', body), ('user', '你好'), ('agent', '结尾'),
+            ('tool', 'run'), ('progress', '进行中')])]
+        self.js("apply_record(active_screen," + json.dumps(dict(status='ready', turns=turns, sid='id',
+                usage={'input_tokens': 12}, version='v1')) + ")")
+        self.assertEqual(self.texts('.chat-user .message-body'), ['你好', '你好'])
+        self.assertEqual(self.js("$('transcript').querySelector('pre code').textContent"), body.split('~~~js\n')[1][:-3])
+        self.assertFalse(self.js("!!$('transcript').querySelector('script')"))
+        self.click('#find-chat')
+        self.js("$('chat-query').value='你好';$('chat-query').dispatchEvent(new Event('input'))")
+        self.assertIn('2',self.js("$('match-count').textContent"))
+        self.click('.chat-agent .reply')
+        self.assertIn('标题', self.js("$('compose').value"))
 
     def test_quota_refresh_skips_busy_or_read_only_terminals(self):
         self.start_chat("print('READY');input()")
@@ -849,6 +1072,7 @@ input()
         self.assertEqual(self.js('requests'), [])
 
     def test_codex_model_and_limits_use_the_live_prompt(self):
+        self.account_quota.return_value = '5 小时 剩余 73% · 本周 剩余 20%'
         self.start_chat(r"""
 import ctypes, msvcrt
 kernel = ctypes.windll.kernel32
@@ -878,10 +1102,6 @@ expect('s')
 # 模型切换完成后，Codex 可能在可编辑的输入框上方展示非阻塞通知。
 prompt('Model B low', '  Your 2026 Codex Recap\n\n› Watch now\n  Don’t ask again for 2026\n\n'
        '  ↑↓ choose · enter select · esc dismiss · type to continue\n\n\n')
-command('/status')
-show('>_ Session status\n  Model: Model B\n  Context window: 91% left\n  5h limit: [====] 73% left\n  Weekly limit: [=] 20% left\n  ←→  ↑/↓/j/k  c all  esc')
-expect('\x1b')
-prompt('Model B low')
 input()
 """)
         self.assertTrue(self.js("!!$('model') && !!$('quota')"))
@@ -948,7 +1168,7 @@ expect('\r')
 show('Select Model and Effort\n› 1. Model A   First\nenter select · esc back', '4;1')
 expect('\x1b')
 show('› /status' + footer, '2;10')
-expect('\x08' * 7)
+expect('x')
 show('› Ask Codex to do anything' + footer, '2;3')
 expect('/model')
 show('› /model' + footer, '2;9')
@@ -969,8 +1189,10 @@ input()
         self.click('#model')
         self.wait("!$('model-panel').hidden && !$('close-model').disabled && $('model-options').innerText.includes('Model A')")
         self.click('#close-model')
-        self.wait("$('model-panel').hidden && !$('model').disabled && active_screen.control_prompt === '/status'")
-        self.assertNotIn('额度按钮', self.js("$('compose').placeholder"))
+        self.wait("$('model-panel').hidden && $('model').disabled && active_screen.control_prompt === '/status'")
+        self.assertIn('/status', self.js("$('screen').textContent"))
+        self.js("active_screen.term.input('x',true)")
+        self.wait("!$('model').disabled && active_screen.control_prompt === ''")
         self.click('#model')
         self.wait("$('model-options').innerText.includes('Model B') && !$('close-model').disabled")
         self.click('#close-model')
@@ -1004,6 +1226,19 @@ input()
         self.click('#model-options button')
         self.click('#close-model')
         self.assertEqual(self.server.terminals.info(tid)['seq'], locked_seq)
+
+    def test_wrapped_terminal_draft_blocks_submit(self):
+        self.start_chat("print('READY');input()", 'claude')
+        self.show_cli_panel('\x1b[?2004h────────────\n❯ 草稿第一行\n  第二行\n────────────\x1b[3;9H')
+        self.wait("cli_rows(active_screen)[2].includes('第二行')")
+        self.assertEqual(self.js('draft_in_terminal(active_screen)'), '草稿第一行\n第二行')
+        self.js("$('compose').value='NEXT'; $('compose').dispatchEvent(new Event('input')); submit_chat()")
+        self.assertEqual(self.js('active_screen.queue.seq'), 0)
+        self.assertEqual(self.js("$('compose').value"), 'NEXT')
+        self.js("active_screen.runtime = 'codex'")
+        self.show_cli_panel('› 第一行\n  第二行\n\n  ? for shortcuts\x1b[2;9H')
+        self.wait("cli_rows(active_screen)[0].startsWith('›')")
+        self.assertEqual(self.js('draft_in_terminal(active_screen)'), '第一行\n第二行')
 
     def show_cli_panel(self, text):
         self.js(r"active_screen.term.write('\x1b[2J\x1b[H'+" + json.dumps(text.replace('\n', '\r\n'))

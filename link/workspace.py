@@ -13,6 +13,7 @@ ROUTES = {
     '/api/project/add', '/api/project/pick', '/api/terminal/open', '/api/terminal/resume', '/api/terminal/read',
     '/api/terminal/input', '/api/terminal/resize', '/api/terminal/close', '/api/terminal/restart',
     '/api/terminal/codex-quota', '/api/terminal/providers', '/api/terminal/switch',
+    '/api/terminal/transcript', '/api/terminal/structured', '/api/project/files',
     '/api/session/join-ticket', '/api/session/publish', '/api/session/unpublish',
     '/api/session/leave', '/api/relay/config',
 }
@@ -21,6 +22,9 @@ ASSETS = {
     'xterm.js': 'text/javascript', 'addon_fit.js': 'text/javascript',
     'terminal.js': 'text/javascript', 'models.js': 'text/javascript',
     'chat.js': 'text/javascript', 'sessions.js': 'text/javascript',
+    'terminal_view.js': 'text/javascript', 'terminal_view.css': 'text/css',
+    'conversation.js': 'text/javascript', 'composer.js': 'text/javascript',
+    'independent.js': 'text/javascript', 'conversation.css': 'text/css',
 }
 FOLDER_PICKER_LOCK = threading.Lock()
 
@@ -181,6 +185,9 @@ def reap(server):
 
 
 def close(server):
+    if getattr(server, 'structured_started', False):
+        from link import structured
+        structured.close(server)
     with server.workspace_lock:
         try:
             _sync_terminals(server, shutdown=True)
@@ -265,6 +272,10 @@ def _open_terminal(server, path, data):
         resume_id = resume_id or session_uuid(data.get('resume_id'))
         if not resume_id:
             raise ValueError('请输入有效的原会话 UUID')
+        if getattr(server, 'structured_started', False):
+            from link import structured
+            if structured.in_use(server, source.get('runtime'), resume_id):
+                raise RuntimeError('原会话正由独立对话使用，请先完成转交')
         for agent in sessions.list_sessions(store):
             if agent['runtime'] != source.get('runtime'):
                 continue
@@ -314,8 +325,54 @@ def _provider_menu(server, data):
     return provider_switch.menu(info['runtime'], item, reason)
 
 
+def _takeover(server, data):
+    """用户确认且原输入通道空闲时才请求正常退出，失败保留旧终端的恢复入口。"""
+    from link import structured
+    tid = _key(data, 'terminal_id')
+    with server.workspace_lock:
+        item = server.terminals._get(tid)
+        if any(s['terminal_id'] == tid for s in sessions.list_sessions(server.store)):
+            raise RuntimeError('已接入 Link 的终端请先解除绑定')
+        with item.input_channel():
+            with item.changed:
+                item.check_writer(_key(data, 'writer'), data.get('generation'))
+                provider = item.provider
+                info = item.info()
+                if (data.get('confirmed') is not True or item.read_only or not info['verified']
+                        or item.seq != data.get('seq') or not provider.sid or provider.sid != data.get('sid')):
+                    raise RuntimeError('终端已变化，请核对后重试')
+                report = provider.report()
+                provider.check(report, provider.selection, provider.sid)
+                if report.get('busy') or report.get('resumable') is False:
+                    raise RuntimeError('请先完成本轮并确认会话可恢复')
+                request = dict(action='open', client_id=_key(data, 'client_id'), project_id=info['project_id'],
+                               runtime=info['runtime'], resume_id=provider.sid, request_id=_key(data, 'request_id'),
+                               choice={key: info['selection'][key] for key in ('id', 'model', 'stamp')})
+            provider_switch._exit_original(item)
+    # 握手可能需要等待本机 CLI 冷启动，不占用工作台全局锁。
+    result = structured.handle(server, request)
+    with server.workspace_lock:
+        if any(t['terminal_id'] == tid for t in server.terminals.list_terminals()):
+            server.terminals.close(tid)
+    return result
+
+
 def handle(server, path, data):
     store, manager = server.store, server.terminals
+    if path == '/api/project/files':
+        from link.workspace_files import project_files
+        return project_files(Path(_project(store, data)['root']), data)
+    if path == '/api/terminal/structured':
+        from link import structured
+        server.structured_started = True
+        if data.get('action') == 'takeover':
+            return _takeover(server, data)
+        if data.get('action') == 'open' and data.get('resume_id'):
+            for session in sessions.list_sessions(store):
+                if (session['runtime'] == data.get('runtime') and
+                        session_uuid(sessions.native_id(store, session['agent_id'])) == data.get('resume_id')):
+                    raise RuntimeError('此会话已接入 Link，无法重复打开')
+        return structured.handle(server, data)
     if path == '/api/project/pick':
         return {'root': pick_project_folder(data.get('root', ''))}
     if path == '/api/project/add':
@@ -325,6 +382,43 @@ def handle(server, path, data):
         peers.configure(store, data.get('url'), data.get('token'))
         return {}
     generation = data.get('generation', 0)
+    if path == '/api/terminal/transcript':
+        tid = _key(data, 'terminal_id')
+        _key(data, 'client_id')
+        item = manager._get(tid)
+        detached = dict(status='unavailable', detached=True, reason='原生会话身份已变化，请到终端核对')
+        with item.changed:
+            provider = item.provider
+            provider.check_generation(generation)
+            info = item.info()
+            sid, target = provider.sid, provider.selection
+            if sid and (not info['verified'] or item.resume_id != sid):
+                return detached
+        if info['read_only'] or info['switching'] or not info['verified'] or not sid:
+            return dict(status='waiting', reason='正在等待原生会话身份')
+        from link.transcript import read_transcript
+        limit = data.get('limit', 200)
+        version = data.get('version', '')
+        if type(limit) is not int or not 1 <= limit <= 5000 or not isinstance(version, str):
+            raise ValueError('会话读取范围无效')
+        result = read_transcript(item, limit, version)
+        record = provider.report()
+        # 读磁盘期间 CLI 也可能自行切换会话，返回正文前必须再次核对原生状态。
+        if manager._get(tid) is not item:
+            return detached
+        with item.changed:
+            provider.check_generation(generation)
+            if (item.provider is not provider or provider.sid != sid or item.resume_id != sid or
+                    not provider.verified or provider.selection != target or item.read_only or provider.locked):
+                return detached
+            if not record:
+                return dict(status='waiting', reason='等待核实原生会话')
+            try:
+                provider.check(record, target, sid)
+            except RuntimeError:
+                return detached
+            result['busy'] = record.get('busy')
+        return result
     if path == '/api/terminal/codex-quota':
         from link.adapters import codex
         info = manager.info(_key(data, 'terminal_id'))
@@ -343,8 +437,13 @@ def handle(server, path, data):
     if path == '/api/terminal/providers':
         return _provider_menu(server, data)
     if path == '/api/terminal/read':
-        return manager.read(_key(data, 'terminal_id'), data.get('after'), _key(data, 'client_id'),
-                            generation=generation)
+        tid = _key(data, 'terminal_id')
+        result = manager.read(tid, data.get('after'), _key(data, 'client_id'), generation=generation)
+        item = manager._get(tid)
+        with item.changed:
+            item.provider.check_generation(generation)
+            result['cols'], result['rows'] = item.provider.size
+        return result
     if path in ('/api/terminal/input', '/api/terminal/resize'):
         tid = _key(data, 'terminal_id')
         client = _key(data, 'client_id')

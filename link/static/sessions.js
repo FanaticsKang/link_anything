@@ -183,6 +183,10 @@ async function provider_menu(runtime, item) {
       throw new Error('请确认终端状态后再切换');
     }
     if (item) return switch_provider(item, 'switch', request_id, choice);
+    if (independent.checked) {
+      await open_independent(runtime, choice);
+      return $('dialog').close();
+    }
     await open_terminal('open', { project_id: pid, runtime, choice });
     $('dialog').close();
   });
@@ -198,6 +202,13 @@ async function provider_menu(runtime, item) {
   $('fields').append(slot);
   const confirmation = el('div', 'provider-confirm');
   const agree = el('input');
+  const independent = el('input');
+  if (!item) {
+    independent.type = 'checkbox';
+    const label = el('label','check');
+    label.append(independent,'使用独立对话模式');
+    $('fields').append(label);
+  }
   function update_confirmation() {
     confirmation.hidden = unchanged(get_choice());
     agree.checked = false;
@@ -403,7 +414,8 @@ function paint_tree() {
       const btn = button(item.label, () => focus_item(item.id, pid), 'leaf ' + item.runtime +
         (item.id === current ? ' selected' : ''), item.runtime);
       btn.title = item.label + (item.pid ? ' · PID ' + item.pid : ' · 外部');
-      if (!item.terminal_id) btn.append(icon('external'));
+      if (!item.terminal_id && !item.chat_id) btn.append(icon('external'));
+      if (item.chat_id) btn.title = item.label;
       const status = item.exited ? 'dead' : item.agent?.role || 'private';
       btn.append(el('i', 'dot ' + status));
       tree.append(btn);
@@ -450,12 +462,17 @@ function paint_start() {
     menu.setAttribute('aria-label', menu.title);
     btn.disabled = menu.disabled = !!project && !project.available;
     btn.dataset.runtime = id;
-    group.append(btn, menu);
+    const independent = button('独立对话', () => open_independent(id),'native-launch');
+    independent.dataset.independent = id;
+    independent.title = '使用本机结构化对话接口，切到原生终端需要重新恢复会话';
+    independent.disabled = btn.disabled;
+    group.append(btn, independent, menu);
     $('runtimes').append(group);
   }
 }
 
 function paint_session(item) {
+  if (item.chat_id) return paint_independent(item);
   const agent = item.agent;
   const busy = !!agent && agent.role !== 'private';
   const tools = $('tools');
@@ -559,6 +576,8 @@ function paint() {
   items = state.terminals.map(t => ({ ...t, id: t.terminal_id, agent: state.sessions.find(a => a.terminal_id === t.terminal_id) }));
   for (const agent of state.sessions.filter(s => !s.terminal_id)) items.push({ ...agent, id: agent.agent_id, agent });
   for (const item of items) item.label = item.agent?.name || runtimes[item.runtime] + ' · ' + item.pid;
+  for (const data of native_chats.values()) items.push({...data, id:data.chat_id,
+    label:runtimes[data.runtime] + ' · 独立 ' + data.chat_id.slice(0,5)});
   tabs = tabs.filter(id => items.some(item => item.id === id));
   const item = items.find(entry => entry.id === current);
   if (!active_project()) project_id = state.cli_projects[0]?.project_id;
@@ -627,5 +646,8 @@ $('router-switch').onclick = () => run_action(async () => {
   await refresh();
 });
 readToken();
-run_action(refresh);
+run_action(async () => {
+  await restore_independent();
+  await refresh();
+});
 setInterval(() => run_action(refresh), 1800);

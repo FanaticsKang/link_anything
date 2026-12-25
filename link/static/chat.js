@@ -18,26 +18,38 @@ function trim_codex_notice(lines) {
   lines.length = title ? first - 2 : first;
 }
 
-// 对话只读取当前终端已经渲染的文字。光标移动、清屏和颜色序列均由 xterm 处理。
-function chat_lines({ term, runtime, control_prompt }) {
+function note_manual_command(screen, text) {
+  const chat = screen.queue.chat;
+  chat.pending.push({id:crypto.randomUUID(), role:'user', text, command:true});
+  chat.manual = [...(chat.manual || []), text].slice(-100);
+}
+
+// 仅在没有正式记录时解析终端。保留自动折行的内部空格，避免拆坏代码。
+function chat_lines(screen) {
+  const {term, runtime, control_prompt} = screen;
   const buffer = term.buffer.active;
   const lines = [];
-  for (let i = 0; i < buffer.length; i++) {
+  const start = Math.max(0, buffer.length - (screen.queue.chat.window || 400));
+  for (let i = start; i < buffer.length; i++) {
     const line = buffer.getLine(i);
-    const text = line.translateToString(true).trimEnd();
+    const text = line.translateToString(!buffer.getLine(i + 1)?.isWrapped);
     if (line.isWrapped && lines.length) lines[lines.length - 1] += text;
     else lines.push(text);
   }
-  // 去掉 CLI 自带的编辑区，防止草稿和占位文字进入对话记录。
   if (runtime === 'dsh') {
-    const box = lines.findLastIndex((line, i) => /^\s*╭─+╮$/.test(line) && /^\s*[│⌸]\s*❯/.test(lines[i + 1]));
-    if (box >= 0) {
-      lines.length = box;
-      if (lines.some(line => /^\s*███[▀▄█ ]+$/.test(line))) {
-        const first = lines.findIndex(line => /^\s*[❯●]\s/.test(line));
-        if (first < 0) return [];
-        lines.splice(0, first);
-      }
+    const box = lines.findLastIndex((line, i) => DSH_TOP.test(line) && /^\s*[│⌸]\s*[❯⌘]/.test(lines[i + 1]));
+    if (box >= 0) lines.length = box;
+    const first = lines.findIndex(l => /^\s*[❯●]\s+\S/.test(l));
+    const launch = lines.slice(0, first < 0 ? undefined : first).some(l =>
+      /dsh[- ]tui\s+v\d|^\s*(?:[\u2580-\u259f]\s*){4,}$|\/tips\b.*技巧|探索未知之境|^.*Ctrl\+P.*已加载上下文/i.test(l));
+    if (launch) {
+      if (first < 0) return [];
+      lines.splice(0, first);
+    }
+    if (box >= 0 && !terminal_menu(lines)) {
+      // 欢迎区和余额卡片可在回答后重绘。只移除紧贴输入区的已知控件。
+      while (lines.length && (!lines.at(-1).trim() ||
+        /^\s*(?:DeepSeek (?:余额|balance).*(?:·.*|failed)|刚刚从 .+ 过来[？?].*\/migrate|.*Ctrl\+P.*已加载上下文|探索未知之境[！!])\s*$/i.test(lines.at(-1)))) lines.pop();
       for (let i = 0; i < lines.length; i++) lines[i] = lines[i].replace(/^\s+❯/, '❯');
     }
   }
@@ -48,7 +60,6 @@ function chat_lines({ term, runtime, control_prompt }) {
     const bordered = divider.test(lines[prompt - 1]) && footer.some(line => divider.test(line));
     const codex = lines[prompt].startsWith('›') && footer.some(line => /[?] for shortcuts/.test(line));
     if (runtime === 'codex' && control_prompt && lines[prompt] === '› ' + control_prompt) {
-      // 斜杠命令的补全列表和输入行属于同一编辑区，不能显示成两条对话。
       const suggestion = lines.findLastIndex((line, i) =>
         i < prompt && i >= prompt - 6 && line.startsWith('› ' + control_prompt + '  '));
       lines.length = suggestion < 0 ? prompt : suggestion;
@@ -57,11 +68,37 @@ function chat_lines({ term, runtime, control_prompt }) {
       if (runtime === 'codex' && control_prompt === '') trim_codex_notice(lines);
     }
   }
+  if (screen.exited) {
+    const hint = lines.findLastIndex(row=>/^\s*(?:Resume with the command below:|To continue this session.*(?:resume|run))/i.test(row));
+    if (hint >= 0) lines.length = hint;
+  }
+  if (screen.truncated) {
+    const first = lines.findIndex(row=>/^[›❯]\s+\S/.test(row));
+    if (first<0) return [];
+    lines.splice(0,first);
+  }
   const result = [];
+  const manual = (screen.queue.chat.manual || []).slice();
+  let fence = '';
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    // Claude 的模型选择器会回显内部命令。保留切换结果，不产生一条虚假的用户消息。
-    if (runtime === 'claude' && /^❯\s*\/model$/.test(line) && /^\s*⎿\s*Set model to /i.test(lines[i + 1])) continue;
+    const marker = line.match(/^\s*(?:[●•]\s*)?([\x60~]{3,})/);
+    if (fence || marker) {
+      if (marker) fence = fence ? (marker[1].startsWith(fence) ? '' : fence) : marker[1];
+      result.push(line);
+      continue;
+    }
+    if (runtime === 'claude' && (/^❯\s*\/model$/.test(line) && /^\s*⎿\s*Set model to /i.test(lines[i + 1]) ||
+        /^❯\s*\/usage$/.test(line) && /^\s*⎿\s*Settings dialog dismissed\s*$/i.test(lines[i + 1]))) {
+      // 旧版定时器留下的完整菜单回执。手动提交另有独立的本地记录。
+      const index = manual.indexOf(line.slice(1).trim());
+      if (index >= 0) {
+        result.push(line);
+        manual.splice(index,1);
+      }
+      i++;
+      continue;
+    }
     if (/^\s*>_ OpenAI Codex\b/.test(line)) {
       if (/^\s{4,}/.test(lines[i + 1])) i++;
       continue;
@@ -79,11 +116,10 @@ function chat_lines({ term, runtime, control_prompt }) {
   return result;
 }
 
-// 发送前保留已经读到的轮次，避免全屏 CLI 重绘时抹掉前几轮。回显只显示一次。
 function chat_turns(chat, lines) {
   const turns = chat.history.slice();
   let start = 0;
-  if (turns.length) {
+  if (turns.length && chat.before) {
     const sent = turns.at(-1).text.replace(/\s/g, '');
     while (start < lines.length && lines[start] === chat.before[start]) start++;
     for (let i = start; i < lines.length; i++) {
@@ -96,76 +132,154 @@ function chat_turns(chat, lines) {
       break;
     }
   }
-  let output = [];
+  let output = [], fence = '';
   function flush() {
-    const text = output.join('\n').trim();
-    if (text) turns.push({ role: 'agent', text });
+    const text = output.join('\n').replace(/^\n+|\n+$/g, '');
+    if (text.trim()) turns.push({ role: 'agent', text });
     output = [];
   }
   for (const line of lines.slice(start)) {
-    const match = line.match(/^[›❯]\s+(.+)/);
+    const match = !fence && line.match(/^[›❯]\s+(.+)/);
     if (match && !/^\d+[.)]\s/.test(match[1])) {
       flush();
       turns.push({ role: 'user', text: match[1] });
       continue;
     }
-    output.push(line.replace(/^\s*[●•]\s+/, ''));
+    const text = fence ? line : line.replace(/^\s*[●•]\s+/, '');
+    const marker = text.match(/^\s*([\x60~]{3,})/);
+    if (marker) fence = fence ? (marker[1].startsWith(fence) ? '' : fence) : marker[1];
+    output.push(text);
   }
   flush();
-  if (chat.previous?.length) {
-    // 恢复后的 CLI 可能回放历史。只拼接尚未显示的部分，不把旧对话写回终端。
-    const previous = chat.previous;
-    for (let i = 0; i < previous.length; i++) {
-      if (previous.length - i > turns.length) continue;
-      if (previous.slice(i).every((turn, j) =>
-        turn.role === turns[j].role && turn.text === turns[j].text)) {
-        return previous.concat(turns.slice(previous.length - i));
-      }
-    }
-    return previous.concat(turns);
+  if (!chat.previous?.length) return turns;
+  const previous = chat.previous;
+  for (let i = Math.max(0, previous.length - turns.length); i < previous.length; i++) {
+    if (previous.slice(i).every((turn, j) =>
+      turn.role === turns[j].role && turn.text === turns[j].text)) return previous.slice(0, i).concat(turns);
   }
-  return turns;
+  return previous.concat(turns);
 }
 
 function terminal_menu(lines) {
-  return lines.slice(-4).some(line => /\bEnter\b.*\bEsc\b|\bEsc\b.*\bEnter\b|\bEnter to confirm\b/i.test(line));
+  return lines.slice(-6).some(line => /\bEnter\b.*\bEsc\b|\bEsc\b.*\bEnter\b|\bEnter to confirm\b/i.test(line));
+}
+
+function apply_record(screen, data) {
+  if (screen !== active_screen) return;
+  const chat = screen.queue.chat;
+  if (data.detached || chat.sid && data.sid && chat.sid !== data.sid) {
+    chat.sid = '';
+    chat.more = chat.loading_more = false;
+    chat.fallback = null;
+    chat.records = chat.displayed = chat.previous = null;
+    chat.history = [];
+    chat.pending = [];
+    chat.outbox = [];
+    chat.usage = null;
+    chat.quota = '';
+    chat.version = '';
+    chat.reported_busy = false;
+    chat.manual = [];
+  }
+  if (data.detached) chat.detached = true;
+  if (data.sid) {
+    chat.sid = data.sid;
+    chat.detached = false;
+  }
+  chat.reason = data.reason;
+  chat.source = data.status;
+  if (data.status === 'ready') {
+    chat.version = data.version;
+    chat.more = data.more;
+    if (data.usage) chat.usage = data.usage;
+    if (data.turns) {
+      const prior = chat.records || [];
+      const seen = new Set(prior.map(t => t.id));
+      const pending = chat.pending;
+      const latest = prior.at(-1)?.id;
+      const after = latest ? data.turns.findLastIndex(t=>t.id===latest) : -1;
+      for (const turn of data.turns.slice(after + 1)) {
+        if (turn.role !== 'user' || seen.has(turn.id)) continue;
+        const i = pending.findIndex(t => t.text.trim() === turn.text.trim());
+        if (i >= 0) pending.splice(i, 1);
+      }
+      chat.records = data.turns;
+      if (chat.usage?.model && data.turns.some(t=>t.state==='model_rerouted')) chat.model = chat.usage.model;
+    }
+  }
+  chat.reported_busy = data.busy;
+  if (!chat.raw) render_chat(screen);
+}
+
+// 同一终端仅有一个进行中的读请求。切换标签和换代后迟到的结果不再生效。
+async function poll_record(screen) {
+  const chat = screen.queue.chat;
+  if (active_screen !== screen || screen.independent || screen.reading_record) return;
+  clearTimeout(screen.record_timer);
+  screen.reading_record = true;
+  try {
+    if (!document.hidden && !screen.retiring && !chat.raw && !screen.locked && !chat.preview_only) {
+      const limit = chat.limit || 200;
+      const result = await terminal_request(screen, 'transcript', {limit, version: chat.version || ''});
+      if (screen === active_screen && !screen.retiring && !screen.locked &&
+          limit === chat.limit && !chat.preview_only &&
+          (result.detached && !chat.detached || result.turns || result.status !== chat.source || result.busy !== chat.reported_busy ||
+           result.reason !== chat.reason || result.sid && result.sid !== chat.sid)) apply_record(screen, result);
+    }
+  } catch {
+    if (screen === active_screen && !screen.retiring && !chat.preview_only) {
+      chat.reason = '会话记录暂不可读';
+      chat.source = 'unavailable';
+      chat.loading_more = false;
+      update_actions(screen);
+    }
+  } finally {
+    screen.reading_record = false;
+    if (active_screen === screen && !screen.exited)
+      screen.record_timer = setTimeout(() => poll_record(screen), screen.busy ? 400 : 1400);
+  }
 }
 
 function render_chat(screen) {
   if (screen !== active_screen || screen.queue.chat.raw) return;
-  render_models(screen);
-  if (screen.panel || screen.controlling) {
-    screen.menu = !!screen.panel;
-    update_composer(screen);
-    return;
-  }
-  const log = $('transcript');
-  const pinned = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
-  const lines = chat_lines(screen);
-  screen.menu = terminal_menu(lines);
-  update_composer(screen);
   const chat = screen.queue.chat;
-  // 等待期间继续显示回答，只有正在退出的旧进程可能清屏，此时保留最后展示的内容。
-  const turns = screen.retiring && chat.displayed ? chat.displayed : chat_turns(chat, lines);
-  chat.displayed = turns.slice(-200);
-  const runtime = screen.runtime;
-  const rows = turns.map(({ role, text }, index) => [index, role + text, () => {
-    const row = el('div', 'chat-row chat-' + role);
-    if (role === 'agent') {
-      const sender = el('div', 'sender ' + runtime, runtimes[runtime]);
-      sender.prepend(icon(runtime));
-      row.append(sender);
+  if (!screen.independent) {
+    if (chat.detached) {
+      screen.busy = screen.menu = false;
+      screen.question = null;
+      screen.rendered = null;
+      syncList($('transcript'), []);
+      $('older').hidden = $('latest').hidden = true;
+      render_outbox(screen);
+      update_composer(screen);
+      return;
     }
-    row.append(el('div', 'message-body', text));
-    return row;
-  }]);
-  if (!turns.length) rows.push(['intro', runtime, () => {
-    const intro = el('div', 'chat-intro ' + runtime);
-    intro.append(icon(runtime), el('h2', '', runtimes[runtime]), el('p', '', '在下方输入任务。需要授权或选择选项时，请切换到终端。'));
-    return intro;
-  }]);
-  syncList(log, rows);
-  if (pinned) log.scrollTop = log.scrollHeight;
+    render_models(screen);
+    if (screen.panel || screen.controlling) {
+      screen.menu = !!screen.panel;
+      update_composer(screen);
+      return;
+    }
+    const visible = cli_rows(screen);
+    while (visible.length && !visible.at(-1).trim()) visible.pop();
+    screen.busy = !screen.exited && (chat.reported_busy ||
+      visible.slice(-10).some(row => /\besc (?:to (?:interrupt|stop)|中断|停止)/i.test(row)));
+    const lines = chat.records ? visible : chat_lines(screen);
+    screen.menu = terminal_menu(lines);
+    if (screen.runtime === 'codex' && screen.control_prompt === '' && screen.menu &&
+        /type to continue/i.test(lines.slice(-10).join(' '))) {
+      const cleaned = lines.slice();
+      trim_codex_notice(cleaned);
+      screen.menu = terminal_menu(cleaned);
+    }
+    if (!chat.records) chat.fallback = chat_turns(chat, lines);
+    screen.question = screen.menu ? terminal_question(screen, visible) : null;
+  }
+  let turns = chat.records ? (chat.pending?.length ? chat.records.concat(chat.pending) : chat.records) : chat.fallback || [];
+  if (screen.retiring && chat.displayed) turns = chat.displayed;
+  chat.displayed = turns.slice(-200);
+  if (screen.rendered !== turns || chat.loading_more && !chat.records) show_turns(screen, turns);
+  update_composer(screen);
 }
 
 function schedule_chat(screen) {
@@ -177,20 +291,19 @@ function schedule_chat(screen) {
 }
 
 function update_composer(screen) {
+  if (screen !== active_screen) return;
   const chat = screen.queue.chat;
   const input = $('compose');
-  update_model_controls(screen);
-  // 自动查询占用原生输入时，仍可在对话框中编辑草稿，等查询结束再提交。
-  const blocking = screen.controlling && screen.controlling !== 'quota';
-  input.disabled = !screen.writable || screen.locked || screen.menu || !!blocking;
-  input.readOnly = chat.sending;
-  $('composer').setAttribute('aria-busy', String(chat.sending));
-  input.placeholder = blocking ? '正在等待 CLI 响应…' : screen.panel ? '请先完成上方操作' :
-    screen.menu ? '请切到终端完成选择' :
-    screen.control_prompt === '/model' ? '请点击下方模型按钮继续，或在终端取消命令' :
-    screen.control_prompt ? '请切到终端完成或取消 ' + screen.control_prompt :
+  if (!screen.independent) update_model_controls(screen);
+  input.disabled = !screen.writable || screen.locked || !!chat.detached || !!screen.menu || !!screen.controlling;
+  input.readOnly = !!chat.sending;
+  $('composer').setAttribute('aria-busy', String(!!chat.sending));
+  input.placeholder = screen.exited ? '进程已退出' : screen.menu ? '请先完成当前选择' :
+    screen.control_prompt ? '请到终端处理 ' + screen.control_prompt :
     input.disabled ? '当前会话只读' : '给 ' + runtimes[screen.runtime] + ' 发送消息…';
-  $('send').disabled = input.disabled || !!screen.controlling || !!screen.control_prompt || chat.sending || !input.value.trim();
+  $('send').disabled = input.disabled || !!screen.control_prompt || chat.sending ||
+    (!input.value.trim() && !chat.attachments?.length);
+  update_actions(screen);
 }
 
 function resize_composer() {
@@ -206,30 +319,60 @@ function focus_view(screen) {
 
 function select_view(raw) {
   const screen = active_screen;
-  if (!screen) return;
-  screen.queue.chat.raw = raw;
+  if (!screen || screen.independent && raw) return;
+  const chat = screen.queue.chat;
+  if (raw && !chat.raw) remember_position(screen);
+  if (!raw && chat.raw) pickup_draft(screen);
+  chat.raw = raw;
   $('show-chat').setAttribute('aria-pressed', String(!raw));
   $('show-terminal').setAttribute('aria-pressed', String(raw));
   $('screen').inert = !raw;
+  if (!screen.independent && typeof terminal_view_changed === 'function') terminal_view_changed(screen, raw);
   $('chat').hidden = raw;
   if (!raw) {
     resize_composer();
     render_chat(screen);
+    restore_position(screen);
+    if (!screen.independent) poll_record(screen);
   }
   if (!$('dialog').open) focus_view(screen);
 }
 
 function init_chat(screen) {
-  // 状态跟随现有终端队列，关闭进程时一并释放，不把对话和草稿写进浏览器存储。
-  const chat = screen.queue.chat ??= { draft: '', history: [], raw: false, sending: false };
-  $('compose').value = chat.draft;
+  const chat = screen.queue.chat ??= {draft: '', history: [], raw: false, sending: false};
+  screen.project = project_id;
+  init_composer(screen);
   $('recipient').className = screen.runtime;
   $('recipient').replaceChildren(icon(screen.runtime), runtimes[screen.runtime]);
-  update_composer(screen);
   select_view(chat.raw);
 }
 
-// Windows 上 Codex 会把紧挨批量输入的回车当作换行。等输入行回显完成后才提交。
+function leave_chat(screen) {
+  clearTimeout(screen.record_timer);
+  clearTimeout(screen.chat_timer);
+  if (!screen.queue.chat.raw) remember_position(screen);
+  $('chat-search').hidden = $('model-panel').hidden = $('request-card').hidden = $('suggestions').hidden = true;
+  $('chat-query').value = '';
+  $('request-card').replaceChildren();
+  delete $('request-card').dataset.key;
+  $('attachments').replaceChildren();
+  $('pending-list').replaceChildren();
+}
+
+function retire_chat(queue, item) {
+  const chat = queue.chat;
+  if (!item) clear_saved_draft(queue.id);
+  if (!item || !chat.outbox?.length) return;
+  chat.draft = [chat.draft, ...chat.outbox].filter(Boolean).join('\n\n');
+  chat.outbox = [];
+  if (active_screen?.queue === queue) {
+    $('compose').value = chat.draft;
+    render_outbox(active_screen);
+    save_draft(active_screen);
+  }
+  toast('会话已切换，排队消息未发送，已放回草稿');
+}
+
 async function confirm_paste(screen, text) {
   if (screen.runtime !== 'codex' || !screen.term.modes.bracketedPasteMode) return true;
   const expected = text.replace(/\s/g, '');
@@ -258,30 +401,59 @@ function chat_input(runtime, text, paste) {
   return '\x1b[200~' + text.replace(/\n/g, '\r') + '\x1b[201~';
 }
 
-async function submit_chat() {
+async function submit_chat(steer = false) {
   const screen = active_screen;
   if (!screen?.writable || screen.locked || screen.menu || screen.controlling || screen.queue.chat.raw) return;
-  if (screen.control_prompt) return toast('请先完成或取消终端中的 ' + screen.control_prompt);
   const chat = screen.queue.chat;
-  const text = $('compose').value;
-  if (chat.sending || !text.trim()) return;
+  if (screen.control_prompt) return toast('请先完成或取消终端中的 ' + screen.control_prompt);
+  if (chat.sending || chat.detached) return;
+  const text = composed_text(chat);
+  const images = chat.attachments.filter(a => a.mime);
+  if (!text.trim() && !images.length) return;
   if (/[\x00-\x08\x0b-\x1f\x7f]/.test(text)) return toast('消息包含终端控制字符，请移除后发送');
-  const paste = screen.term.modes.bracketedPasteMode;
-  if (!paste && /[\n\t]/.test(text)) return toast('当前 CLI 未启用多行粘贴，请在终端确认输入状态');
-  const data = chat_input(screen.runtime, text, paste);
-  const before = chat_lines(screen);
+  if (images.length && !screen.native?.capabilities.images) return toast('当前模式不能发送图片，请移除后重试或改用支持图片的独立对话');
+  if (screen.busy && !steer) {
+    if (images.length) return toast('任务结束后再发送图片');
+    chat.outbox.push(text);
+    reset_composer(screen);
+    render_outbox(screen);
+    return;
+  }
+  if (steer && !screen.native?.capabilities.steer) return;
   chat.sending = true;
   update_composer(screen);
   try {
-    if (!await queue_input(screen.queue, data, () => confirm_paste(screen, text))) return;
-    chat.history = chat_turns(chat, before).slice(-199);
-    chat.previous = null;
-    chat.history.push({ role: 'user', text });
-    chat.before = before;
-    chat.draft = '';
+    if (screen.independent) {
+      await send_independent(screen, text, images, steer);
+    } else {
+      const paste = screen.term.modes.bracketedPasteMode;
+      if (!paste && /[\n\t]/.test(text)) return toast('当前 CLI 未启用多行粘贴，请在终端确认输入状态');
+      if (draft_in_terminal(screen)) return toast('终端中还有未提交的草稿，请先到终端处理');
+      if (paste && screen.runtime === 'claude' && /^[!/]/.test(text) && screen.control_prompt !== '') {
+        return toast('无法确认 Claude 输入模式，请到终端执行命令');
+      }
+      const prior = chat.records;
+      const before = chat.records ? [] : chat_lines(screen);
+      const data = chat_input(screen.runtime, text, paste);
+      const sent = await queue_input(screen.queue, data, () => confirm_paste(screen, text));
+      if (!sent) return toast('尚未确认提交，请核对终端，原草稿已保留');
+      const echoed = chat.records !== prior && chat.records?.some(t=>t.role === 'user' &&
+        t.text.trim()===text.trim() && !prior?.some(old=>old.id===t.id));
+      if (!echoed) {
+        chat.pending.push({id:crypto.randomUUID(), role:'user', text});
+        chat.pending = chat.pending.slice(-200);
+      }
+      if (!chat.records) {
+        chat.history = chat_turns(chat, before).slice(-199);
+        chat.previous = null;
+        chat.history.push({ role:'user', text });
+        chat.before = before;
+      }
+      chat.waiting = true;
+    }
+    chat.sent = [text, ...chat.sent].slice(0, 40);
+    reset_composer(screen);
     if (active_screen?.queue !== screen.queue) return;
-    $('compose').value = '';
-    resize_composer();
     render_chat(active_screen);
     $('transcript').scrollTop = $('transcript').scrollHeight;
     if (document.activeElement === $('send')) focus_view(active_screen);
@@ -293,17 +465,7 @@ async function submit_chat() {
 
 $('show-chat').onclick = () => select_view(false);
 $('show-terminal').onclick = () => select_view(true);
-$('compose').oninput = () => {
-  active_screen.queue.chat.draft = $('compose').value;
-  resize_composer();
-  update_composer(active_screen);
-};
-$('compose').onkeydown = event => {
-  if (event.key !== 'Enter' || event.shiftKey || event.isComposing || event.keyCode === 229) return;
-  event.preventDefault();
-  $('composer').requestSubmit();
-};
 $('composer').onsubmit = event => {
   event.preventDefault();
-  run_action(submit_chat);
+  run_action(() => submit_chat());
 };

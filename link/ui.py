@@ -807,7 +807,9 @@ class _Handler(BaseHTTPRequestHandler):
         if origins and origins != ['http://' + self.headers['Host']]:
             self._reply(403, _DENIED)
             return
-        data, problem = self._read_json_body()
+        # 只有本机独立会话的消息可附带图片，其余接口保持原来的请求上限。
+        limit = 6 * 1024 * 1024 if path == '/api/terminal/structured' else MAX_BODY
+        data, problem = self._read_json_body(limit)
         if problem:
             return
         try:
@@ -894,7 +896,7 @@ class _Handler(BaseHTTPRequestHandler):
         digits = lengths[0]
         return (int(digits) if len(digits) <= 10 else DRAIN_MAX + 1), True
 
-    def _read_body(self) -> tuple[bytes | None, int | None, str | None]:
+    def _read_body(self, limit=MAX_BODY) -> tuple[bytes | None, int | None, str | None]:
         """读请求体，返回 (正文, 声明的长度, 问题)。只在验过令牌之后、发任何回应之前调用。
 
         没有问题（第三项是 None）时把声明的字节读完，最多读到 DRAIN_MAX——不读完就关连接，客户端有一定概率收不到
@@ -908,9 +910,9 @@ class _Handler(BaseHTTPRequestHandler):
             return None, None, 'length'
         if n is None:
             return b'', None, None
-        body = self.rfile.read(min(n, DRAIN_MAX))
+        body = self.rfile.read(n if n <= limit else min(n, DRAIN_MAX))
         self._body_read = len(body)
-        if n > MAX_BODY:
+        if n > limit:
             return None, n, 'too_large'
         return body, n, None
 
@@ -960,14 +962,14 @@ class _Handler(BaseHTTPRequestHandler):
         """发一个 JSON 响应（POST 接口的回应都是 JSON）：application/json; charset=utf-8，照旧带 Cache-Control: no-store。"""
         self._reply(status, json.dumps(obj, ensure_ascii=False).encode('utf-8'), 'application/json; charset=utf-8')
 
-    def _read_json_body(self) -> tuple[dict | None, int | None]:
+    def _read_json_body(self, limit=MAX_BODY) -> tuple[dict | None, int | None]:
         """读并解析一个 JSON 请求体（改名与六条写接口共用，这段原先内联在 _rename 里）。
         返回 (解析好的对象, None)；出了问题把固定的一句回出去、返回 (None, 状态码)——调用方见第二项
         不是 None 就直接 return，回应已经发过。各道防线（头的判法见 _read_body 与 _declared）：
         长度不明或没声明 Content-Length：400 '请求体不合法'；声明的超过 MAX_BODY：413 '请求体太大'；
         Content-Type 不是 application/json：415 '只接受 JSON'；解不出（不是 UTF-8、不是 JSON、嵌套得太深）
         或解出来不是 JSON 对象：400 '请求体不是 JSON 对象'。"""
-        body, length, problem = self._read_body()
+        body, length, problem = self._read_body(limit)
         if problem == 'length' or length is None:
             self._json(400, {'error': '请求体不合法'})
             return None, 400
@@ -1455,6 +1457,8 @@ class _Handler(BaseHTTPRequestHandler):
         if csp:
             # xterm 按终端实时尺寸生成行高、字体和颜色样式，脚本仍只接受本机资源。
             policy = CSP.replace("style-src 'self'", "style-src 'self' 'unsafe-inline'") if csp == 'workspace' else CSP
+            if csp == 'workspace':
+                policy = policy.replace("img-src 'self'", "img-src 'self' data:")
             self.send_header('Content-Security-Policy', policy + "; frame-ancestors 'none'")
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.end_headers()

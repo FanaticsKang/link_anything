@@ -1,0 +1,84 @@
+/* 阅读区与输入区共用宽度。窄窗口优先保留正文、操作状态和发送入口。 */
+#chat { min-height: 0; position: relative; container-type: inline-size; }
+.native-launch { border: 1px solid var(--edge); background: var(--panel); border-radius: 0; font-size: 13px; }
+.runtime-row .runtime { padding-inline: 10px; }
+#runtimes { width: min(100%, 510px); }
+.chat-strip, #request-card { width: min(760px, 100% - 48px); margin: 0 auto; }
+.chat-strip { display: flex; gap: 4px; align-items: center; padding-top: 8px; color: var(--muted); font-size: 12px; }
+#chat-status { flex: 1; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+.chat-strip button, .message-actions button, #request-card button, #pending-list button, #attachments button,
+.code-top button { font-size: 12px; padding: 3px 8px; }
+#chat-query { min-width: 50px; width: auto; flex: 1; }
+#transcript { min-height: 64px; scrollbar-gutter: stable both-edges; overscroll-behavior: contain; }
+#transcript:has(.chat-intro) { padding: 0; }
+#transcript .chat-row + .chat-row { margin-top: 16px; }
+.chat-user .message-actions { justify-content: end; }
+.message-actions { display: flex; margin: 3px -8px 0; opacity: 0; }
+.message-actions button, .code-top button { color: var(--muted); }
+.chat-row:hover .message-actions, .chat-row:focus-within .message-actions { opacity: 1; }
+.chat-row.hit { box-shadow: -3px 0 #564933; }
+.chat-row.current-hit { box-shadow: -3px 0 #e4b053; background: #fbb4470b; }
+#latest { position: absolute; bottom: 164px; align-self: center; background: var(--lift); color: var(--accent);
+  border: 1px solid var(--edge); padding: 4px 12px; border-radius: 14px; font-size: 12px; z-index: 1; }
+.chat-status .message-body, .chat-progress summary, .chat-tool summary { color: #a7b5c0; font-size: 13px; }
+.chat-status { border-left: 2px solid #586771; padding-left: 12px; }
+.chat-tool details, .chat-progress details { background: var(--panel); border-radius: 8px; padding: 8px 12px; }
+.chat-row details[open] summary { color: var(--accent); margin-bottom: 8px; }
+.chat-row summary, #fields summary { cursor: pointer; overflow-wrap: anywhere; }
+.message-body > :is(h3,h4,h5,h6) { margin: .6em 0 .25em; line-height: 1.5; }
+.message-body > :first-child { margin-top: 0; }
+.message-body a, #chat button.file-link { font: inherit; color: #92ceb9; text-decoration: underline;
+  background: transparent; padding: 0; display: inline; white-space: normal; overflow-wrap: anywhere; }
+.message-body blockquote { margin: .2em 0; padding: 0 12px; color: #afc2ce; border-left: 3px solid #495a64; }
+.message-body table { border-collapse: collapse; display: block; max-width: 100%; overflow-x: auto; margin: 8px 0; }
+.message-body :is(th,td) { border: 1px solid #35414c; padding: 5px 12px; }
+.message-body th { background: var(--lift); }
+.code-box { margin: 10px 0; background: #0c1014; border: 1px solid var(--edge); border-radius: 9px; overflow: hidden; }
+.code-top { display: flex; align-items: center; padding: 3px 8px 3px 13px; background: var(--lift); font-size: 12px; color: #abbac4; }
+.code-top span { flex: 1; }
+.code-top [aria-pressed=true] { color: var(--accent); }
+.code-box pre, .file-preview { margin: 0; max-height: 52vh; overflow: auto; padding: 10px 14px; line-height: 1.65; tab-size: 4; }
+.code-box pre.wrap { white-space: pre-wrap; }
+.code-box code { padding: 0; white-space: inherit; font: 13px/1.65 'Cascadia Mono', Consolas, monospace;
+  color: #d2dce5; background: none; }
+.code-box .addition, .code-box .string { color: #99d7b1; }
+.code-box .deletion { color: #fea7a7; }
+.code-box .keyword { color: #c4adfa; }
+.code-box .comment { color: #8a9ca9; }
+#fields .image-preview { max-width: 100%; max-height: 55vh; object-fit: contain; }
+#fields details button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+#request-card { margin-bottom: 8px; max-height: 32vh; overflow: auto; padding: 10px;
+  border-radius: 9px; border: 1px solid #504534; background: #26241f; font-size: 13px; }
+#request-card pre, #request-card strong { display: block; white-space: pre-wrap; overflow-wrap: anywhere; margin: 0 0 5px; }
+#request-card fieldset { border: 1px solid var(--edge); }
+#request-card :is(input[type=radio],input[type=checkbox]) { width: auto; }
+#request-card label { display: block; }
+#request-card button, .attachment { background: #ffffff08; margin: 2px; }
+#suggestions { position: absolute; bottom: calc(100% + 5px); width: min(100%, 440px); padding: 6px; z-index: 2;
+  max-height: 32vh; overflow: auto; background: var(--lift); border-radius: 10px; border: 1px solid var(--edge); }
+#suggestions button { width: 100%; display: block; text-align: left; overflow: hidden; text-overflow: ellipsis; }
+#suggestions .selected { background: var(--tint); color: var(--accent); }
+#pending-list, #attachments { max-height: 10vh; overflow: auto; }
+#pending-list:not(:empty), #attachments:not(:empty) { padding: 6px 10px 0; }
+.queued, .attachment { display: flex; align-items: center; color: #bcccd8; font-size: 13px; }
+.attachment { display: inline-flex; max-width: 100%; border-radius: 6px; }
+.queued > span, .attachment button span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#stop-turn { color: #f1c8a6; font-size: 12px; }
+#steer-turn, #attach-file { padding: 3px 6px; }
+#attach-file { font-size: 18px; }
+#composer:has(#stop-turn:not([hidden])) .compose-actions small { display: none; }
+#model-panel { z-index: 3; }
+#chat:has(#model-panel:not([hidden])) #suggestions { display: none; }
+#dialog:has(.file-preview,.image-preview) { width: min(900px, 94vw); }
+@container (max-width: 720px) {
+  #composer .compose-actions small { display: none; }
+}
+@container (max-width: 530px) {
+  .chat-strip, #request-card, #transcript .chat-row, #composer { width: calc(100% - 24px); }
+  #composer .compose-actions { display: flex; flex-wrap: wrap; gap: 3px; }
+  #quota { order: 1; width: 100%; text-align: left; padding: 0; }
+  #recipient { font-size: 0; gap: 0; }
+  #model { margin-right: auto; max-width: 44%; }
+  .chat-strip button { padding-inline: 5px; }
+}
+@media (hover:none) { .message-actions { opacity: 1; } }
