@@ -293,16 +293,17 @@ function render_chat(screen) {
       update_composer(screen);
       return;
     }
+    // 菜单停留期间也会收到新的忙闲状态。控件刷新前先核实，避免停在旧状态。
+    const visible = cli_rows(screen);
+    while (visible.length && !visible.at(-1).trim()) visible.pop();
+    screen.busy = !screen.exited && (chat.reported_busy ||
+      visible.slice(-10).some(row => /\besc (?:to (?:interrupt|stop)|中断|停止)/i.test(row)));
     render_models(screen);
     if (screen.panel || screen.controlling) {
       screen.menu = !!screen.panel;
       update_composer(screen);
       return;
     }
-    const visible = cli_rows(screen);
-    while (visible.length && !visible.at(-1).trim()) visible.pop();
-    screen.busy = !screen.exited && (chat.reported_busy ||
-      visible.slice(-10).some(row => /\besc (?:to (?:interrupt|stop)|中断|停止)/i.test(row)));
     const lines = chat.records ? visible : chat_lines(screen);
     screen.menu = terminal_menu(visible);
     if (screen.runtime === 'codex' && screen.control_prompt === '' && screen.menu &&
