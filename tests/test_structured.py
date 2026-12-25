@@ -393,6 +393,32 @@ class StructuredCase(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.change('send', request_id='b', text='again')
 
+    def test_dsh_effort_reply_with_changed_route_blocks_following_prompt(self):
+        from link.structured_stream import Stream
+        call = Stream.call
+
+        def altered_reply(stream, method, params, **kwargs):
+            result = call(stream, method, params, **kwargs)
+            if method == 'session/new':
+                result['configOptions'][1]['options'].append(dict(value='low'))
+            elif method == 'session/set_config_option' and params['configId'] == 'reasoning_effort':
+                result['configOptions'][0]['currentValue'] = '["glm","next"]'
+                result['configOptions'][1]['currentValue'] = 'low'
+            return result
+
+        # 仅篡改配置回执，仍走实际的会话收发、进程退出与再次写入校验。
+        with patch.object(Stream, 'call', altered_reply):
+            self.open('dsh')
+            with self.assertRaises(RuntimeError):
+                self.change('send', request_id='wrong', text='first', effort='low')
+        with self.assertRaises(RuntimeError):
+            self.change('send', request_id='again', text='second')
+        state = self.change('read')
+        self.assertTrue(state['exited'])
+        self.assertIn('供应商', state['error'])
+        self.assertFalse(state['capabilities']['resume'])
+        self.assertEqual(['first'], [row['text'] for row in state['turns']])
+
     def test_claude_default_handoff_switches_only_after_completed_turn(self):
         write_json(self.root / 'settings.json', dict(model='claude-test'))
         target = providers.catalog('claude')[0]

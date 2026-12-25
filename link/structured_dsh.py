@@ -42,7 +42,13 @@ def _set(s, name, value):
     result = s.call('session/set_config_option', params, timeout=CONFIG_TIMEOUT)
     try:
         _configure(s, result['configOptions'], s.pending_route or (s.provider, s.model))
-    except (KeyError, TypeError, ValueError, AttributeError):
+    except (KeyError, TypeError, ValueError, AttributeError, RuntimeError) as exc:
+        if name == 'reasoning_effort':
+            # 调整强度没有模型切换的回设流程，路由无法核实时必须停止后续写入。
+            s.stop('dsh 调整推理强度后无法核实当前供应商和模型，请重新打开会话')
+            raise RuntimeError(s.error) from None
+        if isinstance(exc, RuntimeError):
+            raise
         raise RuntimeError('dsh 未返回有效的配置确认') from None
 
 

@@ -294,7 +294,8 @@ class Chat:
                     s.protocol.send(s, dict(data, text=text), row)
                 except (RuntimeError, ValueError):
                     row['status'] = 'failed'
-                    s.finish('failed', '本次输入未发送')
+                    if not s.exited:
+                        s.finish('failed', '本次输入未发送')
                     raise
             elif action == 'interrupt':
                 s.protocol.interrupt(s)
