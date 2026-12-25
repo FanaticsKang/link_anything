@@ -114,6 +114,12 @@ export function apply(ctx, {folder, selection}) {
     }
   }
 
+  function publish_preview() {
+    preview_timer = undefined
+    const {turn, step, blocks} = stream
+    publish(folder, 'preview.json', {session_id:active.session.id, turn, step, text:[...blocks.values()].join('\n')})
+  }
+
   ctx.on('agent/assistant-stream', ({agent, frame}) => {
     if (!ready || agent !== active || !frame?.attemptId) return
     if (frame.type === 'start') {
@@ -123,7 +129,17 @@ export function apply(ctx, {folder, selection}) {
       return
     }
     if (!stream || stream.attempt !== frame.attemptId) return
-    if (frame.type === 'end' || frame.index !== stream.index++) return clear_preview()
+    if (frame.index !== stream.index++) return clear_preview()
+    if (frame.type === 'end') {
+      if (frame.outcome?.kind !== 'committed' || frame.outcome.eventType !== 'assistant/message') return clear_preview()
+      // 提交事件先于批量落盘，短暂保留最后一帧。同一轮次和步骤的正式记录始终优先。
+      clearTimeout(preview_timer)
+      publish_preview()
+      stream = undefined
+      preview_timer = setTimeout(clear_preview, 3000)
+      preview_timer.unref()
+      return
+    }
     const part = frame.chunk
     if (!Number.isSafeInteger(part?.index)) return
     const final = part.type === 'block-end' && part.block?.type === 'text'
@@ -135,11 +151,7 @@ export function apply(ctx, {folder, selection}) {
     if (stream.size > 65536) return clear_preview()
     stream.blocks.set(part.index, final ? text : previous + text)
     if (preview_timer) return
-    preview_timer = setTimeout(() => {
-      preview_timer = undefined
-      const {turn, step, blocks} = stream
-      publish(folder, 'preview.json', {session_id:agent.session.id, turn, step, text:[...blocks.values()].join('\n')})
-    }, 80)
+    preview_timer = setTimeout(publish_preview, 80)
   })
 
   function state() {
@@ -222,7 +234,7 @@ export function apply(ctx, {folder, selection}) {
   })
   ctx.on('agent/status', ({agent}) => {
     if (!ready || agent !== active) return
-    if (agent.status === 'idle') clear_preview()
+    if (agent.status === 'idle' && stream) clear_preview()
     auto_recap = false
     publish(folder, 'status.json', state())
   })

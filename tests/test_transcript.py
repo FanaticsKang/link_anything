@@ -174,6 +174,62 @@ class TranscriptTest(unittest.TestCase):
         self.assertTrue(page['more'])
         self.assertEqual(len(self.read(limit=1800)['turns']), 1501)
 
+    def test_claude_fork_from_evicted_prompt_replaces_entire_old_branch(self):
+        self.claude()
+        with self.file.open('wb') as stream:
+            for i in range(700):
+                role = 'assistant' if i % 2 else 'user'
+                stream.write(lines(self.claude_row(str(i), role, str(i), parentUuid=str(i - 1) if i else None)))
+        first = self.read()
+        self.assertTrue(first['more'])
+        with self.file.open('ab') as stream:
+            stream.write(lines(self.claude_row('new', 'assistant', 'new answer', parentUuid='0')))
+        for limit in (200, 1000):
+            page = self.read(limit=limit, version=first['version'])
+            self.assertEqual(len(page['turns']), 2)
+            self.assertEqual(texts(page), [('user', '0'), ('agent', 'new answer')])
+            self.assertFalse(page['more'])
+        with self.file.open('ab') as stream:
+            stream.write(lines(self.claude_row('more', 'user', 'continue', parentUuid='new')))
+        self.assertEqual(texts(self.read()), [('user', '0'), ('agent', 'new answer'), ('user', 'continue')])
+
+    def test_many_calls_in_one_turn_cannot_override_page_size(self):
+        self.codex()
+        self.file.write_bytes(lines(self.header, event('user_message', message='go'),
+                                    *(response('function_call_output', call_id=str(i), output='done')
+                                      for i in range(1025))))
+        page = self.read()
+        self.assertLessEqual(len(page['turns']), 200)
+        self.assertEqual(page['turns'][-1]['call_id'], '1024')
+        self.assertTrue(page['more'])
+        self.assertIn('终端', page['reason'])
+        full = self.read(limit=1200)
+        self.assertEqual(len(full['turns']), 1026)
+        self.assertFalse(full['more'])
+
+    def test_tool_output_bytes_bound_cache_and_response_even_with_large_limit(self):
+        self.codex()
+        output = 'x' * 65536
+        with self.file.open('wb') as stream:
+            stream.write(lines(self.header, event('user_message', message='go')))
+            for i in range(1025):
+                stream.write(lines(response('function_call_output', call_id=str(i), output=output)))
+        page = self.read(limit=5000)
+        self.assertLess(sum(len(x.get('output', '')) for x in page['turns']), 2 * 1024**2)
+        self.assertIn('终端', page['reason'])
+        self.assertEqual(page['turns'][-1]['call_id'], '1024')
+        self.assertFalse(page['more'])
+        from link.transcript import _CACHES
+        decoder = _CACHES[self.provider][1]['decoder']
+        self.assertLess(sum(len(x.get('output', '')) for x in decoder.rows.values()), 4 * 1024**2)
+        with self.file.open('ab') as stream:
+            stream.write(lines(response('function_call_output', call_id='last', output='中' * 500000),
+                               event('agent_message', message='done')))
+        page = self.read()
+        self.assertLess(len(json.dumps(page)), 2 * 1024**2)
+        self.assertEqual(page['turns'][-1]['text'], 'done')
+        self.assertIn('终端', page['turns'][-2]['text'])
+
     def test_invalid_or_other_thread_does_not_reuse_cache(self):
         self.codex()
         self.file.write_bytes(lines(self.header, event('user_message', message='hello')))
@@ -199,6 +255,39 @@ class TranscriptTest(unittest.TestCase):
         snap = self.read()
         self.assertEqual(texts(snap), [('agent', 'hello'), ('agent', 'hello'), ('progress', 'public')])
         self.assertIn('resets_at', snap['usage'])
+
+    def test_codex_interleaved_echoes_and_phase_aware_repetition(self):
+        self.codex()
+        self.file.write_bytes(lines(
+            self.header, event('task_started', turn_id='one'),
+            event('agent_message', message='A'), event('agent_message', message='B'),
+            event('agent_message', message='A')))
+        preview = self.read()
+        with self.file.open('ab') as stream:
+            stream.write(lines(response('message', role='assistant', content='A'),
+                               response('message', role='assistant', content='B'),
+                               response('message', role='assistant', content='A'),
+                               event('agent_message', message='same', phase='commentary'),
+                               response('message', role='assistant', content='same', phase='final_answer')))
+        page = self.read(version=preview['version'])
+        self.assertEqual(texts(page), [('agent', 'A'), ('agent', 'B'), ('agent', 'A'),
+                                       ('progress', 'same'), ('agent', 'same')])
+        self.assertEqual(page['turns'][:3], preview['turns'])
+
+    def test_codex_message_ids_prevent_cross_pairing_and_permit_final_updates(self):
+        self.codex()
+        self.file.write_bytes(lines(
+            self.header, event('task_started', turn_id='one'),
+            response('message', id='a', role='assistant', content='equal'),
+            event('agent_message', id='b', message='equal'),
+            event('agent_message', id='c', message='partial'),
+            response('message', id='c', role='assistant', content='final'),
+            event('agent_message', message='progress'),
+            response('message', role='assistant', content='progress', phase='commentary'),
+            event('agent_message', id='d', message='same', phase='commentary'),
+            response('message', id='d', role='assistant', content='same', phase='final_answer')))
+        self.assertEqual(texts(self.read()), [('agent', 'equal'), ('agent', 'equal'), ('agent', 'final'),
+                                              ('progress', 'progress'), ('progress', 'same'), ('agent', 'same')])
 
     def test_codex_checks_database_and_metadata_before_showing_message(self):
         self.codex()
@@ -539,14 +628,30 @@ send({type:'chunk', index:1, revision:3, chunk:{type:'text-delta',index:1,text:'
 await new Promise(resolve => setTimeout(resolve, 250))
 console.log('ready')
 for await (const line of createInterface({input:process.stdin})) {
-  send({type:'end', index:2, revision:4, outcome:{kind:'committed', eventType:'assistant/message', seq:1}})
-  events.dispose()
-  break
+  if (line === 'commit') {
+    send({type:'end', index:2, revision:4, outcome:{kind:'committed', eventType:'assistant/message', seq:1}})
+    agent.status = 'idle'
+    events['agent/status']({agent})
+  } else if (line === 'retry') {
+    send({type:'start', turn:2, step:0, revision:5})
+    send({type:'chunk',index:0, revision:6, chunk:{type:'text-delta',index:0,text:'retrying'}})
+    await new Promise(resolve => setTimeout(resolve, 150))
+  } else if (line === 'fail') {
+    send({type:'end', index:1, revision:7, outcome:{kind:'committed', eventType:'assistant/attempt', seq:2}})
+  } else {
+    events.dispose()
+    break
+  }
+  console.log('done')
 }
 """
         with subprocess.Popen(['node', '--input-type=module', '-e', script, str(dsh_provider.PLUGIN),
                                str(self.provider.folder), SID], cwd=self.home, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, text=True) as host:
+            def command(name):
+                host.stdin.write(name + '\n')
+                host.stdin.flush()
+                self.assertEqual(host.stdout.readline().strip(), 'done')
             try:
                 self.assertEqual(host.stdout.readline().strip(), 'ready')
                 self.assertEqual(self.provider.report().get('session_id'), SID)
@@ -554,11 +659,18 @@ for await (const line of createInterface({input:process.stdin})) {
                 snap = self.read()
                 self.assertEqual(texts(snap), [('user', 'hi'), ('agent', 'verified')])
                 self.assertEqual(snap['turns'][-1]['state'], 'streaming')
+                command('commit')
+                self.assertEqual(texts(self.read()), texts(snap))
+                with self.file.open('ab') as handle:
+                    handle.write(lines(dsh_event('assistant/message', 1, turn=1, step=0,
+                                                 message=dict(content='verified!'))))
+                final = self.read()
+                self.assertEqual(texts(final), [('user', 'hi'), ('agent', 'verified!')])
+                self.assertEqual(snap['turns'][-1]['id'], final['turns'][-1]['id'])
+                command('retry')
+                self.assertEqual(texts(self.read())[-1], ('agent', 'retrying'))
+                command('fail')
+                self.assertEqual(texts(self.read()), texts(final))
             finally:
                 host.communicate('done\n', timeout=5)
-        self.assertEqual(texts(self.read()), [('user', 'hi')])
-        with self.file.open('ab') as handle:
-            handle.write(lines(dsh_event('assistant/message', 1, turn=1, step=0, message=dict(content='verified!'))))
-        final = self.read()
-        self.assertEqual(texts(final), [('user', 'hi'), ('agent', 'verified!')])
-        self.assertEqual(snap['turns'][-1]['id'], final['turns'][-1]['id'])
+        self.assertFalse((self.provider.folder / 'preview.json').exists())

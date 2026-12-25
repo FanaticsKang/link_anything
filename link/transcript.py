@@ -12,12 +12,13 @@ from weakref import WeakKeyDictionary
 
 from link.adapters.provider_hook import claude_path
 from link.terminal import session_uuid
-from link.transcript_decoder import TranscriptDecoder, _dsh_id, native_path
+from link.transcript_decoder import MAX_ROWS, ROUND_MARGIN, TranscriptDecoder, _dsh_id, native_path
 
 
 _CACHES = WeakKeyDictionary()
 _LOCK = threading.Lock()
 _MAX_LINE = 32 * 1024 * 1024
+_PAGE_BYTES = 2 * 1024**2 - 8192
 _DSH_FILE = re.compile(r'session(?:\.v(\d+))?\.jsonl(?:\.zstd)?')
 
 
@@ -186,7 +187,18 @@ def _load(cache, runtime, root, sid, generation, path, limit):
                     if version and int(version) != row.get('version'):
                         raise ValueError()
                 decoder.append(row)
-                decoder.trim()
+        if decoder.rebuild:
+            # Claude 分支可以回到正文缓存以外。仅按本次已验证文件中的行号重建，过滤废弃分支。
+            active = set(decoder.branch.values())
+            decoder = TranscriptDecoder(runtime, root, sid, decoder.capacity)
+            stream.seek(0)
+            for _, line in _plain_lines(stream, offset):
+                if not line.strip():
+                    continue
+                if decoder.line + 1 in active:
+                    decoder.append(json.loads(line))
+                else:
+                    decoder.line += 1
         cache.update(key=key, stamp=stamp, offset=offset, witness=_witness(stream, offset), decoder=decoder)
         return decoder
 
@@ -209,18 +221,31 @@ def _read(cache, runtime, root, sid, limit, version, provider=None):
         token = (cache['key'], cache['stamp'], cache['witness'], cache['offset'], limit, live)
         revision = hashlib.sha256(repr(token).encode()).hexdigest()[:24]
         result = dict(sid=sid, status='ready', reason='', usage=decoder.usage.copy(), version=revision)
-        # 页首回溯到提问，避免单独展示一轮中间的工具和片段。
+        # 短轮次可回溯到提问，长轮次的工具列表必须受条数和总字节数双重约束。
         rows = decoder.rows
-        page = []
+        page = [live] if live else []
+        size = len(json.dumps(page))
+        cutoff = min(limit + min(ROUND_MARGIN, limit // 2), MAX_ROWS)
+        oversize = clipped = False
         for row in reversed(rows.values()):
+            size += decoder.sizes[row['id']]
+            if size > _PAGE_BYTES or len(page) >= cutoff:
+                oversize, clipped = size > _PAGE_BYTES, True
+                break
             page.append(row)
             if len(page) >= limit and row['role'] == 'user':
                 break
-        result['more'] = bool(decoder.discarded) or len(page) < len(rows)
+        if decoder.discarded and page and (page[-1]['role'] != 'user' or limit >= MAX_ROWS):
+            clipped = True
+        result['more'] = not oversize and limit < MAX_ROWS and (
+            bool(decoder.discarded) or len(page) < len(rows) + bool(live))
+        if clipped:
+            result['reason'] = '本轮内容过长，仅展示最近记录，请回到原终端查看完整内容'
+            if limit > 1:
+                page = page[:limit - 1]
+                page.append(dict(id='history-limit', role='status', state='truncated', text=result['reason']))
         if version != revision:
             result['turns'] = [r.copy() for r in reversed(page)]
-            if live:
-                result['turns'].append(live)
         if not rows and not live:
             result.update(status='waiting', reason='等待当前会话的首条消息')
         return result

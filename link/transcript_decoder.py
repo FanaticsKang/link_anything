@@ -9,6 +9,11 @@ import re
 
 from link.providers import MODEL_ID
 
+MAX_CACHE_BYTES = 4 * 1024**2
+MAX_ROW_BYTES = 256 * 1024
+MAX_ROWS = 5000
+ROUND_MARGIN = 32
+
 
 def _object(value):
     return value if isinstance(value, dict) else {}
@@ -45,7 +50,7 @@ def _usage(data, **fields):
         if type(value) is int and value >= 0:
             result[key] = value
     for key, value in fields.items():
-        if (key == 'model' and isinstance(value, str) and value) or (type(value) is int and value >= 0):
+        if (key == 'model' and isinstance(value, str) and MODEL_ID.fullmatch(value)) or (type(value) is int and value >= 0):
             result[key] = value
     return result
 
@@ -105,36 +110,44 @@ class TranscriptDecoder:
         self.capacity = capacity
         self.discarded = 0
         self.rows = OrderedDict()
+        self.sizes = {}
+        self.total_bytes = 0
         self.usage = {}
         self.line = 0
         self.verified = False
         self.paginated = False
         self.turn = ''
-        self.last_message = None
+        self.pending = {'event_msg': {}, 'response_item': {}}
         self.branch = {}
+        self.rebuild = False
 
-    def trim(self):
-        # 只保留近期完整轮次。向上加载超过缓存时，再从已核验的原文件读取。
-        if len(self.rows) <= self.capacity * 2 or self.line % 64:
-            return
-        for count, row in enumerate(reversed(self.rows.values()), 1):
-            if count >= self.capacity and row['role'] == 'user':
-                break
-        discard = len(self.rows) - count
-        if discard <= 0:
-            return
-        for _ in range(discard):
-            self.rows.popitem(last=False)
-        self.discarded += discard
-        if self.branch:
-            self.branch = {uid: n for uid, n in self.branch.items() if n >= self.discarded}
+    def _discard(self, uid):
+        self.rows.pop(uid, None)
+        self.total_bytes -= self.sizes.pop(uid, 0)
+        for pending in self.pending.values():
+            pending.pop(uid, None)
+
+    def _store(self, uid, row):
+        # 以含转义的 JSON 大小做保守预算。工具更新和首次插入都必须核算。
+        if not isinstance(uid, str) or len(uid) > 1024:
+            raise ValueError()
+        size = len(json.dumps(row)) + 2
+        if size > MAX_ROW_BYTES:
+            row = dict(id=uid, role='status', state='truncated', text='单条记录过长，请回到原终端查看完整内容')
+            size = len(json.dumps(row)) + 2
+        self.rows[uid] = row
+        self.total_bytes += size - self.sizes.get(uid, 0)
+        self.sizes[uid] = size
+        while len(self.rows) > min(self.capacity + ROUND_MARGIN, MAX_ROWS) or self.total_bytes > MAX_CACHE_BYTES:
+            self._discard(next(iter(self.rows)))
+            self.discarded += 1
 
     def add(self, uid, role, text, **fields):
         if isinstance(text, str) and text.strip():
             if role == 'user' and uid not in self.rows and self.runtime != 'codex':
                 self.usage = {}
                 self.turn = uid
-            self.rows[uid] = dict(id=uid, role=role, text=text, **fields)
+            self._store(uid, dict(id=uid, role=role, text=text, **fields))
 
     def status(self, uid, state):
         text = {'interrupted': '本轮已中止', 'completed': '本轮已完成', 'compacted': '上下文已压缩',
@@ -154,7 +167,7 @@ class TranscriptDecoder:
             return
         uid = 'plan:' + self.turn
         if not tasks:
-            self.rows.pop(uid, None)
+            self._discard(uid)
             return
         lines = []
         for task in tasks:
@@ -173,8 +186,9 @@ class TranscriptDecoder:
         if not isinstance(call_id, str) or not call_id:
             return
         uid = 'tool:' + call_id
-        row = self.rows.setdefault(uid, dict(id=uid, role='tool', call_id=call_id,
-                                             name='', text='', output='', patch=''))
+        row = self.rows.get(uid, dict(id=uid, role='tool', call_id=call_id, name='', text='', output='', patch=''))
+        if row.get('state') == 'truncated':
+            return
         if isinstance(name, str) and name:
             row['name'] = name
         if args is not None:
@@ -188,6 +202,7 @@ class TranscriptDecoder:
         if fields.get('error') is True:
             fields['error'] = '工具调用失败'
         row.update({key: value for key, value in fields.items() if isinstance(value, (str, bool, int))})
+        self._store(uid, row)
 
     def append(self, record):
         self.line += 1
@@ -228,15 +243,14 @@ class TranscriptDecoder:
             return
         uid = row.get('uuid') or f'claude:{self.line}'
         parent = row.get('parentUuid')
-        if row.get('subtype') == 'compact_boundary':
-            self.branch.clear()
-        # 恢复后可能从旧节点分叉。仅在明确给出已见父节点时丢弃旧分支。
-        if uid not in self.branch and parent in self.branch:
+        # 正文淘汰后仍保留当前分支的标识和原文件行号，分叉时只重放有效祖先。
+        if not isinstance(uid, str) or len(uid) > 128 or len(self.branch) >= 131072:
+            raise ValueError()
+        if row.get('subtype') != 'compact_boundary' and uid not in self.branch and parent in self.branch:
             while next(reversed(self.branch)) != parent:
-                _, size = self.branch.popitem()
-                while self.discarded + len(self.rows) > size:
-                    self.rows.popitem()
-        self.branch.setdefault(uid, self.discarded + len(self.rows))
+                self.branch.popitem()
+                self.rebuild = True
+        self.branch[uid] = self.line
         if role == 'system':
             state = {'compact_boundary': 'compacted', 'resume': 'resumed'}.get(row.get('subtype'))
             if state:
@@ -288,20 +302,34 @@ class TranscriptDecoder:
     def codex_message(self, source, data, role, text):
         if not text.strip():
             return
-        uid = str(data.get('id') or f'codex:{self.line}')
-        phase = data.get('phase')
+        explicit = data.get('id') or data.get('message_id')
+        phase = data.get('phase') or ''
         visible = 'progress' if phase == 'commentary' else role
-        # 老版本顺序不固定。只有不同来源且尚未配对的同一条记录才能合并。
-        if self.last_message:
-            previous, channel, actor, turn = self.last_message
-            old = self.rows.get(previous)
-            if old and actor == role and channel != source and old['text'] == text and turn == self.turn:
-                if phase:
-                    old['role'] = visible
-                self.last_message = None
-                return
+        if not isinstance(phase, str) or len(phase) > 64 or not isinstance(self.turn, str) or len(self.turn) > 256:
+            raise ValueError()
+        uid = f'codex:{self.turn}:{role}:{phase}:{explicit}' if explicit else f'codex:{self.line}'
+        if source not in self.pending:
+            self.add(uid, visible, text)
+            return
+        # 两路可能各自成批到达。先找同一消息标识，至少一方缺标识时按轮次、角色和阶段逐个配对。
+        other = self.pending['response_item' if source == 'event_msg' else 'event_msg']
+        match = None
+        for key, (turn, actor, stage, native) in other.items():
+            if turn != self.turn or role != actor or (phase and stage and phase != stage):
+                continue
+            if explicit and native:
+                if explicit == native:
+                    match = key
+                    break
+            elif not match and self.rows[key]['text'] == text:
+                match = key
+        if match:
+            del other[match]
+            old = self.rows[match]
+            self.add(match, visible if phase else old['role'], text if source == 'response_item' else old['text'])
+            return
         self.add(uid, visible, text)
-        self.last_message = (uid, source, role, self.turn)
+        self.pending[source][uid] = self.turn, role, phase, explicit
 
     def codex(self, row):
         source = row['type']
@@ -309,7 +337,7 @@ class TranscriptDecoder:
         if data.get('thread_id', self.sid) != self.sid:
             raise ValueError()
         if source == 'turn_context':
-            if isinstance(data.get('model'), str):
+            if isinstance(data.get('model'), str) and MODEL_ID.fullmatch(data['model']):
                 self.usage['model'] = data['model']
             return
         if source == 'compacted':
@@ -325,7 +353,8 @@ class TranscriptDecoder:
             kind = data.get('type')
         if kind == 'task_started':
             self.turn = data.get('turn_id') or str(self.line)
-            self.last_message = None
+            for pending in self.pending.values():
+                pending.clear()
             self.usage = _usage({}, context_window=data.get('model_context_window'))
             return
         if kind in ('model_reroute', 'model_rerouted'):
@@ -365,7 +394,6 @@ class TranscriptDecoder:
         if state:
             turn = data.get('turn_id') or self.turn
             self.status(f'codex:{turn}:{state}' if turn or state == 'compacted' else uid, state)
-            self.last_message = None
             return
         if kind == 'reasoning':
             self.add(uid, 'progress', _text(data.get('summary')))
