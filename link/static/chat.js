@@ -163,6 +163,15 @@ function chat_turns(chat, lines) {
 function terminal_menu(lines) {
   const tail = lines.slice(-6);
   const last = tail.findLast(line=>line.trim()) || '';
+  // 部分信任菜单没有按键说明。要求尾部连续选项且有选中标记，单独的编号提问仍能发送。
+  let count = 0, selected = false;
+  for (let i=lines.length-1; i>=0; i--) {
+    if (!lines[i].trim()) continue;
+    const option = lines[i].match(/^\s*([›❯]?)\s*\d+[.)]\s+\S/);
+    if (!option) break;
+    selected ||= !!option[1];
+    if (++count>=2 && selected) return true;
+  }
   return /[[(]\s*y(?:es)?\s*\/\s*n(?:o)?\s*[\])]\s*[:：]?\s*$|(?:trust (?:this|the)|是否信任).*[?？]|(?:sign in|log in|登录).*(?:continue|继续)/i.test(last) ||
     tail.some(line=>/\bEnter\b.*\bEsc\b|\bEsc\b.*\bEnter\b|\bEnter to confirm\b/i.test(line));
 }
@@ -421,6 +430,8 @@ async function confirm_paste(screen, text) {
     if (terminal_menu(rows)) return false;
     const prompt = rows.findLastIndex(line => /^\s*›/.test(line));
     if (prompt<0) return false;
+    if (/^\s*›\s*\d+[.)]\s/.test(rows[prompt]) &&
+        !expected.startsWith(rows[prompt].trimStart().slice(1).replace(/\s/g,''))) return false;
     const echo = rows.slice(prompt).join('').replace(/\s/g, '').slice(1);
     return echo.startsWith(expected) || /^\[Pasted(?:Content|text)/i.test(echo);
   };

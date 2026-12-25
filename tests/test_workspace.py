@@ -1311,6 +1311,11 @@ input()
         self.assertFalse(self.js('!!active_screen.menu'))
         self.js("confirm_paste(active_screen,'1. 请检查日志').then(value=>window.paste_confirmed=value)")
         self.wait('window.paste_confirmed === true', timeout=2)
+        self.show_cli_panel('Do you trust this directory?\n› 1. Yes\n  2. No')
+        self.wait("cli_rows(active_screen)[1].includes('Yes')")
+        self.assertTrue(self.js('!!active_screen.menu'))
+        self.assertTrue(self.js("$('compose').disabled"))
+        self.assertEqual(self.js("active_screen.queue.seq"),0)
 
     def show_cli_panel(self, text):
         self.js(r"active_screen.term.write('\x1b[2J\x1b[H'+" + json.dumps(text.replace('\n', '\r\n'))
