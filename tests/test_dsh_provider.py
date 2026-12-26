@@ -185,6 +185,8 @@ class DshProviderTests(unittest.TestCase):
             rows = dsh_provider.catalog()
             self.assertEqual([(row['id'], row['models']) for row in rows], [('first', ['common'])])
             self.assertNotIn('private-credential', repr(rows))
+            with patch('link.adapters.dsh_provider.subprocess.run', side_effect=AssertionError('cache miss')):
+                self.assertEqual(rows, dsh_provider.catalog())
             provider['baseURL'] = 'http://127.0.0.1:2/v1'
             config.write_text(json.dumps(data), encoding='utf-8')
             self.assertNotEqual(rows[0]['stamp'], dsh_provider.catalog()[0]['stamp'])

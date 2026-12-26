@@ -440,6 +440,330 @@ class TestWorkspacePage(UiChromeCase):
         # 页面用例默认模拟账户额度不可读，绝不读取测试机上的真实账号。
         self.account_quota = self.enterContext(patch.object(codex, 'read_quota', return_value=''))
 
+    def test_typing_and_queue_before_terminal_is_ready(self):
+        self.open_project()
+        self.js("""window.original_open = api; window.inputs = [];
+            api = async (path, body) => {
+              if (path === 'terminal/open') await new Promise(done => window.finish_open = done);
+              if (path === 'terminal/input') inputs.push(body.data);
+              return original_open(path,body);
+            }""")
+        script = r"""
+print('\x1b[?2004hREADY\n  ╭──────────────────╮\n  ⌸ ❯                ⛶\n  ╰──────────────────╯\x1b[3;7H',end='',flush=True)
+line = input()
+print('\x1b[2J\x1b[HRECEIVED',repr(line),flush=True)
+input()
+"""
+        with patch('link.terminal.launch_argv', return_value=[sys.executable, '-u', '-c', script]):
+            self.click('[data-runtime=dsh]')
+            self.wait("!!window.finish_open")
+            self.assertTrue(self.js("$('compose').checkVisibility() && !$('compose').disabled"))
+            self.js("$('compose').value='early'; $('compose').dispatchEvent(new Event('input'))")
+            self.click('#send')
+            self.assertIn('early', self.js("$('pending-list').innerText"))
+            self.js("finish_open()")
+            # ConPTY 可能先询问终端属性和焦点，打印的前缀和消息也可能分两帧到达。
+            self.wait("""active_screen?.term && active_screen.queue.seq===inputs.length &&
+                document.querySelector('.xterm-rows').textContent.includes("RECEIVED 'early'")""")
+            data = self.js('inputs')
+            self.assertIn(data[:-2], [[], ['\x1b[?1;2c', '\x1b[O']])
+            self.assertEqual(data[-2:], ['\x1b[200~early\x1b[201~', '\r'])
+
+    def test_background_models_and_quota_without_prompt(self):
+        self.start_chat("print('READY');input()")
+        self.js("""state.catalog = {codex:[{id:'default',provider:'openai',model:'base',
+            models:['base','other'],quota:'5 小时 剩余 73%',at:Date.now()}]};
+            render_chat(active_screen)""")
+        self.assertFalse(self.js("$('model').disabled"))
+        self.click('#model')
+        self.assertIn('other', self.js("$('model-options').innerText"))
+        self.assertIn('73%', self.js("$('quota').innerText"))
+        self.click('#close-model')
+        self.assertTrue(self.js("$('model-panel').hidden"))
+        self.assertEqual(self.js("active_screen.queue.seq"), 0)
+
+    def test_cached_codex_model_matches_live_row_before_selecting(self):
+        self.start_chat(r"""
+import msvcrt
+def show(text, cursor):
+    print('\x1b[?2004h\x1b[2J\x1b[HREADY\n'+text+'\x1b['+cursor+'H',end='',flush=True)
+def expect(keys):
+    for ch in keys:
+        assert msvcrt.getwch()==ch
+show('› Ask Codex to do anything\n\n  Model A · project','2;3')
+expect('/model')
+show('› /model\n\n  Model A · project','2;9')
+expect('\r')
+show('Select Model\n› 1. Model A (current)\n  2. Model B\nenter select · s session · esc back','3;1')
+expect('\xe0P')
+show('Select Model\n  1. Model A (current)\n› 2. Model B\nenter select · s session · esc back','4;1')
+expect('s')
+show('› Ask Codex to do anything\n\n  Model B · project','2;3')
+input()
+""")
+        self.wait("active_screen.control_prompt===''")
+        self.js("""state.catalog={codex:[{id:'default',model:'model-a',models:['model-b','model-a']}]};
+            render_chat(active_screen)""")
+        self.click('#model')
+        self.click('#model-options button')
+        self.wait("$('model-name').textContent==='Model B' && !active_screen.controlling")
+        self.assertEqual(self.texts('.chat-user'), [])
+
+    def test_preselect_codex_model_before_launch_and_dispatch_after_confirmation(self):
+        from link.model_catalog import Catalog
+        self.open_project()
+        self.server.model_catalog = Catalog()
+        self.server.model_catalog._rows = {'codex':[dict(id='default',model='model-a',stamp='x',
+                                                         models=['model-a','model-b','model-c'])]}
+        self.js("""window.original_api = api; window.inputs=[];
+            api=async(path,body)=>{
+                if(path==='terminal/open') await new Promise(done=>window.complete_open=done);
+                if(path==='terminal/input') inputs.push(body.data);
+                if(path==='terminal/input' && body.data.endsWith('[B'))
+                    await new Promise(done=>window.resume_move=done);
+                return original_api(path,body);
+            }; run_action(refresh)""")
+        self.wait("!!state.catalog")
+        script = r"""
+import msvcrt, pathlib, time
+def show(text, cursor):
+    print('\x1b[?2004h\x1b[2J\x1b[HREADY\n'+text+'\x1b['+cursor+'H',end='',flush=True)
+def expect(keys):
+    for ch in keys:
+        assert msvcrt.getwch()==ch
+print('LOADING',flush=True)
+while not pathlib.Path('allow').exists():
+    time.sleep(.02)
+show('› Ask Codex to do anything\n\n  Model A · project','2;3')
+expect('/model')
+show('› /model\n\n  Model A · project','2;9')
+expect('\r')
+show('Select Model\n› 1. Model A\n  2. Model B\n↓\nenter select · esc back','3;1')
+expect('\xe0P\xe0P')
+show('Select Model\n↑\n  2. Model B\n› 3. Model C\nenter select · esc back','5;1')
+expect('\r')
+show('Select Reasoning Level for Model C\n› 1. Medium (default)\nenter select · s session · esc back','3;1')
+expect('s')
+show('› Ask Codex to do anything\n\n  Model C · project','2;3')
+expect('hello')
+show('› hello\n\n  Model C · project','2;8')
+expect('\r')
+print('\x1b[2J\x1b[HRECEIVED',flush=True)
+input()
+"""
+        with patch('link.terminal.launch_argv',return_value=[sys.executable,'-u','-c',script]):
+            self.click('[data-runtime=codex]')
+            self.click('#model')
+            self.assertFalse(self.js("$('model-options').children[1].disabled"))
+            self.click('#model-options button:nth-child(2)')
+            self.assertIn('model-b', self.js("$('model-name').textContent"))
+            self.js('complete_open()')
+            self.wait("active_screen?.writable && $('screen').textContent.includes('LOADING')")
+            self.click('#model')
+            self.click('#model-options button:nth-child(3)')
+            self.assertIn('model-c',self.js("$('model-name').textContent"))
+            self.js("$('compose').value='hello'; $('compose').dispatchEvent(new Event('input'))")
+            self.click('#send')
+            self.assertEqual(self.js("inputs.filter(i=>i.includes('hello') || i.includes('/model'))"), [])
+            (Path(self._tmp.name)/'allow').touch()
+            self.wait("!!window.resume_move")
+            self.assertTrue(self.js("!$('compose').disabled && !$('compose').readOnly && $('model-panel').hidden"))
+            self.assertIn('hello', self.js("$('pending-list').innerText"))
+            self.js('resume_move()')
+            self.wait("$('screen').textContent.includes('RECEIVED')")
+            self.assertEqual(self.js("inputs.filter(i=>i.includes('hello') || i.includes('/model'))"), ['/model','hello'])
+            self.assertEqual(self.js("$('model-name').textContent"), 'Model C')
+
+    def test_preselection_cancel_and_changed_catalog_preserve_queued_message(self):
+        from link.model_catalog import Catalog
+        self.open_project()
+        self.server.model_catalog = Catalog()
+        self.server.model_catalog._rows = {'codex':[dict(id='default',model='base',stamp='one',models=['base','other'])]}
+        self.js("""window.initial_api = api; window.sent=[];
+            api=async(path,body)=>{
+              if(path==='terminal/open') await new Promise(done=>window.finish_launch=done);
+              if(path==='terminal/input') sent.push(body.data);
+              return initial_api(path,body);
+            }; run_action(refresh)""")
+        self.wait("!!state.catalog")
+        script = r"""print('\x1b[?2004hREADY\n› Ask Codex to do anything\n\n  base · project\x1b[2;3H',end='',flush=True); input()"""
+        with patch('link.terminal.launch_argv',return_value=[sys.executable,'-u','-c',script]):
+            self.click('[data-runtime=codex]')
+            self.click('#model')
+            self.click('#model-options button:nth-child(2)')
+            self.click('#model')
+            self.click('#model-nav button')
+            self.assertEqual(self.js("$('model-name').textContent"),'base')
+            self.click('#model')
+            self.click('#model-options button:nth-child(2)')
+            self.js("$('compose').value='keep me'; $('compose').dispatchEvent(new Event('input'))")
+            self.click('#send')
+            self.server.model_catalog._rows['codex'][0]['stamp'] = 'two'
+            self.js('run_action(refresh)')
+            self.wait("state.catalog.codex[0].stamp==='two'")
+            self.js('finish_launch()')
+            self.wait("active_screen?.writable && $('compose').value==='keep me'")
+            self.assertEqual(self.js("sent.filter(x=>x.includes('keep me') || x.includes('/model'))"), [])
+            self.assertIn('未发送',self.js("$('toast').innerText"))
+
+    def test_independent_preselect_before_first_native_id(self):
+        from link.model_catalog import Catalog
+        self.open_project()
+        script = str(Path(__file__).with_name('structured_fixture.py').resolve())
+        with patch('link.terminal.launch_argv',return_value=[sys.executable,'-I',script,'codex']), \
+                patch.dict('os.environ',{'CODEX_HOME':self._tmp.name}):
+            (Path(self._tmp.name)/'models_cache.json').write_text('{"models":[{"slug":"new-model"}]}')
+            self.server.model_catalog = Catalog()
+            self.server.model_catalog.refresh('codex')
+            self.js("""window.original_native=native_request; window.started=false;
+              native_request=async(action,body)=>{
+                if(action==='open' && !started){
+                  window.started=true;
+                  await new Promise(done=>window.release_native=done);
+                }
+                return original_native(action,body);
+              }; run_action(refresh)""")
+            self.wait("!!state.catalog")
+            self.click('[data-independent=codex]')
+            self.wait('!!window.release_native')
+            self.click('#model')
+            self.click('#model-options button')
+            self.js("$('compose').value='first'; $('compose').dispatchEvent(new Event('input'))")
+            self.click('#send')
+            self.js('release_native()')
+            self.wait("active_screen?.native?.model==='new-model' && $('transcript').innerText.includes('好的！')")
+            self.assertEqual(self.texts('.chat-user .message-body'), ['first'])
+            self.assertEqual(self.js('native_chats.size'),1)
+
+    def test_preselect_claude_model_waits_for_prompt_and_keeps_draft(self):
+        from link.model_catalog import Catalog
+        self.open_project()
+        self.server.model_catalog = Catalog()
+        self.server.model_catalog._rows = {'claude':[dict(id='default',model='base',stamp='local',
+                                                          custom=True,models=['base','other'])]}
+        self.js("""window.original_api=api; api=async(path,body)=>{
+          if(path==='terminal/open') await new Promise(done=>window.complete_open=done);
+          return original_api(path,body);
+        }; run_action(refresh)""")
+        self.wait('!!state.catalog')
+        script = r"""
+import msvcrt
+def show(text):
+    print('\x1b[?2004h\x1b[2J\x1b[H────────\n❯ '+text+'\n────────\x1b[2;'+str(3+len(text))+'H',end='',flush=True)
+show('')
+for ch in '/model other':
+    assert msvcrt.getwch()==ch
+show('/model other')
+assert msvcrt.getwch()=='\r'
+print('\x1b[2J\x1b[H  ⎿  Set model to other\n────────\n❯\n────────\x1b[3;3H',end='',flush=True)
+input()
+"""
+        with patch('link.terminal.launch_argv',return_value=[sys.executable,'-u','-c',script]):
+            self.click('[data-runtime=claude]')
+            self.js("$('compose').value='draft'; $('compose').dispatchEvent(new Event('input'))")
+            self.click('#model')
+            self.click('#model-options button:nth-child(2)')
+            self.assertIn('/model other',self.js("$('fields').innerText"))
+            self.click('#apply')
+            self.wait("$('model-name').innerText==='other'")
+            self.js('complete_open()')
+            self.wait("active_screen?.queue.chat.model==='other' && !active_screen.queue.chat.wanted_model")
+            self.assertEqual(self.js("$('compose').value"),'draft')
+            self.assertEqual(self.texts('.chat-user'), [])
+
+    def test_early_draft_preserved_on_failed_start(self):
+        self.open_project()
+        self.js("""api = () => new Promise((resolve,reject)=>{
+          window.abort_start = ()=>reject(new Error('launch failed'));
+        })""")
+        self.click('[data-runtime=codex]')
+        self.js("$('compose').value='keep'; $('compose').dispatchEvent(new Event('input'))")
+        self.click('#send')
+        self.js('abort_start()')
+        self.wait("$('tools').innerText.includes('重试')")
+        self.assertEqual(self.js("$('compose').value"), 'keep')
+        self.assertTrue(self.js("$('send').disabled && !$('compose').disabled"))
+
+    def test_late_open_keeps_focus_and_draft_on_original_tab(self):
+        self.open_project()
+        self.js("""window.before_start=api;
+            api=async(path,body)=>{
+              if (path==='terminal/open') await new Promise(done=>window.release_start=done);
+              return before_start(path,body);
+            }""")
+        with patch('link.terminal.launch_argv', return_value=[sys.executable,'-u','-c',"print('READY');input()"]):
+            self.click('[data-runtime=codex]')
+            self.js("$('compose').value='original'; $('compose').dispatchEvent(new Event('input'))")
+            self.click('.new')
+            self.js('release_start()')
+            self.wait('!opening && state.terminals.length===1')
+            self.assertTrue(self.js("!current && $('start').checkVisibility()"))
+            self.click('.leaf.codex')
+            self.wait("active_screen?.writable && $('compose').value==='original'")
+            self.assertEqual(self.js('tabs.length'), 1)
+
+    def test_dsh_background_balance_is_labeled_separately(self):
+        self.start_chat("print('READY');input()", 'dsh')
+        self.js("""state.catalog={dsh:[
+            {id:'default',model:'custom',label:'Local',models:['custom']},
+            {id:'deepseek-official',model:'flash',label:'DeepSeek API',models:['flash'],quota:'余额 ¥42'}]};
+            render_chat(active_screen)""")
+        self.assertIn('DeepSeek',self.js("$('quota').innerText"))
+        self.click('#quota')
+        self.assertIn('DeepSeek API · 余额 ¥42', self.js("$('model-options').innerText"))
+        self.assertIn('Local（当前） · 未提供额度接口', self.js("$('model-options').innerText"))
+
+    def test_claude_proxy_model_needs_confirmed_echo(self):
+        self.start_chat(r"""
+import msvcrt
+def prompt(text):
+    print('\x1b[?2004h\x1b[2J\x1b[HREADY\n────────\n❯ ' + text + '\n────────\x1b[3;' +
+          str(3+len(text))+'H',end='',flush=True)
+prompt('')
+name='/model other'
+for ch in name:
+    assert msvcrt.getwch()==ch
+prompt(name)
+assert msvcrt.getwch()=='\r'
+print('\x1b[2J\x1b[HREADY\n  ⎿  Set model to other\n────────\n❯\n────────\x1b[4;3H',end='',flush=True)
+input()
+""", 'claude')
+        self.js("""state.catalog={claude:[{id:'default',model:'base',models:['base','other'],custom:true}]};
+            render_chat(active_screen)""")
+        self.click('#model')
+        self.click('#model-options button:nth-child(2)')
+        self.wait("$('dialog').open")
+        self.assertIn('/model other',self.js("$('fields').innerText"))
+        self.click('#apply')
+        self.wait("$('model-name').textContent==='other' && !active_screen.controlling")
+        self.assertEqual(self.texts('.chat-user'), [])
+
+    def test_early_submit_waits_for_cli_after_process_spawn(self):
+        from link.model_catalog import Catalog
+        self.open_project()
+        self.server.model_catalog = Catalog()
+        self.js('run_action(refresh)')
+        self.wait('!!state.catalog')
+        script = r"""
+import pathlib,time
+print('LOADING',flush=True)
+while not pathlib.Path('allow').exists():
+    time.sleep(.02)
+print('\x1b[?2004h\x1b[2J\x1b[H────────\n❯\n────────\x1b[2;3H',end='',flush=True)
+print('\x1b[2J\x1b[HRECEIVED',repr(input()),flush=True)
+input()
+"""
+        with patch('link.terminal.launch_argv', return_value=[sys.executable, '-u', '-c', script]):
+            self.click('[data-runtime=claude]')
+            self.wait("active_screen?.writable && $('screen').textContent.includes('LOADING')")
+            self.js("$('compose').value='wait'; $('compose').dispatchEvent(new Event('input'))")
+            self.click('#send')
+            self.wait("$('pending-list').innerText.includes('wait')",timeout=2)
+            self.assertEqual(self.js("active_screen.queue.seq"), 0)
+            (Path(self._tmp.name) / 'allow').touch()
+            self.wait("$('screen').textContent.includes('RECEIVED')")
+            self.assertIn('wait', self.js("$('screen').textContent"))
+
     def test_provider_menu(self):
         self.open_project()
         self.assertEqual(len(self.texts('[data-provider]')), 3)
@@ -705,6 +1029,57 @@ print('\x1b[2J\x1b[HClosed')
             self.wait("document.querySelector('.xterm-rows').textContent.includes('READY')")
         self.assertTrue(self.js("document.querySelector('#compose')?.checkVisibility() === true"))
         self.wait("!$('compose').disabled")
+
+    def test_independent_claude_uses_shared_views_and_resumes_same_session(self):
+        from link import providers
+        self.open_project()
+        root = Path(self._tmp.name)
+        (root / 'settings.json').write_text('{"model":"claude-test"}', encoding='utf-8')
+        self.enterContext(patch.dict('os.environ', CLAUDE_CONFIG_DIR=str(root)))
+        self.enterContext(patch.dict('os.environ', TEST_ROUTE=providers.catalog('claude')[0]['route']))
+        script = str(Path(__file__).with_name('structured_fixture.py').resolve())
+        with patch('link.terminal.launch_argv', return_value=[sys.executable, '-I', script, 'claude']):
+            self.click('[data-independent=claude]')
+            self.wait("active_screen?.native && active_screen.writable")
+        sid = self.js("active_screen.native.sid")
+        self.assertTrue(self.js("$('views').checkVisibility() && $('show-chat').getAttribute('aria-pressed')==='true'"))
+        self.assertTrue(self.js("$('show-terminal').disabled && $('show-terminal').title.includes('首轮')"))
+        self.js("$('compose').value='hello'; $('compose').dispatchEvent(new Event('input'))")
+        self.click('#send')
+        self.wait("!!active_screen.native.card")
+        self.assertTrue(self.js("$('show-terminal').disabled"))
+        self.click('#request-card button')
+        self.wait("active_screen.native.capabilities.resume && !$('show-terminal').disabled")
+        self.assertNotIn('转到终端', self.js("$('tools').innerText"))
+        self.js("$('compose').value='draft'; $('compose').dispatchEvent(new Event('input'))")
+        self.click('#show-terminal')
+        self.wait("$('dialog').open")
+        self.click('#cancel')
+        self.assertEqual(self.js("active_screen.native.sid"), sid)
+        self.assertEqual(self.server.terminals.list_terminals(), [])
+        # 模拟 Claude 终端插件报告从 --resume 恢复的原会话，走完整的身份和供应商校验。
+        cli = [sys.executable, '-u', '-c', """
+import json, os, sys
+from pathlib import Path
+folder = Path(sys.argv[sys.argv.index('--plugin-dir') + 1])
+record = dict(session_id=sys.argv[sys.argv.index('--resume') + 1], source='resume',
+              route=os.environ['TEST_ROUTE'], model='claude-test', busy=False)
+(folder / 'status.json').write_text(json.dumps(record), encoding='utf-8')
+print('READY')
+input()
+"""]
+        with patch('link.terminal.launch_argv', return_value=cli):
+            self.click('#show-terminal')
+            self.click('#apply')
+            self.wait("active_screen?.term && active_screen.writable && !$('dialog').open")
+        self.assertEqual(self.server.terminals._get(self.js("current")).resume_id, sid)
+        self.assertTrue(self.js("$('show-terminal').getAttribute('aria-pressed')==='true' && !$('screen').inert"))
+        self.click('#show-chat')
+        self.assertEqual(self.js("$('compose').value"), 'draft')
+        self.assertTrue(self.js("$('transcript').innerText.includes('Hi!')"))
+        self.click('#show-terminal')
+        self.assertTrue(self.js("!$('screen').inert && !$('dialog').open && !native_chats.size"))
+        self.assertEqual(len(self.server.terminals.list_terminals()), 1)
 
     def test_independent_codex_roundtrip_with_permission_and_reload(self):
         self.open_project()
@@ -1419,6 +1794,31 @@ input()
         self.show_cli_panel('  ● Example\n   DeepSeek 余额 ¥88.88 · 可用\n   More text\n   End\n   Answer' + box)
         self.wait("$('transcript').innerText.includes('Answer')")
         self.assertNotIn('88.88', self.js("$('quota').innerText"))
+
+    def test_codex_model_receipts_and_local_shortcut_stay_in_terminal(self):
+        self.start_chat("print('READY');input()")
+        first = 'Model changed to gpt-6.1-sol low for this session only'
+        second = 'Model changed to gpt-6.2-sol high for this session only'
+        shortcut = '  Local  ctrl+x b cycle'
+        self.show_cli_panel('\x1b[?2004h• ' + first + '\n• ' + second + '\n' + shortcut +
+                            '\n› Ask Codex to do anything\n\n  GPT-6.2 Sol high · project\x1b[4;3H')
+        self.wait("$('model-name').textContent==='GPT-6.2 Sol'")
+        self.assertEqual(self.texts('.chat-agent'), [])
+        self.assertEqual(self.texts('.chat-user'), [])
+        raw = self.js("cli_rows(active_screen)")
+        self.assertIn('• ' + first, raw)
+        self.assertIn('• ' + second, raw)
+        self.assertIn(shortcut, raw)
+
+        # 用户引用、正文和围栏代码即使包含相同字样也要保留。
+        self.show_cli_panel('› ' + first + '\n• Local  ctrl+x b cycle is a shortcut\n'
+                            '  ~~~text\n' + second + '\n' + shortcut + '\n  ~~~\n• ' + first + '\n' + shortcut)
+        self.wait("$('transcript').textContent.includes('is a shortcut')")
+        self.assertEqual(self.texts('.chat-user .message-body'), [first])
+        answer = self.js("document.querySelector('.chat-agent .message-body').textContent")
+        self.assertIn(second, answer)
+        self.assertNotIn(first, answer)
+        self.assertEqual(answer.count('ctrl+x b cycle'), 2)
 
     def test_chat_filters_redrawn_cli_prompt(self):
         self.start_chat(r"""

@@ -686,8 +686,9 @@ class TestRun(_TrayCase):
         self.assertNotIn('#token=', self.log_text())
 
     def test_native_tray_opens_workspace_without_legacy_resume(self):
-        with mock.patch.dict('os.environ', LINK_WORKSPACE='1'):
+        with mock.patch.dict('os.environ', LINK_WORKSPACE='1'), mock.patch('link.model_catalog.Catalog') as catalog:
             self.assertEqual(self.run_tray(), 0)
+        catalog.return_value.start.assert_called_once_with()
         self.open_browser.assert_called_once_with(self.servers[0].workspace_url)
         self.resume.assert_not_called()
         self.assertNotIn('#token=', self.log_text())

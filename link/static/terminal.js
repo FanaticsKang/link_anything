@@ -86,8 +86,16 @@ function sync_queues(terminals) {
     if (item.exited || item.read_only || item.switching) freeze_screen(queue);
     // dsh 原地切换供应商时进程代次可能保持不变。
     const provider = item.selection?.provider;
+    const wanted = queue.chat.wanted_model;
+    if (item.runtime==='dsh' && wanted?.request && item.request_id===wanted.request && !item.switching) {
+      if (item.switch_state==='success' && item.verified && item.selection?.stamp===wanted.stamp &&
+          item.selection.model===wanted.model) {
+        queue.chat.model = wanted.model;
+        queue.chat.wanted_model = null;
+      } else model_failed(queue,item.switch_message || 'dsh 未确认所选模型');
+    }
     if (item.runtime !== 'dsh' || !provider || provider === queue.provider) continue;
-    if (queue.chat.outbox?.length) retire_chat(queue, item);
+    if (queue.provider && !wanted && queue.chat.outbox?.length) retire_chat(queue, item);
     queue.provider = provider;
     queue.chat.quota = '';
     queue.chat.quota_due = undefined;
@@ -210,6 +218,7 @@ async function read_output(screen) {
       queue.seq = Math.max(queue.seq, res.seq);
       // 等待读取或重绘期间可能已主动冻结，旧响应不能恢复写权限。
       screen.writable = queue.writable = writable && !screen.locked && generation === queue.generation;
+      queue.chat.connecting = false;
       screen.term.options.disableStdin = !screen.writable;
       terminal_status(screen, res);
       if (res.exited) return;

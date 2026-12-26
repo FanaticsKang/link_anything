@@ -88,7 +88,11 @@ function chat_lines(screen) {
       result.push(line);
       continue;
     }
-    if (runtime === 'claude' && (/^❯\s*\/model$/.test(line) && /^\s*⎿\s*Set model to /i.test(lines[i + 1]) ||
+    // Codex 会把模型回执和快捷键写入滚动历史。仅跳过完整状态行，保留用户输入和代码示例。
+    if (runtime === 'codex' && (
+      /^\s*(?:•\s+)?Model changed to [\w./:+-]+(?: (?:\w+|extra high))? for this session only\.?\s*$/i.test(line) ||
+      /^\s*Local\s+ctrl\+x\s+b\s+cycle\s*$/i.test(line))) continue;
+    if (runtime === 'claude' && (/^❯\s*\/model(?: \S+)?$/.test(line) && /^\s*⎿\s*Set model to /i.test(lines[i + 1]) ||
         /^❯\s*\/usage$/.test(line) && /^\s*⎿\s*Settings dialog dismissed\s*$/i.test(lines[i + 1]))) {
       // 旧版定时器留下的完整菜单回执。手动提交另有独立的本地记录。
       const index = manual.indexOf(line.slice(1).trim());
@@ -189,6 +193,7 @@ function apply_record(screen, data) {
     chat.sent = [];
     chat.preferences = Object.create(null);
     chat.model = '';
+    chat.wanted_model = null;
     chat.waiting = false;
     screen.control_prompt = undefined;
     screen.question = screen.panel = null;
@@ -298,9 +303,10 @@ function render_chat(screen) {
     while (visible.length && !visible.at(-1).trim()) visible.pop();
     screen.busy = !screen.exited && (chat.reported_busy ||
       visible.slice(-10).some(row => /\besc (?:to (?:interrupt|stop)|中断|停止)/i.test(row)));
-    render_models(screen);
+    // 先解析原生菜单，再由 update_composer 按最新的授权状态更新模型控件。
+    render_models(screen, true);
     if (screen.panel || screen.controlling) {
-      screen.menu = !!screen.panel;
+      screen.menu = !!screen.panel && !buffer_model_input(screen);
       update_composer(screen);
       return;
     }
@@ -330,21 +336,32 @@ function schedule_chat(screen) {
   }, 80);
 }
 
+// 自动操作模型菜单时，输入只进入本地队列，不能把文字发给原生菜单。
+function buffer_model_input(screen) {
+  return !screen.independent && screen.queue.chat.wanted_model?.applying &&
+    (screen.controlling || !!screen.panel?.options);
+}
+
 function update_composer(screen) {
   if (screen !== active_screen) return;
   const chat = screen.queue.chat;
   const input = $('compose');
-  if (!screen.independent) update_model_controls(screen);
-  input.disabled = !screen.writable || screen.locked || !!chat.detached || !!screen.menu || !!screen.controlling;
+  const reason = screen.independent ? terminal_handoff_reason(screen) : '';
+  $('show-terminal').disabled = !!reason;
+  $('show-terminal').title = reason || (screen.independent ? '在原生终端恢复当前会话' : '');
+  update_model_controls(screen);
+  const buffering = buffer_model_input(screen);
+  input.disabled = (!screen.writable && !screen.launch && !chat.connecting) || screen.locked ||
+    !!chat.detached || !!screen.menu || (!!screen.controlling && !buffering);
   input.readOnly = !!chat.sending;
   if (chat.quote && input.value.slice(chat.quote.start,chat.quote.start+chat.quote.value.length)!==chat.quote.value)
     chat.quote = null;
   $('undo-quote').hidden = !chat.quote;
   $('composer').setAttribute('aria-busy', String(!!chat.sending));
   input.placeholder = screen.exited ? '进程已退出' : screen.menu ? '请先完成当前选择' :
-    screen.control_prompt ? '请到终端处理 ' + screen.control_prompt :
+    screen.control_prompt && !buffering ? '请到终端处理 ' + screen.control_prompt :
     input.disabled ? '当前会话只读' : '给 ' + runtimes[screen.runtime] + ' 发送消息…';
-  $('send').disabled = input.disabled || !!screen.control_prompt || chat.sending ||
+  $('send').disabled = input.disabled || !!screen.launch?.error || (!!screen.control_prompt && !buffering) || chat.sending ||
     (!input.value.trim() && !chat.attachments?.length);
   update_actions(screen);
 }
@@ -384,6 +401,7 @@ function select_view(raw) {
 function init_chat(screen) {
   const chat = screen.queue.chat ??= {draft: '', history: [], raw: false, sending: false};
   screen.project = project_id;
+  $('views').hidden = false;
   init_composer(screen);
   $('recipient').className = screen.runtime;
   $('recipient').replaceChildren(icon(screen.runtime), runtimes[screen.runtime]);
@@ -457,9 +475,12 @@ function chat_input(runtime, text, paste) {
 
 async function submit_chat(steer = false) {
   const screen = active_screen;
-  if (!screen?.writable || screen.locked || screen.menu || screen.controlling || screen.queue.chat.raw) return;
+  if (!screen || screen.launch?.error || (!screen.writable && !screen.launch && !screen.queue.chat.connecting) ||
+      screen.locked || screen.menu || screen.queue.chat.raw) return;
   const chat = screen.queue.chat;
-  if (screen.control_prompt) return toast('请先完成或取消终端中的 ' + screen.control_prompt);
+  const buffering = buffer_model_input(screen);
+  if ((screen.controlling && !buffering) || (steer && chat.wanted_model)) return;
+  if (screen.control_prompt && !buffering) return toast('请先完成或取消终端中的 ' + screen.control_prompt);
   if (chat.sending || chat.detached) return;
   const text = composed_text(chat);
   const typed = $('compose').value;
@@ -467,9 +488,9 @@ async function submit_chat(steer = false) {
   if (!text.trim() && !images.length) return;
   if (/[\x00-\x08\x0b-\x1f\x7f]/.test(text)) return toast('消息包含终端控制字符，请移除后发送');
   if (images.length && !screen.native?.capabilities.images) return toast('当前模式不能发送图片，请移除后重试或改用支持图片的独立对话');
-  if (screen.busy && !steer) {
+  if ((!screen.writable || chat.startup || chat.wanted_model || screen.busy) && !steer) {
     if (images.length) return toast('任务结束后再发送图片');
-    chat.outbox.push({text:typed,attachments:chat.attachments});
+    chat.outbox.push({text:typed,attachments:chat.attachments,early:!screen.writable || !!chat.startup || !!chat.wanted_model});
     reset_composer(screen);
     render_outbox(screen);
     return;
@@ -519,7 +540,10 @@ async function submit_chat(steer = false) {
 }
 
 $('show-chat').onclick = () => select_view(false);
-$('show-terminal').onclick = () => select_view(true);
+$('show-terminal').onclick = () => {
+  if (active_screen?.independent) return handoff_terminal(active_screen);
+  select_view(true);
+};
 $('composer').onsubmit = event => {
   event.preventDefault();
   run_action(() => submit_chat());

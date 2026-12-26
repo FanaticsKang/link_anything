@@ -38,8 +38,8 @@ function init_composer(screen) {
       }
     } catch {}
   }
-  $('compose').value = chat.draft || '';
-  $('model').hidden = !!screen.independent;
+  if ($('compose').value !== chat.draft) $('compose').value = chat.draft || '';
+  $('model').hidden = false;
   $('model-panel').hidden = true;
   $('request-card').hidden = true;
   $('suggestions').hidden = true;
@@ -195,7 +195,7 @@ function render_outbox(screen) {
 
 function send_next(screen) {
   const chat = screen.queue.chat;
-  if (screen !== active_screen || !chat.outbox.length || chat.sending || chat.detached || chat.raw || screen.menu ||
+  if (screen !== active_screen || !chat.outbox.length || chat.wanted_model || chat.sending || chat.detached || chat.raw || screen.menu ||
       !screen.writable || screen.locked || screen.control_prompt || screen.busy || screen.exited ||
       $('compose').value || chat.attachments.length || screen.controlling || $('dialog').open) return;
   if (!screen.independent && screen.control_prompt !== '') return;
@@ -310,12 +310,16 @@ function show_card(screen) {
 function update_actions(screen) {
   const chat = screen.queue.chat;
   const busy = screen.busy;
-  const source = screen.independent ? '独立对话' : chat.source === 'unavailable' ? chat.reason || '记录不可读' :
+  const source = screen.launch ? runtimes[screen.runtime] : screen.independent ? '独立对话' : chat.source === 'unavailable' ? chat.reason || '记录不可读' :
     chat.records ? '会话记录' : '终端预览';
   const state = screen.native?.status || chat.records?.at(-1)?.state;
   const latest = chat.records?.at(-1);
   const phase = {completed:'已完成',failed:'失败',interrupted:'已停止',compacted:'上下文已压缩'};
-  const status = screen.native?.error || screen.progress || (screen.exited ? '进程已退出' :
+  const starting = screen.launch || (chat.connecting || chat.startup) && !screen.exited && !screen.menu && !screen.locked;
+  const selecting = chat.wanted_model && !screen.menu && !screen.exited &&
+    (chat.wanted_model.applying ? '正在应用所选模型' : '已预选模型，启动后自动应用');
+  const status = screen.launch?.error || selecting || (starting ? '启动中，可先输入或排队' : '') ||
+    screen.native?.error || screen.progress || (screen.exited ? '进程已退出' :
     screen.interrupted ? '正在停止' : screen.menu ? (state==='question' ? '等待回答' : '等待选择或授权') :
     !screen.writable ? '只读' : busy ? (latest?.role==='tool' && !latest.output ? '正在执行工具' : '运行中') :
     chat.sending ? '发送中' : chat.waiting ? '等待回复' : phase[state] || '就绪');
@@ -325,11 +329,13 @@ function update_actions(screen) {
   $('stop-turn').disabled = !screen.writable || screen.locked || screen.interrupted || chat.sending;
   $('steer-turn').hidden = !busy || !screen.native?.capabilities.steer;
   $('steer-turn').disabled = $('send').disabled;
-  $('send').title = busy ? '加入队列' : '发送 (Enter)';
-  $('send').setAttribute('aria-label',busy ? '加入队列' : '发送');
+  const enqueue = busy || starting || !!chat.wanted_model;
+  $('send').title = enqueue ? '加入队列' : '发送 (Enter)';
+  $('send').setAttribute('aria-label',enqueue ? '加入队列' : '发送');
   $('attach-file').disabled = $('compose').disabled || chat.sending;
   show_card(screen);
-  if (chat.was_busy && !busy && !screen.menu && !screen.interrupted && !screen.exited &&
+  if ((chat.was_busy || chat.outbox[0]?.early && screen.writable && !chat.waiting) &&
+      !busy && !screen.menu && !screen.interrupted && !screen.exited &&
       !['failed','interrupted','closed'].includes(state)) queueMicrotask(()=>send_next(screen));
   if (!busy) screen.interrupted = false;
   chat.was_busy = !!busy;

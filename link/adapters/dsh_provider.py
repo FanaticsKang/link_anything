@@ -1,7 +1,9 @@
 """通过独占目录与当前 dsh 进程的原生插件通信。"""
 import json
+import os
 from pathlib import Path
 import subprocess
+import threading
 import time
 from uuid import uuid4
 
@@ -20,17 +22,50 @@ ERRORS = {
 }
 
 
-def catalog() -> list[dict]:
-    """用 dsh 自身的解析库合并配置，不启动会重写配置入口的 CLI。"""
-    node, script, _, profile = dsh.launch_argv()
+_catalog_lock = threading.Lock()
+_cache = {}
+
+
+def _query(argv, action):
+    node, script, _, profile = argv
     try:
         result = subprocess.run(
-            [node, str(PLUGIN), script, profile], env=child_env(), timeout=10,
+            [node, str(PLUGIN), script, profile, action], env=child_env(), timeout=12,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         return json.loads(result.stdout)
     except (OSError, ValueError, subprocess.SubprocessError):
         raise RuntimeError('无法读取 dsh 供应商配置') from None
+
+
+def _signature(files):
+    values = []
+    for path in files:
+        try:
+            stat = os.stat(path)
+            values.append((stat.st_mtime_ns, stat.st_size))
+        except OSError:
+            values.append(None)
+    return values
+
+
+def catalog() -> list[dict]:
+    """复用最近一次解析结果，配置、插件或凭据文件变化时立即重新解析。"""
+    argv = dsh.launch_argv()
+    key = (argv, os.environ.get('DSH_HOME'), hash(tuple(child_env().items())))
+    with _catalog_lock:
+        if (_cache.get('key') == key and time.monotonic() < _cache['until']
+                and _signature(_cache['files']) == _cache['signature']):
+            return _cache['rows']
+        data = _query(argv, 'catalog')
+        files = [PLUGIN, argv[1], *data['files']]
+        _cache.update(key=key, files=files, signature=_signature(files),
+                      rows=data['rows'], until=time.monotonic()+150)
+        return data['rows']
+
+
+def read_balance():
+    return _query(dsh.launch_argv(), 'balance')
 
 
 def _target(selection: dict) -> dict:

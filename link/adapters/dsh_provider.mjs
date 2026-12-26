@@ -11,7 +11,7 @@ export const name = 'link-dsh-provider'
 export const inject = ['llm']
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
-function catalog(script, profile) {
+function catalog(script, profile, balance) {
   const require = createRequire(script)
   const boot = require('@deepseek-ai/dsh-app-boot')
   const home = resolve(process.env.DSH_HOME || join(homedir(), '.dsh'))
@@ -60,15 +60,31 @@ function catalog(script, profile) {
     const options = require('@deepseek-ai/dsh-llm-deepseek').resolveAdapterOptions({
       ...config, baseURL: endpoint ?? process.env.DEEPSEEK_BASE_URL ?? env.DEEPSEEK_BASE_URL,
     })
+    if (balance && !account && key === 'DEEPSEEK_API_KEY' &&
+        /^https:\/\/api\.deepseek\.com(?:\/v1|\/anthropic)?\/?$/.test(options.baseURL)) {
+      return read_balance(doc.refs.get(key) ?? process.env[key] ?? env[key])
+    }
     add(row, account ? 'deepseek-account' : 'deepseek-official',
       account ? 'DeepSeek Account' : 'DeepSeek API', {...config, baseURL: options.baseURL}, options.models)
   }
-  return rows
+  return balance ? '' : {rows, files:[...files, path, env_path, join(folder,'package.json')]}
+}
+
+// 认证信息只在 dsh 解析进程内使用，不传给工作台或跟随跳转。
+async function read_balance(token) {
+  const result = await fetch('https://api.deepseek.com/user/balance', {
+    headers:{Authorization:'Bearer ' + token}, redirect:'error', signal:AbortSignal.timeout(6000),
+  })
+  if (!result.ok) return ''
+  const data = await result.json()
+  return (data.balance_infos ?? []).filter(item =>
+    ['CNY','USD'].includes(item.currency) && /^-?\d+(?:\.\d+)?$/.test(item.total_balance))
+    .map(item => '余额 ' + (item.currency === 'CNY' ? '¥' : '$') + item.total_balance).join(' · ')
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
-    process.stdout.write(JSON.stringify(catalog(process.argv[2], process.argv[3])))
+    process.stdout.write(JSON.stringify(await catalog(process.argv[2], process.argv[3], process.argv[4]==='balance')))
   } catch {
     process.exitCode = 1
   }

@@ -185,6 +185,8 @@ def reap(server):
 
 
 def close(server):
+    if hasattr(server, 'model_catalog'):
+        server.model_catalog.close()
     if getattr(server, 'structured_started', False):
         from link import structured
         structured.close(server)
@@ -217,6 +219,7 @@ def snapshot(server):
         'shared_agents': peers.directory(store), 'relay': peers.state(store),
         'consultations': consultations[-100:],
         'router_online': store.router_alive(),
+        **({'catalog': server.model_catalog.snapshot()} if hasattr(server, 'model_catalog') else {}),
     }
 
 

@@ -99,26 +99,48 @@ function forget_native(screen) {
   if (!native_chats.size && !sessionStorage.getItem('link_native_open')) sessionStorage.removeItem('link_native_owner');
 }
 
+async function launch_native(params, chat) {
+  const first = await start_native('open',params);
+  const wanted = chat.wanted_model;
+  if (!wanted) return first;
+  const matches = data=>data.selection?.stamp===wanted.stamp && model_key(data.model)===model_key(wanted.model);
+  if (matches(first)) {
+    chat.wanted_model = null;
+    return first;
+  }
+  if (first.capabilities.switch) return first;
+  // 首轮前 Claude 和 Codex 尚不能恢复。只替换本次新建的空会话，不触碰有历史的会话。
+  wanted.applying = true;
+  const close_empty = data=>native_request('close',{chat_id:data.chat_id,sid:data.sid,generation:data.generation});
+  let next;
+  try {
+    if (params.resume_id || first.turns.length || first.card || first.busy || first.exited ||
+        first.selection?.stamp!==wanted.stamp) throw new Error('当前会话无法在首轮前切换模型');
+    next = await start_native('open',{...params,choice:model_choice(wanted)});
+    if (!matches(next)) throw new Error('未确认预选模型');
+    await close_empty(first);
+    chat.wanted_model = null;
+    return next;
+  } catch (error) {
+    if (next) await close_empty(next).catch(()=>remember_native(next));
+    model_failed(active_screen?.queue.chat===chat ? active_screen.queue : {chat},error.message);
+    return first;
+  }
+}
+
 async function open_independent(runtime, choice, resume_id) {
   if (!active_project()) return add_project(()=>open_independent(runtime,choice,resume_id));
-  if (opening) throw new Error('正在启动会话');
-  const original = current, pid = project_id;
-  opening = true;
-  try {
-    toast('正在启动本机独立对话…');
-    const data = await start_native('open',{project_id:pid,runtime,choice,resume_id});
-    remember_native(data);
-    if (original !== current || pid !== project_id) return paint();
-    focus_item(data.chat_id,pid);
-    if (active_screen?.id === data.chat_id) apply_native(active_screen,data);
-  } finally { opening = false; }
+  return begin_launch({project_id,runtime,choice,resume_id},true);
 }
 
 function close_independent_screen(screen) {
   leave_chat(screen);
   screen.writable = false;
-  $('chat').hidden = true;
-  $('compose').value = '';
+  // 原地交接启动页，避免隐藏输入框打断中文输入法的候选词。
+  if (!screen.launch || !screen.queue.chat.connecting) {
+    $('chat').hidden = true;
+    $('compose').value = '';
+  }
   clearList($('transcript'));
   active_screen = null;
 }
@@ -132,7 +154,7 @@ function apply_native(screen,data) {
   const prior = screen.native;
   if (prior && (prior.generation > data.generation ||
     prior.generation === data.generation && data.revision < prior.revision)) return;
-  if (prior && prior.generation !== data.generation) {
+  if (prior && prior.generation !== data.generation && !screen.queue.chat.wanted_model?.applying) {
     retire_chat(screen.queue,data);
     screen.queue.chat.outbox = [];
     $('compose').value = screen.queue.chat.draft;
@@ -145,6 +167,7 @@ function apply_native(screen,data) {
   screen.interrupted = data.status === 'interrupting';
   screen.exited = data.exited;
   screen.writable = !data.exited;
+  screen.queue.chat.connecting = false;
   screen.busy = data.busy;
   screen.menu = !!data.card;
   const chat = screen.queue.chat;
@@ -152,8 +175,6 @@ function apply_native(screen,data) {
   chat.sid = data.sid;
   chat.model = data.model;
   chat.usage = data.usage;
-  setText($('quota'),data.model || '模型待确认');
-  $('quota').title = '当前独立会话模型';
   setText($('foot'), data.error || (data.exited ? '独立会话已退出' : '本机独立对话 · ' + (data.sid || '等待原生 ID')));
   native_toolbar(screen);
   render_chat(screen);
@@ -200,14 +221,14 @@ function send_independent(screen,text,images,steer) {
 }
 
 function paint_independent(item) {
-  if (active_screen?.id===item.id) return;
+  if (active_screen?.id===item.id) return update_model_controls(active_screen);
   close_screen();
   const chat = native_drafts.get(item.id) || {draft:'',history:[],raw:false};
   native_drafts.set(item.id,chat);
   const screen = {independent:true,id:item.id,runtime:item.runtime,project:item.project_id,
     queue:{id:item.id,chat}, writable:false};
   active_screen = screen;
-  $('screen').hidden = $('outside').hidden = $('views').hidden = true;
+  $('screen').hidden = $('outside').hidden = true;
   $('tools').replaceChildren(el('span','badge','独立对话'));
   $('quota').textContent='';
   setText($('foot'),'正在读取独立会话…');
@@ -225,11 +246,6 @@ function native_toolbar(screen) {
   provider.disabled = !caps.switch || screen.busy || data.exited;
   const tools = $('tools');
   tools.replaceChildren(el('span','badge','独立对话'),el('span','spacer'),provider);
-  if (caps.resume) {
-    const transfer = button('转到终端',()=>handoff_terminal(screen),'accent');
-    transfer.disabled = screen.busy || !!data.card;
-    tools.append(transfer);
-  }
   tools.append(button('结束对话',()=>{
     modal('结束独立对话','结束',async()=>{
       await native_action(screen,'close');
@@ -241,8 +257,9 @@ function native_toolbar(screen) {
   },'danger'));
 }
 
-async function native_provider(screen) {
-  const {choices:catalog,reason} = await api('terminal/providers',{runtime:screen.runtime});
+async function native_provider(screen, requested) {
+  const cached = state.catalog?.[screen.runtime];
+  const {choices:catalog,reason} = cached?.length ? {choices:cached} : await api('terminal/providers',{runtime:screen.runtime});
   if (screen!==active_screen) return;
   const selected = screen.native.selection;
   const choices = catalog.filter(c => screen.runtime === 'codex' ? c.id === selected?.id :
@@ -262,7 +279,7 @@ async function native_provider(screen) {
   provider.onchange=()=>{
     const target=choices.find(c=>c.id===provider.value);
     model?.parentElement.remove();
-    model=field('模型',selected?.id===target.id?selected.model:target.model,'模型 ID','text',
+    model=field('模型',selected?.id===target.id?requested || selected.model:target.model,'模型 ID','text',
       target.models?.length?target.models.map(m=>[m,m]):null);
   };
   provider.onchange();
@@ -331,30 +348,49 @@ function handoff_native(screen) {
   explain('请确认原生输入框为空，所有授权已处理。未发文本草稿将一并转交。');
 }
 
+// 独立进程没有交互终端。只有 CLI 确认原会话可恢复时，才允许交接。
+function terminal_handoff_reason(screen) {
+  const data = screen.native, chat = screen.queue.chat;
+  if (screen.launch?.error || screen.exited) return '会话未运行';
+  if (!data || !screen.writable) return '正在连接会话';
+  if (screen.busy || screen.controlling || data.card || chat.sending || chat.wanted_model)
+    return '请先完成当前操作';
+  if (!data.capabilities.resume || !data.sid)
+    return data.turns?.length ? '当前会话暂不可恢复到终端' : '完成首轮对话后可转入终端';
+  return '';
+}
+
 function handoff_terminal(screen) {
+  const {sid,generation} = screen.native;
+  const chat = screen.queue.chat;
+  if (chat.outbox.length || chat.attachments.length) return toast('请先处理待发消息和附件');
   modal('回到原生终端','关闭并恢复终端',async()=>{
-    if (opening || screen.busy || screen.native.card || screen.queue.chat.outbox.length ||
-      screen.queue.chat.attachments.length) throw new Error('请先完成任务和待发送内容');
-    const sid=screen.native.sid, draft=screen.queue.chat.draft;
+    if (screen!==active_screen || screen.native.sid!==sid || screen.native.generation!==generation)
+      throw new Error('会话已更换，请重新选择');
+    const reason = terminal_handoff_reason(screen);
+    if (opening || reason) throw new Error(reason || '正在启动其他会话');
+    if (chat.outbox.length || chat.attachments.length) throw new Error('请先处理待发消息和附件');
+    const {draft,records,persist,sent} = chat;
     await native_action(screen,'close',{handoff:true});
     forget_native(screen);
-    try {
+    async function resume() {
       const item=await api('terminal/resume',{project_id:screen.project,runtime:screen.runtime,
         resume_id:sid,client_id,cols:100,rows:30});
-      input_queues.set(item.terminal_id,new_queue(item,{draft,history:[],raw:true}));
-      await refresh();
-      focus_item(item.terminal_id,item.project_id);
+      register_terminal(item,{draft,history:[],previous:records,raw:true,persist,sent});
+      tabs = tabs.map(id=>id===screen.id ? item.terminal_id : id);
       $('dialog').close();
+      focus_item(item.terminal_id,item.project_id);
+      if (persist) save_draft(active_screen);
+    }
+    try {
+      await resume();
     } catch (e) {
       close_tab(screen.id);
-      modal('恢复终端失败','重试恢复',async()=>{
-        await open_terminal('resume',{project_id:screen.project,runtime:screen.runtime,resume_id:sid});
-        $('dialog').close();
-      });
+      modal('恢复终端失败','重试恢复',resume);
       explain(e.message);
       field('原会话 ID',sid).readOnly=true;
-      if (draft) field('原草稿',draft,'','textarea');
+      if (draft) field('原草稿',draft,'','textarea').readOnly=true;
     }
   });
-  explain('将关闭当前独立进程，使用相同的原生会话 ID 恢复终端。不会创建新分支。');
+  explain('将关闭独立对话进程，用原会话 ID 恢复终端并保留文字草稿。之后可直接切换对话和终端。');
 }

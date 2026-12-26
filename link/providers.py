@@ -7,6 +7,7 @@ import re
 import shlex
 import sqlite3
 import sys
+import time
 from urllib.parse import urlsplit
 
 from link.adapters.provider_hook import CLAUDE_EXTRA_AUTH, route_stamp
@@ -22,6 +23,12 @@ CLAUDE_ENV = (*CLAUDE_KEYS, CLAUDE_BASE, CLAUDE_MODEL, *CLAUDE_ALIASES,
               'ANTHROPIC_SMALL_FAST_MODEL', 'CLAUDE_CODE_SUBAGENT_MODEL')
 CLAUDE_CLOUD = ('CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY',
                 'CLAUDE_CODE_USE_ANTHROPIC_AWS')
+_proxy_models = {}
+
+
+def remember_proxy_models(stamp, models):
+    """仅允许在同一供应商配置下使用后台刚从本机代理核实的模型。"""
+    _proxy_models[stamp] = (time.monotonic() + 300, tuple(models))
 
 
 def _option(key, label, provider, model, identity, models=()):
@@ -35,7 +42,7 @@ def _home(variable, subdir):
     return Path(os.environ.get(variable) or Path.home() / subdir)
 
 
-def _codex_catalog():
+def _codex_catalog(routes=None):
     try:
         import tomllib
     except ImportError:
@@ -70,6 +77,8 @@ def _codex_catalog():
         identity = [str(root), entry.get('base_url'), entry.get('env_key'), entry.get('wire_api'),
                     entry.get('requires_openai_auth'), profile.get('openai_base_url', config.get('openai_base_url')),
                     account, os.environ.get('OPENAI_BASE_URL')]
+        if routes is not None:
+            routes[key] = (entry.get('base_url') or identity[5] or identity[7] or '', entry.get('env_key'))
         return _option(key, label, provider, model, identity)
 
     yield option('default', 'CLI 默认', current, config.get('model', ''))
@@ -135,7 +144,12 @@ def catalog(runtime):
     if runtime == 'codex':
         return list(_codex_catalog())
     if runtime == 'claude':
-        return [choice for choice, _ in _claude_configs()]
+        choices = [choice for choice, _ in _claude_configs()]
+        for choice in choices:
+            expires, extra = _proxy_models.get(choice['stamp'], (0, ()))
+            if expires > time.monotonic():
+                choice['models'] = list(dict.fromkeys([*choice['models'], *extra]))
+        return choices
     if runtime == 'dsh':
         from link.adapters import dsh_provider
         return [_option('default', 'CLI 默认', '', '', ''), *dsh_provider.catalog()]

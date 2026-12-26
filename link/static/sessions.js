@@ -12,6 +12,7 @@ let last_snapshot = '';
 let read_id = 0;
 let notice_id = 0;
 let opening = false;
+const launches = new Map();
 let submit_dialog;
 
 function icon(name) {
@@ -116,16 +117,70 @@ function add_project(next) {
   path.focus();
 }
 
+function register_terminal(data, chat) {
+  // 丢弃启动或交接前发出的旧快照。打开响应已包含终端信息，无须再等一轮刷新。
+  read_id++;
+  last_snapshot = '';
+  if (!state.terminals.some(t=>t.terminal_id===data.terminal_id)) state.terminals.push(data);
+  input_queues.set(data.terminal_id,new_queue(data,chat));
+}
+
+// 先创建本页的会话。进程就绪时只替换原标签，不抢走用户后来选中的会话。
+async function begin_launch(params, independent, retry) {
+  if (opening) return toast('正在启动会话');
+  const {runtime,project_id:pid} = params;
+  const id = retry?.id || crypto.randomUUID();
+  const item = {id, runtime, independent, project_id:pid, starting:true, label:runtimes[runtime] + ' · 启动中',
+    selection:params.choice, chat:retry?.chat || {draft:'',history:[],raw:false}};
+  opening = true;
+  launches.set(id,item);
+  focus_item(id,pid);
+  try {
+    const data = independent ? await launch_native(params,item.chat) :
+      await api('terminal/open', { ...params, client_id, cols: 100, rows: 30 });
+    const actual = data.chat_id || data.terminal_id;
+    launches.delete(id);
+    if (independent) {
+      remember_native(data);
+      native_drafts.set(actual,item.chat);
+    } else {
+      register_terminal(data,item.chat);
+    }
+    item.chat.connecting = true;
+    // 已有写权限只表示 PTY 管道可写。原生 CLI 加载、授权和输入提示可能还要几秒。
+    item.chat.startup = !independent && !!state.catalog;
+    tabs = [...new Set(tabs.map(tab=>tab===id ? actual : tab))];
+    if (current!==id) return paint();
+    const picker = active_screen?.picker;
+    focus_item(actual,pid);
+    if (independent && active_screen?.id===actual) apply_native(active_screen,data);
+    if (picker && active_screen?.id===actual) toggle_picker(picker);
+  } catch (error) {
+    if (!launches.has(id)) throw error;
+    item.label = runtimes[runtime] + ' · 启动失败';
+    item.error = error.message;
+    item.retry = ()=>begin_launch(params,independent,item);
+    if (item.chat.outbox?.length) {
+      const queue = active_screen?.id===id ? active_screen.queue : {chat:item.chat};
+      retire_chat(queue,item);
+      if (active_screen?.id===id) show_attachments(active_screen);
+    }
+    paint();
+    toast(error.message);
+  } finally {
+    opening = false;
+  }
+}
+
 async function open_terminal(action, params) {
+  if (action==='open') return begin_launch(params,false);
   if (opening) return;
   opening = true;
   try {
     const item = await api('terminal/' + action, { ...params, client_id, cols: 100, rows: 30 });
     await refresh();
     focus_item(item.terminal_id, item.project_id);
-  } finally {
-    opening = false;
-  }
+  } finally { opening = false; }
 }
 
 function launch(runtime) {
@@ -155,7 +210,7 @@ async function switch_provider(item, action, request_id, choice) {
   await refresh();
 }
 
-async function provider_menu(runtime, item) {
+async function provider_menu(runtime, item, requested) {
   if (!active_project()) return add_project(() => provider_menu(runtime));
   const pid = project_id, focus = current;
   const params = item ? { terminal_id: item.id, client_id } : { runtime };
@@ -183,12 +238,8 @@ async function provider_menu(runtime, item) {
       throw new Error('请确认终端状态后再切换');
     }
     if (item) return switch_provider(item, 'switch', request_id, choice);
-    if (independent.checked) {
-      await open_independent(runtime, choice);
-      return $('dialog').close();
-    }
-    await open_terminal('open', { project_id: pid, runtime, choice });
     $('dialog').close();
+    return begin_launch({project_id:pid,runtime,choice},independent.checked);
   });
   if (item) explain('当前使用 ' + [provider_label(selected, runtime), selected?.model].filter(Boolean).join(' · '));
   if (hint) explain(hint);
@@ -217,7 +268,7 @@ async function provider_menu(runtime, item) {
   }
   provider.onchange = () => {
     const target = choices.find(c => c.id === provider.value);
-    const value = target.id === selected?.id ? selected.model : target.model;
+    const value = target.id === selected?.id ? requested || selected.model : target.model;
     const options = target.models.length ? target.models.map(id => [id, id]) : null;
     if (options && value && !target.models.includes(value)) options.unshift([value, value]);
     model = field('模型', value, '填写模型 ID', 'text', options);
@@ -376,6 +427,7 @@ async function manage(action, agent) {
 }
 
 function close_tab(id) {
+  if (launches.get(id)?.error) launches.delete(id);
   tabs = tabs.filter(tab => tab !== id);
   if (current !== id) return paint();
   const next = items.find(item => item.id === tabs.at(-1));
@@ -414,8 +466,8 @@ function paint_tree() {
       const btn = button(item.label, () => focus_item(item.id, pid), 'leaf ' + item.runtime +
         (item.id === current ? ' selected' : ''), item.runtime);
       btn.title = item.label + (item.pid ? ' · PID ' + item.pid : ' · 外部');
-      if (!item.terminal_id && !item.chat_id) btn.append(icon('external'));
-      if (item.chat_id) btn.title = item.label;
+      if (!item.terminal_id && !item.chat_id && !item.starting) btn.append(icon('external'));
+      if (item.chat_id || item.starting) btn.title = item.label;
       const status = item.exited ? 'dead' : item.agent?.role || 'private';
       btn.append(el('i', 'dot ' + status));
       tree.append(btn);
@@ -472,6 +524,21 @@ function paint_start() {
 }
 
 function paint_session(item) {
+  if (item.starting) {
+    if (active_screen?.launch !== item) {
+      close_screen();
+      $('screen').hidden = $('outside').hidden = true;
+      active_screen = {id:item.id, runtime:item.runtime, independent:true, launch:item,
+        queue:{id:item.id,chat:item.chat},writable:false};
+      init_chat(active_screen);
+    }
+    const note = item.error || '正在启动 ' + runtimes[item.runtime] + '，可以先输入消息';
+    $('tools').replaceChildren(el('span','badge',item.error ? '启动失败' : '正在启动'),el('span','path',active_project()?.name));
+    if (item.retry) $('tools').append(button('重试',item.retry,'accent'));
+    setText($('foot'),note);
+    update_composer(active_screen);
+    return;
+  }
   if (item.chat_id) return paint_independent(item);
   const agent = item.agent;
   const busy = !!agent && agent.role !== 'private';
@@ -578,6 +645,7 @@ function paint() {
   for (const item of items) item.label = item.agent?.name || runtimes[item.runtime] + ' · ' + item.pid;
   for (const data of native_chats.values()) items.push({...data, id:data.chat_id,
     label:runtimes[data.runtime] + ' · 独立 ' + data.chat_id.slice(0,5)});
+  items.push(...launches.values());
   tabs = tabs.filter(id => items.some(item => item.id === id));
   const item = items.find(entry => entry.id === current);
   if (!active_project()) project_id = state.cli_projects[0]?.project_id;

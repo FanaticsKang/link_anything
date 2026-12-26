@@ -385,6 +385,9 @@ def _serve(root, port, log) -> int:
                     url=server.workspace_url if native else server.url,
                     start=control.start, stop=control.stop, confirm_quit=lambda: _confirm_quit(server))
         if native:
+            from link.model_catalog import Catalog
+            server.model_catalog = Catalog()
+            server.model_catalog.start()
             tray.background(lambda: tray._open(None, None))
         tray.background(control.start)      # 启动时 router 不在线就拉起：放后台，不挡图标出现
     except Exception:  # noqa: BLE001  日志还开着：先把整段记进 tray.log，再交给 run() 的兜底弹窗

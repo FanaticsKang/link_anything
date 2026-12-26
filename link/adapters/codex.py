@@ -69,10 +69,10 @@ def format_quota(result):
     return ' · '.join(parts)
 
 
-async def _read_limits():
+async def _read_account(method):
     process = await asyncio.create_subprocess_exec(
         *launch_argv(), 'app-server', '--listen', 'stdio://', env=child_env(), cwd=Path.home(),
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, limit=2 * 1024 * 1024,
         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
 
     def send(**message):
@@ -88,12 +88,15 @@ async def _read_limits():
                     continue
                 if reply.get('id') == 1 and 'result' in reply:
                     send(method='initialized')
-                    send(method='account/rateLimits/read', id=2)
+                    if method == 'model/list':
+                        send(method=method, id=2, params={'limit': 128})
+                    else:
+                        send(method=method, id=2)
                 elif reply.get('id') == 2:
-                    return format_quota(reply.get('result'))
+                    return reply.get('result')
                 elif 'error' in reply:
                     break
-            return ''
+            return None
     finally:
         process.stdin.close()
         try:
@@ -106,6 +109,16 @@ async def _read_limits():
 def read_quota():
     """旧版 CLI、未登录或查询失败时交由工作台读取原生状态页。"""
     try:
-        return asyncio.run(_read_limits())
+        return format_quota(asyncio.run(_read_account('account/rateLimits/read')))
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         return ''
+
+
+def read_models():
+    """首次启动尚无本机清单时，向独立的 Codex 服务请求可见模型。"""
+    try:
+        result = asyncio.run(_read_account('model/list'))
+        return [row.get('model') or row.get('id') for row in result['data']
+                if isinstance(row, dict) and not row.get('hidden')]
+    except (KeyError, TypeError, OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return []

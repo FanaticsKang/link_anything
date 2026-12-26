@@ -99,8 +99,8 @@ aside { background: var(--panel); min-height: 0; min-width: 0; }
 .runtime:hover:not(:disabled) { background: var(--lift); border-color: #445059; }
 .runtime svg:first-child { width: 24px; height: 24px; }
 .claude svg:first-child:not(.close svg) { color: #eb986f; }
-.codex svg:first-child:not(.close svg) { color: #acc0ff; }
-.dsh svg:first-child:not(.close svg) { color: #75c4ef; }
+.codex svg:first-child:not(.close svg) { color: #fff; }
+.dsh svg:first-child:not(.close svg) { color: #4d6bfe; }
 .runtime svg:last-child { margin-left: auto; color: #72818d; }
 .text-link { padding-left: 0; color: #a8b3bb; font-size: 13px; margin-top: 18px; }
 .text-link svg { width: 14px; }
@@ -142,12 +142,13 @@ aside { background: var(--panel); min-height: 0; min-width: 0; }
 .compose-actions small { margin-left: auto; white-space: nowrap; }
 #model { padding: 4px 7px; gap: 5px; font-size: 12px; color: var(--accent); background: var(--tint); max-width: 32%; }
 #model svg { width: 14px; height: 14px; transform: rotate(90deg); }
-#quota { color: #b9c6cc; margin-right: auto; min-width: 0; padding-left: 6px; font-size: 12px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+#quota { color: #b9c6cc; margin-right: auto; min-width: 0; padding: 4px 6px; font-size: 12px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; white-space: normal; }
 #model-panel { position: absolute; bottom: calc(100% + 8px); left: 0; width: min(380px, 100%); background: var(--lift); padding: 8px; border: 1px solid #3b464e; border-radius: 12px; box-shadow: 0 10px 36px #0006; font-size: 13px; }
 .model-top, #model-nav { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .model-top { padding: 0 0 6px 10px; }
 #model-options { max-height: min(34vh, 290px); overflow-y: auto; scrollbar-width: thin; }
 #model-options button { display: flex; width: 100%; justify-content: start; }
+#model-options button small { margin-left: auto; color: var(--muted); }
 #model-options p { padding: 6px 10px; color: var(--accent); }
 #model-options progress { display: block; width: 100%; height: 7px; margin-top: 4px; accent-color: var(--accent); }
 #model-options button[aria-current=true] { background: var(--tint); color: var(--accent); }

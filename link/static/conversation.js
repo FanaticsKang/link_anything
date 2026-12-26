@@ -269,7 +269,8 @@ function show_turns(screen, turns) {
   if (!rows.length) rows.push(['intro',screen.runtime,()=>{
     const intro = el('div','chat-intro ' + screen.runtime);
     intro.append(icon(screen.runtime),el('h2','',runtimes[screen.runtime]),
-      el('p','',screen.independent ? '独立对话 · 使用 CLI 的本地接口' : '在下方输入任务。原生终端保留完整画面。'));
+      el('p','',screen.launch ? '可以先输入任务，启动完成后发送。' :
+        screen.independent ? '独立对话 · 使用 CLI 的本地接口' : '在下方输入任务。原生终端保留完整画面。'));
     return intro;
   }]);
   syncList(log, rows);
