@@ -100,7 +100,7 @@ Link mail history --conversation <conversation_id> --json
 
 ## 验证
 
-用安装了 Center 通讯依赖的解释器运行 `py -3.12 -m unittest tests.test_mail_e2e -v`。先按下例设置 `LINK_CENTER_DIR`，确认同账号、跨账号和文件冻结共三项均执行且通过。跳过时需补齐路径后重跑。
+用安装了 Center 通讯依赖的解释器运行 `py -3.12 -m unittest tests.test_mail_e2e -v`。先按下例设置 `LINK_CENTER_DIR`，确认同账号评审、跨账号评审、领取后立即断开不阻塞其他会话、文件冻结后手动恢复这四项均执行且通过。跳过时需补齐路径后重跑。
 
 ```powershell
 $env:LINK_CENTER_DIR = (Resolve-Path ..\native-center).Path
