@@ -184,6 +184,9 @@ def enqueue(store, session, envelope):
         sender = _address(bound_identity(db, session['agent_id']))
         if envelope.get('sender', sender) != sender:
             raise ValueError('Invalid sender.')
+        if db.execute("""SELECT 1 FROM connections WHERE url=? AND owner=? AND connection_id=?
+                         AND peer IS NULL""", (scope['url'], _encode(sender), envelope.get('connection_id'))).fetchone():
+            raise ValueError('Disconnected.')
         item = dict(envelope, sender=sender)
         item.setdefault('message_id', uuid.uuid4().hex)
         item.setdefault('conversation_id', uuid.uuid4().hex)
@@ -347,16 +350,17 @@ def connections(store, session, *, refresh=None, remove=None, lookup=None, add=N
         if add:
             db.execute('INSERT OR REPLACE INTO connections VALUES(?,?,?,?)', (*key, add[0], _encode(add[1])))
         if refresh is not None:
-            db.execute('DELETE FROM connections WHERE url=? AND owner=?', key)
+            db.execute('DELETE FROM connections WHERE url=? AND owner=? AND peer IS NOT NULL', key)
         if remove:
-            db.execute('DELETE FROM connections WHERE url=? AND owner=? AND connection_id=?', (*key, remove))
+            # 保留主动断开的编号，阻止按历史消息离线回信。
+            db.execute('INSERT OR REPLACE INTO connections VALUES(?,?,?,NULL)', (*key, remove))
         for item in refresh or []:
             if owner not in (item['sender'], item['recipient']):
                 raise ValueError('Invalid connection.')
             peer = item['recipient'] if item['sender'] == owner else item['sender']
-            db.execute('INSERT INTO connections VALUES(?,?,?,?)', (*key, item['connection_id'], _encode(peer)))
+            db.execute('INSERT OR IGNORE INTO connections VALUES(?,?,?,?)', (*key, item['connection_id'], _encode(peer)))
         if lookup:
             row = db.execute('SELECT peer FROM connections WHERE url=? AND owner=? AND connection_id=?',
                              (*key, lookup)).fetchone()
-            if row:
+            if row and row[0]:
                 return json.loads(row[0])

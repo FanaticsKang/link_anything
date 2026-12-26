@@ -23,8 +23,9 @@ class TestMailCli(unittest.TestCase):
 
     def connect(self):
         with patch('link.mail_sync.call', side_effect=[
-                {'contacts': [dict(self.peer, name='review')]}, {'connection_id': 'c'}]):
+                {'contacts': [dict(self.peer, name='review')]}, {'connection_id': 'c'}]) as call:
             self.assertEqual(self.run_mail('connect', 'review')[1]['connection_id'], 'c')
+            self.assertEqual(call.call_args_list[0].args, (self.store, 'contacts', {}))
 
     def test_send_without_waiting_for_reply(self):
         self.connect()
@@ -69,6 +70,11 @@ class TestMailCli(unittest.TestCase):
             self.assertEqual(self.run_mail('send', 'c', '--body', 'x')[0], 1)
 
     def test_connections_and_disconnect(self):
+        self.receive(self.item('first'))
+        mail.take(self.store, self.old, mail.event(self.store, self.old))
+        with patch('link.mail_sync.call', return_value={'contacts': []}) as directory:
+            self.run_mail('contacts')
+            directory.assert_called_once_with(self.store, 'contacts', {})
         row = dict(connection_id='c', sender=self.peer, recipient=self.me)
         with patch('link.mail_sync.call', side_effect=[
                 {'connection_id': 'c'}, {'connections': [row]}, {'connection_id': 'c'}, OSError()]) as call:
@@ -76,5 +82,6 @@ class TestMailCli(unittest.TestCase):
             self.assertEqual(call.call_args.args[2]['recipient'], self.peer)
             self.assertEqual(self.run_mail('connections')[1]['connections'], [row])
             self.run_mail('disconnect', 'c')
+            self.assertEqual(self.run_mail('reply', 'first', '--body', 'x')[0], 1)
             self.assertEqual(self.run_mail('send', 'c', '--body', 'x')[0], 1)
         self.assertFalse(mail.pending(self.store))

@@ -19,7 +19,8 @@ def _parse(argv):
             sub.add_argument('target')
         if command in ('send', 'reply'):
             sub.add_argument('--body', required=True)
-            sub.add_argument('--type', choices=('message', 'request', 'notify'), default='message')
+            sub.add_argument('--type', choices=('message', 'request', 'notify'), default='message',
+                             help='A notify message needs no courtesy reply.')
             sub.add_argument('--image', action='append', default=[])
             sub.add_argument('--file', action='append', default=[])
         if command in ('send', 'history'):
@@ -36,11 +37,11 @@ def local_items(store, items):
     return {'items': items}
 
 
-def _recipient(store, agent, target):
+def _recipient(store, target):
     parts = target.split('/')
     if len(parts) == 3 and all(parts):
         return dict(zip(('user_id', 'device_id', 'agent_id'), parts))
-    cards = mail_sync.call(store, 'contacts', agent)['contacts']
+    cards = mail_sync.call(store, 'contacts', {})['contacts']
     matches = [card for card in cards if card['name'] == target]
     if len(matches) != 1:
         raise ValueError('Specify user/device/agent.')
@@ -82,7 +83,7 @@ def _run(args, store, session):
     if command in ('send', 'reply'):
         return _send(store, session, agent, args)
     if command == 'connect':
-        peer = _recipient(store, agent, args.target)
+        peer = _recipient(store, args.target)
         result = mail_sync.call(store, command, dict(agent, recipient=peer))
         mail.connections(store, session, add=(result['connection_id'], peer))
         return {'connection_id': result['connection_id']}
@@ -90,7 +91,7 @@ def _run(args, store, session):
         mail_sync.call(store, command, dict(agent, connection_id=args.target))
         mail.connections(store, session, remove=args.target)
         return {'connection_id': args.target}
-    rows = mail_sync.call(store, command, agent)[command]
+    rows = mail_sync.call(store, command, {} if command == 'contacts' else agent)[command]
     if command == 'connections':
         mail.connections(store, session, refresh=rows)
     return {command: rows}
