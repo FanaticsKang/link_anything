@@ -12,7 +12,8 @@ def _parse(argv):
     parser = argparse.ArgumentParser(prog='link mail', allow_abbrev=False)
     parser.add_argument('--json', action='store_true')
     commands = parser.add_subparsers(dest='command', required=True)
-    for command in ('contacts', 'connect', 'connections', 'disconnect', 'send', 'reply', 'inbox', 'history'):
+    for command in ('contacts', 'connect', 'connections', 'disconnect', 'send', 'reply', 'inbox', 'history',
+                    'take', 'watch'):
         sub = commands.add_parser(command, allow_abbrev=False)
         sub.add_argument('--json', action='store_true', default=argparse.SUPPRESS)
         if command in ('connect', 'disconnect', 'send', 'reply'):
@@ -27,6 +28,11 @@ def _parse(argv):
             sub.add_argument('--conversation')
         if command == 'history':
             sub.add_argument('--before', type=int)
+        if command == 'take':
+            sub.add_argument('--event', required=True)
+        if command == 'watch':
+            sub.add_argument('--once', action='store_true')
+            sub.add_argument('--timeout', type=float, default=1200)
     return parser.parse_args(argv)
 
 
@@ -79,7 +85,15 @@ def _run(args, store, session):
     if command == 'history':
         return local_items(store, mail.history(store, session, args.conversation, args.before))
     if command == 'inbox':
-        return {'items': mail.inbox(store, session), 'event': mail.event(store, session)}
+        from link import mail_wake
+        return {'items': mail.inbox(store, session), 'event': mail.event(store, session),
+                'handover': mail_wake.handover(store, session), 'state': mail_wake.status(store, session)}
+    if command == 'take':
+        from link import mail_wake
+        items = mail_wake.take(store, session, args.event)
+        if not items:
+            return {'handover': 'Check history and verify prior actions before continuing pending requests.'}
+        return local_items(store, items)
     if command in ('send', 'reply'):
         return _send(store, session, agent, args)
     if command == 'connect':
@@ -100,6 +114,12 @@ def _run(args, store, session):
 def main(argv, store, session):
     args = _parse(argv)
     try:
+        if args.command == 'watch':
+            from link import mail_wake
+            event = mail_wake.watch(store, session, args.timeout)
+            if event:
+                print(event)
+            return 0
         result = _run(args, store, session)
     except (ValueError, OSError, http.client.HTTPException) as exc:
         print(json.dumps({'error': str(exc)}))

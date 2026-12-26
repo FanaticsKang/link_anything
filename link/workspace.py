@@ -170,7 +170,19 @@ def init(server):
 
 def reap(server):
     """即便主人已经关掉浏览器，内嵌进程退出后也要撤回发布。"""
-    if not any(item['exited'] for item in server.terminals.list_terminals()):
+    terminals = {item['terminal_id']: item for item in server.terminals.list_terminals()}
+    if terminals and (server.store.root / 'mail.sqlite3').exists():
+        from link import mail_wake
+        for session in sessions.list_sessions(server.store):
+            tid = session['terminal_id']
+            if tid not in terminals:
+                continue
+            try:
+                sid = sessions.native_id(server.store, session['agent_id'])
+                mail_wake.report(server.store, session, server.terminals.mail_busy(tid, sid))
+            except (KeyError, ValueError):
+                continue
+    if not any(item['exited'] for item in terminals.values()):
         return
     if not server.workspace_lock.acquire(blocking=False):
         return

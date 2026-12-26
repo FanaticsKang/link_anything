@@ -63,6 +63,7 @@ class ProviderSession:
         self.sid = ''
         self.codex_line, self.line_tail = ('', ''), ''
         self.codex_busy = None
+        self.awaiting_state = False
         self.dsh_choices = []
         self.requests = set()
         self.unclosed = None
@@ -117,14 +118,28 @@ class ProviderSession:
 
     def observe_codex(self, data):
         text = self.line_tail + data
-        for state in CODEX_STATE.findall(text):
-            self.codex_busy = state not in ('idle', 'done', 'error')
+        for signal in CODEX_STATE.finditer(text):
+            if signal.end() > len(self.line_tail):
+                self.awaiting_state = False
+                self.codex_busy = signal[1] not in ('idle', 'done', 'error')
         for match in providers.CODEX_LINE.finditer(text):
             line = match.groups()
             if self.codex_line != line:
+                if self.codex_line[0] and self.codex_line[0] != line[0]:
+                    self.codex_busy = None
                 self.codex_line = line
                 self.verified = False
         self.line_tail = text[-300:]
+
+    def mail_busy(self, sid):
+        if self.locked or self.closed.is_set() or self.state == 'failed' or self.awaiting_state:
+            return None
+        if self.runtime == 'codex':
+            return self.codex_busy if self.codex_line[0] == sid else None
+        record = self.report()
+        if record.get('session_id') != sid or record.get('error'):
+            return None
+        return record.get('busy')
 
     def report(self):
         if self.runtime == 'codex':

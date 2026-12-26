@@ -50,6 +50,10 @@ def transaction(store):
             )
         """)
         db.execute('CREATE TABLE IF NOT EXISTS registration(id INTEGER PRIMARY KEY, instance TEXT, error TEXT)')
+        db.execute("""CREATE TABLE IF NOT EXISTS mail_notices (
+            agent_id TEXT PRIMARY KEY, version INTEGER, handover TEXT,
+            event TEXT, sent REAL, watcher TEXT, listening REAL, ready TEXT
+        )""")
         db.execute("""CREATE TABLE IF NOT EXISTS connections (
             url TEXT, owner TEXT, connection_id TEXT, peer TEXT,
             PRIMARY KEY(url,owner,connection_id)
@@ -113,6 +117,9 @@ def bind(store, agent_id, session_id):
                 ON CONFLICT(agent_id) DO UPDATE SET session_id=excluded.session_id,
                     binding_version=excluded.binding_version
             """, (agent_id, scope['url'], scope['user_id'], project, session_id, version))
+            pending = needs_handover(db, session_id)
+            db.execute('INSERT OR REPLACE INTO mail_notices(agent_id,version,handover) VALUES(?,?,?)',
+                       (agent_id, version, 'h' + uuid.uuid4().hex if pending else None))
             return version
 
 
@@ -139,6 +146,13 @@ def bound_identity(db, session_id):
 def identity(store, session):
     with transaction(store) as db:
         return bound_identity(db, session['agent_id'])
+
+
+def needs_handover(db, session_id):
+    owner = _address(bound_identity(db, session_id))
+    return db.execute("""SELECT 1 FROM messages WHERE url=(SELECT url FROM installation)
+        AND owner=? AND direction='in' AND status IN ('claimed','taken') AND pending_reply=1""",
+                      (_encode(owner),)).fetchone() is not None
 
 
 def _encode(value):

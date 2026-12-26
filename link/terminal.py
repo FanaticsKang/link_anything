@@ -330,6 +330,13 @@ class TerminalManager:
         with self._lock:
             return [item.info() for item in self._terminals.values()]
 
+    def mail_busy(self, terminal_id, sid):
+        item = self._get(terminal_id)
+        with item.changed:
+            if item.exited:
+                return None
+            return item.provider.mail_busy(sid)
+
     def read(self, terminal_id, after, client_id='', timeout=1.0, generation=0):
         return self._get(terminal_id).read(after, client_id, timeout, generation)
 
@@ -346,6 +353,9 @@ class TerminalManager:
                     return item.seq
                 if seq != item.seq + 1:
                     raise ValueError('终端输入序号不连续')
+                if item.identity['runtime'] == 'codex' and ('\r' in data or '\n' in data):
+                    # 提交输入后等待下一条原生状态，禁止沿用上一轮空闲。
+                    item.provider.awaiting_state = True
             try:
                 item.pty.write(data)
             except Exception as exc:
