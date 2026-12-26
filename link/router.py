@@ -264,7 +264,8 @@ def serve():
     store = Store(root)
     store.clear_stop()  # 上一次没被消费的停止标记：不清掉，循环第一轮就会退出
     store.reclaim_processing()
-    from link import native_ask, native_wake, relaylink, workspace
+    import threading
+    from link import mail_sync, native_ask, native_wake, relaylink, workspace
     native_mode = os.environ.get('LINK_WORKSPACE') == '1'
     native_ask.interrupt(store)
     workspace.recover_orphans(store)
@@ -276,6 +277,9 @@ def serve():
     xfer = transfer.Scheduler(store)      # 专线传送的调度：带附件的消息等它把文件送到目标那台电脑
     xfer.start()
     relay.start()
+    mail_stop = threading.Event()
+    mail_thread = threading.Thread(target=mail_sync.run, args=(store, mail_stop), daemon=True)
+    mail_thread.start()
     last_hb = 0.0
     sweep_state = {}
     notify_state = {}
@@ -305,6 +309,8 @@ def serve():
         except KeyboardInterrupt:
             pass
     finally:
+        mail_stop.set()
+        mail_thread.join(timeout=relaylink.IO_TIMEOUT + 1)
         relay.stop()
         xfer.stop()     # 专线最先收：杀掉在途的 ssh，暂存的记录留在盘上、下次启动接着传
         syncer.stop()   # 然后是总管：不再起新的对账线程、手上的也停

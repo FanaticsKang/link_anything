@@ -12,6 +12,10 @@ IO_TIMEOUT = 5
 MAX_BATCH = 30
 
 
+class MailError(ValueError):
+    """通讯接口返回的明确拒绝。"""
+
+
 def _post(store, settings, path, request):
     # 直接连接，避免代理或重定向把 Bearer 凭据带到其他站点。
     parts = urlsplit(settings['url'])
@@ -38,9 +42,15 @@ def _post(store, settings, path, request):
                 conn.request('POST', '/v2/send', json.dumps(data, ensure_ascii=False).encode('utf-8'), headers)
                 conn.sock.settimeout(IO_TIMEOUT)
         else:
-            conn.request('POST', '/v2/poll', json.dumps(data, ensure_ascii=False).encode('utf-8'), headers)
+            conn.request('POST', '/v2/' + path, json.dumps(data, ensure_ascii=False).encode('utf-8'), headers)
         response = conn.getresponse()
         if response.status != 200:
+            if path.startswith('mail/'):
+                if response.status == 404:
+                    raise MailError('unsupported')
+                if response.status in (400, 401, 409):
+                    raise MailError(json.loads(response.read())['error'])
+                raise OSError('Mail service unavailable.')
             raise ValueError('中转拒绝请求（%d）' % response.status)
         payload = json.loads(response.read())
         if (not isinstance(payload, dict) or payload.get('v') != 2 or payload.get('ok') is not True

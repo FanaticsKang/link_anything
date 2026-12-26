@@ -43,6 +43,13 @@ def transaction(store):
                 agent_id TEXT PRIMARY KEY, binding_version INTEGER, event_id TEXT, records TEXT
             )
         """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS publication (
+                url TEXT, user_id TEXT, agents TEXT DEFAULT '[]', version INTEGER DEFAULT 0,
+                published INTEGER DEFAULT 0, error TEXT DEFAULT '', PRIMARY KEY(url,user_id)
+            )
+        """)
+        db.execute('CREATE TABLE IF NOT EXISTS registration(id INTEGER PRIMARY KEY, instance TEXT, error TEXT)')
         yield db
 
 
