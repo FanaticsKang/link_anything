@@ -61,7 +61,7 @@ def handle(store, path, data):
         raise ValueError('通讯身份无效')
     if path == '/api/mail_rebind':
         version = data.get('binding_version')
-        if type(version) is not int or not valid_key(data.get('session_id')):
+        if type(version) is not int or version < 1 or not valid_key(data.get('session_id')):
             raise ValueError('请选择目标会话')
         mail.bind(store, aid, data['session_id'], expected_version=version, instance=scope['instance'])
         return {}
@@ -70,7 +70,7 @@ def handle(store, path, data):
         with mail.transaction(store) as db:
             current = db.execute('SELECT 1 FROM bindings WHERE agent_id=?', (aid,)).fetchone()
         if not current:
-            mail.bind(store, aid, aid, instance=scope['instance'])
+            mail.bind(store, aid, aid, expected_version=0, instance=scope['instance'])
         mail_sync.configure(store, card, instance=scope['instance'])
         return {}
 

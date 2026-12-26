@@ -42,6 +42,20 @@ class TestMailWorkspace(unittest.TestCase):
         with self.assertRaises(ValueError):
             mail_store.identity(self.store, old)
 
+    def test_stale_creation_cannot_rebind(self):
+        bind = mail_store.bind
+
+        def other_window(store, aid, session_id, **kwargs):
+            bind(store, aid, aid)
+            bind(store, aid, self.target)
+            return bind(store, aid, session_id, **kwargs)
+
+        with patch('link.mail_store.bind', side_effect=other_window):
+            self.call('/api/mail_configure', dict(self.base, card=self.card), 409)
+        target = sessions.get_session(self.store, self.target)
+        self.assertEqual(mail_store.identity(self.store, target)['binding_version'], 2)
+        self.assertEqual(mail_sync.state(self.store)['agents'], [])
+
     def test_permissions(self):
         path = '/api/mail_configure'
         data = dict(self.base, card=self.card)

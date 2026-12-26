@@ -102,7 +102,9 @@ def bind(store, agent_id, session_id, *, expected_version=None, instance=None):
             current = db.execute('SELECT * FROM bindings WHERE agent_id=?', (agent_id,)).fetchone()
             if instance is not None and scope['instance'] != instance:
                 raise RuntimeError('通讯账号已更改，请刷新')
-            if expected_version is not None and (not current or current['binding_version'] != expected_version):
+            # 版本零仅允许首次创建，旧窗口不能覆盖另一窗口刚完成的换绑。
+            actual_version = current['binding_version'] if current else 0
+            if expected_version is not None and actual_version != expected_version:
                 raise RuntimeError('绑定已更改，请刷新')
             if not current and agent_id != session_id:
                 raise ValueError('Unknown mail identity.')
