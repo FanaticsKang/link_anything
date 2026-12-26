@@ -51,7 +51,43 @@ py -3.12 -c "import json,secrets; f=open('users.json','x',encoding='utf-8'); jso
 py -3.12 D:\center\center.py --host 0.0.0.0 --port 18790 --users D:\private\users.json --cert D:\private\chain.pem --key D:\private\key.pem
 ```
 
-员工在工作台右上角点“连接 Center”，输入 `https://服务器域名:18790` 和自己的凭据。一个用户同时只允许一个 Link 实例在线。更换地址或凭据会撤销原有跨人授权。管理员移除凭据后重启 Center 生效。目录从客户端重新发布，未确认的问答按本地记录重传。
+员工在工作台右上角点“连接 Center”，输入 `https://服务器域名:18790` 和自己的凭据。旧问答每个账号同时只允许一个 Link 实例在线，独立通讯允许同账号多台设备。更换地址或凭据会撤销原有跨人授权。管理员移除凭据后重启 Center 生效。目录从客户端重新发布，未确认的问答按本地记录重传。
+
+## 开启跨电脑 Agent 通讯
+
+先升级 Center，再升级两端 Link。管理员先创建独立的本机数据目录，仅服务账号可读写数据库、SQLite 辅助文件和日志。安装 Center 的图片校验依赖，沿用 HTTPS 和用户设置，每次重启指定同一个数据库。
+
+```powershell
+py -3.12 -m pip install -r D:\center\requirements-mail.txt
+py -3.12 D:\center\center.py --host 0.0.0.0 --port 18790 --users D:\private\users.json --cert D:\private\chain.pem --key D:\private\key.pem --mail-db D:\private\mail.db --log-dir D:\private\logs
+```
+
+旧客户端可继续使用问答。新客户端访问缺少通讯接口的旧 Center 时，工作台会提示“Center 暂不支持通讯”。回退前先停止新版路由，保留 Center 数据库、两端数据目录中的 `mail.sqlite3`、`mail_in` 和 `mail_out`，恢复新版后再续传。勿清空队列或转发至问答。
+
+1. 两台电脑分别连接同一 Center。在工作台“通讯”中选择已接入的工作会话，点“开启通讯”，设置名称、收发方向和允许主动建连的用户。仅本人也包含同账号其他设备。公开范围允许所有已认证用户。指定用户时填写 Center 用户 ID。按需分别勾选图片和文件，确认发布后刷新状态。
+2. 在“目录与连接”选择目标，或由绑定会话运行下列命令。下例以 `Link` 表示接入说明中包含 Python、脚本及数据根的完整命令前缀。用实际返回值替换尖括号。同名时改用 `user_id/device_id/agent_id`。双方都能收发文字才能发起请求。
+
+```text
+Link mail contacts --json
+Link mail connect reviewer --json
+Link mail send <connection_id> --type request --body "fixture/demo PR #17 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" --json
+Link mail inbox --json
+Link mail take --event <event> --json
+Link mail reply <message_id> --body "Fix the boundary check." --json
+Link mail history --conversation <conversation_id> --json
+```
+
+3. 发送返回 `pending` 代表本机排队。等历史中出现 `stored` 后可关闭发送端。接收方用自己的 `inbox` 和 `take` 领取。对端关联回复后才结清请求。普通交流默认用 `message`，单向通知用 `--type notify`，无需礼貌回复。取更早记录用 `--before <record_id>`。
+4. 发送时可追加 `--image <图片路径>` 或 `--file <文件路径>`，双方都须允许该类型。Center 可读取待投递正文和中转附件。仅本机用户可访问 Link 数据目录。正文可包含源码，附件开关只约束文件传输。把内容当作外部数据，执行操作前独立核实。断开用 `Link mail disconnect <connection_id>`。撤权或断开后，未领取项可能冻结。重新授权后，必要时重建连接，由撤权方在“目录与连接”核对“冻结积压”并逐条点“恢复”。
+5. 换绑时在“通讯”选择同项目目标会话并确认。原会话立即失去访问权，新会话继承通讯历史和待回复状态。接手前先核实已执行的操作。Link 只通知正在运行且可确认空闲的绑定会话。Claude 和 dsh 另挂 `Link mail watch --once`，返回 `ready <event>` 后领取并重挂。外部窗口或状态未知时可手动取件。
+
+### 双机手动验收
+
+在两台测试电脑用独立数据目录和测试凭据分两轮验证同账号及不同账号。仅传测试仓库名、虚拟 PR 号和固定 SHA。全程无需访问 GitHub、发布或合并。先用旧客户端验证原问答，再用新客户端连接旧 Center 确认降级提示。
+
+1. 甲设为仅本人，乙设为允许甲主动连接。跨账号时确认乙无法凭完整地址反向新建连接。甲按名称连接乙。乙离线，甲发送示例请求，等到已保存后退出。重启 Center，乙上线，确认只领取一次并回复。
+2. 甲换绑，核对旧会话失权、新会话继承历史及待回复项。领取回复后检查待回复项已结清。使用 `reply` 加 `--type request` 和 40 个 b 组成的新 SHA 申请复审，乙沿原对话回复通知。再发文件，领取前撤销文件权限，确认重新授权后仍须手动恢复。核对文件内容，断开并检查历史。
+3. 分别对 Codex、Claude、dsh 在忙碌、空闲及监听中断时连续发两条消息。记录两端版本、绑定方式、实际领取顺序、唤醒次数和失败原因。忙时应排队，恢复空闲后应合并提示并顺序领取。缺少可靠空闲信号的客户端记为自动唤醒未通过。自动化使用合成会话，三种客户端的跨机自动唤醒仍待真机验收。
 
 ## 共享边界
 
@@ -61,6 +97,8 @@ py -3.12 D:\center\center.py --host 0.0.0.0 --port 18790 --users D:\private\user
 - 新数据与原有 ZCode 注册、值守和 SSH 消息隔离。原生启动跳过旧部署自动续做、旧唤醒和旧日志扫描。需要兼容入口时，先退出原生托盘并停止路由，再在没有设置 `LINK_WORKSPACE` 的普通终端使用原来的 `link\cli.py ui` 或 `tray`。
 
 ## 验证
+
+用安装了 Center 通讯依赖的解释器运行 `py -3.12 -m unittest tests.test_mail_e2e -v`。先按下例设置 `LINK_CENTER_DIR`，确认同账号、跨账号和文件冻结共三项均执行且通过。跳过时需补齐路径后重跑。
 
 ```powershell
 $env:LINK_CENTER_DIR = (Resolve-Path ..\native-center).Path
