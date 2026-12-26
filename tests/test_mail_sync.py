@@ -107,6 +107,28 @@ class TestMailSync(unittest.TestCase):
             self.assertEqual(len(mail.pending(self.store, 'received')), 1)
             self.assertEqual(len(mail.pending(self.store, 'frozen')), index)
 
+    def test_full_queue_blocks_only_same_user_and_device(self):
+        for mid, peer in [('first', self.peer), ('second', dict(self.peer, agent_id='other')),
+                          ('third', dict(self.peer, device_id='other')), ('fourth', dict(self.peer, user_id='ann'))]:
+            mail.enqueue(self.store, self.old, dict(recipient=peer, connection_id='c', body='Review',
+                                                   kind='request', attachments=[], created_at=1, message_id=mid))
+        sent = []
+
+        def respond(store, settings, path, request):
+            if path != 'mail/send':
+                return dict(user_id='bob', version=0, items=[])
+            sent.append(request['message_id'])
+            if len(sent) == 1:
+                raise sync.Rejected('queue_full')
+            return dict(user_id='bob', message_id=request['message_id'], status='stored')
+
+        self.post.side_effect = respond
+        self.exchange()
+        self.assertEqual(sent, ['first', 'third', 'fourth'])
+        self.assertEqual([m['message_id'] for m in mail.pending(self.store)], ['first', 'second'])
+        self.exchange()
+        self.assertEqual(sent[-2:], ['first', 'second'])
+
     def test_repair_before_ack(self):
         attachment = dict(attachment_id='a', name='file', size=3,
                           sha256=hashlib.sha256(b'abc').hexdigest(), media='files')

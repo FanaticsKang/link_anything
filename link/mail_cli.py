@@ -43,11 +43,11 @@ def local_items(store, items):
     return {'items': items}
 
 
-def _recipient(store, target):
+def _recipient(store, target, scope):
     parts = target.split('/')
     if len(parts) == 3 and all(parts):
         return dict(zip(('user_id', 'device_id', 'agent_id'), parts))
-    cards = mail_sync.call(store, 'contacts', {})['contacts']
+    cards = mail_sync.call(store, 'contacts', {}, scope=scope)['contacts']
     matches = [card for card in cards if card['name'] == target]
     if len(matches) != 1:
         raise ValueError('Specify user/device/agent.')
@@ -80,7 +80,8 @@ def _send(store, session, agent, args):
 
 
 def _run(args, store, session):
-    agent = dict(agent_id=mail.identity(store, session)['agent_id'])
+    owner = mail.identity(store, session)
+    agent = dict(agent_id=owner['agent_id'])
     command = args.command
     if command == 'history':
         return local_items(store, mail.history(store, session, args.conversation, args.before))
@@ -97,8 +98,14 @@ def _run(args, store, session):
     if command in ('send', 'reply'):
         return _send(store, session, agent, args)
     if command == 'connect':
-        peer = _recipient(store, args.target)
-        result = mail_sync.call(store, command, dict(agent, recipient=peer))
+        scope = mail.context(store)
+        peer = _recipient(store, args.target, scope)
+        # 查名期间可能换绑后又切回，必须复核原账号实例和绑定版本。
+        with mail.transaction(store) as db:
+            mail._scope(db, store, scope)
+            if mail.bound_identity(db, session['agent_id']) != owner:
+                raise ValueError('Mail binding changed.')
+        result = mail_sync.call(store, command, dict(agent, recipient=peer), scope=scope)
         mail.connections(store, session, add=(result['connection_id'], peer))
         return {'connection_id': result['connection_id']}
     if command == 'disconnect':

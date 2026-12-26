@@ -1,4 +1,5 @@
 """验证空闲证据、合并通知与换绑。"""
+import sqlite3
 import threading
 import time
 import unittest
@@ -161,7 +162,12 @@ class TestMailWake(unittest.TestCase):
         terminals = Mock()
         terminals.list_terminals.return_value = [dict(terminal_id='embedded', exited=False)]
         terminals.mail_busy.return_value = False
-        workspace.reap(SimpleNamespace(store=self.store, terminals=terminals))
+        server = SimpleNamespace(store=self.store, terminals=terminals)
+        with patch.object(wake, 'report', side_effect=sqlite3.OperationalError('locked')):
+            workspace.reap(server)
+        self.assertEqual(wake.status(self.store, session), 'waiting')
+        terminals.mail_busy.reset_mock()
+        workspace.reap(server)
         terminals.mail_busy.assert_called_once_with('embedded', 'other')
         self.assertEqual(wake.status(self.store, session), 'idle')
         alive.return_value = False

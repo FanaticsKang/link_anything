@@ -175,6 +175,35 @@ class TestMailE2e(unittest.TestCase):
         self.command(a, 'disconnect', cid, native_id='replacement')
         self.assertEqual(self.command(b, 'connections')['connections'], [])
 
+    def test_disconnect_after_claim_does_not_block_other_session(self):
+        a = self.device('developer', 'alice')
+        b = self.device('reviewer', 'bob')
+        ticket = sessions.issue_join(b, 'p', 'codex')
+        other = sessions.join_session(b, ticket, {'CODEX_THREAD_ID': 'other'}, b.root)
+        self.configure(b, other['agent_id'], 'other', False)
+        settings = peers.config(b)
+        self.router(a)
+        first = self.command(a, 'connect', 'reviewer')['connection_id']
+        second = self.command(a, 'connect', 'other')['connection_id']
+        mid = self.command(a, 'send', first, '--body', 'One')['message_id']
+        self.stored(a, mid)
+        mail_sync.exchange(b, settings)
+        self.receive(b, mid)
+        # 确保本机已领取，但尚未向中心补交领取回执。
+        self.command(a, 'disconnect', first)
+        next_mid = self.command(a, 'send', second, '--body', 'Two')['message_id']
+        self.stored(a, next_mid)
+        mail_sync.exchange(b, settings)
+        self.assertEqual([row['message_id'] for row in mail.inbox(b, other)], [next_mid])
+        self.assertIsNone(self.command(b, 'inbox')['event'])
+        self.assertEqual(self.command(b, 'history')['items'][0]['status'], 'claimed')
+        restored = self.command(a, 'connect', 'reviewer')['connection_id']
+        frozen, = mail_sync.call(a, 'frozen', {})['items']
+        mail_sync.call(a, 'restore', dict(sender=frozen['sender'], message_id=mid, connection_id=restored))
+        mail_sync.exchange(b, settings)
+        self.assertIsNone(self.command(b, 'inbox')['event'])
+        self.assertEqual(self.command(b, 'history')['items'][0]['status'], 'taken')
+
     def test_attachment_requires_manual_restore(self):
         a = self.device('developer', 'alice')
         b = self.device('reviewer', 'bob')

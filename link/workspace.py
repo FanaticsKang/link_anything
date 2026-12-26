@@ -1,4 +1,5 @@
 """工作台的本机接口。权限由 UI 服务校验，任何终端操作都不进入中转协议。"""
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -182,7 +183,7 @@ def reap(server):
             try:
                 sid = sessions.native_id(server.store, session['agent_id'])
                 mail_wake.report(server.store, session, server.terminals.mail_busy(tid, sid))
-            except (KeyError, ValueError):
+            except (KeyError, ValueError, sqlite3.Error):
                 continue
     if not any(item['exited'] for item in terminals.values()):
         return

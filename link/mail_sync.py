@@ -153,23 +153,36 @@ def exchange(store, settings):
     def request(op, data):
         return _request(store, settings, scope, op, data)
 
+    def receipt(item, op):
+        try:
+            _receipt(store, scope, item, request, op)
+        except Rejected as exc:
+            # 领取后断开可能冻结尚未补交的回执。保留本地状态，下轮单独重试。
+            if str(exc) in ('unsupported', 'instance_conflict', 'unregistered'):
+                raise
+
+    full = set()
     for item in mail.pending(store, scope=scope):
+        recipient = item['recipient']
+        inbox = (recipient['user_id'], recipient['device_id'])
+        if inbox in full:
+            continue
         try:
             _send(store, scope, item, request)
         except Rejected as exc:
             if str(exc) != 'queue_full':
                 raise
-            # 保留发件顺序，继续处理收件和回执。
-            break
+            # 中心按用户和设备限制容量，同一收件箱后续消息不能插队。
+            full.add(inbox)
     # 先读取本轮记录，避免同一封信转换状态后再次发出检查。
     receipts = [item for status in ('claimed', 'unconfirmed', 'received', 'frozen')
                 for item in mail.pending(store, status, scope=scope)]
     for item in receipts:
-        _receipt(store, scope, item, request, 'taken' if item['status'] == 'claimed' else 'check')
+        receipt(item, 'taken' if item['status'] == 'claimed' else 'check')
     for item in request('poll', dict(timeout=1))['items']:
         mail_files.download(store, item, request)
         mail.ingest(store, item, scope=scope)
-        _receipt(store, scope, item, request, 'ack')
+        receipt(item, 'ack')
 
 
 def run(store, stop):

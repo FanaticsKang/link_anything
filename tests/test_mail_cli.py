@@ -5,7 +5,7 @@ import unittest
 from contextlib import redirect_stdout
 from unittest.mock import patch
 
-from link import mail_store as mail, native_cli
+from link import mail_store as mail, native_cli, peers
 from tests import test_mail_store
 
 
@@ -26,6 +26,22 @@ class TestMailCli(unittest.TestCase):
                 {'contacts': [dict(self.peer, name='review')]}, {'connection_id': 'c'}]) as call:
             self.assertEqual(self.run_mail('connect', 'review')[1]['connection_id'], 'c')
             self.assertEqual(call.call_args_list[0].args, (self.store, 'contacts', {}))
+
+    def test_connect_rechecks_binding_and_account_after_lookup(self):
+        new = self.join()
+        for change in ('binding', 'account'):
+            def lookup(store, op, data, **kwargs):
+                self.assertEqual(op, 'contacts')
+                if change == 'binding':
+                    mail.bind(store, self.agent, new['agent_id'])
+                    mail.bind(store, self.agent, self.agent)
+                else:
+                    peers.configure(store, 'https://host', 'y' * 43)
+                    mail.account(store, peers.config(store), 'bob')
+                return {'contacts': [dict(self.peer, name='review')]}
+
+            with self.subTest(change=change), patch('link.mail_sync.call', side_effect=lookup):
+                self.assertEqual(self.run_mail('connect', 'review')[0], 1)
 
     def test_send_without_waiting_for_reply(self):
         self.connect()
