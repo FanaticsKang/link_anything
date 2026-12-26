@@ -91,6 +91,40 @@ class TestMailSync(unittest.TestCase):
         source.write_bytes(b'xyz')
         self.assertEqual(mail_files.path(self.store, dict(direction='out'), attachment).read_bytes(), b'abc')
 
+    def test_full_queue_still_receives_and_checks(self):
+        mail.enqueue(self.store, self.old, dict(recipient=self.peer, connection_id='c', body='Review',
+                                               kind='request', attachments=[], created_at=1))
+        for index in range(2):
+            item = dict(self.item, message_id=str(index), seq=index + 1)
+            replies = [dict(user_id='bob', version=0), sync.Rejected('queue_full')]
+            if index:
+                replies.append(dict(user_id='bob', status='frozen', connection_id='c', reason='revoked'))
+            replies.extend([dict(user_id='bob', items=[item]),
+                            dict(user_id='bob', status='received', connection_id='c')])
+            self.post.side_effect = replies
+            self.exchange()
+            self.assertEqual(len(mail.pending(self.store)), 1)
+            self.assertEqual(len(mail.pending(self.store, 'received')), 1)
+            self.assertEqual(len(mail.pending(self.store, 'frozen')), index)
+
+    def test_repair_before_ack(self):
+        attachment = dict(attachment_id='a', name='file', size=3,
+                          sha256=hashlib.sha256(b'abc').hexdigest(), media='files')
+        self.item['attachments'] = [attachment]
+        mail.ingest(self.store, self.item)
+        file = mail_files.path(self.store, dict(self.item, direction='in'), attachment)
+        file.parent.mkdir(parents=True)
+        for damaged in (True, False):
+            if damaged:
+                file.write_bytes(b'xyz')
+            self.post.side_effect = [dict(user_id='bob', version=0), dict(user_id='bob', status='stored'),
+                                     dict(user_id='bob', chunk='YWJj'), OSError('Lost receipt')]
+            with self.assertRaisesRegex(OSError, 'Lost receipt'):
+                self.exchange()
+            self.assertEqual(file.read_bytes(), b'abc')
+            self.assertEqual(self.post.call_args.args[2], 'mail/ack')
+            file.unlink()
+
     def test_publication_and_rejected_send(self):
         card = dict(agent_id=self.agent, name='Test', visibility='protected', users=['alice'],
                     direction='both', files=False, images=True)

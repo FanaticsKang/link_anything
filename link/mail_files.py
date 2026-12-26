@@ -68,28 +68,35 @@ def upload(store, item, attachment, request):
             offset = reply['offset']
 
 
+def _complete(folder, attachments):
+    for attachment in attachments:
+        file = folder / _key(attachment['attachment_id'])
+        if not file.is_file() or file.stat().st_size != attachment['size']:
+            return False
+        with file.open('rb') as stream:
+            if hashlib.file_digest(stream, 'sha256').hexdigest() != attachment['sha256']:
+                return False
+    return True
+
+
 def download(store, item, request):
     """先在同一卷完成整封信的校验，再一次性发布全部附件。"""
     if not item['attachments']:
         return
     folder = _folder(store, item)
     folder.parent.mkdir(exist_ok=True)
-    if folder.exists():
-        for attachment in item['attachments']:
-            file = folder / _key(attachment['attachment_id'])
-            with file.open('rb') as stream:
-                if (file.stat().st_size != attachment['size']
-                        or hashlib.file_digest(stream, 'sha256').hexdigest() != attachment['sha256']):
-                    raise ValueError('Damaged attachment.')
+    if _complete(folder, item['attachments']):
         return
     with tempfile.TemporaryDirectory(dir=folder.parent) as tmp:
+        fresh = Path(tmp) / 'fresh'
+        fresh.mkdir()
         for attachment in item['attachments']:
             aid = attachment['attachment_id']
             size = attachment['size']
             if not 0 <= size <= LIMIT:
                 raise ValueError('Invalid attachment size.')
             digest = hashlib.sha256()
-            with (Path(tmp) / _key(aid)).open('xb') as stream:
+            with (fresh / _key(aid)).open('xb') as stream:
                 while stream.tell() < size:
                     data = dict(sender=item['sender'], message_id=item['message_id'],
                                 attachment_id=aid, offset=stream.tell())
@@ -100,4 +107,6 @@ def download(store, item, request):
                     stream.write(block)
             if digest.hexdigest() != attachment['sha256']:
                 raise ValueError('Invalid attachment digest.')
-        Path(tmp).rename(folder)
+        if folder.exists():
+            folder.rename(Path(tmp) / 'damaged')
+        fresh.rename(folder)

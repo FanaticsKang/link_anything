@@ -150,10 +150,18 @@ def exchange(store, settings):
         return _request(store, settings, scope, op, data)
 
     for item in mail.pending(store, scope=scope):
-        _send(store, scope, item, request)
-    for status in ('claimed', 'unconfirmed', 'received', 'frozen'):
-        for item in mail.pending(store, status, scope=scope):
-            _receipt(store, scope, item, request, 'taken' if status == 'claimed' else 'check')
+        try:
+            _send(store, scope, item, request)
+        except Rejected as exc:
+            if str(exc) != 'queue_full':
+                raise
+            # 保留发件顺序，继续处理收件和回执。
+            break
+    # 先读取本轮记录，避免同一封信转换状态后再次发出检查。
+    receipts = [item for status in ('claimed', 'unconfirmed', 'received', 'frozen')
+                for item in mail.pending(store, status, scope=scope)]
+    for item in receipts:
+        _receipt(store, scope, item, request, 'taken' if item['status'] == 'claimed' else 'check')
     for item in request('poll', dict(timeout=1))['items']:
         mail_files.download(store, item, request)
         mail.ingest(store, item, scope=scope)
