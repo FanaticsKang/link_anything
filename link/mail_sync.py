@@ -18,9 +18,9 @@ def _request(store, settings, scope, op, data):
     return payload
 
 
-def call(store, op, data):
+def call(store, op, data, *, scope=None):
     """按已登记账号发起一次独立请求。"""
-    return _request(store, peers.config(store), mail.context(store), op, data)
+    return _request(store, peers.config(store), scope or mail.context(store), op, data)
 
 
 def _publication(db, scope):
@@ -32,8 +32,10 @@ def _publication(db, scope):
     return result
 
 
-def state(store):
+def state(store, *, scope=None):
     with mail.transaction(store) as db:
+        if scope is not None:
+            return _publication(db, mail._scope(db, store, scope))
         settings = peers.config(store)
         if not settings:
             return dict(agents=[], version=0, published=0, error='disabled')
@@ -43,11 +45,13 @@ def state(store):
         return _publication(db, mail._scope(db, store))
 
 
-def configure(store, card):
+def configure(store, card, *, instance=None):
     """单张名片替换，仅传地址键时撤下。"""
     aid = card['agent_id']
     with mail.transaction(store) as db:
         scope = mail._scope(db, store)
+        if instance is not None and scope['instance'] != instance:
+            raise RuntimeError('通讯账号已更改，请刷新')
         if not db.execute('SELECT 1 FROM bindings WHERE url=? AND user_id=? AND agent_id=?',
                           (scope['url'], scope['user_id'], aid)).fetchone():
             raise ValueError('Unknown mail identity.')

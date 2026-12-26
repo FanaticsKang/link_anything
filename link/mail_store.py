@@ -90,7 +90,7 @@ def context(store):
         return _scope(db, store)
 
 
-def bind(store, agent_id, session_id):
+def bind(store, agent_id, session_id, *, expected_version=None, instance=None):
     """首次使用接入键作为地址，此后只允许在原账号和项目内换绑。"""
     with locked(store.root / 'native'), locked(store.root / 'cli_sessions'):
         session = sessions.get_session(store, session_id)
@@ -100,6 +100,10 @@ def bind(store, agent_id, session_id):
         with transaction(store) as db:
             scope = _scope(db, store)
             current = db.execute('SELECT * FROM bindings WHERE agent_id=?', (agent_id,)).fetchone()
+            if instance is not None and scope['instance'] != instance:
+                raise RuntimeError('通讯账号已更改，请刷新')
+            if expected_version is not None and (not current or current['binding_version'] != expected_version):
+                raise RuntimeError('绑定已更改，请刷新')
             if not current and agent_id != session_id:
                 raise ValueError('Unknown mail identity.')
             if current:
@@ -355,11 +359,16 @@ def reply_target(store, session, message_id):
         return json.loads(rows[0]['envelope'])
 
 
-def connections(store, session, *, refresh=None, remove=None, lookup=None, add=None):
+def connections(store, session, *, refresh=None, remove=None, lookup=None, add=None, scope=None):
     """仅缓存中心确认的关系，换绑后按稳定地址继承。"""
     with transaction(store) as db:
-        scope = _scope(db, store)
-        owner = _address(bound_identity(db, session['agent_id']))
+        if scope is None:
+            scope = _scope(db, store)
+            owner = _address(bound_identity(db, session['agent_id']))
+        else:
+            # 工作台按已校验的稳定地址管理，原会话离开后仍可断开。
+            _scope(db, store, scope)
+            owner = _address(dict(scope, agent_id=session['agent_id']))
         key = (scope['url'], _encode(owner))
         if add:
             db.execute('INSERT OR REPLACE INTO connections VALUES(?,?,?,?)', (*key, add[0], _encode(add[1])))

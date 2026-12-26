@@ -5,11 +5,12 @@ import threading
 import uuid
 from pathlib import Path
 
-from link import native_ask, provider_switch, sessions
+from link import mail_workspace, native_ask, provider_switch, sessions
 from link.ported import locked, read_json, valid_key, write_json
 from link.terminal import TerminalManager, host_alive, session_uuid
 
 ROUTES = {
+    *mail_workspace.ROUTES,
     '/api/project/add', '/api/project/pick', '/api/terminal/open', '/api/terminal/resume', '/api/terminal/read',
     '/api/terminal/input', '/api/terminal/resize', '/api/terminal/close', '/api/terminal/restart',
     '/api/terminal/codex-quota', '/api/terminal/providers', '/api/terminal/switch',
@@ -17,6 +18,7 @@ ROUTES = {
     '/api/session/leave', '/api/relay/config',
 }
 ASSETS = {
+    'mail.js': 'text/javascript',
     'workspace.css': 'text/css', 'xterm.css': 'text/css',
     'xterm.js': 'text/javascript', 'addon_fit.js': 'text/javascript',
     'terminal.js': 'text/javascript', 'models.js': 'text/javascript',
@@ -327,6 +329,8 @@ def _provider_menu(server, data):
 
 
 def handle(server, path, data):
+    if path in mail_workspace.ROUTES:
+        return mail_workspace.handle(server.store, path, data)
     store, manager = server.store, server.terminals
     if path == '/api/project/pick':
         return {'root': pick_project_folder(data.get('root', ''))}

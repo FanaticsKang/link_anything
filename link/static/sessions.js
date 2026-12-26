@@ -568,7 +568,7 @@ function paint() {
   }
   const relay = state.relay;
   $('center').classList.toggle('online', relay.connected);
-  setText($('center').querySelector('span'), relay.connected ? relay.user_id : relay.url ? 'Center 离线' : '连接 Center');
+  setText($('center').querySelector('span'), relay.connected ? relay.user_id : relay.url ? '问答离线' : '连接 Center');
   $('center').title = relay.error || '配置内网 Center';
   $('router-switch').classList.toggle('online', state.router_online);
   setText($('router-switch').querySelector('span'), state.router_online ? '路由在线' : '启动路由');
