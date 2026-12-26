@@ -165,12 +165,13 @@ def set_role(store, agent_id: str, role: str) -> None:
 
 
 def leave_session(store, agent_id: str) -> None:
-    from link import native_ask
+    from link import mail_store, native_ask
 
     with locked(store.root / 'native'), locked(store.root / 'cli_sessions'):
         state = _state(store)
         if _agent(state, agent_id)['role'] != 'private':
             raise ValueError('Stop sharing before leaving.')
         native_ask.cancel_caller(store, agent_id)
+        mail_store.revoke_session(store, agent_id)
         del state['agents'][agent_id]
         write_json(store.root / 'cli_sessions.json', state)

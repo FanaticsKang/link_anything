@@ -18,6 +18,7 @@ from link.adapters import RUNTIMES, child_env
 
 MAX_CHARS = 1024 * 1024
 LEASE_SECONDS = 5
+PASTE_MARKER = re.compile(r'\x1b\[(200|201)~|[\r\n]')
 RESUME_HINTS = {
     'claude': r'claude --resume',
     'codex': r'codex resume',
@@ -138,6 +139,7 @@ class _Terminal:
         self.lease_until = time.monotonic() + LEASE_SECONDS
         self.read_only = self.exited = False
         self.seq = self.cursor = self.chars = 0
+        self.pasting, self.paste_tail = False, ''
         self.chunks = deque()
         self.resume_id = resume_id
         self.provider = provider
@@ -330,6 +332,13 @@ class TerminalManager:
         with self._lock:
             return [item.info() for item in self._terminals.values()]
 
+    def mail_busy(self, terminal_id, sid):
+        item = self._get(terminal_id)
+        with item.changed:
+            if item.exited:
+                return None
+            return item.provider.mail_busy(sid)
+
     def read(self, terminal_id, after, client_id='', timeout=1.0, generation=0):
         return self._get(terminal_id).read(after, client_id, timeout, generation)
 
@@ -346,11 +355,29 @@ class TerminalManager:
                     return item.seq
                 if seq != item.seq + 1:
                     raise ValueError('终端输入序号不连续')
+                codex = item.identity['runtime'] == 'codex'
+                if codex:
+                    # 工作台分块传输，控制序列自身也可能跨块。裸回车无法区分空提交。
+                    text = item.paste_tail + data
+                    pasting = item.pasting
+                    previous = item.provider.awaiting_state
+                    for match in PASTE_MARKER.finditer(text):
+                        if match[1]:
+                            pasting = match[1] == '200'
+                        elif not pasting:
+                            item.provider.awaiting_state = True
             try:
                 item.pty.write(data)
             except Exception as exc:
+                with item.changed:
+                    if codex and item.provider.awaiting_state:
+                        item.provider.awaiting_state = previous
                 raise RuntimeError('终端输入失败') from exc
             with item.changed:
+                if codex:
+                    item.pasting = pasting
+                    tail = re.search(r'\x1b(?:\[(?:2(?:0[01]?)?)?)?\Z', text)
+                    item.paste_tail = tail[0] if tail else ''
                 item.seq = seq
                 return item.seq
 

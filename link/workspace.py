@@ -1,15 +1,17 @@
 """工作台的本机接口。权限由 UI 服务校验，任何终端操作都不进入中转协议。"""
+import sqlite3
 import subprocess
 import sys
 import threading
 import uuid
 from pathlib import Path
 
-from link import native_ask, provider_switch, sessions
+from link import mail_workspace, native_ask, provider_switch, sessions
 from link.ported import locked, read_json, valid_key, write_json
 from link.terminal import TerminalManager, host_alive, session_uuid
 
 ROUTES = {
+    *mail_workspace.ROUTES,
     '/api/project/add', '/api/project/pick', '/api/terminal/open', '/api/terminal/resume', '/api/terminal/read',
     '/api/terminal/input', '/api/terminal/resize', '/api/terminal/close', '/api/terminal/restart',
     '/api/terminal/codex-quota', '/api/terminal/providers', '/api/terminal/switch',
@@ -18,6 +20,7 @@ ROUTES = {
     '/api/session/leave', '/api/relay/config',
 }
 ASSETS = {
+    'mail.js': 'text/javascript',
     'workspace.css': 'text/css', 'xterm.css': 'text/css',
     'xterm.js': 'text/javascript', 'addon_fit.js': 'text/javascript',
     'terminal.js': 'text/javascript', 'models.js': 'text/javascript',
@@ -174,7 +177,19 @@ def init(server):
 
 def reap(server):
     """即便主人已经关掉浏览器，内嵌进程退出后也要撤回发布。"""
-    if not any(item['exited'] for item in server.terminals.list_terminals()):
+    terminals = {item['terminal_id']: item for item in server.terminals.list_terminals()}
+    if terminals and (server.store.root / 'mail.sqlite3').exists():
+        from link import mail_wake
+        for session in sessions.list_sessions(server.store):
+            tid = session['terminal_id']
+            if tid not in terminals:
+                continue
+            try:
+                sid = sessions.native_id(server.store, session['agent_id'])
+                mail_wake.report(server.store, session, server.terminals.mail_busy(tid, sid))
+            except (KeyError, ValueError, sqlite3.Error):
+                continue
+    if not any(item['exited'] for item in terminals.values()):
         return
     if not server.workspace_lock.acquire(blocking=False):
         return
@@ -361,6 +376,8 @@ def _takeover(server, data):
 
 
 def handle(server, path, data):
+    if path in mail_workspace.ROUTES:
+        return mail_workspace.handle(server.store, path, data)
     store, manager = server.store, server.terminals
     if path == '/api/project/files':
         from link.workspace_files import project_files

@@ -7,12 +7,30 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from link import terminal
 
 
 class TestLaunch(unittest.TestCase):
+    def test_codex_paste_and_failed_submission(self):
+        item = Mock(identity={'runtime': 'codex'}, seq=0, read_only=False, changed=threading.Condition(),
+                    pasting=False, paste_tail='')
+        item.input_channel.side_effect = threading.Lock
+        item.provider.awaiting_state = False
+        manager = terminal.TerminalManager()
+        with patch.object(manager, '_get', return_value=item):
+            for seq, data in enumerate(('\x1b[20', '0~first\r', 'second\n\x1b[2', '01~'), 1):
+                manager.write('embedded', data, seq)
+            self.assertFalse(item.provider.awaiting_state)
+            item.pty.write.side_effect = OSError()
+            with self.assertRaises(RuntimeError):
+                manager.write('embedded', '\r', 5)
+            self.assertFalse(item.provider.awaiting_state)
+            item.pty.write.side_effect = None
+            manager.write('embedded', '\r', 5)
+            self.assertTrue(item.provider.awaiting_state)
+
     def test_embedded_terminal_supports_color(self):
         with patch.dict(os.environ, {'NO_COLOR': '1', 'TERM': 'dumb', 'COLORTERM': ''}, clear=True):
             values = terminal._environment('color-test', None)

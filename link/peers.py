@@ -41,6 +41,11 @@ def configure(store, url, token):
                 if session['users']:
                     sessions.update_session(store, session['agent_id'], users=[])
         settings = dict(url=url, token=token, instance=uuid.uuid4().hex) if url else {}
+        if (store.root / 'mail.sqlite3').exists():
+            from link import mail_store
+
+            with mail_store.transaction(store) as db:
+                db.execute('UPDATE installation SET instance=NULL, url=NULL, user_id=NULL')
         write_json(store.root / 'center_state.json', {})
         write_json(store.root / 'center.json', settings)
 

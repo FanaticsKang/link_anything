@@ -1365,7 +1365,7 @@ def main(argv):
                      'status', 'serve', 'install', 'hooks', 'doorkeeper', 'ui', 'tray')
     if cmd in operator_cmds:
         require_operator_terminal()
-    native = ('join', 'leave', 'discover', 'take', 'watch')
+    native = ('join', 'leave', 'discover', 'take', 'watch', 'mail')
     shared = cmd in ('ask', 'answer', 'collect') and not os.environ.get('ZCODE_SESSION_ID')
     if explicit or cmd in native or shared and any(os.environ.get(k) for k in sessions.SESSION_ENV.values()):
         try:
