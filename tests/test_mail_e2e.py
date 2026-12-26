@@ -127,9 +127,17 @@ class TestMailE2e(unittest.TestCase):
         self.stop(sender)
         self.stop(self.center)
         self.start_center()
+        # 模拟接收端刚提交本地事务就退出，未向中心确认。路由重启后会再拉取同一条。
+        first, = mail_sync.call(b, 'poll', {'timeout': 1})['items']
+        self.assertEqual(first['message_id'], request_id)
+        self.assertTrue(mail.ingest(b, first))
+        self.assertEqual(self.command(b, 'inbox')['items'], [])
         self.router(b)
         item = self.receive(b, request_id)
         self.assertEqual(item['body'], pr + 'a' * 40)
+        self.assertIsNone(self.command(b, 'inbox')['event'])
+        history = self.command(b, 'history', '--conversation', request['conversation_id'])['items']
+        self.assertEqual([row['message_id'] for row in history], [request_id])
         feedback = self.command(b, 'reply', request_id, '--body', 'Fix the boundary check.')
         self.stored(b, feedback['message_id'])
 
