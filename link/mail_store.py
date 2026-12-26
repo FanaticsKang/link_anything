@@ -50,6 +50,10 @@ def transaction(store):
             )
         """)
         db.execute('CREATE TABLE IF NOT EXISTS registration(id INTEGER PRIMARY KEY, instance TEXT, error TEXT)')
+        db.execute("""CREATE TABLE IF NOT EXISTS connections (
+            url TEXT, owner TEXT, connection_id TEXT, peer TEXT,
+            PRIMARY KEY(url,owner,connection_id)
+        )""")
         yield db
 
 
@@ -310,3 +314,49 @@ def take(store, session, event):
         db.executemany("UPDATE messages SET status='claimed' WHERE record_id=?", [(rid,) for rid in records])
         db.execute('DELETE FROM events WHERE agent_id=?', (owner['agent_id'],))
         return [dict(_record(row), status='claimed') for row in rows]
+
+
+def inbox(store, session):
+    with transaction(store) as db:
+        scope = _scope(db, store)
+        owner = bound_identity(db, session['agent_id'])
+        return [dict(record_id=row['record_id'], message_id=row['message_id'],
+                     conversation_id=row['conversation_id'], status=row['status'])
+                for row in _unread(db, scope['url'], owner)]
+
+
+def reply_target(store, session, message_id):
+    with transaction(store) as db:
+        scope = _scope(db, store)
+        owner = _address(bound_identity(db, session['agent_id']))
+        rows = db.execute("""
+            SELECT envelope FROM messages WHERE url=? AND owner=? AND message_id=?
+            AND direction='in' AND status IN ('claimed','taken') LIMIT 2
+        """, (scope['url'], _encode(owner), message_id)).fetchall()
+        if len(rows) != 1:
+            raise ValueError('Expected one claimed message.')
+        return json.loads(rows[0]['envelope'])
+
+
+def connections(store, session, *, refresh=None, remove=None, lookup=None, add=None):
+    """仅缓存中心确认的关系，换绑后按稳定地址继承。"""
+    with transaction(store) as db:
+        scope = _scope(db, store)
+        owner = _address(bound_identity(db, session['agent_id']))
+        key = (scope['url'], _encode(owner))
+        if add:
+            db.execute('INSERT OR REPLACE INTO connections VALUES(?,?,?,?)', (*key, add[0], _encode(add[1])))
+        if refresh is not None:
+            db.execute('DELETE FROM connections WHERE url=? AND owner=?', key)
+        if remove:
+            db.execute('DELETE FROM connections WHERE url=? AND owner=? AND connection_id=?', (*key, remove))
+        for item in refresh or []:
+            if owner not in (item['sender'], item['recipient']):
+                raise ValueError('Invalid connection.')
+            peer = item['recipient'] if item['sender'] == owner else item['sender']
+            db.execute('INSERT INTO connections VALUES(?,?,?,?)', (*key, item['connection_id'], _encode(peer)))
+        if lookup:
+            row = db.execute('SELECT peer FROM connections WHERE url=? AND owner=? AND connection_id=?',
+                             (*key, lookup)).fetchone()
+            if row:
+                return json.loads(row[0])
