@@ -29,12 +29,15 @@ def report(store, session, busy, *, switching=False, exited=False):
     write_json(_path(store, session), dict(owner=owner, state=state, timestamp=now()))
 
 
-def status(store, session):
+def status(store, session, *, binding=None):
     try:
+        owner = mail.identity(store, session)
+        if binding and (owner['agent_id'], owner['binding_version']) != binding:
+            return 'waiting'
         state = read_json(_path(store, session), {})
         if not state or not 0 <= now() - state['timestamp'] < HEARTBEAT:
             return 'waiting'
-        if state.get('owner') != mail.identity(store, session):
+        if state.get('owner') != owner:
             return 'waiting'
         if session['terminal_id'] and not host_alive(session['terminal_id']):
             return 'waiting'
@@ -148,8 +151,15 @@ def _deliver(store, session):
         if not queue:
             db.execute('UPDATE mail_notices SET ready=? WHERE agent_id=?', (event, row['agent_id']))
             return
-        db.execute('UPDATE mail_notices SET event=?, sent=? WHERE agent_id=?', (event, now(), row['agent_id']))
-    codex.notify(thread_id, prefix(store, 'codex'), event, mail=True)
+    # 原生身份查询和事务等待期间宿主可能已切换。队列成功后才开始重试计时。
+    command = prefix(store, 'codex')
+    if status(store, session, binding=binding) != 'idle':
+        return
+    if codex.notify(thread_id, command, event, mail=True) != 'notified':
+        return
+    with mail.transaction(store) as db:
+        db.execute('UPDATE mail_notices SET event=?, sent=? WHERE agent_id=? AND version=?',
+                   (event, now(), *binding))
 
 
 def sweep(store):

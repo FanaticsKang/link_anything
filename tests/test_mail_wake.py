@@ -136,6 +136,22 @@ class TestMailWake(unittest.TestCase):
         self.assertEqual(len(wake.take(self.store, self.old, event)), 1)
         self.assertEqual(len(mail.pending(self.store, 'claimed')), 1)
 
+    @patch('link.mail_wake.codex.notify', return_value='notified')
+    def test_busy_after_lookup_does_not_reserve_notice(self, notify):
+        self.receive(self.item('one'))
+        self.report()
+
+        def lookup(store, agent_id):
+            self.report(True)
+            return 'private-bob'
+
+        with patch.object(sessions, 'native_id', side_effect=lookup):
+            wake.sweep(self.store)
+        notify.assert_not_called()
+        self.report()
+        wake.sweep(self.store)
+        notify.assert_called_once()
+
     @patch('link.mail_wake.host_alive', return_value=True)
     def test_reap_without_browser(self, alive):
         token = sessions.issue_join(self.store, 'p', 'codex', 'embedded')
