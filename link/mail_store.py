@@ -1,4 +1,5 @@
-"""本机通讯设备、认证账号与会话绑定。"""
+"""本机通讯身份、收发记录和领取进度。"""
+import json
 import sqlite3
 import uuid
 from contextlib import closing, contextmanager
@@ -25,6 +26,20 @@ def transaction(store):
                 project_id TEXT NOT NULL, session_id TEXT UNIQUE, binding_version INTEGER NOT NULL
             )
         """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS messages (
+                record_id INTEGER PRIMARY KEY, url TEXT NOT NULL, owner TEXT NOT NULL,
+                direction TEXT NOT NULL, sender TEXT NOT NULL, message_id TEXT NOT NULL,
+                conversation_id TEXT NOT NULL, seq INTEGER, envelope TEXT NOT NULL,
+                status TEXT NOT NULL, reason TEXT, accepted INTEGER DEFAULT 0, pending_reply INTEGER DEFAULT 0,
+                UNIQUE(url,owner,direction,sender,message_id)
+            )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS events (
+                agent_id TEXT PRIMARY KEY, binding_version INTEGER, event_id TEXT, records TEXT
+            )
+        """)
         yield db
 
 
@@ -43,12 +58,18 @@ def account(store, settings, user_id):
                        (settings['instance'], settings['url'], user_id))
 
 
+def _scope(db, store, expected=None):
+    row = db.execute('SELECT url,user_id,device_id,instance FROM installation').fetchone()
+    if not row['instance'] or row['instance'] != peers.config(store).get('instance'):
+        raise ValueError('Mail account unavailable.')
+    if expected is not None and dict(row) != expected:
+        raise ValueError('Mail account changed.')
+    return dict(row)
+
+
 def context(store):
     with transaction(store) as db:
-        row = db.execute('SELECT url,user_id,device_id,instance FROM installation').fetchone()
-        if not row['instance'] or row['instance'] != peers.config(store).get('instance'):
-            raise ValueError('Mail account unavailable.')
-        return dict(row)
+        return _scope(db, store)
 
 
 def bind(store, agent_id, session_id):
@@ -57,9 +78,9 @@ def bind(store, agent_id, session_id):
         session = sessions.get_session(store, session_id)
         if not session:
             raise ValueError('Session not found.')
-        scope = context(store)
         project = session['project_id']
         with transaction(store) as db:
+            scope = _scope(db, store)
             current = db.execute('SELECT * FROM bindings WHERE agent_id=?', (agent_id,)).fetchone()
             if not current and agent_id != session_id:
                 raise ValueError('Unknown mail identity.')
@@ -104,3 +125,160 @@ def bound_identity(db, session_id):
 def identity(store, session):
     with transaction(store) as db:
         return bound_identity(db, session['agent_id'])
+
+
+def _encode(value):
+    return json.dumps(value, sort_keys=True, allow_nan=False, separators=(",", ":"))
+
+
+def _address(data):
+    return {key: data[key] for key in ('user_id', 'device_id', 'agent_id')}
+
+
+def _save(db, scope, item, direction, status):
+    owner = item['sender' if direction == 'out' else 'recipient']
+    if any(scope[key] != owner[key] for key in ('user_id', 'device_id')):
+        raise ValueError('Wrong mail device.')
+    key = (scope['url'], _encode(owner), direction, _encode(item['sender']), item['message_id'])
+    existing = db.execute("""
+        SELECT envelope FROM messages WHERE url=? AND owner=? AND direction=? AND sender=? AND message_id=?
+    """, key).fetchone()
+    if existing:
+        if json.loads(existing[0]) != item:
+            raise ValueError('Message conflict.')
+        return False
+    db.execute("""
+        INSERT INTO messages(url,owner,direction,sender,message_id,conversation_id,seq,envelope,status)
+        VALUES(?,?,?,?,?,?,?,?,?)
+    """, (*key, item['conversation_id'], item.get('seq'), _encode(item), status))
+    return True
+
+
+def enqueue(store, session, envelope):
+    with transaction(store) as db:
+        scope = _scope(db, store)
+        sender = _address(bound_identity(db, session['agent_id']))
+        if envelope.get('sender', sender) != sender:
+            raise ValueError('Invalid sender.')
+        item = dict(envelope, sender=sender)
+        item.setdefault('message_id', uuid.uuid4().hex)
+        item.setdefault('conversation_id', uuid.uuid4().hex)
+        _save(db, scope, item, 'out', 'pending')
+        return item['message_id']
+
+
+def ingest(store, envelope, *, scope=None):
+    with transaction(store) as db:
+        return _save(db, _scope(db, store, scope), envelope, 'in', 'unconfirmed')
+
+
+def _record(row):
+    return dict(json.loads(row['envelope']), record_id=row['record_id'], direction=row['direction'],
+                status=row['status'], reason=row['reason'], pending_reply=bool(row['pending_reply']))
+
+
+def pending(store, status='pending', *, scope=None):
+    """同步线程按状态读取当前账号记录。"""
+    with transaction(store) as db:
+        current = _scope(db, store, scope)
+        return [_record(row) for row in db.execute("""
+            SELECT * FROM messages WHERE url=? AND json_extract(owner,'$.user_id')=?
+            AND status=? ORDER BY record_id
+        """, (current['url'], current['user_id'], status))]
+
+
+def mark(store, scope, item, status, reason=None, *, connection_id=None, attachments=None):
+    """回执按原始发送地址关联。已领取项只允许补交领取确认。"""
+    outgoing = status in ('stored', 'rejected')
+    if not outgoing and status not in ('received', 'frozen', 'taken'):
+        raise ValueError('Invalid mail status.')
+    direction = 'out' if outgoing else 'in'
+    owner = item['sender' if outgoing else 'recipient']
+    with transaction(store) as db:
+        _scope(db, store, scope)
+        row = db.execute("""
+            SELECT * FROM messages WHERE url=? AND owner=? AND direction=? AND sender=? AND message_id=?
+        """, (scope['url'], _encode(owner), direction, _encode(item['sender']), item['message_id'])).fetchone()
+        if not row:
+            raise ValueError('Unknown message.')
+        if outgoing and row['status'] != 'pending':
+            return
+        if status == 'taken' and row['status'] != 'claimed':
+            return
+        if status != 'taken' and row['status'] in ('claimed', 'taken'):
+            return
+        message = json.loads(row['envelope'])
+        if connection_id:
+            message['connection_id'] = connection_id
+        if attachments is not None:
+            message['attachments'] = attachments
+        db.execute('UPDATE messages SET status=?,reason=?,envelope=? WHERE record_id=?',
+                   (status, reason, _encode(message), row['record_id']))
+        if row['accepted'] or status not in ('stored', 'received'):
+            return
+        db.execute('UPDATE messages SET accepted=1 WHERE record_id=?', (row['record_id'],))
+        if message['kind'] == 'request':
+            db.execute('UPDATE messages SET pending_reply=1 WHERE record_id=?', (row['record_id'],))
+        if message.get('reply_to'):
+            db.execute("""
+                UPDATE messages SET pending_reply=0 WHERE url=? AND owner=? AND direction<>?
+                AND sender=? AND message_id=? AND conversation_id=?
+                AND json_extract(envelope,'$.recipient')=? AND pending_reply=1
+            """, (scope['url'], row['owner'], direction, _encode(message['recipient']),
+                  message['reply_to'], message['conversation_id'], _encode(message['sender'])))
+
+
+def history(store, session, conversation_id=None, before=None):
+    with transaction(store) as db:
+        scope = _scope(db, store)
+        owner = _address(bound_identity(db, session['agent_id']))
+        return [_record(row) for row in db.execute("""
+            SELECT * FROM messages WHERE url=? AND owner=?
+            AND (direction='out' OR status IN ('claimed','taken'))
+            AND (? IS NULL OR conversation_id=?) AND (? IS NULL OR record_id<?)
+            ORDER BY record_id DESC LIMIT 50
+        """, (scope['url'], _encode(owner), conversation_id, conversation_id, before, before))]
+
+
+def _unread(db, url, owner):
+    return db.execute("""
+        SELECT * FROM messages WHERE url=? AND owner=? AND status='received' ORDER BY seq
+    """, (url, _encode(_address(owner)))).fetchall()
+
+
+def event(store, session):
+    """同一绑定和同一批未读记录复用一个事件。"""
+    with transaction(store) as db:
+        scope = _scope(db, store)
+        owner = bound_identity(db, session['agent_id'])
+        records = [row['record_id'] for row in _unread(db, scope['url'], owner)]
+        if not records:
+            db.execute('DELETE FROM events WHERE agent_id=?', (owner['agent_id'],))
+            return None
+        key = (owner['agent_id'], owner['binding_version'])
+        current = db.execute('SELECT * FROM events WHERE agent_id=? AND binding_version=?', key).fetchone()
+        previous = json.loads(current['records']) if current else []
+        if previous and previous == records[:len(previous)]:
+            return current['event_id']
+        event_id = uuid.uuid4().hex
+        db.execute('INSERT OR REPLACE INTO events VALUES(?,?,?,?)', (*key, event_id, _encode(records)))
+        return event_id
+
+
+def take(store, session, event):
+    """调用方先向中心复核权限。事务内仅领取事件覆盖的未读前缀。"""
+    with transaction(store) as db:
+        scope = _scope(db, store)
+        owner = bound_identity(db, session['agent_id'])
+        current = db.execute("""
+            SELECT records FROM events WHERE agent_id=? AND binding_version=? AND event_id=?
+        """, (owner['agent_id'], owner['binding_version'], event)).fetchone()
+        if not current:
+            raise ValueError('Invalid mail event.')
+        records = json.loads(current['records'])
+        rows = _unread(db, scope['url'], owner)[:len(records)]
+        if [row['record_id'] for row in rows] != records:
+            raise ValueError('Mail event changed.')
+        db.executemany("UPDATE messages SET status='claimed' WHERE record_id=?", [(rid,) for rid in records])
+        db.execute('DELETE FROM events WHERE agent_id=?', (owner['agent_id'],))
+        return [dict(_record(row), status='claimed') for row in rows]
