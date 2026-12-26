@@ -85,3 +85,20 @@ class TestMailStore(unittest.TestCase):
             mail.ingest(self.store, dict(item, body='changed'))
         with self.assertRaises(ValueError):
             mail.ingest(self.store, item, scope=dict(self.scope, instance='old'))
+
+    def test_reply_before_storage_confirmation(self):
+        self.send('late')
+        self.receive(self.item('reply', reply_to='late', kind='message'))
+        mail.mark(self.store, self.scope, mail.pending(self.store)[0], 'stored')
+        self.assertFalse(mail.history(self.store, self.old)[0]['pending_reply'])
+
+    def test_redelivery_after_restore(self):
+        item = self.item('restored', attachments=[dict(attachment_id='file', sha256='original')])
+        mail.ingest(self.store, item)
+        mail.mark(self.store, self.scope, item, 'frozen', 'revoked')
+        mail.mark(self.store, self.scope, item, 'received', connection_id='new',
+                  attachments=[dict(item['attachments'][0], local_id='copy')])
+        self.assertFalse(mail.ingest(self.store, dict(item, connection_id='new')))
+        with self.assertRaises(ValueError):
+            mail.ingest(self.store, dict(item, attachments=[dict(attachment_id='file', sha256='other')]))
+        self.assertEqual(len(mail.pending(self.store, 'received')), 1)

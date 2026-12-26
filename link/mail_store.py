@@ -32,9 +32,12 @@ def transaction(store):
                 direction TEXT NOT NULL, sender TEXT NOT NULL, message_id TEXT NOT NULL,
                 conversation_id TEXT NOT NULL, seq INTEGER, envelope TEXT NOT NULL,
                 status TEXT NOT NULL, reason TEXT, accepted INTEGER DEFAULT 0, pending_reply INTEGER DEFAULT 0,
+                original_attachments TEXT,
                 UNIQUE(url,owner,direction,sender,message_id)
             )
         """)
+        if not any(column['name'] == 'original_attachments' for column in db.execute('PRAGMA table_info(messages)')):
+            db.execute('ALTER TABLE messages ADD COLUMN original_attachments TEXT')
         db.execute("""
             CREATE TABLE IF NOT EXISTS events (
                 agent_id TEXT PRIMARY KEY, binding_version INTEGER, event_id TEXT, records TEXT
@@ -141,16 +144,26 @@ def _save(db, scope, item, direction, status):
         raise ValueError('Wrong mail device.')
     key = (scope['url'], _encode(owner), direction, _encode(item['sender']), item['message_id'])
     existing = db.execute("""
-        SELECT envelope FROM messages WHERE url=? AND owner=? AND direction=? AND sender=? AND message_id=?
+        SELECT envelope,original_attachments FROM messages
+        WHERE url=? AND owner=? AND direction=? AND sender=? AND message_id=?
     """, key).fetchone()
     if existing:
-        if json.loads(existing[0]) != item:
+        # 恢复时中心可替换连接，本地附件描述也可能已更新。按首次投递内容去重。
+        original = json.loads(existing['envelope'])
+        if existing['original_attachments'] is not None:
+            original['attachments'] = json.loads(existing['original_attachments'])
+        if direction == 'in':
+            original.pop('connection_id', None)
+            item = {key: value for key, value in item.items() if key != 'connection_id'}
+        if original != item:
             raise ValueError('Message conflict.')
         return False
     db.execute("""
-        INSERT INTO messages(url,owner,direction,sender,message_id,conversation_id,seq,envelope,status)
-        VALUES(?,?,?,?,?,?,?,?,?)
-    """, (*key, item['conversation_id'], item.get('seq'), _encode(item), status))
+        INSERT INTO messages(url,owner,direction,sender,message_id,conversation_id,seq,envelope,status,
+                             original_attachments)
+        VALUES(?,?,?,?,?,?,?,?,?,?)
+    """, (*key, item['conversation_id'], item.get('seq'), _encode(item), status,
+          _encode(item['attachments']) if 'attachments' in item else None))
     return True
 
 
@@ -218,7 +231,15 @@ def mark(store, scope, item, status, reason=None, *, connection_id=None, attachm
             return
         db.execute('UPDATE messages SET accepted=1 WHERE record_id=?', (row['record_id'],))
         if message['kind'] == 'request':
-            db.execute('UPDATE messages SET pending_reply=1 WHERE record_id=?', (row['record_id'],))
+            # 回信可能先于本机发件回执到达。
+            db.execute("""
+                UPDATE messages SET pending_reply=NOT EXISTS (
+                    SELECT 1 FROM messages WHERE url=? AND owner=? AND direction<>? AND accepted=1
+                    AND sender=? AND conversation_id=? AND json_extract(envelope,'$.reply_to')=?
+                    AND json_extract(envelope,'$.recipient')=?
+                ) WHERE record_id=?
+            """, (scope['url'], row['owner'], direction, _encode(message['recipient']),
+                  message['conversation_id'], message['message_id'], row['sender'], row['record_id']))
         if message.get('reply_to'):
             db.execute("""
                 UPDATE messages SET pending_reply=0 WHERE url=? AND owner=? AND direction<>?
