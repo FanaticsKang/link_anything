@@ -1,8 +1,6 @@
 """托盘持有本机监控服务，关闭浏览器不停止监控。"""
 import ctypes
-import hashlib
 import os
-from pathlib import Path
 import sys
 import threading
 import webbrowser
@@ -10,27 +8,6 @@ import webbrowser
 from link import ui
 
 APP_TITLE = 'LA · 桌面会话'
-_singleton = None
-
-
-def _acquire_singleton(root):
-    global _singleton
-    if os.name != 'nt':
-        return True
-    key = str(root.resolve()).casefold()
-    name = 'Local\\link_anything_tray_' + hashlib.sha256(key.encode()).hexdigest()[:32]
-    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-    kernel.CreateMutexW.restype = ctypes.c_void_p
-    kernel.CreateMutexW.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p)
-    ctypes.set_last_error(0)
-    handle = kernel.CreateMutexW(None, 0, name)
-    if not handle:
-        raise ctypes.WinError(ctypes.get_last_error())
-    if ctypes.get_last_error() == 183:
-        kernel.CloseHandle(ctypes.c_void_p(handle))
-        return False
-    _singleton = handle
-    return True
 
 
 def _notice(message):
@@ -73,8 +50,6 @@ def run(data_root, port=0):
     if problem:
         return fatal(problem)
     try:
-        if not _acquire_singleton(Path(data_root)):
-            return fatal('此目录的 LA 托盘已在运行，请检查并退出旧版。')
         with ui.make_server(data_root, port=port) as server:
             if server.warning:
                 _notice(server.warning)

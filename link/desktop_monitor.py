@@ -132,7 +132,7 @@ class DesktopMonitor:
         try:
             while not stop.is_set():
                 try:
-                    result = desktop_observer.read_session(binding, cache)
+                    result = desktop_observer.read_session(binding, cache, stop=stop)
                 except Exception:
                     # 原生异常可能携带正文，禁止把异常详情写入日志或索引。
                     cache.clear()

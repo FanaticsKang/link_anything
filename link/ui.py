@@ -1,4 +1,7 @@
 """仅监听回环地址的桌面会话工作台。"""
+import ctypes
+import hashlib
+import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -22,6 +25,24 @@ ASSETS = {
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
        "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 MAX_BODY = 8192
+
+
+def _acquire_singleton(root):
+    if os.name != 'nt':
+        return None
+    key = str(root.resolve()).casefold()
+    name = 'Local\\link_anything_tray_' + hashlib.sha256(key.encode()).hexdigest()[:32]
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.CreateMutexW.restype = ctypes.c_void_p
+    kernel.CreateMutexW.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p)
+    ctypes.set_last_error(0)
+    handle = kernel.CreateMutexW(None, 0, name)
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    if ctypes.get_last_error() == 183:
+        kernel.CloseHandle(ctypes.c_void_p(handle))
+        raise RuntimeError('LA is already running for this data directory.')
+    return handle
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -121,10 +142,12 @@ class UiServer(ThreadingHTTPServer):
         self.warning = workspace.check_legacy(root)
         # 固定使用独立子目录，旧版标记消失后仍能找回已有监控关系。
         self.monitor = DesktopMonitor(root / 'desktop_observer')
+        self._singleton = None
         super().__init__((HOST, port), _Handler)
         try:
+            self._singleton = _acquire_singleton(root)
             self.monitor.start()
-        except Exception:
+        except BaseException:
             self.server_close()
             raise
 
@@ -138,7 +161,12 @@ class UiServer(ThreadingHTTPServer):
 
     def server_close(self):
         super().server_close()
-        self.monitor.close()
+        try:
+            self.monitor.close()
+        finally:
+            if self._singleton is not None:
+                ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(self._singleton))
+                self._singleton = None
 
     def handle_error(self, request, client_address):
         # 异常内容可能包含原生记录，禁止写入日志。

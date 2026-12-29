@@ -320,12 +320,27 @@ class TranscriptTest(DesktopFiles):
         self.file.write_bytes(lines(self.header, *records, records[0]))
         self.assertEqual(self.read(2)['replies'], 5010)
 
+    def test_middle_rewritten_before_append(self):
+        self.codex()
+        start = lines(self.header, event('user_message', message='x' * 1000))
+        end = lines(event('agent_message', message='y' * 2000))
+        self.file.write_bytes(start + lines(event('user_message', message='old!!')) + end)
+        self.assertEqual(self.read()['inputs'], 2)
+        with self.file.open('r+b') as stream:
+            stream.seek(len(start))
+            stream.write(lines(event('agent_message', message='new!')) + end + lines(event('turn_aborted')))
+        result = self.read()
+        self.assertEqual(texts(result)[1], ('agent', 'new!'))
+        self.assertEqual((result['inputs'], result['replies']), (1, 2))
+
     def test_unchanged_and_appended_lines(self):
         self.codex()
         self.file.write_bytes(lines(self.header, event('user_message', message='hi')))
         self.assertEqual(self.read()['task'], 'unknown')
         with patch('link.transcript.json.loads', wraps=json.loads) as loads:
-            self.read()
+            with patch('link.transcript._extend_digest') as digest:
+                self.read()
+                digest.assert_not_called()
             loads.assert_not_called()
             with self.file.open('ab') as stream:
                 stream.write(lines(event('turn_aborted')))

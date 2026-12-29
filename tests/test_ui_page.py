@@ -34,6 +34,15 @@ class PageTest(DesktopFiles, UiChromeCase):
             stream.write(lines(event('agent_message', message='新消息')))
         self.wait("feed.innerText.includes('新消息')")
         self.assertEqual(self.js('feed.scrollTop'), 50)
+        with path.open('ab') as stream:
+            stream.write(lines(*(event('agent_message', message=str(i)) for i in range(198))))
+        self.wait('feed.children.length === 200')
+        self.js('feed.children[100].scrollIntoView(); feed.scrollTop += 16')
+        top = self.js('feed.children[100].getBoundingClientRect().top')
+        with path.open('ab') as stream:
+            stream.write(lines(event('agent_message', message='窗口移动')))
+        self.wait("feed.innerText.includes('窗口移动')")
+        self.assertAlmostEqual(self.js('feed.children[99].getBoundingClientRect().top'), top, delta=1)
         # 暂存旧请求，切换完成后才交回上一条会话的正文。
         self.js("""window.original_api = api;
             api = async (action, body) => {
@@ -44,9 +53,9 @@ class PageTest(DesktopFiles, UiChromeCase):
             }; true""")
         self.wait("!!window.release_old")
         self.click('#sessions button[aria-pressed=false]')
-        self.wait("feed.innerText.includes('另一条记录') && !feed.innerText.includes('正文')")
+        self.wait("feed.innerText.includes('另一条记录') && !feed.innerText.includes('窗口移动')")
         self.js("window.release_old()")
-        self.assertNotIn('正文', self.js('feed.innerText'))
+        self.assertNotIn('窗口移动', self.js('feed.innerText'))
         self.click('#remove')
         self.click('#forget')
         self.wait("document.querySelectorAll('#sessions button').length === 1 && !feed.innerText.includes('另一条记录')")

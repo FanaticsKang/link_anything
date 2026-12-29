@@ -129,7 +129,7 @@ def discover() -> list[dict]:
     return sorted(rows, key=lambda row: -row['updated'])
 
 
-def read_session(binding: dict, cache: dict, limit: int = 200) -> dict:
+def read_session(binding: dict, cache: dict, limit: int = 200, *, stop=None) -> dict:
     try:
         runtime, sid = binding['runtime'], binding['sid']
         home, root = Path(binding['home']), native_path(binding['root'])
@@ -150,7 +150,7 @@ def read_session(binding: dict, cache: dict, limit: int = 200) -> dict:
             archived = None if archives is None else sid in archives
         else:
             raise ValueError()
-        result = transcript.load(cache, runtime, root, sid, path)
+        result = transcript.load(cache, runtime, root, sid, path, stop)
         return dict(result, archived=archived, turns=result.get('turns', [])[-limit:])
     except FileNotFoundError:
         status, reason = 'missing', '原生记录暂时缺失'

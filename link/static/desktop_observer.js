@@ -88,15 +88,25 @@ function show_detail(data) {
   if (!data.turns) return;
   const top = feed.scrollTop;
   const follow = !version || feed.scrollHeight - feed.clientHeight - top < 24;
+  const edge = feed.getBoundingClientRect().top;
+  const anchor = !follow && Array.from(feed.children).find(node => node.getBoundingClientRect().bottom > edge);
+  const offset = anchor && anchor.getBoundingClientRect().top - edge;
   version = data.version;
   const messages = data.turns.map(turn => {
     const article = element('article', '', turn.role);
+    article.dataset.id = turn.id;
     article.append(element('strong', roles[turn.role]), document.createTextNode(turn.text));
     return article;
   });
   feed.replaceChildren(...messages);
   if (!messages.length) feed.append(element('p', data.reason || '暂无可见消息'));
-  feed.scrollTop = follow ? feed.scrollHeight : top;
+  if (follow) {
+    feed.scrollTop = feed.scrollHeight;
+    return;
+  }
+  // 首条可见消息仍在窗口内时保留其相对位置，已被淘汰时从最早可读处开始。
+  const target = anchor && messages.find(node => node.dataset.id === anchor.dataset.id);
+  feed.scrollTop = target ? feed.scrollTop + target.getBoundingClientRect().top - edge - offset : 0;
 }
 
 function report_error(error) {

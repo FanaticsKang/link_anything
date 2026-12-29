@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from link import desktop_observer
 from link.desktop_monitor import DesktopMonitor
+from link.transcript import TranscriptDecoder
 from tests.test_transcript import DesktopFiles, lines, event, dsh_event, texts, zstd
 
 
@@ -103,6 +104,33 @@ class DesktopMonitorTest(DesktopFiles):
             self.db.commit()
             self.wait_for(self.first, status='ready', archived=False)
 
+    def test_remove_during_initial_decode(self):
+        append(self.codex_path, lines(event('user_message', message='example')) * 20)
+        frame = zstd.compress(lines(dsh_event('user/message', 1, content='example')) * 20)
+        append(self.file, frame * 20)
+        original = TranscriptDecoder.append
+        for key in (self.first, self.second):
+            started, release = Event(), Event()
+            decoded = []
+
+            def delayed(decoder, record):
+                original(decoder, record)
+                decoded.append(record)
+                if len(decoded) == 2:
+                    started.set()
+                    release.wait(3)
+
+            with patch.object(TranscriptDecoder, 'append', delayed):
+                self.monitor.add(key)
+                self.assertTrue(started.wait(2))
+                worker, = self.monitor.workers
+                self.monitor.remove(key)
+                release.set()
+                worker.join(2)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(len(decoded), 2)
+                self.assertEqual(self.counts(), [])
+
     def test_isolation_and_reimport_during_delayed_read(self):
         with self.assertRaises(KeyError):
             self.monitor.add(str(self.file))
@@ -111,8 +139,8 @@ class DesktopMonitorTest(DesktopFiles):
         read = desktop_observer.read_session
         started, release, finished = Event(), Event(), Event()
 
-        def delayed(binding, cache):
-            result = read(binding, cache)
+        def delayed(binding, cache, *, stop):
+            result = read(binding, cache, stop=stop)
             if binding['runtime'] == 'codex' and not started.is_set():
                 started.set()
                 release.wait(5)
@@ -145,8 +173,8 @@ class DesktopMonitorTest(DesktopFiles):
         started, release = Event(), Event()
         read = desktop_observer.read_session
 
-        def delayed(binding, cache):
-            result = read(binding, cache)
+        def delayed(binding, cache, *, stop):
+            result = read(binding, cache, stop=stop)
             started.set()
             release.wait(4)
             return result
