@@ -138,6 +138,18 @@ class DesktopObserverTest(DesktopFiles):
             self.cwd = str(self.home)
             self.assertIsNone(self.read()['native_title'])
 
+    def test_desktop_rollout_has_instance_suffix(self):
+        self.codex()
+        path = self.file.with_stem(self.file.stem + '_' + OTHER)
+        self.db.execute('UPDATE threads SET rollout_path=?', (str(path),))
+        self.db.commit()
+        path.write_bytes(lines(self.header))
+        row, = observer.discover()
+        self.assertEqual(row['sid'], SID)
+        self.header['payload']['id'] = OTHER
+        path.write_bytes(lines(self.header))
+        self.assertEqual(observer.discover(), [])
+
     def test_discovery_without_body_and_archive_move(self):
         self.codex()
         self.file.write_bytes(lines(self.header) + b'invalid body\n')

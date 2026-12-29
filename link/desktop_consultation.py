@@ -45,6 +45,7 @@ class DesktopConsultation:
         self.error = ''
         self.directory = {}
         self.known = {}
+        self.calls = {}
         self.records = {}
         self.working = set()
         self.seen = read_json(self.root / 'seen.json', {})
@@ -52,7 +53,11 @@ class DesktopConsultation:
         self.user = profile.get('user_id', '')
         self.bindings = profile.get('bindings', {})
         self.settings = profile.get('settings', {})
+        self.connection = _id() if self.settings else ''
         if self.settings:
+            # 原进程的内存队列已经消失，通知提问端终止绑定旧版本的请求。
+            for binding in self.bindings.values():
+                binding['revision'] = _id()
             self.settings['instance'] = _id()
             self._start()
 
@@ -85,7 +90,8 @@ class DesktopConsultation:
             row = self.monitor.rows.get(key)
             if not row:
                 return None
-            return {k: row.get(k) for k in ('key', 'runtime', 'home', 'sid', 'root', 'archived', 'status')}
+            return {k: row.get(k) for k in ('key', 'runtime', 'home', 'sid', 'root', 'archived',
+                                             'status', 'task', 'cursor')}
 
     def _available(self, key):
         row = self._row(key)
@@ -100,6 +106,7 @@ class DesktopConsultation:
         if url and url == self.settings.get('url') and data['token'] == self.settings.get('token'):
             return
         self.settings = dict(url=url, token=data['token'], instance=_id()) if url else {}
+        self.connection = _id()
         self.connected = False
         self.user = self.error = ''
         self.bindings.clear()
@@ -145,6 +152,7 @@ class DesktopConsultation:
                         expires_at=r['expires_at'], **{'from': r['peer']}) for k, r in self.records.items()
                    if r['incoming'] and r['status'] == 'waiting_confirmation']
         return dict(url=self.settings.get('url', ''), connected=self.connected, user_id=self.user,
+                    connection=self.connection,
                     error=self.error, bindings=list(self.bindings.values()), pending=pending,
                     supported=[r for r in ('codex', 'dsh') if consult_runtime.supported(r)])
 
@@ -166,6 +174,12 @@ class DesktopConsultation:
         with self.lock:
             if self.stop.is_set():
                 raise ValueError
+            if action in ('qa_bind', 'qa_configure'):
+                data = data.copy()
+                if data.pop('connection', None) != self.connection:
+                    raise ValueError
+                if action == 'qa_bind' and data.pop('previous_revision', None) != self.bindings.get(key, {}).get('revision', ''):
+                    raise ValueError
             self._expire()
             if action == 'qa_state' and not data:
                 return self._state()
@@ -215,6 +229,7 @@ class DesktopConsultation:
 
     def _expire(self):
         now = time.time()
+        self.calls = {k: end for k, end in self.calls.items() if end > now}
         for rid in [k for k, r in self.records.items() if r['expires_at'] <= now]:
             del self.records[rid]
         if any(exp <= now for exp in self.seen.values()):
@@ -239,6 +254,7 @@ class DesktopConsultation:
 
     def command(self, data):
         """本机调用只接受已启用的唯一原生身份，不能传入任意 LA 角色。"""
+        from link import consult_runtime
         from link.native_ask import _check_body
         from link.store import MAX_BODY
         matches = []
@@ -247,19 +263,37 @@ class DesktopConsultation:
             if (binding['role'] == 'private' and row and row['runtime'] == data['runtime']
                     and row['sid'] == data['sid'] and Path(row['home']) == Path(data['home'])
                     and Path(data['cwd']).resolve().is_relative_to(Path(row['root']).resolve())):
-                matches.append(key)
+                matches.append(row)
         if len(matches) != 1:
             raise ValueError('unauthorized')
-        key = matches[0]
+        row = matches[0]
+        key = row['key']
         op = data['op']
-        if op == 'collect':
-            rec = self.records.get(data['id'])
+        client = data.get('client')
+        if not valid_key(client) or len(client) != 32:
+            raise ValueError('unauthorized')
+        target = data.get('target') if op == 'ask' else data.get('id')
+        if op != 'discover' and not valid_key(target):
+            raise ValueError('unauthorized')
+        rec = self.records.get(target) if op in ('collect', 'received') else None
+        if not rec or rec.get('client') != client:
+            # 首次调用对照原会话记录。之后仅同一命令可以继续等待，其余需新的原端调用。
+            call = consult_runtime.invocation(row, op, '' if op == 'discover' else target)
+            if not call or (key, call) in self.calls:
+                raise ValueError('unauthorized')
+            self.calls[key, call] = time.time() + 100
+        if op in ('collect', 'received'):
             if not rec or rec['incoming'] or rec['key'] != key:
                 raise ValueError('unknown_or_expired')
+            rec['client'] = client
+            if op == 'received':
+                if rec['status'] == 'answered':
+                    rec.pop('answer')
+                    rec['status'] = 'collected'
+                return {}
             result = dict(id=rec['id'], status=rec['status'], conversation=rec['conversation_id'])
             if rec['status'] == 'answered':
-                result['answer'] = rec.pop('answer')
-                rec['status'] = 'collected'
+                result['answer'] = rec['answer']
             if rec['status'] == 'failed':
                 result['reason'] = rec['reason']
             return result
@@ -288,7 +322,7 @@ class DesktopConsultation:
                                     and r['peer'] == card['owner_id'] for r in self.records.values()):
             raise ValueError('invalid_conversation')
         rid = _id()
-        self.records[rid] = dict(key=key, incoming=False, status='sending', id=rid,
+        self.records[rid] = dict(key=key, incoming=False, status='sending', id=rid, client=client,
                                  agent_id=card['agent_id'], revision=card['revision'], peer=card['owner_id'],
                                  body=data['body'], cap=data['cap'], conversation_id=conversation or _id(),
                                  reply_id=_id(), expires_at=int(time.time()) + LIFETIME)
@@ -363,7 +397,9 @@ class DesktopConsultation:
     def _messages(self):
         # 问答正文等待对端回执，状态与回执仅重试到中转接收。
         for rec in self.records.values():
-            if rec['expires_at'] <= time.time() or not self._available(rec['key']):
+            if rec['expires_at'] <= time.time():
+                continue
+            if not self._available(rec['key']) and not (rec['incoming'] and rec['status'] == 'failed'):
                 continue
             base = {k: rec[k] for k in ('agent_id', 'revision', 'reply_id', 'expires_at')}
             base['to'] = rec['peer']
@@ -398,6 +434,10 @@ class DesktopConsultation:
             if binding['role'] != 'serving' or key in self.working:
                 continue
             waiting = self._waiting(key)
+            if waiting and not self._available(key):
+                for rec in waiting:
+                    _finish(rec, 'unavailable')
+                continue
             if not waiting or waiting[0]['status'] != 'queued':
                 continue
             rec = waiting[0]
@@ -417,10 +457,18 @@ class DesktopConsultation:
                         and self.bindings.get(key, {}).get('revision') == rec['revision']
                         and rec['status'] in ('queued', 'processing'))
 
+        def started():
+            with self.lock:
+                if not valid():
+                    raise ValueError('unavailable')
+                rec.update(status='processing', event_id=_id())
+
         try:
             row = self._available(key)
             if not row:
                 raise ValueError('unavailable')
+            if row['task'] == 'running':
+                raise ValueError('busy')
             state = consult_runtime.state(row)
             with self.lock:
                 if not valid():
@@ -432,10 +480,9 @@ class DesktopConsultation:
                     raise ValueError(state)
                 if state not in ('idle', 'closed'):
                     raise ValueError('unavailable')
-                rec.update(status='processing', event_id=_id())
-            body = consult_runtime.answer(row, rec['body'], resume, valid)
+            body = consult_runtime.answer(row, rec['body'], resume, valid, started=started)
             with self.lock:
-                if not _text(body, MAX_ANSWER_BODY):
+                if not valid() or not _text(body, MAX_ANSWER_BODY):
                     raise ValueError('unavailable')
                 rec.update(status='answered', event_id=_id(), body='', answer=body)
         except Exception as exc:
@@ -507,8 +554,10 @@ class DesktopConsultation:
                 if not self.user:
                     self.user = probe['user_id']
                     self._save()
+            # 先记住已协商的版本。首次发布若丢失响应，重试时也不能退回旧协议。
+            return True
         with self.lock:
-            request = dict(agents=self._cards(), timeout=1, desktop_qa=1)
+            request = dict(agents=self._cards(), timeout=1, desktop_qa=1, expected_user_id=self.user)
         reply = relaylink._post(self, settings, 'poll', request, guard=guard)
         with self.lock:
             if settings is not self.settings or self.stop.is_set() or reply is None:

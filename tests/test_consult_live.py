@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from link import ui
+from tests.test_consult_cli import invocation
 from tests.test_desktop_consultation import wait_until
 from tests.test_transcript import DesktopFiles, SID, lines
 
@@ -54,16 +55,19 @@ class TestConsultLive(DesktopFiles):
         server.monitor.add(row['key'])
         wait_until(lambda: server.monitor.snapshot()[0]['status'] == 'ready')
         qa = server.consultation
-        qa.handle('qa_configure', dict(url=self.url, token=self.users[user]))
+        qa.handle('qa_configure', dict(url=self.url, token=self.users[user], connection=''))
         wait_until(lambda: qa.handle('qa_state', {})['connected'])
+        prior = dict(previous_revision='', connection=qa.handle('qa_state', {})['connection'])
         if user == 'bob':
-            qa.handle('qa_bind', dict(key=row['key'], role='serving', users=['alice'],
+            qa.handle('qa_bind', dict(**prior, key=row['key'], role='serving', users=['alice'],
                                       name='相机', description='测试接口', capabilities=['frame']))
         else:
-            qa.handle('qa_bind', dict(key=row['key'], role='private'))
+            qa.handle('qa_bind', dict(**prior, key=row['key'], role='private'))
         return qa
 
     def invoke(self, user, *args, ok=True):
+        with self.file.open('ab') as stream:
+            stream.write(invocation('python -m link.cli consult ' + ' '.join(args), secrets.token_hex(16)))
         env = dict(os.environ, LINK_DATA=str(self.home / user), CODEX_THREAD_ID=SID,
                    DSH_SESSION_ID='', CLAUDE_CODE_SESSION_ID='', PYTHONUTF8='1')
         path = Path(__file__).resolve().parents[1] / 'link' / 'cli.py'
@@ -96,7 +100,8 @@ class TestConsultLive(DesktopFiles):
         notified = threading.Event()
         state = self.enterContext(patch('link.consult_runtime.state', return_value='closed'))
 
-        def answer(row, body, resume, valid):
+        def answer(row, body, resume, valid, started):
+            started()
             calls.append((body, resume, valid()))
             return 'camera.read()' if resume else 'ms'
 

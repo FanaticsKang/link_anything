@@ -54,6 +54,9 @@ def _post(store, settings, path, request, *, guard=None):
             conn.request('POST', '/v2/' + path, json.dumps(data, ensure_ascii=False).encode('utf-8'), headers)
         response = conn.getresponse()
         if response.status != 200:
+            if path == 'poll' and 'expected_user_id' in request and response.status == 409:
+                if json.loads(response.read()).get('error') == 'account_changed':
+                    raise ValueError('account_changed')
             if path.startswith('mail/'):
                 if response.status == 404:
                     raise MailError('unsupported')

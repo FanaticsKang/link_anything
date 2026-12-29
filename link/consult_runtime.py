@@ -1,16 +1,19 @@
 """通过原生控制套接字，在已核验的 Codex 会话上下文中取得一次纯文本回答。"""
 import base64
 from contextlib import closing, contextmanager
+from datetime import datetime
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import subprocess
 import threading
+import time
 
-from link import desktop_observer
+from link import desktop_observer, transcript
 from link.transcript_decoder import native_path
 
 
@@ -177,6 +180,46 @@ def _local(row, archived=False):
     return path
 
 
+def invocation(row, op, target=''):
+    """只认原会话近期未结束的命令调用。仅取调用编号，不保留参数或工具输出。"""
+    if op not in ('ask', 'discover', 'collect') or not isinstance(target, str):
+        return None
+    pattern = r'''(?:\blink\.cli|\bcli\.py)\\?['"]?\s+consult\s+''' + op
+    if target:
+        pattern += r'''\s+\\?['"]?''' + re.escape(target)
+    matches = {}
+    now = time.time()
+    try:
+        path = _local(row)
+        with path.open('rb') as stream:
+            size = os.fstat(stream.fileno()).st_size
+            if path.suffix == '.jsonl' and size > 524288:
+                stream.seek(size - 524288)
+                stream.readline()
+            for event in transcript._records(stream, size, path, {}):
+                if event.get('type') != 'response_item':
+                    continue
+                payload = event.get('payload', {})
+                call = payload.get('call_id')
+                if not isinstance(call, str) or not call:
+                    continue
+                if payload.get('type') in ('function_call_output', 'custom_tool_call_output'):
+                    matches.pop(call, None)
+                    continue
+                if (payload.get('type') not in ('function_call', 'custom_tool_call')
+                        or payload.get('name') not in ('exec', 'exec_command', 'shell', 'shell_command')):
+                    continue
+                command = payload.get('input') or payload.get('arguments', '')
+                if not isinstance(command, str) or not re.search(pattern + r'(?![\w-])', command):
+                    continue
+                stamp = datetime.fromisoformat(event['timestamp']).timestamp()
+                if -5 <= now - stamp <= 90:
+                    matches[call] = stamp
+        return next(reversed(matches), None)
+    except _ERRORS:
+        return None
+
+
 def _status(row, thread, path):
     if (thread['id'] != row['sid'] or native_path(thread['cwd']) != native_path(row['root'])
             or native_path(thread['path']) != path or thread['ephemeral'] is not False
@@ -188,7 +231,16 @@ def _status(row, thread, path):
         environment, = thread['environments']
         if environment['environmentId'] != 'local' or native_path(environment['cwd']) != native_path(row['root']):
             raise ValueError()
-    return {'active': 'busy', 'notLoaded': 'closed', 'idle': 'idle'}[thread['status']['type']]
+    status = {'active': 'busy', 'notLoaded': 'closed', 'idle': 'idle'}[thread['status']['type']]
+    # 同一记录可能仍由另一原端进程处理。记录在运行或监控尚未读完时不能恢复、采样或归档。
+    if row.get('task') == 'running':
+        return 'busy'
+    if row.get('cursor'):
+        info = path.stat()
+        if (row['cursor']['offset'] != info.st_size
+                or row['cursor']['file_id'] != f'{info.st_dev}:{info.st_ino}'):
+            return 'busy'
+    return status
 
 
 def _recheck(row, rpc):
@@ -253,7 +305,7 @@ def can_serve(row):
         return False
 
 
-def answer(row, body, resume, valid):
+def answer(row, body, resume, valid, *, started=None):
     with _session(row) as (rpc, status):
         sid = row['sid']
         if status == 'closed' and resume is True:
@@ -273,6 +325,8 @@ def answer(row, body, resume, valid):
             raise ValueError(current)
         if not valid():
             raise ValueError()
+        if started:
+            started()
         result = rpc('thread/sample', threadId=sid, expectedTurnId=turn_id, prompt=_PROMPT + body,
                      allowInProgressTurn=False, disableMcp=True, stream=False)
         text = result.get('text')

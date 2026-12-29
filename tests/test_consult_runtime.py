@@ -102,6 +102,24 @@ class ConsultRuntimeTest(DesktopFiles):
             self.ask()
         self.assertNotIn('thread/sample', self.methods())
 
+    def test_running_or_unread_local_task_blocks_stale_status(self):
+        from link import desktop_observer
+        snapshot = desktop_observer.read_session(self.row, {})
+        self.row.update(cursor=snapshot['cursor'], task='running')
+        self.thread['status'] = dict(type='notLoaded')
+        self.assertEqual(runtime.state(self.row), 'busy')
+        with self.assertRaisesRegex(ValueError, '^busy$'):
+            self.ask(True)
+        self.assertFalse(runtime.archive(self.row))
+        self.row['task'] = 'completed'
+        self.assertEqual(runtime.state(self.row), 'closed')
+        self.thread['status'] = dict(type='idle')
+        with self.file.open('ab') as stream:
+            stream.write(lines(dict(type='event_msg', payload=dict(type='task_started'))))
+        self.assertEqual(runtime.state(self.row), 'busy')
+        self.assertFalse(runtime.archive(self.row))
+        self.assertEqual(set(self.methods()), {'thread/read'})
+
     def test_tool_or_missing_result_is_not_an_answer(self):
         for changed in [dict(text=None), dict(text=' '), dict(responseId='')]:
             with self.subTest(changed=changed), self.assertRaises(ValueError):

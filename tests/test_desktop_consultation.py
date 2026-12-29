@@ -53,14 +53,17 @@ class ConsultationTest(DesktopFiles):
         self.enterContext(patch('link.consult_runtime.supported', return_value=True))
         self.enterContext(patch('link.consult_runtime.can_serve', return_value=True))
         self.addCleanup(self.qa.close)
-        self.qa.handle('qa_configure', dict(url='https://example.org', token='q' * 40))
+        self.qa.handle('qa_configure', dict(url='https://example.org', token='q' * 40, connection=''))
         if not modern:
             return
         wait_until(lambda: self.qa.handle('qa_state', {})['connected'])
         self.bind()
 
     def bind(self):
+        state = self.qa.handle('qa_state', {})
+        previous = state['bindings'][0]['revision'] if state['bindings'] else ''
         self.qa.handle('qa_bind', dict(key=self.key, role='serving', users=['alice'],
+                                       connection=state['connection'], previous_revision=previous,
                                        name='相机', description='驱动', capabilities=['frame']))
         self.card = self.qa.handle('qa_state', {})['bindings'][0]
 
@@ -80,13 +83,55 @@ class ConsultationTest(DesktopFiles):
             self.bind()
         self.assertEqual(self.cards, [])
 
+    def test_lost_first_desktop_poll(self):
+        qa = self.server.consultation
+        modes = []
+
+        def post(store, settings, path, request, **kwargs):
+            if request.get('logout'):
+                return
+            modes.append(request.get('desktop_qa'))
+            if len(modes) == 2:
+                raise OSError('Response lost')
+            time.sleep(.04)
+            return dict(user_id='bob', agents=[], items=[], desktop_qa=1)
+
+        self.enterContext(patch('link.relaylink._post', side_effect=post))
+        self.addCleanup(qa.close)
+        qa.handle('qa_configure', dict(url='https://example.org', token='q' * 40, connection=''))
+        wait_until(lambda: qa.handle('qa_state', {})['connected'])
+        self.assertEqual(modes[:3], [None, 1, 1])
+
     def test_unsafe_runtime(self):
         self.connect()
         with patch('link.consult_runtime.can_serve', return_value=False):
             rejected = self.qa.handle('qa_bind', dict(key=self.key, role='serving', users=['carol'],
+                                      connection=self.qa.handle('qa_state', {})['connection'],
+                                      previous_revision=self.card['revision'],
                                       name='更新', description='测试', capabilities=['frame']))
         self.assertEqual(rejected, {'error': 'unsafe_runtime'})
         self.assertEqual(self.qa.handle('qa_state', {})['bindings'][0]['users'], ['alice'])
+
+    def test_stale_form_cannot_restore_access(self):
+        self.connect()
+        state = self.qa.handle('qa_state', {})
+        form = dict(key=self.key, role='private', previous_revision=self.card['revision'],
+                    connection=state['connection'])
+        self.qa.handle('qa_bind', form)
+        with self.assertRaises(ValueError):
+            self.qa.handle('qa_bind', form)
+        with self.assertRaises(ValueError):
+            self.qa.handle('qa_configure', dict(url='', token='', connection=''))
+        self.assertEqual(self.qa.handle('qa_state', {})['bindings'][0]['role'], 'private')
+
+    def test_missing_record_rejects_waiting_request(self):
+        self.connect()
+        self.enterContext(patch('link.consult_runtime.state', return_value='closed'))
+        self.receive(10)
+        wait_until(lambda: self.qa.handle('qa_state', {})['pending'])
+        self.file.unlink()
+        wait_until(lambda: any(m.get('reason') == 'unavailable' for m in self.out))
+        self.assertEqual(self.qa.handle('qa_state', {})['pending'], [])
 
     def test_expired_restore(self):
         self.connect()
@@ -98,12 +143,23 @@ class ConsultationTest(DesktopFiles):
                 self.qa.handle('qa_decide', dict(id=item['id'], decision='resume'))
         self.assertEqual(self.qa.handle('qa_state', {})['pending'], [])
 
+    def test_restart_changes_revision(self):
+        self.connect()
+        self.qa.close()
+        with patch.object(type(self.qa), '_run'):
+            restarted = type(self.qa)(self.server.monitor, self.server.server_port)
+            self.addCleanup(restarted.close)
+            card, = restarted.handle('qa_state', {})['bindings']
+            self.assertNotEqual(card['revision'], self.card['revision'])
+            self.assertEqual(card['agent_id'], self.card['agent_id'])
+
     def test_rebind_during_answer(self):
         self.connect()
         self.enterContext(patch('link.consult_runtime.state', return_value='idle'))
         retained = []
 
-        def answer(row, body, resume, valid):
+        def answer(row, body, resume, valid, started):
+            started()
             self.bind()
             retained.append(valid())
             return 'obsolete'
@@ -123,6 +179,20 @@ class ConsultationTest(DesktopFiles):
         wait_until(lambda: any(c['availability'] == 'busy' for c in self.cards))
         self.assertEqual({m['ref'] for m in self.out if m['kind'] == 'ack'}, {f'q{i}' for i in range(5)})
         self.assertFalse(any(b'PRIVATE QUESTION' in p.read_bytes() for p in self.qa.root.rglob('*') if p.is_file()))
+
+    def test_monitor_blocks_restore_during_task(self):
+        self.connect()
+        with self.file.open('ab') as stream:
+            stream.write(lines(dict(type='event_msg', payload=dict(type='task_started'))))
+        wait_until(lambda: self.server.monitor.snapshot()[0]['task'] == 'running')
+        state = self.enterContext(patch('link.consult_runtime.state', return_value='offline'))
+        self.receive(7)
+        wait_until(lambda: any(item.get('ref') == 'q7' for item in self.out))
+        self.assertFalse(state.called)
+        with self.file.open('ab') as stream:
+            stream.write(lines(dict(type='event_msg', payload=dict(type='task_complete'))))
+        wait_until(lambda: self.qa.handle('qa_state', {})['pending'])
+        self.assertEqual(state.call_args.args[0]['task'], 'completed')
 
     def test_revoke(self):
         self.connect()
@@ -149,7 +219,8 @@ class ConsultationTest(DesktopFiles):
         self.enterContext(patch('link.consult_runtime.state', return_value='idle'))
         calls = []
 
-        def answer(row, body, resume, valid):
+        def answer(row, body, resume, valid, started):
+            started()
             calls.append((body, resume, valid()))
             return 'final'
 

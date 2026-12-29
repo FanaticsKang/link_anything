@@ -4,6 +4,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import secrets
 import sys
 import time
 
@@ -53,7 +54,8 @@ def main(argv, root):
             result = dict(error='unauthorized')
         else:
             home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex').resolve()
-            identity = dict(runtime='codex', sid=sid, home=str(home), cwd=str(Path.cwd()))
+            identity = dict(runtime='codex', sid=sid, home=str(home), cwd=str(Path.cwd()),
+                            client=secrets.token_hex(16))
             result = _call(config, identity, **vars(args))
             deadline = time.monotonic() + timeout
             while (result.get('status') in ('sending', 'queued', 'waiting_confirmation', 'processing')
@@ -66,4 +68,10 @@ def main(argv, root):
     except (OSError, http.client.HTTPException, TypeError, KeyError, ValueError):
         result = dict(error='offline')
     print(json.dumps(result, ensure_ascii=False), flush=True)
+    if result.get('status') == 'answered':
+        # 输出成功后确认。确认丢失时允许原调用者重取，未确认正文同样受截止时间约束。
+        try:
+            _call(config, identity, op='received', id=result['id'])
+        except (OSError, http.client.HTTPException, ValueError):
+            pass
     return int('error' in result or result.get('status') == 'failed')

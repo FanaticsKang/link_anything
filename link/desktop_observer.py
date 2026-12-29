@@ -40,7 +40,8 @@ def _codex_path(home, thread):
         raise FileNotFoundError()
     path = native_path(filename)
     if (not _UUID.fullmatch(sid) or archived not in (0, 1) or not native_path(cwd).is_absolute()
-            or not re.fullmatch(r'rollout-[\dT-]+-' + sid + r'\.jsonl(?:\.zstd?)?', path.name)):
+            or not re.fullmatch(r'rollout-[\dT-]+-' + sid + '(?:_' + _UUID.pattern + r')?\.jsonl(?:\.zstd?)?',
+                                path.name)):
         raise ValueError()
     active, archive = home / 'sessions', home / 'archived_sessions'
     if not path.is_relative_to(active) and not path.is_relative_to(archive):
