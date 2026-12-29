@@ -58,6 +58,20 @@ class DesktopObserverTest(DesktopFiles):
         with patch('link.desktop_observer._projection', side_effect=PermissionError):
             self.assertIsNone(self.read()['native_title'])
 
+    def test_new_clear_event_overrides_stale_projection(self):
+        path, identity = self._title_fixture()
+        record = dict(identity=identity, rows=dict(title=dict(ver=1, seq=3, val='原名')))
+        path.write_bytes(lines(dict(version=7, record=record)))
+        self.assertEqual(self.read()['native_title'], '原名')
+        with self.file.open('ab') as stream:
+            stream.write(zstd.compress(lines(dsh_event('session/title', 4, title=None))))
+        with patch('link.desktop_observer._projection', side_effect=PermissionError):
+            result = self.read()
+            self.assertIsNone(result['native_title'])
+            self.assertFalse(result['title_stale'])
+        self.file.write_bytes(zstd.compress(lines(self.header)))
+        self.assertIsNone(self.read()['native_title'])
+
     def test_projection_identity_conflicts_and_io(self):
         path, identity = self._title_fixture()
         title = dict(ver=1, seq=3, val='原名')

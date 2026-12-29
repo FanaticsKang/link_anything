@@ -142,6 +142,12 @@ def _projection(home, path, root, identity, cache):
 
 
 def _dsh_title(home, sid, root, identity, cache, paths=None, event=None):
+    # 已核验的清空事件立即生效，投影暂不可读时也不能展示更早的缓存标题。
+    if event and event[1] is None:
+        cache['cleared_at'] = max(cache.get('cleared_at', -1), event[0])
+        previous = cache.get('verified_title')
+        if previous and previous[0] <= event[0]:
+            cache.pop('verified_title')
     try:
         if paths is None:
             paths = _projection_paths(home, cache, sid)
