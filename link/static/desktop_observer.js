@@ -66,7 +66,17 @@ async function api(action, body = {}) {
 let rows = [], candidates = [];
 let current = '', version = '', selected = '';
 let generation = 0, discovery = 0, edit_revision = 0, timer;
-let busy = false;
+let busy = '';
+
+function update_controls() {
+  for (const id of ['save', 'restore', 'remove', 'forget', 'import', 'start']) {
+    by_id(id).disabled = !!busy;
+  }
+  by_id('confirm').disabled = !!busy || !selected;
+  const removing = busy === 'remove' && current === removal.dataset.key;
+  by_id('info').disabled = busy === 'add' || removing;
+  alias.disabled = removing;
+}
 
 function sidebar(open) {
   by_id('sidebar').hidden = !open;
@@ -197,6 +207,7 @@ function show_info(row) {
 }
 
 function render() {
+  update_controls();
   const labels = project_labels();
   tree(labels);
   by_id('count').textContent = rows.length;
@@ -344,7 +355,8 @@ by_id('keep').onclick = () => removal.close();
 
 async function change(action, key, name) {
   if (busy || !key) return;
-  busy = true;
+  busy = action;
+  update_controls();
   const id = ++generation;
   const revision = edit_revision;
   const notice = by_id('notice');
@@ -374,7 +386,8 @@ async function change(action, key, name) {
     if (details.open) notice.textContent = error.message === '400' ? '名称须为单行，最多 80 个字符' : '操作失败，请重试';
     else report_error(error);
   } finally {
-    busy = false;
+    busy = '';
+    update_controls();
     refresh();
   }
 }
