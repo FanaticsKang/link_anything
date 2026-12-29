@@ -11,13 +11,18 @@ class MigrationTest(DesktopFiles):
     def test_router(self):
         path = self.home / 'router.heartbeat'
         path.write_text(json.dumps(dict(pid=os.getpid(), ts=10)))
-        with patch.object(workspace, '_router_alive', return_value=True):
-            with self.assertRaises(RuntimeError):
-                ui.make_server(self.home)
-        self.assertFalse(workspace._router_alive(os.getpid()))
-        with ui.make_server(self.home) as server:
-            self.assertTrue(server.warning)
-            self.assertNotEqual(server.monitor.path.parent, self.home)
+        source = 'subprocess.check_output' if os.name == 'nt' else 'pathlib.Path.read_bytes'
+        with patch(source) as output:
+            for command in (b'python link/cli.py serve', rb'python link\cli.py serve',
+                            rb'python "C:\old version\link\cli.py" serve', b'python -m link.cli serve'):
+                with self.subTest(command=command), self.assertRaises(RuntimeError):
+                    output.return_value = command
+                    with ui.make_server(self.home):
+                        pass
+            output.return_value = b'python another_link/cli.py serve'
+            with ui.make_server(self.home) as server:
+                self.assertTrue(server.warning)
+                self.assertNotEqual(server.monitor.path.parent, self.home)
         self.assertEqual(json.loads(path.read_text())['ts'], 10)
 
     def test_host(self):

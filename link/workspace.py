@@ -32,7 +32,7 @@ def _router_alive(pid):
         ], timeout=4, creationflags=subprocess.CREATE_NO_WINDOW, stderr=subprocess.DEVNULL)
     else:
         command = Path(f'/proc/{pid}/cmdline').read_bytes().replace(b'\0', b' ')
-    return bool(re.search(rb'(?:[\\/]link[\\/]cli\.py"?|-m\s+link(?:\.cli)?)\s+serve(?:\s|$)',
+    return bool(re.search(rb'(?:^|[\s"\\/])(?:link[\\/]cli\.py"?|-m\s+link(?:\.cli)?)\s+serve(?:\s|$)',
                           command, re.I))
 
 

@@ -65,6 +65,18 @@ class ServerTest(DesktopFiles):
         for body in (b'[]', b'{', b'\xff', b'[' * 2000):
             self.request('snapshot', body, 400)
 
+    def test_token_and_browser_boundaries(self):
+        token = self.server.token
+        for host in ('evil.example', f'evil.example:{self.port}', '127.0.0.1', []):
+            self.request('/', method='GET', Host=host, status=403)
+        for value in ('', token, 'bearer ' + token, 'Bearer  ' + token, 'Bearer ' + token + ' '):
+            self.request('snapshot', Authorization=value, status=403)
+        self.request('snapshot')
+        for path in self.home.rglob('*'):
+            self.assertNotIn(token, path.name)
+            if path.is_file():
+                self.assertNotIn(token.encode(), path.read_bytes())
+
     def test_routes(self):
         self.assertNotIn(self.server.token.encode(), self.request('/', method='GET'))
         for path in ['/static/app.js', '/static/../ui.py', '//workspace', '/api/state', '/api/router/start',
