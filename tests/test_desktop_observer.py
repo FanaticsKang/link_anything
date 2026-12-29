@@ -27,13 +27,39 @@ class DesktopObserverTest(DesktopFiles):
             self.assertFalse(result['title_stale'])
             self.assertEqual(observer.discover()[0]['native_title'], expected)
 
-    def test_projection_identity_conflicts_and_io(self):
+    def _title_fixture(self):
         self.dsh()
         self.header.update(createdAt=123)
         self.file.write_bytes(zstd.compress(lines(self.header, dsh_event('session/title', 2, title='旧名'))))
         path = self.home / 'storages/session_projcache/one' / (self.header['id'] + '.json')
         path.parent.mkdir(parents=True)
         identity = dict(cwd=self.cwd, createdAt=123, formatVersion=4)
+        return path, identity
+
+    def test_clear_survives_denied_record_and_missing_projection(self):
+        path, identity = self._title_fixture()
+        record = dict(identity=identity, rows=dict(title=dict(ver=1, seq=5, val=None)))
+        path.write_bytes(lines(dict(version=7, record=record)))
+        self.assertIsNone(self.read()['native_title'])
+        with patch('link.transcript.load', side_effect=PermissionError):
+            self.assertEqual(self.read()['status'], 'denied')
+        path.unlink()
+        self.assertIsNone(self.read()['native_title'])
+        self.header.update(createdAt=456)
+        self.file.write_bytes(zstd.compress(lines(self.header, dsh_event('session/title', 2, title='另一会话'))))
+        self.assertEqual(self.read()['native_title'], '另一会话')
+
+    def test_projection_conflict_then_denied_does_not_restore_event(self):
+        path, identity = self._title_fixture()
+        identity.update(createdAt=456)
+        record = dict(identity=identity, rows=dict(title=dict(ver=1, seq=5, val='其他')))
+        path.write_bytes(lines(dict(version=7, record=record)))
+        self.assertIsNone(self.read()['native_title'])
+        with patch('link.desktop_observer._projection', side_effect=PermissionError):
+            self.assertIsNone(self.read()['native_title'])
+
+    def test_projection_identity_conflicts_and_io(self):
+        path, identity = self._title_fixture()
         title = dict(ver=1, seq=3, val='原名')
         record = dict(identity=identity, rows=dict(title=title, preview='private'))
 

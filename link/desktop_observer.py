@@ -141,8 +141,7 @@ def _projection(home, path, root, identity, cache):
     return value
 
 
-def _dsh_title(home, sid, root, identity, cache, paths=None):
-    event = cache['decoder'].title_event if 'decoder' in cache else None
+def _dsh_title(home, sid, root, identity, cache, paths=None, event=None):
     try:
         if paths is None:
             paths = _projection_paths(home, cache, sid)
@@ -160,9 +159,6 @@ def _dsh_title(home, sid, root, identity, cache, paths=None):
     except OSError:
         cache.pop('partitions', None)
         previous = cache.get('verified_title')
-        if event and event[0] > cache.get('cleared_at', -1) and (not previous or event[0] > previous[0]):
-            cache['verified_title'] = event
-            return event[1], False
         return (previous[1] if previous else None), bool(previous and previous[1])
     except _ERRORS:
         value = None
@@ -243,12 +239,18 @@ def read_session(binding: dict, cache: dict, limit: int = 200, *, stop=None) -> 
             archived = None if archives is None else sid in archives
         else:
             raise ValueError()
-        result = transcript.load(cache, runtime, root, sid, path, stop)
+        # 正文重读会重置游标，已核验的清空序号独立保存，待记录头再次匹配后复用。
+        body = cache.setdefault('body', {})
+        result = transcript.load(body, runtime, root, sid, path, stop)
         if result['status'] == 'ready':
             if runtime == 'codex':
                 title = _thread_title(thread)
             else:
-                title, stale = _dsh_title(home, sid, root, cache['identity'], cache)
+                scope = identity, body['identity']
+                if cache.get('scope') != scope:
+                    cache.update(scope=scope, titles={})
+                title, stale = _dsh_title(home, sid, root, body['identity'], cache['titles'],
+                                          event=body['decoder'].title_event)
             cache['last_title'] = identity, title
         return dict(result, archived=archived, turns=result.get('turns', [])[-limit:],
                     native_title=title, title_stale=stale)
@@ -261,9 +263,8 @@ def read_session(binding: dict, cache: dict, limit: int = 200, *, stop=None) -> 
     except _ERRORS:
         status, reason = 'invalid', '记录格式不支持或会话身份不匹配'
     previous, title = cache.get('last_title', (None, None))
-    cache.clear()
+    cache.pop('body', None)
     if status not in ('denied', 'unavailable') or previous != identity:
+        cache.clear()
         title = None
-    if title:
-        cache['last_title'] = identity, title
     return dict(status=status, reason=reason, turns=[], native_title=title, title_stale=bool(title))
