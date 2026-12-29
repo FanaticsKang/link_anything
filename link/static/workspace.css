@@ -197,6 +197,23 @@ details > small { float: none; }
 .answer { color: var(--accent); }
 dialog { background: #1c2227; color: #edf2f5; border: 1px solid #3a434a; border-radius: 14px; width: min(460px, 93vw); padding: 24px; box-shadow: 0 24px 80px #0006; }
 dialog::backdrop { background: #07090baf; }
+#desktop { width: min(1160px, 96vw); }
+.desktop-body { display: grid; grid-template-columns: 32% 1fr; height: 72vh; gap: 20px; }
+.desktop-sources, .desktop-view { display: flex; flex-direction: column; min-width: 0; min-height: 0; gap: 9px; }
+#desktop-title, #desktop-list small { overflow-wrap: anywhere; }
+#desktop-list, #desktop-feed { overflow: auto; overscroll-behavior: contain; }
+#desktop-list button { width: 100%; display: grid; grid-template-columns: 1fr; text-align: left; white-space: normal; gap: 3px; border-bottom: 1px solid var(--edge); padding: 12px; }
+#desktop-list button[aria-pressed=true] { color: var(--accent); background: var(--tint); }
+#desktop-list span { direction: rtl; text-align: left; }
+#desktop-feed { flex: 1; background: var(--bg); border-radius: 10px; padding: 0 18px; }
+#desktop-feed article { padding: 15px 0; border-bottom: 1px solid var(--edge); overflow-wrap: anywhere; }
+#desktop-feed article div { margin-top: 5px; white-space: pre-wrap; line-height: 1.75; }
+#desktop-feed strong { font-size: 13px; color: var(--accent); }
+#desktop-feed .user strong { color: #9dcaff; }
+#desktop-feed .progress { color: var(--muted); }
+@media (max-width: 720px) {
+  .desktop-body { grid-template-columns: 1fr; grid-template-rows: 35% 1fr; }
+}
 .dialog-heading { justify-content: space-between; margin-bottom: 17px; }
 #cancel { margin-right: -10px; }
 #fields { display: grid; gap: 15px; min-width: 0; font-size: 13px; }

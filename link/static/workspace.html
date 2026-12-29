@@ -34,6 +34,7 @@
 <header>
  <svg class="mark"><use href="#i-mark"/></svg><strong>Link Anything</strong><span class="divider"></span>工作台
  <div class="spacer"></div>
+ <button id="desktop-open"><svg><use href="#i-external"/></svg>观察桌面会话</button>
  <button id="mail"><svg><use href="#i-message"/></svg>通讯</button>
  <button id="router-switch" title="启停本机路由"><i class="dot"></i><span>正在连接</span></button>
  <button id="center"><svg><use href="#i-center"/></svg><span>连接 Center</span></button>
@@ -133,6 +134,21 @@
  </aside>
 </main>
 <div id="toast" role="status" hidden></div>
+<dialog id="desktop">
+ <div class="dialog-heading"><h2>导入桌面会话</h2><button id="desktop-close" aria-label="关闭观察"><svg><use href="#i-close"/></svg></button></div>
+ <div class="desktop-body">
+  <div class="desktop-sources">
+   <input id="desktop-filter" type="search" placeholder="搜索来源、项目或会话 ID" aria-label="搜索桌面会话">
+   <small id="desktop-count"></small>
+   <div id="desktop-list"></div>
+  </div>
+  <div class="desktop-view">
+   <strong id="desktop-title">选择会话，只读导入</strong>
+   <small id="desktop-status" role="status"></small>
+   <div id="desktop-feed" tabindex="0"></div>
+  </div>
+ </div>
+</dialog>
 <dialog id="dialog"><form id="settings" autocomplete="off">
  <div class="dialog-heading"><h2></h2><button type="button" id="cancel" aria-label="取消"><svg><use href="#i-close"/></svg></button></div>
  <div id="fields"></div>
@@ -150,6 +166,7 @@
 <script src="/static/independent.js"></script>
 <script src="/static/chat.js"></script>
 <script src="/static/sessions.js"></script>
+<script src="/static/desktop_observer.js"></script>
 <script src="/static/mail.js"></script>
 </body>
 </html>

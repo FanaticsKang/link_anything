@@ -11,6 +11,7 @@ from link.ported import locked, read_json, valid_key, write_json
 from link.terminal import TerminalManager, host_alive, session_uuid
 
 ROUTES = {
+    '/api/desktop/observe',
     *mail_workspace.ROUTES,
     '/api/project/add', '/api/project/pick', '/api/terminal/open', '/api/terminal/resume', '/api/terminal/read',
     '/api/terminal/input', '/api/terminal/resize', '/api/terminal/close', '/api/terminal/restart',
@@ -20,6 +21,7 @@ ROUTES = {
     '/api/session/leave', '/api/relay/config',
 }
 ASSETS = {
+    'desktop_observer.js': 'text/javascript',
     'mail.js': 'text/javascript',
     'workspace.css': 'text/css', 'xterm.css': 'text/css',
     'xterm.js': 'text/javascript', 'addon_fit.js': 'text/javascript',
@@ -171,6 +173,9 @@ def _sync_terminals(server, *, shutdown=False):
 
 
 def init(server):
+    server.desktop_lock = threading.Lock()
+    server.desktop_sessions = {}
+    server.desktop_cache = {}
     server.terminals = TerminalManager(server.store.root)
     server.workspace_lock = threading.Lock()
 
@@ -376,6 +381,9 @@ def _takeover(server, data):
 
 
 def handle(server, path, data):
+    if path == '/api/desktop/observe':
+        from link.desktop_observer import observe
+        return observe(server, data)
     if path in mail_workspace.ROUTES:
         return mail_workspace.handle(server.store, path, data)
     store, manager = server.store, server.terminals

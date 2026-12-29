@@ -209,8 +209,9 @@ def _load(cache, runtime, root, sid, generation, path, limit):
         return decoder
 
 
-def _read(cache, runtime, root, sid, limit, version, provider=None):
-    if not sid or session_uuid(sid) != sid or type(limit) is not int or limit < 1:
+def _read(cache, runtime, root, sid, limit, version, provider=None, *, desktop=False):
+    identity = sid.removeprefix('session-') if desktop and runtime == 'dsh' else sid
+    if not identity or session_uuid(identity) != identity or type(limit) is not int or limit < 1:
         return _empty('unavailable', '无法核对会话或读取范围，请查看原终端')
     try:
         root = native_path(root)
