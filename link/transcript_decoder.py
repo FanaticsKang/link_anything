@@ -100,6 +100,7 @@ class TranscriptDecoder:
         self.inputs = self.replies = 0
         self.line = 0
         self.task = 'unknown'
+        self.title_event = None
         self.paginated = False
         self.turn = ''
         self.pending = {'event_msg': {}, 'response_item': {}}
@@ -296,6 +297,16 @@ class TranscriptDecoder:
     def dsh(self, row):
         kind = row['type']
         data = _object(row.get('data'))
+        if kind == 'session/title':
+            seq = row.get('seq')
+            title = data.get('title')
+            if type(seq) is not int or seq < 0 or 'title' not in data:
+                return
+            if title is not None and not isinstance(title, str):
+                return
+            if self.title_event is None or seq >= self.title_event[0]:
+                self.title_event = seq, (title or '').strip() or None
+            return
         message = _object(data.get('message'))
         native = message.get('id') or data.get('id')
         uid = f'id:{native}' if native else f"seq:{row.get('seq', self.line)}"

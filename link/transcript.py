@@ -143,6 +143,7 @@ def load(cache, runtime, root, sid, path, stop=None):
             _check_stop(stop)
             if runtime == 'dsh' and not decoder.line:
                 check_version(path, record)
+                cache['identity'] = record.get('createdAt'), record.get('version', 0)
             decoder.append(record)
         _check_stop(stop)
         _extend_digest(stream, digest, offset, cache['offset'], stop)
@@ -154,6 +155,10 @@ def load(cache, runtime, root, sid, path, stop=None):
                 for uid, row in decoder.rows.items()]
         cursor = dict(file_id=f'{info.st_dev}:{info.st_ino}', offset=offset, witness=witness.hex())
         version = hashlib.sha256(repr((key, stamp, cursor)).encode()).hexdigest()[:24]
+        # 标题等元数据推进读取游标时，客户端可继续复用现有正文。
+        previous = cache.get('result')
+        if previous and previous['turns'] == rows:
+            version = previous['version']
         result = dict(status='ready', reason='', updated=info.st_mtime, version=version, cursor=cursor,
                       task=decoder.task, inputs=decoder.inputs + sum(r['role'] == 'user' for r in rows),
                       replies=decoder.replies + sum(r['role'] == 'agent' for r in rows), turns=rows)

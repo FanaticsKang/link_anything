@@ -73,6 +73,19 @@ class DesktopFiles(unittest.TestCase):
 
 
 class TranscriptTest(DesktopFiles):
+    def test_dsh_title_events_do_not_change_transcript(self):
+        self.dsh()
+        self.file.write_bytes(zstd.compress(lines(self.header, dsh_event('user/message', 1, content='hi'))))
+        version = self.read()['version']
+        for seq, title, expected in [(3, '标题', '标题'), (5, '', None), (4, '旧名', None)]:
+            with self.file.open('ab') as stream:
+                stream.write(zstd.compress(lines(dsh_event('session/title', seq, title=title))))
+            result = self.read()
+            self.assertEqual(result['native_title'], expected)
+            self.assertEqual(result['version'], version)
+            self.assertEqual((result['inputs'], result['replies']), (1, 0))
+            self.assertEqual(texts(result), [('user', 'hi')])
+
     def test_public_events_only(self):
         self.codex()
         self.file.write_bytes(lines(

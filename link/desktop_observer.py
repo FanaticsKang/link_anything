@@ -1,4 +1,4 @@
-"""只读本地桌面会话，发现阶段仅核验索引和首条元数据。"""
+"""只读桌面会话，发现时仅核验索引、标题投影和记录头。"""
 from contextlib import closing
 import json
 import os
@@ -18,14 +18,22 @@ _ERRORS = (ValueError, TypeError, AttributeError, KeyError, RecursionError, Runt
 def _threads(home, sid=None):
     db = _checked(home / 'state_5.sqlite', home)
     db.stat()
-    query = """SELECT id, cwd, rollout_path, archived FROM threads
-               WHERE originator IN ('Codex Desktop','ChatGPT Desktop')"""
     with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True, timeout=.2)) as con:
-        return con.execute(query + ' AND id=?', (sid,)).fetchall() if sid else con.execute(query).fetchall()
+        columns = {row[1].lower() for row in con.execute('PRAGMA table_info(threads)')}
+        fields = ', '.join(key if key in columns else 'NULL' for key in ('name', 'title'))
+        query = f"""SELECT id, cwd, rollout_path, archived, {fields} FROM threads
+                    WHERE originator IN ('Codex Desktop','ChatGPT Desktop')"""
+        if sid is not None:
+            return con.execute(query + ' AND id=?', (sid,)).fetchall()
+        return con.execute(query).fetchall()
+
+
+def _thread_title(thread):
+    return next((s.strip() for s in thread[4:] if isinstance(s, str) and s.strip()), None)
 
 
 def _codex_path(home, thread):
-    sid, cwd, filename, archived = thread
+    sid, cwd, filename, archived = thread[:4]
     if not filename:
         raise FileNotFoundError()
     path = native_path(filename)
@@ -40,10 +48,9 @@ def _codex_path(home, thread):
         path.stat()
         return path
     except FileNotFoundError:
-        # 归档迁移可能早于索引路径更新，只找原文件名，拒绝不唯一的候选。
+        # 归档时索引路径可能尚未更新，只接受原文件名的唯一匹配。
         target = archive if path.is_relative_to(active) else active
-        _checked(target, home)
-        matches = list(target.rglob(path.name))
+        matches = list(_checked(target, home).rglob(path.name))
         if not matches:
             raise
         if len(matches) != 1:
@@ -54,7 +61,7 @@ def _codex_path(home, thread):
 def _dsh_folder(home, root, sid):
     if not _UUID.fullmatch(sid.removeprefix('session-')):
         raise ValueError()
-    # 与 dsh-session-persistence-jsonl 的 projectKey 一致，连续路径分隔符合并。
+    # 与原生 projectKey 一致，按 UTF-16 码元编码。
     display = re.sub(r'[/\\:]+', '-', str(root)).lstrip('-') or 'root'
     slug = ''.join(chr(unit) if re.fullmatch('[A-Za-z0-9._-]', chr(unit)) else f'~{unit:04X}'
                    for unit in memoryview(display.encode('utf-16-le')).cast('H'))
@@ -65,9 +72,10 @@ def _dsh_path(folder):
     candidates = []
     for path in folder.iterdir():
         match = transcript._DSH_FILE.fullmatch(path.name)
-        if match:
-            _checked(path, folder)
-            candidates.append((int(match[1] or 0), path.stat().st_mtime_ns, path.suffix == '.zstd', path))
+        if not match:
+            continue
+        info = _checked(path, folder).stat()
+        candidates.append((int(match[1] or 0), info.st_mtime_ns, path.suffix == '.zstd', path))
     if not candidates:
         raise FileNotFoundError()
     version, _, _, path = max(candidates)
@@ -87,7 +95,82 @@ def _archives(home):
     return None
 
 
-def _candidate(runtime, home, sid, root, archived, path):
+def _projection_paths(home, cache, sid=None):
+    # 发现时一次建立完整文件名索引，轮询时只缓存该会话的路径。
+    base = _checked(home / 'storages' / 'session_projcache', home)
+    try:
+        stamp = base.stat().st_mtime_ns
+    except FileNotFoundError:
+        return {}
+    old = cache.get('partitions')
+    if old and old[0] == stamp and all(_checked(p, home).stat().st_mtime_ns == t for p, t in old[1]):
+        return old[2]
+    folders = []
+    paths = {}
+    for folder in base.iterdir():
+        if not _checked(folder, home).is_dir():
+            continue
+        folders.append((folder, folder.stat().st_mtime_ns))
+        for path in folder.iterdir():
+            if path.suffix == '.json' and (sid is None or path.stem == sid):
+                paths.setdefault(path.stem, []).append(path)
+    cache['partitions'] = stamp, folders, paths
+    return paths
+
+
+def _projection(home, path, root, identity, cache):
+    info = _checked(path, home).stat()
+    stamp = path, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+    if cache.get('projection_stamp') == stamp:
+        return cache['projection']
+    with path.open('rb') as stream:
+        transcript._stat(stream, path)
+        data = json.load(stream)
+    record = data['record']
+    meta = record['identity']
+    title = record['rows']['title']
+    created, version = identity
+    if (data['version'] != 7 or type(title['ver']) is not int or title['ver'] != 1
+            or native_path(meta['cwd']) != root or created is None or meta['createdAt'] != created
+            or meta['formatVersion'] != version or type(meta['formatVersion']) is not int
+            or type(title['seq']) is not int or title['seq'] < 0
+            or (title['val'] is not None and not isinstance(title['val'], str))):
+        raise ValueError()
+    value = title['seq'], (title['val'] or '').strip() or None
+    cache.update(projection_stamp=stamp, projection=value)
+    return value
+
+
+def _dsh_title(home, sid, root, identity, cache, paths=None):
+    event = cache['decoder'].title_event if 'decoder' in cache else None
+    try:
+        if paths is None:
+            paths = _projection_paths(home, cache, sid)
+        candidates = paths.get(sid, [])
+        if len(candidates) > 1:
+            raise ValueError()
+        value = _projection(home, candidates[0], root, identity, cache) if candidates else None
+        if event and (not value or event[0] > value[0]):
+            value = event
+        # 已核验的清空即使随后投影消失，也不能让较早的事件重新生效。
+        if value and value[1] is None:
+            cache['cleared_at'] = max(cache.get('cleared_at', -1), value[0])
+        if value and value[0] <= cache.get('cleared_at', -1):
+            value = None
+    except OSError:
+        cache.pop('partitions', None)
+        previous = cache.get('verified_title')
+        if event and event[0] > cache.get('cleared_at', -1) and (not previous or event[0] > previous[0]):
+            cache['verified_title'] = event
+            return event[1], False
+        return (previous[1] if previous else None), bool(previous and previous[1])
+    except _ERRORS:
+        value = None
+    cache['verified_title'] = value
+    return (value[1] if value else None), False
+
+
+def _candidate(runtime, home, sid, root, archived, path, title=None, paths=None):
     header, updated = transcript.read_header(path)
     if runtime == 'dsh':
         transcript.check_version(path, header)
@@ -95,7 +178,11 @@ def _candidate(runtime, home, sid, root, archived, path):
         if not root.is_absolute() or _dsh_folder(home, root, sid) != path.parent:
             raise ValueError()
     check_header(header, runtime, sid, root)
-    return dict(runtime=runtime, home=str(home), sid=sid, root=str(root), updated=updated, archived=archived)
+    if runtime == 'dsh':
+        identity = header.get('createdAt'), header.get('version', 0)
+        title, _ = _dsh_title(home, sid, root, identity, {}, paths)
+    return dict(runtime=runtime, home=str(home), sid=sid, root=str(root), updated=updated,
+                archived=archived, native_title=title, title_stale=False)
 
 
 def discover() -> list[dict]:
@@ -104,9 +191,9 @@ def discover() -> list[dict]:
         home = Path(os.getenv('CODEX_HOME') or Path.home() / '.codex').resolve()
         for thread in _threads(home):
             try:
-                sid, cwd, _, archived = thread
+                sid, cwd, _, archived = thread[:4]
                 rows.append(_candidate('codex', home, sid, native_path(cwd), bool(archived),
-                                       _codex_path(home, thread)))
+                                       _codex_path(home, thread), _thread_title(thread)))
             except (OSError, ImportError, *_ERRORS):
                 continue
     except (OSError, sqlite3.Error, *_ERRORS):
@@ -114,6 +201,10 @@ def discover() -> list[dict]:
     try:
         home = Path(os.getenv('DSH_HOME') or Path.home() / '.dsh').resolve()
         archives = _archives(home)
+        try:
+            paths = _projection_paths(home, {})
+        except (OSError, *_ERRORS):
+            paths = {}
         for folder in _checked(home / 'sessions', home).glob('*/*'):
             sid = folder.name
             if not _UUID.fullmatch(sid.removeprefix('session-')):
@@ -121,7 +212,7 @@ def discover() -> list[dict]:
             try:
                 path = _dsh_path(_checked(folder, home))
                 archived = None if archives is None else sid in archives
-                rows.append(_candidate('dsh', home, sid, None, archived, path))
+                rows.append(_candidate('dsh', home, sid, None, archived, path, paths=paths))
             except (OSError, ImportError, *_ERRORS):
                 continue
     except (OSError, *_ERRORS):
@@ -130,11 +221,13 @@ def discover() -> list[dict]:
 
 
 def read_session(binding: dict, cache: dict, limit: int = 200, *, stop=None) -> dict:
+    identity = tuple(binding.get(field) for field in ('runtime', 'home', 'root', 'sid'))
     try:
         runtime, sid = binding['runtime'], binding['sid']
         home, root = Path(binding['home']), native_path(binding['root'])
         if home.resolve() != home or not root.is_absolute() or type(limit) is not int or limit < 1:
             raise ValueError()
+        title, stale = None, False
         if runtime == 'codex':
             threads = _threads(home, sid)
             if not threads:
@@ -151,7 +244,14 @@ def read_session(binding: dict, cache: dict, limit: int = 200, *, stop=None) -> 
         else:
             raise ValueError()
         result = transcript.load(cache, runtime, root, sid, path, stop)
-        return dict(result, archived=archived, turns=result.get('turns', [])[-limit:])
+        if result['status'] == 'ready':
+            if runtime == 'codex':
+                title = _thread_title(thread)
+            else:
+                title, stale = _dsh_title(home, sid, root, cache['identity'], cache)
+            cache['last_title'] = identity, title
+        return dict(result, archived=archived, turns=result.get('turns', [])[-limit:],
+                    native_title=title, title_stale=stale)
     except FileNotFoundError:
         status, reason = 'missing', '原生记录暂时缺失'
     except PermissionError:
@@ -160,5 +260,10 @@ def read_session(binding: dict, cache: dict, limit: int = 200, *, stop=None) -> 
         status, reason = 'unavailable', '原生记录暂不可读'
     except _ERRORS:
         status, reason = 'invalid', '记录格式不支持或会话身份不匹配'
+    previous, title = cache.get('last_title', (None, None))
     cache.clear()
-    return dict(status=status, reason=reason, turns=[])
+    if status not in ('denied', 'unavailable') or previous != identity:
+        title = None
+    if title:
+        cache['last_title'] = identity, title
+    return dict(status=status, reason=reason, turns=[], native_title=title, title_stale=bool(title))

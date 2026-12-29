@@ -4,15 +4,96 @@ import os
 from unittest.mock import patch
 
 from link import desktop_observer as observer
-from tests.test_transcript import DesktopFiles, SID, OTHER, lines, event, zstd, texts
+from tests.test_transcript import DesktopFiles, SID, OTHER, lines, event, dsh_event, zstd, texts
 
 
 class DesktopObserverTest(DesktopFiles):
+    def test_index_title_priority_and_rename(self):
+        self.codex()
+        self.file.write_bytes(lines(self.header, event('user_message', message='private')))
+        self.db.execute("ALTER TABLE threads ADD preview DEFAULT 'private'")
+        self.db.execute("ALTER TABLE threads ADD first_user_message DEFAULT 'private'")
+        self.db.commit()
+        self.assertIsNone(self.read()['native_title'])
+        self.db.execute("ALTER TABLE threads ADD title DEFAULT '原名'")
+        self.assertEqual(observer.discover()[0]['native_title'], '原名')
+        self.db.execute("ALTER TABLE threads ADD name DEFAULT ' 名称 '")
+        self.assertEqual(self.read()['native_title'], '名称')
+        for name, title, expected in [(' ', '新标题', '新标题'), (None, None, None), ('名称', '', '名称')]:
+            self.db.execute('UPDATE threads SET name=?, title=?', (name, title))
+            self.db.commit()
+            result = self.read()
+            self.assertEqual(result['native_title'], expected)
+            self.assertFalse(result['title_stale'])
+            self.assertEqual(observer.discover()[0]['native_title'], expected)
+
+    def test_projection_identity_conflicts_and_io(self):
+        self.dsh()
+        self.header.update(createdAt=123)
+        self.file.write_bytes(zstd.compress(lines(self.header, dsh_event('session/title', 2, title='旧名'))))
+        path = self.home / 'storages/session_projcache/one' / (self.header['id'] + '.json')
+        path.parent.mkdir(parents=True)
+        identity = dict(cwd=self.cwd, createdAt=123, formatVersion=4)
+        title = dict(ver=1, seq=3, val='原名')
+        record = dict(identity=identity, rows=dict(title=title, preview='private'))
+
+        def save(version=7):
+            path.write_bytes(lines(dict(version=version, record=record)))
+
+        save()
+        self.assertEqual(observer.discover()[0]['native_title'], '原名')
+        result = self.read()
+        self.assertEqual(result['native_title'], '原名')
+        with patch('link.desktop_observer._projection', side_effect=PermissionError):
+            stale = self.read()
+            self.assertTrue(stale['title_stale'])
+            self.assertEqual(stale['native_title'], '原名')
+        title.update(seq=4, val='新名')
+        save()
+        self.assertEqual(self.read()['version'], result['version'])
+        self.assertEqual(self.read()['native_title'], '新名')
+        duplicate = path.parent.parent / 'two' / path.name
+        duplicate.parent.mkdir()
+        duplicate.write_bytes(path.read_bytes())
+        self.assertIsNone(self.read()['native_title'])
+        self.assertIsNone(observer.discover()[0]['native_title'])
+        duplicate.unlink()
+        for changes in [dict(cwd=str(self.home)), dict(createdAt=1), dict(formatVersion=3)]:
+            record['identity'] = dict(identity, **changes)
+            save()
+            self.assertIsNone(self.read()['native_title'])
+        record['identity'] = identity
+        save(8)
+        self.assertIsNone(self.read()['native_title'])
+        title.update(seq=5, val=None)
+        save()
+        self.assertIsNone(self.read()['native_title'])
+        path.unlink()
+        self.assertIsNone(self.read()['native_title'])
+        save()
+        with self.file.open('ab') as stream:
+            stream.write(zstd.compress(lines(dsh_event('session/title', 6, title='事件'))))
+        self.assertEqual(self.read()['native_title'], '事件')
+
+    def test_stale_thread_title_is_scoped_to_verified_identity(self):
+        self.codex()
+        self.file.write_bytes(lines(self.header))
+        self.db.execute("ALTER TABLE threads ADD name DEFAULT '原名'")
+        self.assertEqual(self.read()['native_title'], '原名')
+        with patch('link.desktop_observer._threads', side_effect=PermissionError):
+            for _ in range(2):
+                result = self.read()
+                self.assertTrue(result['title_stale'])
+                self.assertEqual(result['native_title'], '原名')
+            self.cwd = str(self.home)
+            self.assertIsNone(self.read()['native_title'])
+
     def test_discovery_without_body_and_archive_move(self):
         self.codex()
         self.file.write_bytes(lines(self.header) + b'invalid body\n')
         row, = observer.discover()
-        self.assertEqual(set(row), {'home', 'sid', 'root', 'runtime', 'updated', 'archived'})
+        self.assertEqual(set(row), {'home', 'sid', 'root', 'runtime', 'updated', 'archived',
+                                    'native_title', 'title_stale'})
         self.assertFalse(row['archived'])
         self.file.write_bytes(lines(self.header, event('user_message', message='private')))
         cache = {}
