@@ -12,7 +12,7 @@ def config(store):
     return read_json(store.root / 'center.json', {})
 
 
-def configure(store, url, token):
+def validate_config(url, token):
     if not isinstance(url, str) or not isinstance(token, str):
         raise ValueError('请填写中转地址和凭据')
     url = url.strip().rstrip('/')
@@ -25,6 +25,11 @@ def configure(store, url, token):
             raise ValueError('中转地址需为 HTTPS，只有 127.0.0.1 可使用 HTTP')
         if not re.fullmatch(r'[!-~]{32,256}', token):
             raise ValueError('中转凭据格式错误')
+    return url
+
+
+def configure(store, url, token):
+    url = validate_config(url, token)
     with locked(store.root / 'native'):
         prior = config(store)
         if url and prior.get('url') == url and prior.get('token') == token:

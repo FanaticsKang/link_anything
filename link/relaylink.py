@@ -16,7 +16,7 @@ class MailError(ValueError):
     """通讯接口返回的明确拒绝。"""
 
 
-def _post(store, settings, path, request):
+def _post(store, settings, path, request, *, guard=None):
     # 直接连接，避免代理或重定向把 Bearer 凭据带到其他站点。
     parts = urlsplit(settings['url'])
     if parts.scheme == 'https':
@@ -29,7 +29,16 @@ def _post(store, settings, path, request):
     try:
         data = {'v': 2, 'instance': settings['instance'], **request}
         headers = {'Authorization': 'Bearer ' + settings['token'], 'Content-Type': 'application/json'}
-        if path == 'send':
+        if guard is not None:
+            # 桌面问答只保存在内存，写入前用同一把锁核对名片和问题是否仍有效。
+            conn.connect()
+            with guard(data) as valid:
+                if not valid:
+                    return None
+                conn.sock.settimeout(1)
+                conn.request('POST', '/v2/' + path, json.dumps(data, ensure_ascii=False).encode('utf-8'), headers)
+                conn.sock.settimeout(IO_TIMEOUT)
+        elif path == 'send':
             # DNS、握手和等待响应都在锁外，只有最后的授权检查和写入使用同一把锁。
             conn.connect()
             with locked(store.root / 'native'):

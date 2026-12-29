@@ -11,7 +11,7 @@ EXTRA = {'ask': {'body', 'cap', 'conversation_id'}, 'answer': {'body'}, 'ack': {
 RECONNECT_GRACE = 10
 
 
-def _valid(item, user):
+def _valid(item, user, *, desktop=False):
     if not isinstance(item, dict) or not isinstance(item.get('kind'), str):
         return False
     kind = item['kind']
@@ -21,7 +21,8 @@ def _valid(item, user):
         return False
     if not all(valid_key(item[k]) for k in item.keys() - {'ticket', 'body', 'cap'}):
         return False
-    if kind == 'status' and item['status'] != 'processing':
+    if kind == 'status' and item['status'] != 'processing' and not (
+            desktop and item['status'] == 'waiting_confirmation'):
         return False
     return len(item.get('body', '')) <= (MAX_BODY if kind == 'ask' else MAX_ANSWER_BODY)
 

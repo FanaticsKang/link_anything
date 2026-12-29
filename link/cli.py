@@ -575,10 +575,14 @@ def main(argv):
     except Exception:  # noqa: BLE001  非 UTF-8 终端不致命
         pass
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ['consult']:
+        from link import consult_cli
+        return consult_cli.main(argv[1:], _data_root())
     if argv and argv[0] in ('agents', 'connect', 'disconnect', 'graph', 'ui', 'tray'):
         require_operator_terminal()
     parser = argparse.ArgumentParser(prog='link', description='Desktop observer and messaging tools')
     sub = parser.add_subparsers(dest='cmd', required=True)
+    sub.add_parser('consult', help='Discover and ask authorized online agents')
     for name in ('ui', 'tray'):
         desktop = sub.add_parser(name, help='Read-only desktop observer')
         desktop.add_argument('--port', type=int, default=0)

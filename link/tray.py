@@ -42,7 +42,9 @@ def _show(server):
         pystray.MenuItem('打开监控页', open_page, default=True),
         pystray.MenuItem('退出', lambda icon, item: icon.stop()),
     )
-    pystray.Icon(APP_TITLE, icon=image, title=APP_TITLE, menu=menu).run()
+    icon = pystray.Icon(APP_TITLE, icon=image, title=APP_TITLE, menu=menu)
+    server.consultation.notify = lambda: icon.notify('请打开监控页确认是否恢复原会话。', 'LA · 收到远程咨询')
+    icon.run()
 
 
 def run(data_root, port=0):

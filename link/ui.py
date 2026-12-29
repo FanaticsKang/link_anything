@@ -23,6 +23,7 @@ ASSETS = {
     '/static/desktop_observer.js': ('desktop_observer.js', 'text/javascript'),
     '/static/vendor/markdown-it.min.js': ('vendor/markdown-it.min.js', 'text/javascript'),
     '/static/vendor/highlight.min.js': ('vendor/highlight.min.js', 'text/javascript'),
+    '/static/consultation.js': ('consultation.js', 'text/javascript'),
 }
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
        "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
@@ -103,15 +104,17 @@ class _Handler(BaseHTTPRequestHandler):
         if self.command != 'POST':
             return self._reply(405)
         action = path.removeprefix('/api/desktop/')
-        if action not in workspace.ACTIONS or path == action:
+        qa = self.server.consultation
+        if action not in workspace.ACTIONS | qa.actions or path == action:
             return self._reply(404)
-        if self.headers.get_all('Authorization') != ['Bearer ' + self.server.token]:
+        command = action == 'qa_command'
+        if self.headers.get_all('Authorization') != ['Bearer ' + (qa.secret if command else self.server.token)]:
             return self._reply(403)
         if self.headers.get_all('Origin', []) not in ([], ['http://' + hosts[0]]):
             return self._reply(403)
         if length is None or 'Transfer-Encoding' in self.headers:
             return self._reply(400)
-        if length > MAX_BODY:
+        if length > (65536 if command else MAX_BODY):
             return self._reply(413)
         if len(self.headers.get_all('Content-Type', [])) != 1 or self.headers.get_content_type() != 'application/json':
             return self._reply(415)
@@ -121,7 +124,10 @@ class _Handler(BaseHTTPRequestHandler):
             data = json.loads(raw.decode('utf-8'))
             if len(raw) != length or not isinstance(data, dict):
                 return self._reply(400)
-            result = workspace.handle(self.server.monitor, action, data)
+            if action in qa.actions:
+                result = qa.handle(action, data)
+            else:
+                result = workspace.handle(self.server.monitor, action, data)
         except (ValueError, RecursionError):
             return self._reply(400)
         except KeyError:
@@ -149,6 +155,8 @@ class UiServer(ThreadingHTTPServer):
         try:
             self._singleton = _acquire_singleton(root)
             self.monitor.start()
+            from link.desktop_consultation import DesktopConsultation
+            self.consultation = DesktopConsultation(self.monitor, self.server_port)
         except BaseException:
             self.server_close()
             raise
@@ -164,6 +172,8 @@ class UiServer(ThreadingHTTPServer):
     def server_close(self):
         super().server_close()
         try:
+            if hasattr(self, 'consultation'):
+                self.consultation.close()
             self.monitor.close()
         finally:
             if self._singleton is not None:
