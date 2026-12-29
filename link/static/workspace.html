@@ -8,42 +8,60 @@
   <script defer src="/static/desktop_observer.js"></script>
 </head>
 <body>
-  <header>
-    <b class="logo">LA</b><h1>桌面会话</h1>
-    <span class="badge">本机只读</span>
-    <button class="primary" id="import">＋ 导入会话</button>
-  </header>
-  <div role="alert" id="error"></div>
+  <aside id="sidebar">
+    <div class="brand"><span data-icon="link"></span>Link Anything
+      <button id="collapse" data-icon="panel" title="收起侧栏" aria-label="收起侧栏"></button>
+    </div>
+    <button id="import" data-icon="plus">导入会话</button>
+    <label class="search" data-icon="search"><input id="search" type="search" placeholder="搜索会话" aria-label="搜索会话" autocomplete="off"></label>
+    <nav id="sessions" aria-label="项目与会话"></nav>
+    <footer>监控 <b id="count">0</b><span class="live">执行中 <b id="running">0</b></span></footer>
+  </aside>
   <main>
-    <aside>
-      <h2>监控清单 <span id="count">0</span></h2>
-      <div id="sessions"></div>
-      <footer>关闭页面后仍会监控，退出托盘后停止。</footer>
-    </aside>
-    <section>
+    <header>
+      <button id="toggle" data-icon="panel" title="展开侧栏" aria-label="展开侧栏" aria-controls="sidebar"></button>
       <div id="heading" hidden>
-        <div id="identity"></div>
-        <button id="remove">解除监控</button>
+        <span id="project"></span><h1 id="identity"></h1><span id="status"></span>
+        <button id="info" data-icon="info" title="会话详情" aria-label="会话详情"></button>
       </div>
-      <div id="feed" tabindex="0" aria-label="近期消息"></div>
-      <div id="empty">
-        <div class="symbol" aria-hidden="true">≡</div>
-        <h2>选择要监控的会话</h2>
-        <p>导入本机的 ChatGPT 开发会话或 DSH 记录，<br>在这里查看近期输入、公开进度和回复。</p>
-        <button class="primary" id="start">导入会话</button>
-      </div>
-    </section>
+    </header>
+    <div id="summary" hidden><b>会话记录</b><span id="inputs"></span><span id="replies"></span><span data-icon="lock">本机只读</span></div>
+    <div role="alert" id="error"></div>
+    <div id="feed" tabindex="0" aria-label="近期消息" hidden></div>
+    <div id="empty">
+      <span data-icon="link"></span><h2>还没有监控中的会话</h2>
+      <p>导入本机的 ChatGPT 开发会话或 DSH 记录，查看近期输入、公开进度和回复。</p>
+      <button class="primary" id="start" data-icon="plus">导入会话</button>
+    </div>
   </main>
   <dialog id="picker" aria-labelledby="picker_title">
     <h2 id="picker_title">导入本机会话</h2>
-    <input id="filter" type="search" placeholder="筛选来源、项目路径或会话 ID" aria-label="筛选会话" autocomplete="off">
+    <input id="filter" type="search" placeholder="筛选名称、来源、项目路径或会话 ID" aria-label="筛选会话" autocomplete="off" autofocus>
     <div id="choices"></div>
     <div class="actions"><button id="cancel">取消</button><button id="confirm" class="primary" disabled>确认导入</button></div>
   </dialog>
+  <dialog id="details" aria-labelledby="details_title">
+    <div class="row"><h2 id="details_title">会话详情</h2><button id="close" data-icon="close" aria-label="关闭"></button></div>
+    <form id="editor">
+      <label for="alias">LA 自定义名称</label>
+      <input id="alias" placeholder="留空使用原始名称或默认编号" autocomplete="off" autofocus>
+      <div id="notice" role="status"></div>
+      <div class="actions"><button type="button" id="restore">恢复原始名称</button><button id="save" class="primary">保存名称</button></div>
+    </form>
+    <dl>
+      <dt>原始名称</dt><dd id="native"></dd>
+      <dt>来源</dt><dd id="source"></dd>
+      <dt>项目路径</dt><dd id="path"></dd>
+      <dt>会话 ID</dt><dd id="sid"></dd>
+      <dt>监控状态</dt><dd id="monitor"></dd>
+    </dl>
+    <button class="danger" id="remove">解除监控</button>
+  </dialog>
   <dialog id="removal" aria-labelledby="removal_title">
     <h2 id="removal_title">解除此会话的监控？</h2>
-    <p>将停止跟随并删除这条本地索引。原应用中的记录不受影响。</p>
-    <div class="actions"><button id="keep">取消</button><button id="forget">解除监控</button></div>
+    <strong id="target"></strong>
+    <p>将停止跟随并删除这条本地索引和自定义名称。原应用中的记录不受影响。</p>
+    <div class="actions"><button id="keep" autofocus>取消</button><button class="danger" id="forget">解除监控</button></div>
   </dialog>
 </body>
 </html>

@@ -1,11 +1,86 @@
 """浏览器仅展示用户选中的会话。"""
 import time
 
-from tests.test_transcript import DesktopFiles, lines, event, zstd, dsh_event
+from tests.test_transcript import SID, DesktopFiles, lines, event, zstd, dsh_event
 from tests.uichrome import UiChromeCase, cdp
 
 
 class PageTest(DesktopFiles, UiChromeCase):
+    def open_workspace(self):
+        self.start_ui()
+        self.page = cdp.CDPPage(cdp.find_page(self.port, '', timeout=10), timeout=10)
+        self.addCleanup(self.page.close)
+        self.viewport(1177)
+        self.page.send('Page.navigate', {'url': self.server.url})
+        self.wait("document.querySelector('#import') && !location.hash")
+
+    def viewport(self, width):
+        self.page.send('Emulation.setDeviceMetricsOverride', dict(
+            width=width, height=780, deviceScaleFactor=1, mobile=False))
+
+    def test_project_names_and_edit(self):
+        self.cwd = str(self.home / 'alpha' / 'shared')
+        self.codex()
+        self.db.execute('ALTER TABLE threads ADD COLUMN name TEXT')
+        self.db.execute("UPDATE threads SET name='原生标题'")
+        self.db.commit()
+        self.file.write_bytes(lines(self.header, event('task_started')))
+        self.cwd = str(self.home / 'beta' / 'shared')
+        self.dsh()
+        self.file.write_bytes(zstd.compress(lines(self.header)))
+        self.open_workspace()
+        for row in self.server.monitor.discover():
+            self.server.monitor.add(row['key'])
+        self.wait("document.querySelectorAll('#sessions button[aria-pressed]').length === 2")
+        self.assertEqual(self.js("document.querySelectorAll('#sessions [aria-expanded]').length"), 2)
+        for parent in ['alpha', 'beta']:
+            self.assertIn(parent, self.js("sessions.innerText"))
+        self.assertRegex(self.js('sessions.innerText'), r'会话 [0-9]+')
+        self.click('#sessions [aria-expanded]')
+        self.assertEqual(self.js("sessions.querySelectorAll('[aria-pressed]:not([hidden])').length"), 1)
+        self.click('#sessions [aria-expanded]')
+        self.wait("sessions.innerText.includes('原生标题')")
+        self.js("Array.from(sessions.querySelectorAll('button')).find(b => b.innerText.includes('原生标题')).click()")
+        self.js("document.querySelector('#info').focus()")
+        self.click('#info')
+        self.assertIn('原生标题', self.js("document.querySelector('#details').innerText"))
+        self.js("document.querySelector('#alias').value = '  <i>本地</i> '")
+        self.click('#save')
+        self.wait("document.querySelector('#identity').textContent.includes('<i>本地</i>')")
+        self.assertFalse(self.js("!!document.querySelector('#identity i')"))
+        self.page.send('Input.dispatchKeyEvent', dict(type='keyDown', key='Escape', windowsVirtualKeyCode=27))
+        self.wait("!document.querySelector('dialog[open]') && document.activeElement.id === 'info'")
+        for query in ['>本地', '原生标题']:
+            self.js("document.querySelector('#search').value='%s'" % query)
+            self.js("document.querySelector('#search').dispatchEvent(new Event('input'))")
+            self.assertEqual(self.js("sessions.querySelectorAll('[aria-pressed=true]').length"), 1)
+            self.assertNotIn('beta', self.js("sessions.innerText"))
+        self.click('#info')
+        self.js("""window.original_api = api;
+            api = async (action, body) => {
+              if (action !== 'rename') return original_api(action, body);
+              api = original_api;
+              const response = await original_api(action, body);
+              return new Promise(resolve => window.release_name = () => resolve(response));
+            }; true""")
+        self.click('#restore')
+        self.wait("!!window.release_name")
+        self.click('#close')
+        self.click('#info')
+        self.js("window.release_name()")
+        self.wait("document.querySelector('#identity').textContent.includes('原生标题')")
+        self.assertEqual(self.js("document.activeElement.id"), 'alias')
+        self.assertEqual(self.js("document.activeElement.value"), '<i>本地</i>')
+        self.click('#close')
+        self.assertEqual(self.js('document.documentElement.scrollWidth'), 1177)
+        self.viewport(390)
+        self.wait("!sessions.offsetWidth")
+        self.click('#toggle')
+        self.wait("sessions.offsetWidth > 0")
+        self.click('#sessions [aria-pressed=true]')
+        self.wait("!sessions.offsetWidth")
+        self.assertEqual(self.js('document.documentElement.scrollWidth'), 390)
+
     def test_monitor(self):
         self.codex()
         path = self.file
@@ -13,11 +88,7 @@ class PageTest(DesktopFiles, UiChromeCase):
         self.dsh()
         self.file.write_bytes(zstd.compress(lines(self.header, dsh_event(
             'assistant/message', 1, message=dict(id='x', content='另一条记录')))))
-        self.start_ui()
-        self.page = cdp.CDPPage(cdp.find_page(self.port, '', timeout=10), timeout=10)
-        self.addCleanup(self.page.close)
-        self.page.send('Page.navigate', {'url': self.server.url})
-        self.wait("document.querySelector('#import') && !location.hash")
+        self.open_workspace()
         for name in ['DSH', 'ChatGPT']:
             self.click('#import')
             self.wait("document.querySelectorAll('#choices button').length === 2")
@@ -25,6 +96,8 @@ class PageTest(DesktopFiles, UiChromeCase):
             self.js("document.querySelector('#filter').dispatchEvent(new Event('input'))")
             self.wait("document.querySelectorAll('#choices button').length === 1")
             self.click('#choices button')
+            self.assertIn(SID, self.js("document.querySelector('#choices').innerText"))
+            self.assertTrue(self.js("document.querySelector('#picker').open"))
             self.click('#confirm')
             self.wait("!document.querySelector('dialog').open && !!document.querySelector('#feed article')")
         self.wait("feed.innerText.includes('<img') && feed.scrollTop > 0")
@@ -56,9 +129,19 @@ class PageTest(DesktopFiles, UiChromeCase):
         self.wait("feed.innerText.includes('另一条记录') && !feed.innerText.includes('窗口移动')")
         self.js("window.release_old()")
         self.assertNotIn('窗口移动', self.js('feed.innerText'))
+        self.js("""api = async (action, body) => {
+              if (action !== 'detail') return original_api(action, body);
+              api = original_api;
+              const old = await original_api(action, {key: body.key});
+              return new Promise(resolve => window.release_removed = () => resolve(old));
+            }; true""")
+        self.wait("!!window.release_removed")
+        self.click('#info')
         self.click('#remove')
         self.click('#forget')
-        self.wait("document.querySelectorAll('#sessions button').length === 1 && !feed.innerText.includes('另一条记录')")
+        self.wait("document.querySelectorAll('#sessions button[aria-pressed]').length === 1 && !feed.innerText.includes('另一条记录')")
+        self.js("window.release_removed()")
+        self.assertNotIn('另一条记录', self.js('feed.innerText'))
         self.page.send('Page.navigate', {'url': 'about:blank'})
         self.wait("location.href === 'about:blank'")
         with path.open('ab') as stream:
