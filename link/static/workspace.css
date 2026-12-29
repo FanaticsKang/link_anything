@@ -176,3 +176,30 @@ dd { margin: 2px 0; }
 
 .markdown a { color: #a9caff; text-underline-offset: 3px; overflow-wrap: anywhere; }
 .markdown a:hover { color: #dceaff; }
+
+/* 在线问答沿用工作台配色。 */
+#qa_center { margin-left: auto; }
+#qa_status, #qa_role, #qa_pending { font-size: 12px; }
+#qa_status { color: var(--sub); }
+#qa_status.online, #qa_role.enabled { color: var(--live); }
+#qa_pending, .warning, [id^=qa_] [role=alert] { color: #ffb594; }
+#qa_notice:not([hidden]) { display: flex; align-items: center; padding: 6px 16px; background: var(--muted); }
+#qa_dismiss { margin-left: auto; }
+header button { flex-shrink: 0; white-space: nowrap; }
+dialog[id^=qa_] { width: min(580px, 94vw); }
+dialog[id^=qa_] .actions { flex-wrap: wrap; }
+dialog[id^=qa_] label { display: block; margin: 12px 0; }
+dialog[id^=qa_] input:is([type=radio],[type=checkbox]) { width: auto; margin: 0 8px 0 0; accent-color: var(--accent); }
+#qa_card { padding: 0; border: 0; margin: 0; min-width: 0; }
+#qa_disconnect { margin-right: auto; }
+.modes, .fields { display: flex; gap: 12px; flex-wrap: wrap; }
+.fields label { flex: 1 1 200px; }
+.summary { display: block; padding: 12px; margin: 12px 0; background: var(--bg); border-radius: 8px; }
+.summary strong, .summary small { display: block; }
+.note, .summary small { color: var(--sub); font-size: 13px; }
+.question { white-space: pre-wrap; max-height: 30vh; overflow: auto; margin: 12px 0; }
+@media (max-width: 760px) {
+  header { flex-wrap: wrap; height: auto; min-height: 48px; }
+  #heading { flex-basis: calc(100% - 44px); }
+  #qa_center { font-size: 12px; }
+}

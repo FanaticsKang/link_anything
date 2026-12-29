@@ -230,6 +230,7 @@ function render() {
   const active = rows.find(row => row.key === current);
   by_id('empty').hidden = !!active;
   by_id('heading').hidden = by_id('summary').hidden = feed.hidden = !active;
+  consultation?.render();
   if (!active) return;
   by_id('project').textContent = labels.get(project_key(project(active)));
   by_id('identity').textContent = by_id('identity').title = active.display_name;
@@ -453,6 +454,11 @@ by_id('info').onclick = () => {
 };
 by_id('close').onclick = () => details.close();
 by_id('remove').onclick = () => {
+  if (details.dataset.key !== current) return;
+  if (consultation?.remove()) {
+    details.close();
+    return;
+  }
   removal.dataset.key = details.dataset.key;
   by_id('target').textContent = by_id('identity').textContent;
   removal.showModal();
@@ -540,6 +546,7 @@ async function refresh_plan_quota() {
   }
 }
 
+const consultation = token && typeof setup_consultation === 'function' ? setup_consultation() : null;
 render();
 if (token) {
   refresh();

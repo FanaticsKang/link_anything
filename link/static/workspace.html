@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="/static/workspace.css">
   <script defer src="/static/vendor/markdown-it.min.js"></script>
   <script defer src="/static/vendor/highlight.min.js"></script>
+  <script defer src="/static/consultation.js"></script>
   <script defer src="/static/desktop_observer.js"></script>
 </head>
 <body>
@@ -24,9 +25,17 @@
       <button id="toggle" data-icon="panel" title="展开侧栏" aria-label="展开侧栏" aria-controls="sidebar"></button>
       <div id="heading" hidden>
         <span id="project"></span><h1 id="identity"></h1><span id="status"></span>
+        <button id="qa_role" aria-haspopup="dialog" hidden>问答设置</button>
         <button id="info" data-icon="info" title="会话详情" aria-label="会话详情"></button>
       </div>
+    <button id="qa_pending" aria-haspopup="dialog" hidden></button>
+    <button id="qa_center" aria-haspopup="dialog" disabled>在线问答 <span id="qa_status">读取中</span></button>
     </header>
+  <div id="qa_notice" hidden>
+    <span id="qa_message" role="status"></span>
+    <button id="qa_dismiss" aria-label="关闭提示">×</button>
+  </div>
+
     <div id="summary" hidden><b>会话记录</b><span id="inputs"></span><span id="replies"></span><span data-icon="lock">本机只读</span></div>
     <div role="alert" id="error"></div>
     <div id="feed" tabindex="0" aria-label="近期消息" hidden></div>
@@ -69,6 +78,72 @@
     <strong id="target"></strong>
     <p>将停止跟随并删除这条本地索引和自定义名称。原应用中的记录不受影响。</p>
     <div class="actions"><button id="keep" autofocus>取消</button><button class="danger" id="forget">解除监控</button></div>
+  </dialog>
+  <dialog id="qa_config" aria-labelledby="qa_config_title">
+    <h2 id="qa_config_title">在线问答</h2>
+    <strong class="summary" id="qa_account" role="status"></strong>
+    <p>两端用不同账号连接同一个 Center。连接后，在已导入的会话中选择「问答设置」启用提问或答疑。DSH 暂仅支持本机监控。</p>
+    <form id="qa_settings" autocomplete="off" method="dialog">
+      <label>Center 地址<input id="qa_url" type="url" placeholder="https://center.example.com" required></label>
+      <label>本机账号凭据<input id="qa_token" type="password" autocomplete="off" maxlength="256" placeholder="输入管理员分配的凭据" required></label>
+      <p class="note">Center 可以读取问答正文。请只连接可信服务。任一端退出 LA 后，不支持离线留言。</p>
+      <label class="warning" id="qa_reset" hidden>
+        <input id="qa_ack" type="checkbox">我了解更换地址、凭据或断开 Center 将清除全部问答授权，保留本机监控。
+      </label>
+      <div role="alert"></div>
+      <div class="actions">
+        <button id="qa_disconnect" type="button">断开 Center</button>
+        <button type="button" data-close>取消</button>
+        <button class="primary" id="qa_connect">连接</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="qa_binding" aria-labelledby="qa_binding_title">
+    <h2 id="qa_binding_title">问答设置</h2>
+    <div class="summary" id="qa_target"></div>
+    <form id="qa_permissions" method="dialog" autocomplete="off">
+      <div class="modes">
+        <label><input type="radio" name="mode" id="qa_private" checked>仅提问</label>
+        <label><input type="radio" name="mode" id="qa_serving">开放答疑</label>
+      </div>
+      <p id="qa_asking">允许此会话向已授权的其他账号提问。不会发布本会话的名片。</p>
+      <fieldset id="qa_card" hidden disabled>
+        <div class="fields">
+          <label>展示名<input id="qa_name" maxlength="80" placeholder="例如，数据导入助手" required></label>
+          <label>简短说明<input id="qa_description" maxlength="500" placeholder="介绍这个会话可以回答的问题" required></label>
+          <label>能力标签<input id="qa_caps" placeholder="例如，数据导入，格式校验" required></label>
+          <label>允许提问的 Center 账号<input id="qa_users" placeholder="多个账号用逗号分隔" required></label>
+        </div>
+        <p class="note">这些账号下的所有提问会话都可看到名片并咨询。空闲时自动答疑，忙时排队，关闭后需确认恢复。</p>
+        <p class="note">Codex 仅用原会话上下文回答，不能调用工具。回答可能包含敏感信息，请只授权给可信账号。</p>
+        <p class="note">Codex 0.180.0 需设置 <code>web_search = "disabled"</code>，不启用钩子和 <code>notify</code>。</p>
+      </fieldset>
+      <p class="note">Center 可以读取问答正文。<span id="qa_replace" hidden>保存会替换当前授权，未完成的咨询将失效。</span></p>
+      <div role="alert"></div>
+      <div class="actions">
+        <button type="button" data-close>取消</button>
+        <button id="qa_bind" class="primary">启用提问</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="qa_inbox" aria-labelledby="qa_inbox_title">
+    <h2 id="qa_inbox_title">待确认的咨询</h2>
+    <p>仅恢复所选问题对应的原会话。本次确认只对这一个问题有效，关闭窗口可稍后处理。</p>
+    <div id="qa_questions"></div>
+    <div role="alert"></div>
+    <div class="actions"><button data-close>关闭</button></div>
+  </dialog>
+  <dialog id="qa_removal" aria-labelledby="qa_removal_title">
+    <h2 id="qa_removal_title">断开此会话的连接？</h2>
+    <div class="summary" id="qa_removal_target"></div>
+    <p>两种操作都会撤销所有人的授权、停止问答和监控，并移除本地索引。已送达的内容无法撤回。</p>
+    <p>仅断开会保留原会话现状。归档会在原应用中执行，可能一并归档子会话。两种操作都不会删除原始对话。</p>
+    <div role="alert"></div>
+    <div class="actions">
+      <button data-close>取消</button>
+      <button id="qa_unlink">仅断开连接</button>
+      <button id="qa_archive" class="danger">归档并断开</button>
+    </div>
   </dialog>
 </body>
 </html>
