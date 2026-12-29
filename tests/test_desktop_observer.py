@@ -36,7 +36,7 @@ class DesktopObserverTest(DesktopFiles):
         identity = dict(cwd=self.cwd, createdAt=123, formatVersion=4)
         return path, identity
 
-    def test_clear_survives_denied_record_and_missing_projection(self):
+    def test_clear_survives_denied_and_missing_record(self):
         path, identity = self._title_fixture()
         record = dict(identity=identity, rows=dict(title=dict(ver=1, seq=5, val=None)))
         path.write_bytes(lines(dict(version=7, record=record)))
@@ -44,6 +44,13 @@ class DesktopObserverTest(DesktopFiles):
         with patch('link.transcript.load', side_effect=PermissionError):
             self.assertEqual(self.read()['status'], 'denied')
         path.unlink()
+        self.assertIsNone(self.read()['native_title'])
+        saved = self.file.rename(self.file.with_suffix('.bak'))
+        missing = self.read()
+        self.assertEqual(missing['status'], 'missing')
+        self.assertIsNone(missing['native_title'])
+        self.assertEqual(missing['turns'], [])
+        saved.rename(self.file)
         self.assertIsNone(self.read()['native_title'])
         self.header.update(createdAt=456)
         self.file.write_bytes(zstd.compress(lines(self.header, dsh_event('session/title', 2, title='另一会话'))))

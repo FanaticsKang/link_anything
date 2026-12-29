@@ -271,6 +271,10 @@ def read_session(binding: dict, cache: dict, limit: int = 200, *, stop=None) -> 
     previous, title = cache.get('last_title', (None, None))
     cache.pop('body', None)
     if status not in ('denied', 'unavailable') or previous != identity:
+        scope = cache.get('scope')
+        cleared_at = cache.get('titles', {}).get('cleared_at')
         cache.clear()
+        if status == 'missing' and scope and scope[0] == identity and cleared_at is not None:
+            cache.update(scope=scope, titles={'cleared_at': cleared_at})
         title = None
     return dict(status=status, reason=reason, turns=[], native_title=title, title_stale=bool(title))

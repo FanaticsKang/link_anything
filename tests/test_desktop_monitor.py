@@ -83,7 +83,7 @@ class DesktopMonitorTest(DesktopFiles):
         self.assertEqual(sorted(numbers.values()), [1, 2])
         with patch.object(desktop_observer, 'discover', return_value=[]):
             self.assertEqual(self.monitor.discover(), [])
-        self.assertEqual({r['number'] for r in self.monitor.discover()}, {1, 2})
+        self.assertEqual({r['key']: r['number'] for r in self.monitor.discover()}, numbers)
         self.assertEqual(self.counts(), [])
         name = '中文😀' * 26 + '名称'
         for key, number in numbers.items():
