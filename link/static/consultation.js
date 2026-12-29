@@ -15,7 +15,7 @@ function setup_consultation() {
     offline: 'Center 离线，请检查网络、地址和凭据。',
     unavailable: '问答暂不可用，请检查 Center 和本机客户端。',
     account_changed: 'Center 账号已变更，请重新核对凭据和会话授权。',
-    unsafe_runtime: '未开放答疑。请打开原应用，核对 Codex 版本、联网搜索、钩子和通知设置后重试。',
+    unsafe_runtime: '未开放答疑。请打开原应用，核对 Codex 版本、管理员的联网搜索策略、钩子和通知设置后重试。',
   };
   let state, target, timer, shown;
   let request = 0, saving = false;
@@ -99,9 +99,11 @@ function setup_consultation() {
     by_id('remove').textContent = card ? '断开连接' : '解除监控';
     if (card && removal.open) removal.close();
     // 另一窗口已更换授权或移除会话时，不能将当前表单套用到新绑定。
-    const stale = !row || current !== target?.key || card?.revision !== target?.revision;
-    if ((disconnect.open && stale) || (binding.open && (stale || !online || role.hidden ||
+    const switched = !state || target?.connection !== state.connection;
+    const stale = switched || !row || current !== target?.key || card?.revision !== target?.revision;
+    if ((config.open && switched) || (disconnect.open && stale) || (binding.open && (stale || !online || role.hidden ||
         target.account !== state.user_id || target.url !== state.url))) {
+      config.close();
       binding.close();
       disconnect.close();
       notice('会话、连接或授权已变更，请核对后重新操作。');
@@ -164,6 +166,7 @@ function setup_consultation() {
     button.onclick = () => button.closest('dialog').close();
   }
   center.onclick = () => {
+    target = {connection: state.connection};
     by_id('qa_url').value = state.url;
     secret.value = '';
     by_id('qa_ack').checked = false;
@@ -171,13 +174,14 @@ function setup_consultation() {
   };
   config.onclose = () => { secret.value = ''; };
   function configure(clear) {
+    if (!config.open) return;
     if (!by_id('qa_reset').hidden && !by_id('qa_ack').checked) {
       return message(config, '请先确认清除全部问答授权。');
     }
     const url = clear ? '' : by_id('qa_url').value.trim();
     const token = clear ? '' : secret.value.trim();
     secret.value = '';
-    save(config, 'qa_configure', {url, token});
+    save(config, 'qa_configure', {url, token, connection: target.connection});
   }
   by_id('qa_disconnect').onclick = () => configure(true);
   by_id('qa_settings').onsubmit = event => {
@@ -194,7 +198,8 @@ function setup_consultation() {
   }
 
   function open_target(dialog, node) {
-    target = {key: current, revision: bound(current)?.revision, account: state.user_id, url: state.url};
+    target = {key: current, revision: bound(current)?.revision, connection: state.connection,
+      account: state.user_id, url: state.url};
     node.replaceChildren();
     identify(node, session(current));
     if (target.account) node.append(element('small', '当前账号 · ' + target.account + ' · ' + target.url));
@@ -222,8 +227,10 @@ function setup_consultation() {
 
   by_id('qa_permissions').onsubmit = event => {
     event.preventDefault();
-    const key = target.key;
-    if (by_id('qa_private').checked) return save(binding, 'qa_bind', {key, role: 'private'});
+    if (!binding.open) return;
+    // 使用开窗时的连接和授权版本，服务端据此拒绝两次刷新之间已过时的操作。
+    const prior = {key: target.key, connection: target.connection, previous_revision: target.revision ?? ''};
+    if (by_id('qa_private').checked) return save(binding, 'qa_bind', {...prior, role: 'private'});
     const name = by_id('qa_name').value.trim();
     const description = by_id('qa_description').value.trim();
     const users = entries('qa_users');
@@ -236,7 +243,7 @@ function setup_consultation() {
         capabilities.some(cap => !/^(?!-)[\p{L}\p{N}_-]{1,40}$/u.test(cap))) {
       return message(binding, '请填写 1 至 20 个标签，每个最多 40 字。可用文字、数字、下划线和连字符，不能以连字符开头。');
     }
-    save(binding, 'qa_bind', {key, role: 'serving', name, description, users, capabilities});
+    save(binding, 'qa_bind', {...prior, role: 'serving', name, description, users, capabilities});
   };
 
   pending.onclick = () => {

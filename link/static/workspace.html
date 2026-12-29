@@ -116,7 +116,7 @@
         </div>
         <p class="note">这些账号下的所有提问会话都可看到名片并咨询。空闲时自动答疑，忙时排队，关闭后需确认恢复。</p>
         <p class="note">Codex 仅用原会话上下文回答，不能调用工具。回答可能包含敏感信息，请只授权给可信账号。</p>
-        <p class="note">Codex 0.180.0 需设置 <code>web_search = "disabled"</code>，不启用钩子和 <code>notify</code>。</p>
+        <p class="note">Codex 0.180.0 需停用钩子和 <code>notify</code>，并由管理员强制设置 <code>allowed_web_search_modes = ["disabled"]</code>。仅设置个人配置中的 <code>web_search</code> 无法启用答疑。</p>
       </fieldset>
       <p class="note">Center 可以读取问答正文。<span id="qa_replace" hidden>保存会替换当前授权，未完成的咨询将失效。</span></p>
       <div role="alert"></div>

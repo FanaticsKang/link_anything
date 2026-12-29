@@ -21,13 +21,14 @@ class ConsultPageTest(DesktopFiles, UiChromeCase):
     def mock_center(self):
         # 保留真实的监控数据与页面服务，仅替代依赖远端账号的接口。
         self.js("""window.qa_calls = [];
-            window.remote = {url:'https://center.example', connected:true, user_id:'bob',
+            window.remote = {url:'https://center.example', connected:true, user_id:'bob', connection:'initial',
                 error:'', supported:['codex'], bindings:[], pending:[]};
             window.original_api = api;
             api = async (action, body) => {
               if (!action.startsWith('qa_')) return original_api(action, body);
               if (action === 'qa_state') return structuredClone(remote);
               qa_calls.push([action, body]);
+              if (action === 'qa_configure') remote.connection = 'updated';
               if (action === 'qa_bind' && window.unsafe) return {error:'unsafe_runtime'};
               if (action === 'qa_bind') remote.bindings = [{...body, revision:'first'}];
               if (action === 'qa_remove') {
@@ -53,14 +54,28 @@ class ConsultPageTest(DesktopFiles, UiChromeCase):
         self.click('#qa_connect')
         self.wait("!by_id('qa_config').open")
         self.assertEqual(self.js("qa_calls"), [['qa_configure', {
-            'url': 'https://center.example', 'token': 'sensitive_test_token_123456789123456'}]])
+            'url': 'https://center.example', 'token': 'sensitive_test_token_123456789123456',
+            'connection': 'initial'}]])
         self.click('#qa_center')
         self.assertFalse(self.js("""by_id('qa_token').value ||
             (location.href + document.body.innerText + JSON.stringify([sessionStorage,localStorage]))
                 .includes('sensitive_test_token')"""))
         self.click('#qa_disconnect')
         self.wait('qa_calls.length === 2')
-        self.assertEqual(self.js("qa_calls[1]"), ['qa_configure', {'url': '', 'token': ''}])
+        self.assertEqual(self.js("qa_calls[1]"), ['qa_configure', {'url': '', 'token': '', 'connection': 'updated'}])
+
+    def test_stale_connection(self):
+        self.mock_center()
+        # 另一个窗口只换了凭据，账号和 Center 地址均不变。
+        self.click('#qa_center')
+        self.js("by_id('qa_token').value = 'old_credential'; remote.connection = 'second'")
+        self.wait("!by_id('qa_config').open && !by_id('qa_token').value")
+        self.click('#qa_disconnect')
+        self.click('#qa_role')
+        self.js("remote.connection = 'third'")
+        self.wait("!by_id('qa_binding').open")
+        self.click('#qa_bind')
+        self.assertEqual(self.js('qa_calls'), [])
 
     def test_authorization(self):
         self.mock_center()
@@ -77,13 +92,15 @@ class ConsultPageTest(DesktopFiles, UiChromeCase):
         self.wait("by_id('qa_role').innerText.includes('答疑')")
         self.assertEqual(self.js('qa_calls'), [['qa_bind', {
             'key': self.key, 'role': 'serving', 'name': '示例服务', 'description': '诊断导入问题',
+            'connection': 'initial', 'previous_revision': '',
             'capabilities': ['数据', '诊断'], 'users': ['alice', 'jane']}]])
         self.click('#qa_role')
         self.assertIn('alice', self.js("by_id('qa_users').value"))
         self.click('#qa_private')
         self.click('#qa_bind')
         self.wait("by_id('qa_role').innerText.includes('提问')")
-        self.assertEqual(self.js('qa_calls[1]'), ['qa_bind', {'key': self.key, 'role': 'private'}])
+        self.assertEqual(self.js('qa_calls[1]'), ['qa_bind', {
+            'key': self.key, 'role': 'private', 'connection': 'initial', 'previous_revision': 'first'}])
         self.click('#qa_center')
         self.assertTrue(self.js("by_id('qa_reset').checkVisibility()"))
         self.click('#qa_disconnect')
@@ -110,7 +127,7 @@ class ConsultPageTest(DesktopFiles, UiChromeCase):
         self.click('#qa_bind')
         self.wait("by_id('qa_binding').open && !by_id('qa_binding').inert")
         self.assertIn('未开放', self.js("by_id('qa_binding').querySelector('[role=alert]').innerText"))
-        self.assertIn('web_search', self.js("by_id('qa_binding').innerText"))
+        self.assertIn('allowed_web_search_modes = ["disabled"]', self.js("by_id('qa_binding').innerText"))
         self.assertEqual(self.js("by_id('qa_users').value"), 'alice')
         self.assertEqual(self.js("by_id('remove').innerText"), '解除监控')
 
