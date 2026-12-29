@@ -1,102 +1,197 @@
 'use strict';
 
-// 只在观察窗口打开时跟随所选会话，切换后丢弃上一轮迟到的响应。
-{
-  const panel = $('desktop');
-  const title = $('desktop-title');
-  const status = $('desktop-status');
-  const feed = $('desktop-feed');
-  const filter = $('desktop-filter');
-  const list = $('desktop-list');
-  const count = $('desktop-count');
-  const names = {codex: 'ChatGPT Desktop', dsh: 'DSH'};
-  const roles = {user: '你', agent: 'Agent', progress: '进度'};
-  let rows = [];
-  let generation = 0;
-  let timer;
+const by_id = id => document.getElementById(id);
+const feed = by_id('feed');
+const sessions = by_id('sessions');
+const picker = by_id('picker');
+const removal = by_id('removal');
+const filter = by_id('filter');
+const names = {codex: 'ChatGPT Desktop', dsh: 'DSH 本地'};
+const tasks = {running: '执行中', completed: '已完成', interrupted: '已中断', failed: '失败', unknown: '未知'};
+const roles = {user: '用户输入', agent: '助手回复', progress: '公开进度'};
+const token = new URLSearchParams(location.hash.slice(1)).get('token') || sessionStorage.getItem('la_token');
+history.replaceState(null, '', location.pathname);
+if (token) sessionStorage.setItem('la_token', token);
 
-  function show_list() {
-    const query = filter.value.trim().toLowerCase();
-    list.replaceChildren();
-    for (const row of rows) {
-      const name = names[row.runtime];
-      if (![name, row.root, row.sid].some(value => value.toLowerCase().includes(query))) continue;
-      const entry = button('', () => follow(row, entry));
-      entry.append(el('strong', '', name), el('small', '', new Date(row.updated * 1000).toLocaleString()),
-        el('span', '', row.root), el('small', '', row.sid));
-      entry.title = row.root + '\n' + row.sid;
-      entry.dataset.key = row.key;
-      entry.setAttribute('aria-pressed', String(row.key === feed.dataset.key));
-      list.append(entry);
-    }
-    count.textContent = list.childElementCount + ' 条本机记录 · 按最近更新排序';
-  }
+let rows = [], candidates = [];
+let current = '', selected = '', pending_removal = '', version = '';
+let generation = 0, discovery = 0, timer;
+let busy = false;
 
-  function follow(row, entry) {
-    const id = ++generation;
-    clearTimeout(timer);
-    list.querySelector('[aria-pressed=true]')?.setAttribute('aria-pressed', 'false');
-    entry.setAttribute('aria-pressed', 'true');
-    title.textContent = names[row.runtime] + ' · ' + row.sid;
-    feed.dataset.key = row.key;
-    feed.replaceChildren();
-    status.textContent = '正在读取本机记录…';
-    let version = '';
-    async function poll() {
-      if (!panel.open || id !== generation) return;
-      try {
-        const result = await api('desktop/observe', {key: row.key, version});
-        if (!panel.open || id !== generation) return;
-        if (result.turns && result.version !== version) {
-          const bottom = !version || feed.scrollHeight - feed.scrollTop - feed.clientHeight < 50;
-          const offset = feed.scrollTop;
-          feed.replaceChildren(...result.turns.map(turn => {
-            const message = el('article', turn.role);
-            message.append(el('strong', '', roles[turn.role]), el('div', '', turn.text));
-            return message;
-          }));
-          feed.scrollTop = bottom ? feed.scrollHeight : offset;
-          version = result.version || '';
-        }
-        if (result.status !== 'ready') {
-          version = '';
-          feed.replaceChildren();
-        }
-        setText(status, result.reason || '只读观察中 · 每秒检查本机记录' + (result.more ? ' · 仅显示最近消息' : ''));
-      } catch (error) {
-        if (id === generation) setText(status, '更新中断，正在重试 · ' + error.message);
-      }
-      if (panel.open && id === generation) timer = setTimeout(poll, 1000);
-    }
-    poll();
-  }
-
-  $('desktop-open').onclick = async () => {
-    const id = ++generation;
-    panel.showModal();
-    filter.value = '';
-    filter.focus();
-    count.textContent = '正在查找本机会话…';
-    title.textContent = '选择会话，只读导入';
-    status.textContent = '点选后查看近期输入和回复。仅支持本机有记录的开发会话，DSH 可能包含终端会话。';
-    try {
-      const result = await api('desktop/observe', {});
-      if (!panel.open || id !== generation) return;
-      rows = result.sessions;
-      show_list();
-      if (result.warnings.length) status.textContent = result.warnings.join(' · ');
-    } catch (error) {
-      if (id === generation) count.textContent = error.message;
-    }
-  };
-  filter.oninput = show_list;
-  $('desktop-close').onclick = () => panel.close();
-  panel.onclose = () => {
-    generation++;
-    clearTimeout(timer);
-    rows = [];
-    list.replaceChildren();
-    feed.replaceChildren();
-    delete feed.dataset.key;
-  };
+function element(tag, text, style = '') {
+  const node = document.createElement(tag);
+  node.className = style;
+  node.textContent = text;
+  return node;
 }
+
+async function api(action, body = {}) {
+  const response = await fetch('/api/desktop/' + action, {
+    method: 'POST',
+    headers: {Authorization: 'Bearer ' + token, 'Content-Type': 'application/json'},
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) throw new Error(response.status);
+  return response.json();
+}
+
+function describe(row) {
+  const archive = row.archived == null ? '归档未知' : row.archived ? '已归档' : '未归档';
+  const nodes = [
+    element('strong', names[row.runtime] + ' · ' + archive),
+    element('small', row.root),
+    element('small', row.sid, 'sid'),
+    element('small', '最近活动  ' + new Date(row.updated * 1000).toLocaleString('zh-CN')),
+  ];
+  if (row.status) {
+    const state = row.reason || (row.status === 'ready' ? '监控中' : '等待记录');
+    nodes.push(element('small', state + '  ·  输入 ' + row.inputs + '  ·  回复 ' + row.replies));
+  }
+  return nodes;
+}
+
+function entry(row, key, click) {
+  const button = element('button', '');
+  button.setAttribute('aria-pressed', row.key === key);
+  button.append(...describe(row));
+  button.onclick = click;
+  return button;
+}
+
+function render() {
+  const active = rows.find(row => row.key === current);
+  by_id('count').textContent = rows.length;
+  sessions.replaceChildren(...rows.map(row => entry(row, current, () => {
+    if (busy || row.key === current) return;
+    select(row.key);
+    refresh();
+  })));
+  by_id('empty').hidden = !!active;
+  by_id('heading').hidden = !active;
+  by_id('identity').replaceChildren();
+  if (!active) return;
+  by_id('identity').append(element('strong', active.root),
+    element('small', names[active.runtime] + '  ·  任务状态 ' + tasks[active.task]),
+    element('small', active.sid, 'sid'));
+}
+
+function select(key) {
+  if (removal.open && key !== pending_removal) removal.close();
+  generation++;
+  current = key;
+  version = '';
+  feed.replaceChildren();
+  render();
+}
+
+function show_detail(data) {
+  if (!data.turns) return;
+  const top = feed.scrollTop;
+  const follow = !version || feed.scrollHeight - feed.clientHeight - top < 24;
+  version = data.version;
+  const messages = data.turns.map(turn => {
+    const article = element('article', '', turn.role);
+    article.append(element('strong', roles[turn.role]), document.createTextNode(turn.text));
+    return article;
+  });
+  feed.replaceChildren(...messages);
+  if (!messages.length) feed.append(element('p', data.reason || '暂无可见消息'));
+  feed.scrollTop = follow ? feed.scrollHeight : top;
+}
+
+function report_error(error) {
+  by_id('error').textContent = error.message === '403' ? '请从托盘重新打开监控页。' : '读取失败，请检查本机服务后重试。';
+}
+
+async function refresh() {
+  clearTimeout(timer);
+  if (busy) return;
+  let id = generation;
+  try {
+    const updated = await api('snapshot');
+    if (generation !== id) return;
+    const changed = JSON.stringify(updated) !== JSON.stringify(rows);
+    rows = updated;
+    if (!rows.some(row => row.key === current) && (current || rows.length)) {
+      select(rows[0]?.key || '');
+      id = generation;
+    } else if (changed) render();
+    if (current) {
+      const data = await api('detail', {key: current, version});
+      if (id !== generation) return;
+      show_detail(data);
+    }
+    by_id('error').textContent = '';
+  } catch (error) {
+    if (id === generation) report_error(error);
+  } finally {
+    if (id === generation) timer = setTimeout(refresh, 750);
+  }
+}
+
+function choices() {
+  const query = filter.value.trim().toLowerCase();
+  const matches = candidates.filter(row => [names[row.runtime], row.root, row.sid]
+    .some(value => value.toLowerCase().includes(query)));
+  if (!matches.some(row => row.key === selected)) selected = '';
+  by_id('confirm').disabled = !selected;
+  by_id('choices').replaceChildren(...matches.map(row => entry(row, selected, () => {
+    selected = row.key;
+    choices();
+  })));
+  if (!matches.length) by_id('choices').textContent = '未找到匹配的本机会话。';
+}
+
+by_id('import').onclick = by_id('start').onclick = async () => {
+  if (busy) return;
+  const id = ++discovery;
+  filter.value = selected = '';
+  candidates = [];
+  by_id('confirm').disabled = true;
+  by_id('choices').textContent = '正在查找本机记录…';
+  picker.showModal();
+  try {
+    const found = await api('discover');
+    if (id !== discovery || !picker.open) return;
+    candidates = found;
+    choices();
+  } catch {
+    if (id === discovery) by_id('choices').textContent = '无法获取候选，请重新打开导入窗口。';
+  }
+};
+filter.oninput = choices;
+by_id('cancel').onclick = () => picker.close();
+by_id('remove').onclick = () => {
+  pending_removal = current;
+  removal.showModal();
+};
+by_id('keep').onclick = () => removal.close();
+
+async function change(action, key) {
+  if (busy || !key) return;
+  busy = true;
+  generation++;
+  if (action === 'remove') select('');
+  try {
+    const result = await api(action, {key});
+    rows = rows.filter(row => row.key !== key);
+    if (action === 'add') rows.unshift(result);
+    select(rows[0]?.key || '');
+  } catch (error) {
+    report_error(error);
+  } finally {
+    busy = false;
+    refresh();
+  }
+}
+
+by_id('confirm').onclick = () => {
+  picker.close();
+  change('add', selected);
+};
+by_id('forget').onclick = () => {
+  removal.close();
+  if (pending_removal === current) change('remove', pending_removal);
+};
+if (token) refresh();
+else report_error(new Error('403'));
