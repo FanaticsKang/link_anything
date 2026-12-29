@@ -36,6 +36,8 @@ class ServerTest(DesktopFiles):
             if path == '/' and method == 'GET' and status == 200:
                 policy = response.getheader('Content-Security-Policy')
                 self.assertIn("frame-ancestors 'none'", policy)
+                for rule in ("default-src 'none'", "script-src 'self'", "style-src 'self'", "connect-src 'self'"):
+                    self.assertIn(rule, policy.split('; '))
                 self.assertNotIn('unsafe-inline', policy)
             return data
         finally:
@@ -79,6 +81,9 @@ class ServerTest(DesktopFiles):
 
     def test_routes(self):
         self.assertNotIn(self.server.token.encode(), self.request('/', method='GET'))
+        for script in ['markdown-it.min.js', 'highlight.min.js']:
+            self.assertTrue(self.request('/static/vendor/' + script, method='GET'))
+        self.request('/static/vendor/README.md', method='GET', status=404)
         for path in ['/static/app.js', '/static/../ui.py', '//workspace', '/api/state', '/api/router/start',
                      '/api/terminal/input', '/api/workspace', '/api/desktop/open', '/api/harness/create']:
             for method in ('GET', 'POST'):

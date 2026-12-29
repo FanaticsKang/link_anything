@@ -86,6 +86,84 @@ class PageTest(DesktopFiles, UiChromeCase):
         self.wait("!sessions.offsetWidth")
         self.assertEqual(self.js('document.documentElement.scrollWidth'), 390)
 
+    def test_markdown(self):
+        self.codex()
+        answer = """## 部署 DeepSeek V4.1 Flash 需要多少内存？
+
+| 部分 | 大小 | 放在哪里 |
+| --- | ---: | --- |
+| 8-bit 权重（UD-Q8_K_XL） | 508.4 GB | 内存、显存或 SSD |
+| Engram 表 | 约 202.8 GB | 可放 SSD，按需读取 |
+| 其余权重 | 约 305.6 GB | 需要常驻内存或显存 |
+
+所以，**256 GB 是“能跑”的门槛**。
+
+---
+## 我的建议
+
+1. **想省心、静音、全新保修**
+2. 使用 `SSD`
+
+> 注意内存
+
+<script>window.injected=true</script><img src="https://example.invalid/x">
+![图片](https://example.invalid/y) [资料](https://example.invalid/z) <https://example.invalid>
+
+```python
+def example():
+    return '<img>'
+```
+
+```unknown
+</code><script>bad()</script>
+```
+
+```
+""" + 'x' * 2000 + '\n```'
+        self.file.write_bytes(lines(self.header, event('user_message', message='**原文**'),
+                                    event('agent_message', phase='commentary', message='# 进度'),
+                                    event('agent_message', message=answer)))
+        self.open_workspace()
+        self.server.monitor.add(self.server.monitor.discover()[0]['key'])
+        self.wait("feed.textContent.includes('Engram')")
+        self.assertEqual(self.js("Array.from(feed.querySelectorAll('th'), n => n.textContent)"),
+                         ['部分', '大小', '放在哪里'])
+        self.assertEqual(self.js("feed.querySelector('tbody tr td:nth-child(2)').textContent"), '508.4 GB')
+        for selector in ['h2', 'p strong', 'hr', 'ol li strong', 'li code', 'blockquote', 'pre .hljs-keyword']:
+            self.assertTrue(self.js(f"!!feed.querySelector('.agent {selector}')"), selector)
+        self.assertEqual(self.js("feed.querySelectorAll('pre')[1].textContent.trim()"),
+                         '</code><script>bad()</script>')
+        self.assertFalse(self.js("!!window.injected || !!feed.querySelector('script,img,a,[style]')"))
+        for text in ['**原文**', '# 进度', '图片', '资料', '<script>', 'https://example.invalid']:
+            self.assertIn(text, self.js("feed.innerText"))
+        self.assertTrue(self.js("performance.getEntriesByType('resource').every(x => new URL(x.name).origin === location.origin)"))
+        self.assertAlmostEqual(self.js('feed.scrollHeight - feed.clientHeight - feed.scrollTop'), 0, delta=1)
+        self.viewport(390)
+        self.assertEqual(self.js('feed.scrollWidth'), self.js('feed.clientWidth'))
+        self.assertTrue(self.js("""[feed.querySelector('table').parentElement, feed.querySelectorAll('pre')[2]]
+            .every(n => n.scrollWidth > n.clientWidth && getComputedStyle(n).overflowX === 'auto')"""))
+        self.js("window.old_table = feed.querySelector('table'); true")
+        self.wait("!busy")
+        self.js("refresh(); true")
+        self.wait("!busy")
+        self.assertTrue(self.js("old_table.isConnected"))
+
+    def test_markdown_fallback(self):
+        self.codex()
+        answer = '## 标题\n\n```python\nprint("<img>")\n```'
+        self.file.write_bytes(lines(self.header, event('agent_message', message=answer)))
+        self.open_workspace()
+        self.js("hljs.highlight = () => { throw Error() }; true")
+        self.server.monitor.add(self.server.monitor.discover()[0]['key'])
+        self.wait("feed.textContent.includes('标题')")
+        self.assertEqual(self.js("feed.querySelector('pre').textContent.trim()"), 'print("<img>")')
+        self.js("window.markdownit = undefined")
+        with self.file.open('ab') as stream:
+            stream.write(lines(event('agent_message', message=answer + '\n新增')))
+        self.wait("feed.textContent.includes('新增')")
+        self.assertIn(answer, self.js("feed.lastElementChild.textContent"))
+        self.assertFalse(self.js("!!feed.querySelector('img')"))
+
     def test_monitor(self):
         self.codex()
         path = self.file

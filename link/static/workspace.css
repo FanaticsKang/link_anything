@@ -85,6 +85,42 @@ article { margin: 0 auto 24px; max-width: 900px; white-space: pre-wrap; overflow
 .user { background: var(--muted); padding: 12px 16px; border-left: 3px solid #9686fb; border-radius: 7px; }
 .progress { color: var(--sub); font-size: 14px; }
 .progress .author { color: inherit; }
+.markdown { white-space: normal; }
+.markdown :is(h1, h2, h3, h4, h5, h6) { margin: 1.1em 0 .6em; font-size: 1.1em; line-height: 1.55; }
+.markdown h1 { font-size: 1.45em; }
+.markdown h2 { font-size: 1.28em; }
+.markdown > :first-child { margin-top: 0; }
+.markdown > :last-child { margin-bottom: 0; }
+.markdown strong { font-weight: 650; }
+.markdown p { margin: 13px 0 18px; }
+.markdown hr { border: 0; border-top: 1px solid var(--line); margin: 25px 0; }
+.markdown :is(ol, ul) { padding-left: 1.5em; }
+.markdown li { padding: 0 0 8px 5px; }
+.markdown li::marker { font-weight: 600; }
+.markdown blockquote { margin: 1em 0; padding-left: 14px; border-left: 3px solid var(--accent); color: var(--sub); }
+.markdown :is(.table, pre) { overflow: auto; margin: 15px 0 20px; border: 1px solid var(--line); border-radius: 10px; }
+.markdown table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: .92em;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.55;
+  text-align: left;
+}
+.markdown :is(th, td) { min-width: 12em; padding: 8px 13px; vertical-align: top; border-right: 1px solid var(--line); }
+.markdown th { background: var(--muted); font-weight: 600; }
+.markdown td { border-top: 1px solid var(--line); }
+.markdown tr > :last-child { border-right: 0; }
+.markdown .right { text-align: right; }
+.markdown .center { text-align: center; }
+.markdown code { font: 14px/1.65 Consolas, monospace; }
+.markdown :not(pre) > code { background: var(--muted); padding: 2px 5px; border-radius: 4px; }
+.markdown pre { padding: 14px 16px; background: var(--side); tab-size: 4; }
+.hljs-keyword, .hljs-tag, .hljs-selector-tag { color: #d9a7ff; }
+.hljs-string, .hljs-attr, .hljs-addition { color: #96dec1; }
+.hljs-number, .hljs-literal, .hljs-built_in { color: #f4bd86; }
+.hljs-title, .hljs-type, .hljs-name { color: #93c9ff; }
+.hljs-comment, .hljs-quote { color: var(--sub); }
 
 dialog { width: min(460px, 94vw); padding: 22px; max-height: 90dvh; background: #24252c; border: 1px solid #444550; color: var(--text); border-radius: 14px; box-shadow: 0 18px 65px #0007; overflow-wrap: anywhere; }
 dialog::backdrop { background: #090a1099; }

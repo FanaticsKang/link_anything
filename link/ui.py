@@ -21,6 +21,8 @@ ASSETS = {
     '/workspace': ('workspace.html', 'text/html'),
     '/static/workspace.css': ('workspace.css', 'text/css'),
     '/static/desktop_observer.js': ('desktop_observer.js', 'text/javascript'),
+    '/static/vendor/markdown-it.min.js': ('vendor/markdown-it.min.js', 'text/javascript'),
+    '/static/vendor/highlight.min.js': ('vendor/highlight.min.js', 'text/javascript'),
 }
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
        "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")

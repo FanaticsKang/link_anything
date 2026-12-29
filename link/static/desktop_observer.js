@@ -235,6 +235,47 @@ function select(key) {
   render();
 }
 
+function highlight_code(code, language) {
+  try {
+    if (language && window.hljs?.getLanguage(language)) {
+      return hljs.highlight(code, {language}).value;
+    }
+  } catch {
+    // 返回空串，由 Markdown 解析器转义代码原文。
+  }
+  return '';
+}
+
+function create_markdown() {
+  const parser = window.markdownit({html: false, linkify: false, highlight: highlight_code});
+  parser.disable(['autolink', 'link', 'image', 'reference']);
+  const rules = parser.renderer.rules;
+  rules.table_open = () => '<div class="table"><table>\n';
+  rules.table_close = () => '</table></div>\n';
+  // 将表格对齐转换为固定类名，避免内联样式。
+  rules.th_open = rules.td_open = (tokens, index) => {
+    const cell = tokens[index];
+    const align = cell.attrGet('style');
+    if (align === 'text-align:right') return `<${cell.tag} class="right">`;
+    if (align === 'text-align:center') return `<${cell.tag} class="center">`;
+    return `<${cell.tag}>`;
+  };
+  return parser;
+}
+
+let markdown;
+function render_answer(text) {
+  if (!window.markdownit) return document.createTextNode(text);
+  try {
+    markdown ??= create_markdown();
+    const body = element('div', '', 'markdown');
+    body.innerHTML = markdown.render(text);
+    return body;
+  } catch {
+    return document.createTextNode(text);
+  }
+}
+
 function show_detail(data) {
   if (!data.turns) return;
   const edge = feed.getBoundingClientRect().top;
@@ -247,7 +288,7 @@ function show_detail(data) {
     article.dataset.id = turn.id;
     const author = element('strong', turn.role === 'agent' ? names[data.runtime] : roles[turn.role], 'author');
     if (turn.role === 'agent') author.prepend(icon(data.runtime));
-    article.append(author, document.createTextNode(turn.text));
+    article.append(author, turn.role === 'agent' ? render_answer(turn.text) : document.createTextNode(turn.text));
     return article;
   });
   feed.replaceChildren(...messages);
