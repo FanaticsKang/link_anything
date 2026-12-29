@@ -1,81 +1,110 @@
-"""用临时桌面记录验证发现、只读跟随和身份隔离。"""
-from link import workspace
-from tests import cdp, uichrome, test_transcript as fixtures
-from tests.test_transcript import SID, OTHER, lines, event, dsh_event, zstd
-import threading
-from types import SimpleNamespace
-import unittest
+"""只在临时目录中验证桌面候选的身份和归档迁移。"""
+import json
+import os
+from unittest.mock import patch
+
+from link import desktop_observer as observer
+from tests.test_transcript import DesktopFiles, SID, OTHER, lines, event, zstd, texts
 
 
-class DesktopObserverTest(unittest.TestCase):
-    setUp = fixtures.TranscriptTest.setUp
-    bind = fixtures.TranscriptTest.bind
-    codex = fixtures.TranscriptTest.codex
-    dsh = fixtures.TranscriptTest.dsh
-
-    def observe(self, **data):
-        if not hasattr(self, 'server'):
-            self.server = SimpleNamespace(desktop_lock=threading.Lock(), desktop_sessions={}, desktop_cache={})
-        return workspace.handle(self.server, '/api/desktop/observe', data)
-
-    def test_codex(self):
+class DesktopObserverTest(DesktopFiles):
+    def test_discovery_without_body_and_archive_move(self):
         self.codex()
-        self.db.execute('ALTER TABLE threads ADD COLUMN originator')
-        self.db.execute("UPDATE threads SET originator='Codex Desktop'")
+        self.file.write_bytes(lines(self.header) + b'invalid body\n')
+        row, = observer.discover()
+        self.assertEqual(set(row), {'home', 'sid', 'root', 'runtime', 'updated', 'archived'})
+        self.assertFalse(row['archived'])
+        self.file.write_bytes(lines(self.header, event('user_message', message='private')))
+        cache = {}
+        self.assertEqual(texts(observer.read_session(row, cache)), [('user', 'private')])
+        archive = self.home / 'archived_sessions' / self.file.name
+        archive.parent.mkdir()
+        self.file.rename(archive)
+        self.db.execute('UPDATE threads SET archived=1')
         self.db.commit()
-        self.file.write_bytes(lines(self.header, event('user_message', message='private question')))
-        listing = self.observe()
-        self.assertNotIn('private question', str(listing))
-        key = listing['sessions'][0]['key']
-        first = self.observe(key=key)
-        self.assertEqual(first['turns'], [dict(role='user', text='private question')])
-        self.assertNotIn('turns', self.observe(key=key, version=first['version']))
-        with self.file.open('ab') as stream:
-            stream.write(lines(event('agent_message', message='answer')))
-        self.assertEqual(self.observe(key=key)['turns'][-1]['text'], 'answer')
-        self.file.write_bytes(lines(dict(type='session_meta', payload=dict(id=OTHER, cwd=self.cwd))))
-        self.assertEqual(self.observe(key=key)['status'], 'unavailable')
-        with self.assertRaises(KeyError):
-            self.observe(key='../unexpected')
+        self.assertTrue(observer.discover()[0]['archived'])
+        self.assertTrue(observer.read_session(row, cache)['archived'])
+        archive.unlink()
+        self.assertEqual(observer.read_session(row, cache)['status'], 'missing')
 
-    def test_dsh(self):
+    def test_binding_uses_original_home(self):
+        self.codex()
+        self.file.write_bytes(lines(self.header, event('user_message', message='one')))
+        first, = observer.discover()
+        self.home = self.home / 'other'
+        with patch.dict(os.environ, CODEX_HOME=str(self.home)):
+            self.codex()
+            self.file.write_bytes(lines(self.header, event('user_message', message='two')))
+            second, = observer.discover()
+            cache = {}
+            for row, answer in [(second, 'two'), (first, 'one')]:
+                self.assertEqual(texts(observer.read_session(row, cache)), [('user', answer)])
+
+    def test_wrong_identity_subagent_and_unsafe_path(self):
+        self.codex()
+        self.file.write_bytes(lines(self.header))
+        row, = observer.discover()
+        for fields in [dict(id=OTHER), dict(source=dict(subagent={})), dict(cwd=str(self.home))]:
+            self.file.write_bytes(lines(dict(type='session_meta', payload={**self.header['payload'], **fields})))
+            self.assertFalse(observer.discover())
+            self.assertEqual(observer.read_session(row, {})['status'], 'invalid')
+        self.file.write_bytes(lines(self.header))
+        outside = self.home / self.file.name
+        self.file.rename(outside)
+        self.db.execute('UPDATE threads SET rollout_path=?', (str(outside),))
+        self.db.commit()
+        self.assertFalse(observer.discover())
+
+    def test_dsh_archive_and_metadata(self):
         self.dsh()
-        sid = 'session-' + SID
-        self.file = self.file.parent.parent / sid / 'session.v4.jsonl.zstd'
-        self.file.parent.mkdir()
-        header = dict(self.header, id=sid)
-        self.file.write_bytes(zstd.compress(lines(header, dsh_event('user/message', 0, content='question'))))
-        row, = self.observe()['sessions']
-        self.assertEqual(row['sid'], sid)
-        first = self.observe(key=row['key'])
-        self.assertEqual(first['turns'], [dict(role='user', text='question')])
-        with self.file.open('ab') as stream:
-            stream.write(zstd.compress(lines(dsh_event('assistant/message', 1, message=dict(content='reply')))))
-        self.assertEqual(self.observe(key=row['key'])['turns'][-1]['text'], 'reply')
-        self.file.write_bytes(zstd.compress(lines(dict(header, delegationDepth=1))))
-        self.assertFalse(self.observe()['sessions'])
+        self.file.write_bytes(zstd.compress(lines(self.header) + b'invalid body\n'))
+        workspace = self.home / 'storages' / 'workspace.json'
+        workspace.parent.mkdir()
+        for value, expected in [(None, None), (['session-' + SID], True), ([], False), ('bad', None)]:
+            workspace.write_text(json.dumps(dict(archivedSessionIds=value)), encoding='utf8')
+            row, = observer.discover()
+            self.assertIs(row['archived'], expected)
+        for fields in [dict(version=5), dict(version=3), dict(delegationDepth=1), dict(origin='subagent')]:
+            self.file.write_bytes(zstd.compress(lines(dict(self.header, **fields))))
+            self.assertFalse(observer.discover())
 
+    def test_hardlink_and_read_error(self):
+        self.codex()
+        self.file.write_bytes(lines(self.header))
+        row, = observer.discover()
+        with patch('link.transcript.load', side_effect=PermissionError):
+            self.assertEqual(observer.read_session(row, {})['status'], 'denied')
+        os.link(self.file, self.home / 'other')
+        self.assertEqual(observer.read_session(row, {})['status'], 'invalid')
+        self.assertFalse(observer.discover())
 
-class DesktopPageTest(uichrome.UiChromeCase):
-    setUp = fixtures.TranscriptTest.setUp
-    bind = fixtures.TranscriptTest.bind
-    dsh = fixtures.TranscriptTest.dsh
-
-    def test_follow(self):
+    def test_dsh_archive_recheck_and_recovery(self):
         self.dsh()
-        self.file.write_bytes(lines(self.header, dsh_event('user/message', 0, content='<b>question</b>')))
-        self.start_ui()
-        self.page = cdp.CDPPage(cdp.find_page(self.port, ''))
-        self.addCleanup(self.page.close)
-        self.page.send('Page.navigate', {'url': self.server.workspace_url})
-        self.wait("document.readyState==='complete' && !!document.querySelector('#desktop-open')")
-        self.click('#desktop-open')
-        self.wait("document.querySelector('#desktop-list button') !== null")
-        self.click('#desktop-list button')
-        self.wait("document.querySelector('#desktop-feed').textContent.includes('<b>question</b>')")
-        self.assertFalse(self.js("!!document.querySelector('#desktop-feed b')"))
-        with self.file.open('ab') as stream:
-            stream.write(lines(dsh_event('assistant/message', 1, message=dict(content='reply'))))
-        self.wait("document.querySelector('#desktop-feed').textContent.includes('reply')")
-        self.click('#desktop-close')
-        self.wait("!document.querySelector('#desktop-feed').textContent")
+        self.file.write_bytes(zstd.compress(lines(self.header)))
+        row, = observer.discover()
+        cache = {}
+        self.assertEqual(row['root'], self.cwd)
+        self.assertIsNone(observer.read_session(row, cache)['archived'])
+        workspace = self.home / 'storages' / 'workspace.json'
+        workspace.parent.mkdir()
+        for ids in [[row['sid'], 'legacy'], []]:
+            workspace.write_text(json.dumps({'global': {'archivedSessionIds': ids}}), encoding='utf8')
+            self.assertIs(observer.read_session(row, cache)['archived'], bool(ids))
+        self.file.write_bytes(b'broken frame')
+        self.assertEqual(observer.read_session(row, cache)['status'], 'invalid')
+        self.file.write_bytes(zstd.compress(lines(self.header)))
+        self.assertEqual(observer.read_session(row, cache)['status'], 'ready')
+
+    def test_dsh_distinct_native_ids(self):
+        self.dsh()
+        legacy = self.file.parent.parent / SID / self.file.name
+        legacy.parent.mkdir()
+        legacy.write_bytes(zstd.compress(lines(dict(self.header, id=SID))))
+        self.file.write_bytes(zstd.compress(lines(self.header)))
+        workspace = self.home / 'storages' / 'workspace.json'
+        workspace.parent.mkdir()
+        workspace.write_text(json.dumps({'global': {'archivedSessionIds': [SID]}}), encoding='utf8')
+        rows = observer.discover()
+        self.assertEqual({r['sid']: r['archived'] for r in rows}, {SID: True, 'session-' + SID: False})
+        for row in rows:
+            self.assertEqual(observer.read_session(row, {})['archived'], row['sid'] == SID)

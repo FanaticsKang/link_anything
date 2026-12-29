@@ -1,19 +1,11 @@
-"""把已核对归属的本地记录按原始顺序投影为对话，不保留模型内部上下文。"""
+"""只投影已核验会话中的公开消息和任务状态。"""
 from collections import OrderedDict, deque
-from datetime import datetime
-import difflib
 import hashlib
-import json
 import os
 from pathlib import Path
-import re
-
-from link.providers import MODEL_ID
 
 MAX_CACHE_BYTES = 4 * 1024**2
-MAX_ROW_BYTES = 256 * 1024
 MAX_ROWS = 5000
-ROUND_MARGIN = 32
 
 
 def _object(value):
@@ -36,71 +28,8 @@ def _blocks(value):
 
 def _text(value):
     return '\n'.join(part['text'] for part in _blocks(value)
-                     if part.get('type') in ('text', 'Text', 'input_text', 'output_text', 'summary_text')
+                     if part.get('type') in ('text', 'Text', 'input_text', 'output_text')
                      and isinstance(part.get('text'), str))
-
-
-def _string(value):
-    return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-
-
-def _usage(data, **fields):
-    result = {}
-    for key, alias in [('input_tokens', 'inputTokens'), ('output_tokens', 'outputTokens')]:
-        value = data.get(key, data.get(alias))
-        if type(value) is int and value >= 0:
-            result[key] = value
-    for key, value in fields.items():
-        if (key == 'model' and isinstance(value, str) and MODEL_ID.fullmatch(value)) or (type(value) is int and value >= 0):
-            result[key] = value
-    return result
-
-
-def _edit_patch(fields):
-    path = fields.get('file_path', fields.get('filePath'))
-    before = fields.get('old_string', fields.get('oldString'))
-    after = fields.get('new_string', fields.get('newString'))
-    if not all(isinstance(s, str) for s in (path, before, after)):
-        return ''
-    return '\n'.join(difflib.unified_diff(before.splitlines(), after.splitlines(), path, path, lineterm=''))
-
-
-def _file_changes(changes):
-    lines = []
-    for path, change in _object(changes).items():
-        change = _object(change)
-        lines.append(path)
-        if isinstance(change.get('unified_diff'), str):
-            lines.append(change['unified_diff'])
-        elif isinstance(change.get('content'), str):
-            prefix = '-' if change.get('type') == 'delete' else '+'
-            lines.extend(prefix + line for line in change['content'].splitlines())
-    return '\n'.join(lines)
-
-
-def _claude_prompt(text):
-    # 仅解包完整粘贴块。正文内引用的标签和斜杠命令照原样保留。
-    paste = re.fullmatch(r'<pasted_content( id="[^"<>\r\n]{1,64}"|)>\r?\n(.*?)\r?\n</pasted_content\1>',
-                         text, re.DOTALL)
-    if paste:
-        return paste[2]
-    bash = re.fullmatch(r'<bash-input>(.*?)</bash-input>', text, re.DOTALL)
-    if bash:
-        return '!' + bash[1]
-    command = re.fullmatch(r'<command-name>(/[^<\s]+)</command-name>\s*'
-                           r'<command-message>[^<]*</command-message>'
-                           r'(?:\s*<command-args>(.*?)</command-args>)?', text, re.DOTALL)
-    if command:
-        return command[1] + (' ' + command[2] if command[2] else '')
-    if text.lstrip().startswith(('<task-notification>', '<local-command-caveat>')):
-        return ''
-    return re.sub(r'^\s*<system-reminder>.*?</system-reminder>(?:\r?\n)?', '', text, flags=re.DOTALL)
-
-
-def _dsh_id(data):
-    if type(data.get('turn')) is int and type(data.get('step')) is int:
-        return f"dsh:turn:{data['turn']}:{data['step']}"
-    return ''
 
 
 def _codex_echoes(events, responses):
@@ -165,62 +94,62 @@ class TranscriptDecoder:
     def __init__(self, runtime, root, sid, capacity):
         self.runtime, self.root, self.sid = runtime, root, sid
         self.capacity = capacity
-        self.discarded = 0
         self._rows = OrderedDict()
-        self.sizes = {}
         self.total_bytes = 0
-        self.usage = {}
+        self.retired = OrderedDict()
+        self.inputs = self.replies = 0
         self.line = 0
-        self.verified = False
+        self.task = 'unknown'
         self.paginated = False
         self.turn = ''
         self.pending = {'event_msg': {}, 'response_item': {}}
-        self.branch = {}
-        self.rebuild = False
 
     def _discard(self, uid):
-        self._rows.pop(uid, None)
-        self.total_bytes -= self.sizes.pop(uid, 0)
+        old = self._rows.pop(uid, None)
+        if old:
+            self.total_bytes -= len(old['text'].encode())
         for pending in self.pending.values():
             pending.pop(uid, None)
 
-    def _store(self, uid, row):
-        # 以含转义的 JSON 大小做保守预算。工具更新和首次插入都必须核算。
-        if not isinstance(uid, str) or len(uid) > 1024:
+    def add(self, uid, role, text):
+        if not text.strip():
+            return
+        if len(uid) > 1024:
             raise ValueError()
-        size = len(json.dumps(row)) + 2
-        if size > MAX_ROW_BYTES:
-            row = dict(id=uid, role='status', state='truncated', text='单条记录过长，请回到原终端查看完整内容')
-            size = len(json.dumps(row)) + 2
-        self._rows[uid] = row
-        self.total_bytes += size - self.sizes.get(uid, 0)
-        self.sizes[uid] = size
-        # Codex 每条可见消息最多对应两路原始记录，字节预算仍按实际缓存计算。
-        max_rows = min(self.capacity + ROUND_MARGIN, MAX_ROWS) * (2 if self.runtime == 'codex' else 1)
-        while len(self._rows) > max_rows or self.total_bytes > MAX_CACHE_BYTES:
-            self._discard(next(iter(self._rows)))
-            self.discarded += 1
+        if self.retired and hashlib.sha256(uid.encode()).digest() in self.retired:
+            return
+        if role == 'user' and uid not in self._rows and self.task != 'running':
+            self.task = 'unknown'
+        old = self._rows.get(uid)
+        if old:
+            self.total_bytes -= len(old['text'].encode())
+        text = text[:65536]
+        self.total_bytes += len(text.encode())
+        self._rows[uid] = dict(role=role, text=text)
+        return True
 
-    def add(self, uid, role, text, **fields):
-        if isinstance(text, str) and text.strip():
-            if role == 'user' and uid not in self._rows and self.runtime != 'codex':
-                self.usage = {}
-                self.turn = uid
-            self._store(uid, dict(id=uid, role=role, text=text, **fields))
-
-    def status(self, uid, state):
-        text = {'interrupted': '本轮已中止', 'completed': '本轮已完成', 'compacted': '上下文已压缩',
-                'failed': '本轮执行失败', 'resumed': '已恢复会话'}[state]
-        self.add(uid, 'status', text, state=state)
+    def trim(self):
+        if len(self._rows) <= self.capacity and self.total_bytes <= MAX_CACHE_BYTES:
+            return
+        # 结算较早的可见消息时一并移除已配对的回显，避免截断配对后重新计数。
+        view = self.rows
+        expired = [key for key in self._rows if key not in view]
+        remaining = self.total_bytes - sum(len(self._rows[key]['text'].encode()) for key in expired)
+        for key, row in view.items():
+            if len(expired) >= len(self._rows) // 4 and remaining <= MAX_CACHE_BYTES:
+                break
+            self.inputs += row['role'] == 'user'
+            self.replies += row['role'] == 'agent'
+            expired.append(key)
+            remaining -= len(row['text'].encode())
+        for key in expired:
+            self._discard(key)
+            # 分页重放旧消息时只需识别编号，不保留正文。
+            self.retired[hashlib.sha256(key.encode()).digest()] = None
+            if len(self.retired) > 65536:
+                self.retired.popitem(last=False)
 
     def plan(self, fields):
-        # 计划工具和公开事件提供的是全量快照。同一轮的更新覆盖旧清单。
-        if isinstance(fields, str):
-            try:
-                fields = json.loads(fields)
-            except ValueError:
-                return
-        fields = _object(fields)
         tasks = fields.get('plan', fields.get('todos', fields.get('steps')))
         if not isinstance(tasks, list):
             return
@@ -239,125 +168,23 @@ class TranscriptDecoder:
             suffix = {'in_progress': '（进行中）', 'inProgress': '（进行中）',
                       'failed': '（失败）', 'skipped': '（已跳过）'}.get(status, '')
             lines.append(f'- [{mark}] {label}{suffix}')
-        self.add(uid, 'progress', '\n'.join(lines), name='计划')
-
-    def tool(self, call_id, name=None, args=None, output=None, patch='', **fields):
-        if not isinstance(call_id, str) or not call_id:
-            return
-        uid = 'tool:' + call_id
-        row = self._rows.get(uid, dict(id=uid, role='tool', call_id=call_id, name='', text='', output='', patch=''))
-        if row.get('state') == 'truncated':
-            return
-        if isinstance(name, str) and name:
-            row['name'] = name
-        if args is not None:
-            row['text'] = _string(args)
-            if name in ('update_plan', 'update_steps', 'TodoWrite'):
-                self.plan(args)
-        if output is not None:
-            row['output'] = _text(output)
-        if patch:
-            row['patch'] = patch
-        if fields.get('error') is True:
-            fields['error'] = '工具调用失败'
-        row.update({key: value for key, value in fields.items() if isinstance(value, (str, bool, int))})
-        self._store(uid, row)
+        self.add(uid, 'progress', '\n'.join(lines))
 
     def append(self, record):
         self.line += 1
         if not isinstance(record, dict) or not isinstance(record.get('type'), str):
             raise ValueError()
-        if self.runtime == 'claude':
-            self.claude(record)
-            return
-        codex = self.runtime == 'codex'
-        header = 'session_meta' if codex else 'session'
         if self.line == 1:
-            meta = _object(record.get('payload')) if codex else record
-            if (record['type'] != header or meta.get('id') != self.sid or native_path(meta.get('cwd', '')) != self.root
-                    or meta.get('origin') == 'subagent' or meta.get('delegationDepth', 0) != 0
-                    or 'subagent' in _object(meta.get('source'))):
-                raise ValueError()
-            if not codex and (type(meta.get('version', 0)) is not int or not 0 <= meta.get('version', 0) <= 4):
-                raise ValueError()
-            self.paginated = meta.get('history_mode') == 'paginated'
-            self.verified = True
+            check_header(record, self.runtime, self.sid, self.root)
+            self.paginated = _object(record.get('payload')).get('history_mode') == 'paginated'
             return
-        if record['type'] == header:
+        if record['type'] in ('session_meta', 'session'):
             raise ValueError()
-        if codex:
+        if self.runtime == 'codex':
             self.codex(record)
         else:
             self.dsh(record)
-
-    def claude(self, row):
-        role = row['type']
-        if row.get('isSidechain') or role not in ('user', 'assistant', 'system', 'attachment'):
-            return
-        if ('sessionId' in row and row['sessionId'] != self.sid) or ('cwd' in row and native_path(row['cwd']) != self.root):
-            raise ValueError()
-        if row.get('sessionId') and row.get('cwd'):
-            self.verified = True
-        if not self.verified:
-            return
-        uid = row.get('uuid') or f'claude:{self.line}'
-        parent = row.get('parentUuid')
-        # 保留所有已核验分支的父指针和行号。用户可在后续追加中重新接回旧分支。
-        if not isinstance(uid, str) or len(uid) > 128 or len(self.branch) >= 131072:
-            raise ValueError()
-        if uid not in self.branch:
-            previous = next(reversed(self.branch), None)
-            if row.get('subtype') == 'compact_boundary' or parent not in self.branch:
-                parent = previous
-            self.rebuild |= parent != previous
-            self.branch[uid] = parent, self.line
-        if role == 'system':
-            state = {'compact_boundary': 'compacted', 'resume': 'resumed'}.get(row.get('subtype'))
-            if state:
-                self.status(uid, state)
-            return
-        message = _object(row.get('message'))
-        if role == 'attachment':
-            attachment = _object(row.get('attachment'))
-            if (attachment.get('type') == 'queued_command' and attachment.get('commandMode') == 'prompt'
-                    and _object(attachment.get('origin')).get('kind', 'human') == 'human'):
-                self.add(uid, 'user', _text(attachment.get('prompt')))
-            return
-        if row.get('interruptedMessageId'):
-            self.status(uid, 'interrupted')
-            return
-        if row.get('isApiErrorMessage'):
-            self.status(uid, 'failed')
-            return
-        hidden = (row.get('isMeta') or row.get('isCompactSummary') or row.get('isSynthetic')
-                  or message.get('model') == '<synthetic>' or _object(row.get('origin')).get('kind') == 'task-notification')
-        if role == 'assistant' and not hidden:
-            self.usage = _usage(_object(message.get('usage')), model=message.get('model'))
-        prompts = []
-        for index, part in enumerate(_blocks(message.get('content'))):
-            key = f'{uid}:{index}'
-            kind = part.get('type')
-            if kind == 'tool_result':
-                detail = _object(row.get('toolUseResult'))
-                self.tool(part.get('tool_use_id'), output=part.get('content'), error=part.get('is_error'),
-                          duration_ms=detail.get('durationMs'), patch=_edit_patch(detail))
-            elif kind == 'tool_use' and role == 'assistant':
-                args = part.get('input')
-                self.tool(part.get('id'), part.get('name'), args, patch=_edit_patch(_object(args)))
-            elif not hidden and kind == 'text' and isinstance(part.get('text'), str):
-                text = part['text']
-                if role == 'assistant':
-                    if message.get('id') and type(part.get('index')) is int:
-                        key = f"claude:{message['id']}:{part['index']}"
-                    self.add(key, 'agent', text)
-                elif text.startswith(('<local-command-stdout>', '<local-command-stderr>')):
-                    self.add(key, 'status', re.sub(r'</?local-command-std(out|err)>', '', text))
-                else:
-                    prompt = _claude_prompt(text)
-                    if prompt:
-                        prompts.append(prompt)
-        if prompts:
-            self.add(uid, 'user', '\n'.join(prompts))
+        self.trim()
 
     @property
     def rows(self):
@@ -383,6 +210,8 @@ class TranscriptDecoder:
             return
         explicit = data.get('id') or data.get('message_id')
         phase = data.get('phase') or ''
+        if phase not in ('', 'commentary', 'final_answer'):
+            return
         visible = 'progress' if phase == 'commentary' else role
         if not isinstance(phase, str) or len(phase) > 64 or not isinstance(self.turn, str) or len(self.turn) > 256:
             raise ValueError()
@@ -404,26 +233,18 @@ class TranscriptDecoder:
                 self._discard(match)
                 match = uid
             if source == 'response_item':
-                self.add(match, visible if phase or old.get('state') == 'truncated' else old['role'], text)
+                self.add(match, visible if phase else old['role'], text)
             elif phase:
-                role = old['role'] if old.get('state') == 'truncated' else visible
-                self._store(match, dict(old, id=match, role=role))
+                self.add(match, visible, old['text'])
             return
-        self.add(uid, visible, text)
-        self.pending[source][uid] = scope, phase, explicit, self.line
+        if self.add(uid, visible, text):
+            self.pending[source][uid] = scope, phase, explicit, self.line
 
     def codex(self, row):
         source = row['type']
         data = _object(row.get('payload'))
         if data.get('thread_id', self.sid) != self.sid:
             raise ValueError()
-        if source == 'turn_context':
-            if isinstance(data.get('model'), str) and MODEL_ID.fullmatch(data['model']):
-                self.usage['model'] = data['model']
-            return
-        if source == 'compacted':
-            self.status(f'codex:{self.turn}:compacted', 'compacted')
-            return
         if source not in ('event_msg', 'response_item'):
             return
         self.turn = data.get('turn_id') or self.turn
@@ -434,26 +255,15 @@ class TranscriptDecoder:
             kind = data.get('type')
         if kind == 'task_started':
             self.turn = data.get('turn_id') or str(self.line)
-            self.usage = _usage({}, context_window=data.get('model_context_window'))
+            self.task = 'running'
             return
-        if kind in ('model_reroute', 'model_rerouted'):
-            target = data.get('to_model', data.get('toModel'))
-            if isinstance(target, str) and MODEL_ID.fullmatch(target):
-                self.usage['model'] = target
-                self.add(f'codex:{self.turn}:model', 'status', f'本轮已切换至 {target}', state='model_rerouted')
+        state = {'turn_aborted': 'interrupted', 'task_complete': 'completed',
+                 'turn_complete': 'completed', 'error': 'failed'}.get(kind)
+        if state:
+            self.task = state
             return
         if kind in ('plan_update', 'plan_updated'):
             self.plan(data)
-            return
-        if kind == 'token_count':
-            info = _object(data.get('info'))
-            tokens = _object(info.get('last_token_usage'))
-            self.usage.update(_usage(tokens, context_tokens=tokens.get('total_tokens'),
-                                     context_window=info.get('model_context_window')))
-            primary = _object(_object(data.get('rate_limits')).get('primary'))
-            reset = primary.get('resets_at')
-            if type(reset) is int and 0 < reset < 2**32:
-                self.usage['resets_at'] = datetime.fromtimestamp(reset).strftime('%Y-%m-%d %H:%M:%S')
             return
         if kind in ('message', 'UserMessage', 'user_message', 'AgentMessage', 'agent_message'):
             if self.paginated and source != 'item_completed':
@@ -461,82 +271,46 @@ class TranscriptDecoder:
             role = {'user': 'user', 'assistant': 'agent'}.get(data.get('role')) if kind == 'message' else (
                 'user' if kind in ('user_message', 'UserMessage') else 'agent')
             text = _text(data.get('content', data.get('message')))
-            if not role or (kind == 'message' and role == 'user' and text.lstrip().startswith(
+            if not role or (role == 'user' and text.lstrip().startswith(
                     ('<skill>', '<environment_context>', '<turn_aborted>', '<subagent_notification>',
-                     '# AGENTS.md instructions for ', '# AGENTS.md instructions\n<INSTRUCTIONS>'))):
+                     '# AGENTS.md instructions', '<permissions instructions>', '<system-reminder>'))):
                 return
             self.codex_message(source, data, role, text)
             return
-        uid = str(data.get('id') or f'codex:{self.line}')
-        state = {'turn_aborted': 'interrupted', 'task_complete': 'completed', 'turn_complete': 'completed',
-                 'context_compacted': 'compacted', 'ContextCompaction': 'compacted', 'error': 'failed'}.get(kind)
-        if state:
-            turn = data.get('turn_id') or self.turn
-            self.status(f'codex:{turn}:{state}' if turn or state == 'compacted' else uid, state)
-            return
-        if kind == 'reasoning':
-            self.add(uid, 'progress', _text(data.get('summary')))
-            return
-        call_id = data.get('call_id', data.get('id'))
-        if kind in ('function_call', 'local_shell_call', 'custom_tool_call'):
-            args = data.get('arguments', data.get('input', data.get('action')))
-            name = data.get('name', 'local_shell')
-            self.tool(call_id, name, args, patch=args if name == 'apply_patch' and isinstance(args, str) else '')
-        elif kind in ('function_call_output', 'custom_tool_call_output'):
-            value = data.get('output')
-            obj = _object(value)
-            self.tool(call_id, output=obj.get('content', obj.get('output', value)),
-                      error=True if obj.get('success') is False else obj.get('is_error'))
-        elif kind in ('exec_command_begin', 'exec_command_end', 'CommandExecution', 'FileChange',
-                      'patch_apply_begin', 'patch_apply_end'):
-            duration = _object(data.get('duration'))
-            millis = data.get('duration_ms')
-            if type(duration.get('secs')) is int and type(duration.get('nanos', 0)) is int:
-                millis = duration['secs'] * 1000 + duration.get('nanos', 0) // 1000000
-            command = data.get('command')
-            file_change = kind in ('FileChange', 'patch_apply_begin', 'patch_apply_end')
-            self.tool(call_id, 'apply_patch' if file_change else 'exec_command', command,
-                      data.get('aggregated_output', data.get('stdout')), patch=_file_changes(data.get('changes')),
-                      duration_ms=millis, exit_code=data.get('exit_code'), cwd=data.get('cwd'),
-                      error=True if data.get('success') is False or data.get('status') == 'failed' else None)
 
     def dsh(self, row):
         kind = row['type']
         data = _object(row.get('data'))
         message = _object(data.get('message'))
-        uid = str(data.get('id') or message.get('id') or f"dsh:{row.get('seq', self.line)}")
+        uid = str(data.get('id') or message.get('id') or row.get('seq', self.line))
         if kind == 'user/message':
             if data.get('source') is None or _object(data['source']).get('kind') == 'user':
-                self.add(uid, 'user', _text(data.get('content')))
+                self.turn = uid
+                self.add('user:' + uid, 'user', _text(data.get('content')))
         elif kind == 'assistant/message':
-            source = _object(message.get('source'))
-            if source.get('kind') == 'dsh-tui-recap':
+            if _object(message.get('source')).get('kind') == 'dsh-tui-recap':
                 return
-            self.add(_dsh_id(data) or uid, 'agent', _text(message.get('content')))
-            self.usage = _usage(_object(data.get('usage')), model=source.get('model'))
-        elif kind == 'tool/call':
-            args = data.get('arguments')
-            try:
-                fields = _object(json.loads(args)) if isinstance(args, str) else _object(args)
-            except ValueError:
-                fields = {}
-            patch = fields.get('input') if data.get('name') == 'apply_patch' else _edit_patch(fields)
-            self.tool(data.get('callId'), data.get('name'), args,
-                      patch=patch if isinstance(patch, str) else '', cwd=fields.get('cwd'))
-        elif kind == 'tool/result':
-            error = (_object(data.get('error')).get('reason') or '工具调用失败') if message.get('isError') else None
-            self.tool(message.get('toolCallId'), output=message.get('content'), error=error,
-                      duration_ms=data.get('durationMs'))
+            if type(data.get('turn')) is int and type(data.get('step')) is int:
+                uid = f"turn:{data['turn']}:{data['step']}"
+            self.add('agent:' + uid, 'agent', _text(message.get('content')))
+        elif kind == 'turn/start':
+            self.task = 'running'
         elif kind == 'turn/end':
             reason = _object(data.get('reason')).get('kind')
-            state = {'completed': 'completed', 'aborted': 'interrupted', 'error': 'failed'}.get(reason)
-            if state:
-                self.status(uid, state)
+            self.task = {'completed': 'completed', 'aborted': 'interrupted',
+                         'error': 'failed'}.get(reason, 'unknown')
         elif kind == 'todo/write':
             self.plan(data)
-        elif kind == 'compaction/end':
-            key = data.get('compactionId') or uid
-            if data.get('error'):
-                self.add(key, 'status', '上下文压缩失败', state='failed')
-            else:
-                self.status(key, 'compacted')
+
+
+def check_header(record, runtime, sid, root):
+    codex = runtime == 'codex'
+    meta = _object(record.get('payload')) if codex else record
+    if (record.get('type') != ('session_meta' if codex else 'session')
+            or meta.get('id') != sid or native_path(meta.get('cwd', '')) != root
+            or meta.get('origin') == 'subagent' or meta.get('delegationDepth', 0) != 0
+            or meta.get('source') == 'subagent' or 'subagent' in _object(meta.get('source'))):
+        raise ValueError()
+    version = meta.get('version', 0)
+    if not codex and (type(version) is not int or not 0 <= version <= 4):
+        raise ValueError()
