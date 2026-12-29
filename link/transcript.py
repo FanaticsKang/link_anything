@@ -135,12 +135,3 @@ def load(cache, runtime, root, sid, path):
                       replies=decoder.replies + sum(r['role'] == 'agent' for r in rows), turns=rows)
         cache.update(key=key, stamp=stamp, witness=witness, result=result)
         return result
-
-
-# 仅供迁移期间旧调用方导入，旧终端已不再读取会话。
-def read_transcript(item, limit=200, version=''):
-    return dict(status='unavailable', reason='请使用桌面监控', turns=[], version='', usage={}, more=False)
-
-
-def read_history(runtime, root, sid, limit=200):
-    return read_transcript(None)

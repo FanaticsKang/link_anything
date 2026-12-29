@@ -1,25 +1,4 @@
-"""remote：Harness 跨机器的安装、ssh 与远端侧。
-
-文件前部是安装一段：把代码装到 ~/.link_anything、写 install.json、hooks on 把本机
-钩子指过去（install_local，两台机器同一套三步）。中间是 ssh 一段：拼 ssh 命令行、
-跑 ssh（run_ssh）、探对面的环境（probe）。接着是对面安装一段：Windows 对面的代码
-包经反向隧道送到对面解开（FileServer／fetch_file）、对面没有 Python 就送官方便携版
-（ensure_python）、install_remote／uninstall_remote 是对面装与卸的整条流程；POSIX
-对面（ssh 项目源）走另一条 stdin 路径：install_remote_posix 把代码包经 ssh 标准
-输入 tar 解开、写 install.json 与 machine.json、hooks on、sync-probe 自检。最后是
-公钥部署（pop_key_deploy——密码只经操作者的手，link 不读、不传、不存）与本机
-~/.ssh 的几个读法。各 PowerShell 脚本的正文只含 ASCII（经 UTF-16LE base64 传过去，
-不依赖对面的代码页）。
-
-install.json 是钩子路径的值源：记这次安装用的 python 与装好的 cli.py。cli 的
-hook_cmd/hooks_on 与 router 的欢迎信都从它读；没有安装记录时 cli 拒装钩子、
-欢迎信退回仓库常量。仓库从此只是源码。
-
-顶层 import 只放轻件（钩子每次工具调用都冷导入 cli，cli 顶层 import 本模块）：
-shutil、subprocess、http.server 之类的重件在用到的函数里 import——link/router.py
-模块头写明的既有纪律。machines／ops 虽无成环之虞，但会连带 store／ask 一串，同样
-在用到的函数里 import。顶层也不 import link.cli（cli import 本模块，反向会成环）。
-"""
+"""独立传输协议的 SSH 与文件工具。"""
 import json
 import os
 import re
@@ -29,7 +8,7 @@ import time
 import uuid
 from pathlib import Path
 
-from link.ported import now, read_text_retry, write_json
+from link.ported import write_json
 
 # ---- 安装：两台机器同一套三步（spec §5.5）----
 
@@ -39,21 +18,6 @@ INSTALL_RECORD = 'install.json'
 def install_root():
     """本机的安装目录：~/.link_anything（里面 link/ 是代码，data/ 是数据根）。"""
     return Path(os.environ.get('USERPROFILE') or Path.home()) / '.link_anything'
-
-
-def hook_paths():
-    """读安装记录：install.json 里 python、cli 都是非空字符串才给 (python, cli)，
-    否则 None（没有记录、坏 JSON、字段不对都算没装）。"""
-    try:
-        rec = json.loads(read_text_retry(install_root() / INSTALL_RECORD))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(rec, dict):
-        return None
-    python, cli = rec.get('python'), rec.get('cli')
-    if isinstance(python, str) and python and isinstance(cli, str) and cli:
-        return python, cli
-    return None
 
 
 def install_code(dest, source=None):
@@ -77,19 +41,6 @@ def write_install_record(root, python, cli, ts=None):
     rec = {'python': Path(python).as_posix(), 'cli': Path(cli).as_posix(),
            'installed_at': time.time() if ts is None else ts}
     write_json(Path(root) / INSTALL_RECORD, rec)
-    return rec
-
-
-def install_local(config_path=None):
-    """安装三步：拷代码到 install_root()、写 install.json（python＝本次安装的解释器，
-    cli＝装好的 cli.py）、hooks_on 把本机钩子指到装好的那份。不再带启动器：唯一的
-    start.cmd 在检出树根、自钉 LINK_DATA——装到安装根下会多出一份可点错的
-    （2026-12-09 两次「界面空白」事故）。返回安装记录。"""
-    root = install_root()
-    install_code(root)
-    rec = write_install_record(root, sys.executable, root / 'link' / 'cli.py')
-    from link import cli   # cli 顶层 import 本模块，反向在这里才接上
-    cli.hooks_on(config_path or cli.CONFIG_PATH)
     return rec
 
 
@@ -135,7 +86,7 @@ def quote_cmd(parts):
     （路径一类的值）加引号，直接用空格连接，不再整体包一层。微软的 sshd 执行远端
     命令时自己会 cmd.exe /c "<命令>" 包一层引号，我们若再整体包一层，cmd 剥掉首尾
     各一个引号后命令名前面就多出一个引号，直接报「不是内部或外部命令」；各段自己
-    该加的引号则原样到达（如 '"<python>" "<cli>" hooks on'）。"""
+    该加的引号则原样到达（如 '"<python>" "<cli>" sync-probe'）。"""
     return ' '.join(part if _plain_word(part) else '"%s"' % part for part in parts)
 
 
@@ -178,7 +129,7 @@ def run_ssh(host, port=None, key=None, command=None, stdin=None, timeout=20.0):
     超时抛 SshError('超时')——subprocess.run 超时自己会杀掉进程。给 Windows 对方机
     时 stdin 不要拿来送数据：真机实测那台 sshd 上经标准输入送数据会卡死／截断
     （Task 6 改走反向隧道）；本 ZCode 的 ssh 项目源对端是 Linux 容器，其 sshd 的
-    标准输入可用，install_remote_posix 用它送 tar 与 JSON（spec §3.7）。"""
+    标准输入可用。"""
     import subprocess
     argv = ssh_argv(host, port, key, command)
     try:
@@ -288,8 +239,7 @@ def probe(host, port=None, key=None) -> dict:
     （退出码非 0、或输出里一行 LINK_PROBE 都没有）抛 SshError（stderr 里第一行
     人话，空给「对面没有回应」）；配置文件不在抛 SshError。对面没有 Python **不抛**
     （R41，真机预演抓到的缺陷）：原样返回解析结果（python 是空串、没有 pyver），由
-    调用方（ensure_python）送便携版——在这里抛错会把 run_create／install_remote 拦在
-    「连接」那一步，送便携版那步永远走不到。"""
+    调用方（ensure_python）送便携版。"""
     rc, out, err = run_ssh(
         host, port, key,
         'powershell -NoProfile -EncodedCommand ' + encoded_ps(PROBE_SCRIPT))
@@ -302,7 +252,7 @@ def probe(host, port=None, key=None) -> dict:
 
 
 # ---- 对面安装：打包、远端写 JSON、sync 命令、反向隧道送文件、便携版 Python、
-#      install_remote／uninstall_remote（2026-12-04 真机实测修订：对面的 sshd 上
+#      （2026-12-04 真机实测修订：对面的 sshd 上
 #      标准输入不可用、scp／sftp 不通；可靠的是「中心 → 对面：反向隧道」与
 #      「对面 → 中心：命令的标准输出」）----
 
@@ -699,7 +649,7 @@ def ensure_python(store, machine, host=None, port=None, key=None, info=None,
     .link_anything/ 解开，再跑一句版本探测，回填 python（正斜杠路径）与 pyver——
     返回新字典，不改传入的。本机没有包或哈希不对：报错（带下载地址），什么都不送；
     对面解不开、或版本探测跑不过：也报错。store 与 machine 是安装流程统一签名用的，
-    记录回填在 install_remote。"""
+    保持旧接口兼容。"""
     import hashlib
     import re
     if info is None:
@@ -752,77 +702,6 @@ try {{
     Write-Output ('LINK_UNZIP_FAIL ' + $_.Exception.Message)
 }}
 '''
-
-
-def install_remote(store, machine, host=None, port=None, key=None, info=None) -> dict:
-    """把中心正在跑的这份代码装到对面的 %USERPROFILE%\\.link_anything（免密 ssh；
-    机器记录要先在，host／port／key 缺省取记录里的）。步骤：探环境 → 没有可用
-    Python 就送便携版（ensure_python）→ 机器名校验（撞名、回显不符都拒）→ 记录落
-    deploying → 代码包经反向隧道送过去、解开 → 写 install.json 与 data/machine.json
-    → hooks on → sync-probe 自检 → 记录落 ready，返回整份记录。任何一步不成抛
-    SshError（中文原因），记录停在当时的 phase。"""
-    from link import machines, ops  # 会连带 store／ask 一串，钩子热路径不经这里
-    rec = machines.get_machine(store, machine)
-    if rec is None:
-        raise SshError('机器记录不在：%s' % machine)
-    host = host or rec.get('host')
-    port = port if port is not None else rec.get('port')
-    key = key if key is not None else rec.get('key')
-    info = info or probe(host, port, key)
-    info = ensure_python(store, machine, host, port, key, info=info)
-    computer = info.get('computer')   # .get 不用 []：探测输出被截断缺这行时 KeyError 会
-    if not computer:                  # 绕过 SshError 的落点、从流程线程裸抛
-        raise SshError('探测输出里没有对面的计算机名')
-    slug = machines.machine_slug(computer)
-    problem = machines.slug_problem(slug, host, ops.this_machine(), store)
-    if problem:
-        raise SshError(problem)
-    if slug != machine:
-        raise SshError('对面回显的机器名与预期不一致')
-    up = (info.get('userprofile') or '').replace('\\', '/')
-    py = (info.get('python') or '').replace('\\', '/')
-    cli = up + '/.link_anything/link/cli.py'
-    config = (info.get('config') or '').replace('\\', '/')
-    machines.update_machine(store, machine, computer=info['computer'], python=py, cli=cli,
-                            config=config, python_version=info.get('pyver', ''),
-                            phase='deploying')
-    zip_dest = up + '/.link_anything/link-code.zip'
-    # 走到这里 ensure_python 已保证对面有 Python——下载用对面的 Python（禁系统代理）
-    fetch_file(host, port, key, name='link-code.zip', data=zip_link_dir(),
-               dest=zip_dest, timeout=120.0, python=py)
-    script = UNZIP_SCRIPT.format(zip=_ps_quote(zip_dest),
-                                 dest=_ps_quote(up + '/.link_anything'))
-    rc, out, err = run_ssh(host, port, key,
-                           'powershell -NoProfile -EncodedCommand ' + encoded_ps(script),
-                           timeout=60.0)
-    if 'LINK_UNZIP_OK' not in out:
-        fail = ''
-        for line in out.splitlines():
-            if line.startswith('LINK_UNZIP_FAIL '):
-                fail = line[len('LINK_UNZIP_FAIL '):].strip()
-                break
-        raise SshError('对面解不开代码包：' + (fail or clean_stderr(err) or '原因不明'))
-    ts = now()
-    rc, out, err = run_ssh(host, port, key,
-                           ps_write_json(up + '/.link_anything/install.json',
-                                         {'python': py, 'cli': cli, 'installed_at': ts}))
-    if 'LINK_JSON_OK' not in out:
-        raise SshError('对面写 install.json 失败：' + (clean_stderr(err) or '原因不明'))
-    rc, out, err = run_ssh(host, port, key,
-                           ps_write_json(up + '/.link_anything/data/machine.json',
-                                         {'machine': machine, 'installed_at': ts}))
-    if 'LINK_JSON_OK' not in out:
-        raise SshError('对面写 machine.json 失败：' + (clean_stderr(err) or '原因不明'))
-    rc, _out, err = run_ssh(host, port, key, quote_cmd([py, cli, 'hooks', 'on']))
-    if rc != 0:
-        raise SshError('对面装钩子失败：' + (clean_stderr(err) or '退出码 %d' % rc))
-    machines.update_machine(store, machine, hooks_installed=True, deployed_at=now())
-    rc, out, err = run_ssh(host, port, key, quote_cmd([py, cli, 'sync-probe']))
-    first = out.splitlines()[0].strip() if out.splitlines() else ''
-    if not first.startswith('LINK_SYNC_PROBE machine=' + machine):
-        raise SshError('对面自检失败：' + (first or clean_stderr(err) or '对面没有回应'))
-    machines.update_machine(store, machine, phase='ready')
-    return machines.get_machine(store, machine)
 
 
 # ---- POSIX 对面：探环境、打包（tar）与远程安装（Linux 容器经 ssh）----
@@ -888,83 +767,6 @@ def tar_link_dir() -> bytes:
                 continue
             tf.add(p, arcname='link/' + p.relative_to(root).as_posix())
     return buf.getvalue()
-
-
-def install_remote_posix(store, machine, host=None, port=None, key=None, info=None) -> dict:
-    """把这份代码装到 POSIX 对面（Linux 容器经 ssh）：mkdir 建根 → tar 经 ssh 标准
-    输入解开 → 写 install.json 与 data/machine.json → hooks on → sync-probe 自检 →
-    记录落 ready，返回整份记录。host／port／key 缺省取机器记录；info 缺省先
-    posix_probe。机器名用对面 hostname 规范化后查重（机器名是表单起的，不核对回显）。
-    任何一步不成抛 SshError（中文原因）。"""
-    from link import machines, ops
-    rec = machines.get_machine(store, machine)
-    if rec is None:
-        raise SshError('机器记录不在：%s' % machine)
-    host = host or rec.get('host')
-    port = port if port is not None else rec.get('port')
-    key = key if key is not None else rec.get('key')
-    info = info or posix_probe(host, port, key)
-    home = info.get('home')
-    if not isinstance(home, str) or not home:
-        raise SshError('对面没有 $HOME，无法确定安装目录')
-    home = home.rstrip('/')
-    root = home + '/.link_anything'
-    py = info['python']
-    cli = root + '/link/cli.py'
-    slug = machines.machine_slug(info.get('host') or machine)
-    problem = machines.slug_problem(slug, host, ops.this_machine(), store)
-    if problem:
-        raise SshError(problem)
-    machines.update_machine(store, machine, computer=info.get('host') or '', python=py,
-                            cli=cli, config=info['config'],
-                            python_version=info.get('pyver', ''), phase='deploying')
-    rc, _out, err = run_ssh(host, port, key, 'mkdir -p ' + shlex.quote(root))
-    if rc != 0:
-        raise SshError('对面建目录失败：' + (clean_stderr(err) or '退出码 %d' % rc))
-    rc, _out, err = run_ssh(host, port, key, 'tar -C %s -xf -' % shlex.quote(root),
-                            stdin=tar_link_dir(), timeout=120.0)
-    if rc != 0:
-        raise SshError('代码包送不过去：' + (clean_stderr(err) or '退出码 %d' % rc))
-    ts = now()
-
-    def _write_json(path, obj, label):
-        data = json.dumps(obj, ensure_ascii=True).encode('ascii')
-        parent = path.rsplit('/', 1)[0]
-        command = 'mkdir -p %s && cat > %s' % (shlex.quote(parent), shlex.quote(path))
-        rc, _out, err = run_ssh(host, port, key, command, stdin=data)
-        if rc != 0:
-            raise SshError('对面写 %s 失败：%s' % (label, clean_stderr(err) or '退出码 %d' % rc))
-
-    _write_json(root + '/install.json',
-                {'python': py, 'cli': cli, 'installed_at': ts}, 'install.json')
-    _write_json(root + '/data/machine.json',
-                {'machine': machine, 'kind': 'source', 'installed_at': ts}, 'machine.json')
-    rc, _out, err = run_ssh(host, port, key, quote_sh([py, cli, 'hooks', 'on']))
-    if rc != 0:
-        raise SshError('对面装钩子失败：' + (clean_stderr(err) or '退出码 %d' % rc))
-    machines.update_machine(store, machine, hooks_installed=True, deployed_at=now())
-    rc, out, err = run_ssh(host, port, key, quote_sh([py, cli, 'sync-probe']))
-    first = out.splitlines()[0].strip() if out.splitlines() else ''
-    if not first.startswith('LINK_SYNC_PROBE machine=' + machine):
-        raise SshError('对面自检失败：' + (first or clean_stderr(err) or '对面没有回应'))
-    machines.update_machine(store, machine, phase='ready')
-    return machines.get_machine(store, machine)
-
-
-def uninstall_remote(store, machine) -> bool:
-    """卸掉对面的钩子（hooks off）：退出码 0 为真。机器记录不动——phase 与
-    hooks_installed 归界面流程（后面任务的收尾）。记录里还没有安装信息（没装过）
-    报 SshError。"""
-    from link import machines  # 同 install_remote：不进钩子热路径
-    rec = machines.get_machine(store, machine) or {}
-    py, cli = rec.get('python'), rec.get('cli')
-    if not py or not cli:
-        raise SshError('对面还没有安装信息：%s' % machine)
-    style = 'posix' if rec.get('kind') == 'source' else 'cmd'
-    rc, _out, _err = run_ssh(rec.get('host'), rec.get('port'), rec.get('key'),
-                             (quote_sh if style == 'posix' else quote_cmd)(
-                                 [py, cli, 'hooks', 'off']))
-    return rc == 0
 
 
 # 公钥部署的 PowerShell（str.format 的模板：{pubkey} 是占位，PowerShell 自己的花

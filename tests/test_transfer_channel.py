@@ -7,6 +7,7 @@ import os
 import socket
 import subprocess
 import tempfile
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -52,6 +53,10 @@ class TestFileServerStreaming(_ChannelTest):
                 with _OPENER.open(_url(fs, 'blob'), timeout=5) as resp:
                     self.assertEqual(resp.headers['Content-Length'], str(len(PAYLOAD)))
                     self.assertEqual(resp.read(), PAYLOAD)
+            # 客户端可能在服务端最后一次写入返回、累计字节前收到完整响应。
+            deadline = time.monotonic() + 2
+            while progress.done < len(PAYLOAD) and time.monotonic() < deadline:
+                time.sleep(0.01)
             self.assertEqual(progress.done, len(PAYLOAD))
 
     def test_in_memory_entry_is_unchanged(self):
@@ -79,9 +84,10 @@ class TestFileServerStreaming(_ChannelTest):
     def test_receive_rejects_wrong_length_and_leaves_no_part(self):
         with remote.FileServer() as fs:
             _progress, part = fs.receive('blob', self.tmp, expected_size=10)
-            req = urllib.request.Request(_url(fs, 'blob'), data=b'abcde', method='PUT')
-            with self.assertRaises((urllib.error.HTTPError, urllib.error.URLError)):
+            req = urllib.request.Request(_url(fs, 'blob'), data=b'', method='PUT')
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
                 _OPENER.open(req, timeout=5)
+            self.assertEqual(ctx.exception.code, 400)
         self.assertFalse(part.exists())
 
     def test_unknown_name_is_404(self):
@@ -90,9 +96,11 @@ class TestFileServerStreaming(_ChannelTest):
             with self.assertRaises(urllib.error.HTTPError) as ctx:
                 _OPENER.open(_url(fs, 'other'), timeout=5)
             self.assertEqual(ctx.exception.code, 404)
-            req = urllib.request.Request(_url(fs, 'other'), data=b'x', method='PUT')
-            with self.assertRaises((urllib.error.HTTPError, urllib.error.URLError)):
+            # 空请求体避免 Windows 在服务端提前拒绝未读正文时重置连接。
+            req = urllib.request.Request(_url(fs, 'other'), data=b'', method='PUT')
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
                 _OPENER.open(req, timeout=5)
+            self.assertEqual(ctx.exception.code, 404)
 
 
 class TestChannelCommands(unittest.TestCase):

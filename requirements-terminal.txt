@@ -1,3 +1,4 @@
-# Windows 11 / Python 3.12，使用原生 ConPTY 后端。
-pywinpty==3.1.2 ; sys_platform == "win32"
+# Windows 桌面观察器依赖
 backports.zstd==1.9.0
+pystray==0.19.5
+Pillow==13.0.0

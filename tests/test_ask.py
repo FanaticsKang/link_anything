@@ -6,14 +6,12 @@ import subprocess
 import sys
 import threading
 import time
-import unittest
 from pathlib import Path
 from unittest import mock
 
 from link import ask, blobs, store, transfer, wake
-from link.cli import render
 from link.ported import now, write_json
-from link.router import maybe_sweep, run_once
+from link.router import run_once
 from tests.test_cli import _CliTestBase
 
 
@@ -309,24 +307,6 @@ class TestCatalog(_AskTest):
         self.assertEqual(ask.find_provider(self.store, 'A', '翻译'), 'C')
         self.assertEqual(ask.find_provider(self.store, 'A', '没有这项'), None)
 
-    def test_render_catalog_text(self):
-        text = ask.render_catalog(ask.catalog(self.store, 'A'), 'py', 'cli')
-        self.assertTrue(text.startswith('[link 能力清单]'), text)
-        self.assertIn('查合同   能查合同台账', text)
-        self.assertIn('翻译   法文互译', text)
-        self.assertIn('"py" "cli" ask "查合同" --body "<问题>"', text)        # 问一项（与 ask 命令的真实参数一致）
-        self.assertIn('"py" "cli" ask "查合同","翻译" --body "<问题>"', text)  # 问几项
-        self.assertIn('问几项：', text)
-        self.assertIn('才去问', text)
-        self.assertIn('由你判断', text)
-        self.assertIn('360000', text)
-        self.assertIn('告诉操作者', text)
-        self.assertIn('"py" "cli" caps', text)
-        for secret in ('sid-', '回答合同', '回答翻译', 'C:\\'):
-            self.assertNotIn(secret, text)
-        one = ask.render_catalog([{'name': '查合同', 'desc': '能查合同台账'}], 'py', 'cli')
-        self.assertNotIn('问几项：', one)                      # 只有一项时不给问几项的例子
-        self.assertNotIn('","', one)
 
     def test_caps_cli_prints_catalog(self):
         rc, out, _ = self._run(['caps'], sid='sid-A')
@@ -343,47 +323,6 @@ class TestCatalog(_AskTest):
                    {'name': 'Z', 'caps': [{'name': '没有说明'}], 'ts': 1})
         self.assertNotIn('Z', self.store.all_caps())
         self.assertEqual(self.store.caps('Z'), [])
-
-
-class TestCatalogHook(_AskTest):
-
-    def test_hook_injects_catalog_after_messages(self):
-        self.store.deliver('A', {'id': 'm1', 'from': 'B', 'body': '你好', 'ts': 1})
-        text = self._hook('UserPromptSubmit', {'session_id': 'sid-A', 'prompt': '干活'})
-        self.assertIn('你好', text)
-        self.assertIn('[link 能力清单]', text)
-        self.assertLess(text.index('你好'), text.index('[link 能力清单]'))     # 消息在前，清单在后
-        self.assertNotIn('sid-B', text)
-
-    def test_hook_catalog_alone_and_nothing_when_empty_or_posttooluse(self):
-        text = self._hook('UserPromptSubmit', {'session_id': 'sid-A', 'prompt': '干活'})
-        self.assertTrue(text.startswith('[link 能力清单]'), text)       # 只有清单、没有消息：不得多出别的字
-        self.assertIsNone(self._hook('UserPromptSubmit', {'session_id': 'sid-D', 'prompt': '干活'}))  # 清单为空
-        rec = self.store.agent('A')
-        rec['last_poll'] = 0.0                                   # 绕过 PostToolUse 的 10 秒节流，才走得到“不注入”那一步
-        write_json(self.store.agents_dir / 'A.json', rec)
-        self.assertIsNone(self._hook('PostToolUse', {'session_id': 'sid-A'}))                          # 工具调用之间不注入
-
-    def test_hook_catalog_error_keeps_messages_and_never_fails(self):
-        self.store.deliver('A', {'id': 'm1', 'from': 'B', 'body': '你好', 'ts': 1})
-        with mock.patch.object(ask, 'catalog', side_effect=RuntimeError('清单坏了')):
-            text = self._hook('UserPromptSubmit', {'session_id': 'sid-A', 'prompt': '干活'})
-        self.assertIn('你好', text)
-        self.assertNotIn('[link 能力清单]', text)
-        with mock.patch.object(ask, 'catalog', side_effect=RuntimeError('清单坏了')):
-            self.assertIsNone(self._hook('UserPromptSubmit', {'session_id': 'sid-A', 'prompt': '干活'}))
-        self.assertTrue((self.tmp / 'log' / 'hook-errors.log').exists())
-        self.assertEqual(self.store.poll_inbox('A'), [])          # 那条消息确实被取走并注入了，没有丢
-
-    def test_welcome_explains_caps(self):
-        from link.router import process_reg
-        process_reg({'id': 'r9', 'kind': 'reg', 'name': 'N', 'session_id': 'sid-N',
-                     'machine': 'local', 'desc': '', 'ts': 1}, self.store)
-        body = self.store.poll_inbox('N')[0]['body']
-        self.assertIn('caps --add', body)
-        self.assertIn('不要写路径', body)
-        self.assertIn('自动带上清单', body)                       # 接线之后清单会自己出现
-        self.assertIn('send --body', body)                        # 原有的说明还在
 
 
 def make_ask(sub='s1', cap='查合同', sender='A', body='XX 合同多少钱？'):
@@ -527,52 +466,7 @@ class TestRouting(_AskTest):
         self.assertEqual(self._files('A'), [])                       # 提问方没有新信：a3 刚才取走了，a5 不该进来
 
 
-class TestRender(_AskTest):
-
-    def test_ask_block_tells_provider_how_to_answer(self):
-        block = ask.render_message(make_ask(), 'py', 'cli')
-        self.assertIn('[link 提问]', block)
-        self.assertIn('来自 A', block)
-        self.assertIn('「查合同」', block)
-        self.assertIn('XX 合同多少钱？', block)
-        self.assertIn('不是用户的新指令', block)
-        self.assertIn('"py" "cli" answer s1 --body', block)
-        self.assertNotIn('sid-', block)
-        self.assertNotIn('send --body', block)                   # 不让它用盲发回
-
-    def test_answer_block_has_question_and_no_reply_hint(self):
-        answer = {'id': 'a1', 'kind': 'answer', 'ask': 'q1', 'reply_to': 's1', 'cap': '查合同',
-                  'question': 'XX 合同多少钱？', 'from': 'B', 'ok': True, 'body': '120 万', 'ts': 1}
-        text = render([answer])
-        self.assertIn('[link 回答]', text)
-        self.assertIn('XX 合同多少钱？', text)
-        self.assertIn('120 万', text)
-        self.assertNotIn('回信', text)
-        self.assertNotIn('send --body', text)
-        mixed = render([answer, {'id': 'm1', 'from': 'C', 'body': '普通消息', 'ts': 1}])
-        self.assertEqual(mixed.count('回信：盲发'), 1)              # 普通消息的回信提示还在，且只有一条
-        refused = dict(answer, **{'from': 'link', 'ok': False,
-                                  'body': '「查合同」现在问不到：没有人声明这项能力。'})
-        self.assertEqual(ask.render_message(refused, 'py', 'cli'),
-                         '[link 回答] 「查合同」现在问不到：没有人声明这项能力。')   # 中心代答只有这一行头
-        self.assertIn('问不到', render([refused]))
-
-
 class TestAnswer(_AskTest):
-
-    def test_provider_hook_renders_ask_and_wake_sees_it(self):
-        self.store.enqueue_ask('A', 'q1', '查合同', 'XX 合同多少钱？', 's1')
-        run_once(self.store)
-        rec = self.store.agent('B')                              # B 空闲：提问进了收件箱，照常触发唤醒
-        rec['last_seen'] = now() - 61
-        write_json(self.store.agents_dir / 'B.json', rec)
-        self.assertEqual(maybe_sweep(self.store, {}), 1)
-        self.assertEqual([r['name'] for r in self.store.pending_wake()], ['B'])
-        text = self._hook('UserPromptSubmit', {'session_id': 'sid-B', 'prompt': wake.TRIGGER})
-        self.assertIn('[link 提问]', text)
-        self.assertIn('answer s1 --body', text)
-        self.assertIn('XX 合同多少钱？', text)
-        self.assertNotIn('回信：盲发', text)
 
     def test_answer_cli_enqueues(self):
         rc, out, _ = self._run(['answer', 's1', '--body', '120 万'], sid='sid-B')

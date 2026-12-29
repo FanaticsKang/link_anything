@@ -1,5 +1,6 @@
 """仅在指定独立 Center 仓库时运行。所有端口、用户、项目及凭据都是临时的。"""
 import json
+from concurrent.futures import ThreadPoolExecutor
 import os
 import secrets
 import socket
@@ -71,29 +72,18 @@ class TestRelayLive(unittest.TestCase):
         self.assertEqual(native_ask.summary(self.a)[0]['status'], 'processing')
         native_ask.answer(self.b, self.target, q['id'], '雷达\n到相机')
         self.sync(self.b)
-        # 一直保留同一个 Link 收件进程，用合成的任务会话标识，不调用模型。
-        script = Path(__file__).resolve().parents[1] / 'link' / 'cli.py'
-        env = dict(os.environ, CODEX_THREAD_ID='private-alice')
-        cmd = [sys.executable, '-B', str(script), '--data-root', str(self.a.root),
-               'collect', sent['ask'], '--timeout', '60', '--json']
-        proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-        try:
+        # 直接用独立收件协议等待，跨越中转站重启。
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            reply = pool.submit(native_ask.collect, self.a, self.caller, sent['ask'], 15)
             self.stop_center()
             self.start_center()
-            self.assertIsNone(proc.poll())
+            self.assertFalse(reply.done())
             self.assertEqual(remote_ask.pending(self.a), [])
             self.assertEqual([i['kind'] for i in remote_ask.pending(self.b)], ['answer'])
             self.sync(self.a, self.b, self.a, self.b)
             self.assertEqual(remote_ask.pending(self.b), [])
             self.assertEqual(len(native_ask.summary(self.b)), 1)
-            out, err = proc.communicate(timeout=15)
-            self.assertEqual(proc.returncode, 0, err)
-            result = json.loads(out)
-        finally:
-            if proc.poll() is None:
-                proc.terminate()
-                proc.communicate(timeout=5)
+            result = reply.result(timeout=15)
         self.assertEqual(result['answer'], '雷达\n到相机')
         followup = native_ask.ask(self.a, self.caller, 'extrinsics', '平移单位？',
                                   conversation=sent['conversation_id'])

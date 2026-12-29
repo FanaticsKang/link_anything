@@ -125,32 +125,6 @@ class TestSessions(unittest.TestCase):
         self.assertIsNone(sessions.session_for(self.store, self.env))
         self.assertNotEqual(self.join()['agent_id'], aid)
 
-    def test_no_zcode_install(self):
-        home = self.root / '用户'
-        home.mkdir()
-        other = self.root / 'other'
-        env = self.env | {'USERPROFILE': str(home), 'LINK_DATA': str(other)}
-        ticket = sessions.issue_join(self.store, 'p', 'codex')
-        prefix = ['--data-root', str(self.store.root)]
-        out = io.StringIO()
-        with mock.patch.dict(os.environ, env, clear=True), contextlib.chdir(self.cwd), \
-                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), \
-                mock.patch('link.applog.scan', side_effect=AssertionError):
-            self.assertEqual(cli.main(prefix + ['join', ticket]), 0)
-            self.assertEqual(cli.main(prefix + ['join', ticket]), 1)
-            rec = sessions.session_for(self.store, env)
-            self.assertIn(rec['agent_id'], out.getvalue())
-            self.assertEqual(cli.main(prefix + ['leave']), 0)
-            self.assertIsNone(sessions.session_for(self.store, env))
-        self.assertNotIn(ticket, out.getvalue())
-        self.assertNotIn('thread-abc', out.getvalue())
-        self.assertFalse(other.exists())
-        self.assertFalse((home / '.zcode').exists())
-        self.assertFalse(self.store.pending_wake())
-        self.assertFalse(self.store.pending_requests())
-        self.assertFalse(self.store.list_doorkeepers())
-
-
 class TestCliIsolation(unittest.TestCase):
     def test_operator_blocked_before_join(self):
         with tempfile.TemporaryDirectory() as tmp:

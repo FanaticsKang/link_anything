@@ -1,8 +1,4 @@
 """原生问答使用临时目录与独立 CLI 进程，模拟运行时身份，不调用实际模型。"""
-import json
-import os
-import subprocess
-import sys
 import tempfile
 import time
 import unittest
@@ -11,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
-from link import cli, sessions, native_ask
+from link import sessions, native_ask
 from link.ported import write_json
 from link.store import Store
 
@@ -151,42 +147,6 @@ class TestNativeAsk(unittest.TestCase):
             with self.assertRaises(ValueError):
                 native_ask.answer(self.store, self.first, q['id'], 'Do not send')
 
-    def run_cli(self, runtime, sid, *args, body=''):
-        env = os.environ.copy()
-        env.update({sessions.SESSION_ENV[runtime]: sid, 'PYTHONIOENCODING': 'cp1252'})
-        cmd = [sys.executable, '-B', cli.SELF, '--data-root', str(self.store.root), *args, '--json']
-        result = subprocess.run(cmd, input=body.encode('utf-8'), capture_output=True, cwd=self.cwd,
-                                env=env, timeout=30)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        return json.loads(result.stdout.decode('utf-8'))
-
-    def test_paired_cli(self):
-        sent = self.run_cli('codex', 'projection', 'ask', 'extrinsics', '--to', self.first,
-                            '--body', '-', '--timeout', '0', body='中文\n问题')
-        question = self.run_cli('claude', 'calibration', 'take')
-        self.assertEqual(question['body'], '中文\n问题')
-        self.run_cli('claude', 'calibration', 'answer', question['id'], '--body', '-', body='中文\n答案')
-        result = self.run_cli('codex', 'projection', 'collect', sent['ask'])
-        self.assertEqual(result['answer'], '中文\n答案')
-
-    def test_absolute_join_command(self):
-        from link import native_cli
-        self.assertIn(str(self.store.root.resolve()).replace('\\', '/'),
-                      native_cli.prefix(self.store, 'claude'))
-        self.assertIn('--data-root', native_cli.prefix(self.store, 'dsh'))
-        self.assertTrue(native_cli.prefix(self.store, 'codex').startswith('& '))
-        env = os.environ.copy()
-        env['DSH_SESSION_ID'] = 'external-test'
-        ticket = sessions.issue_join(self.store, 'p', 'dsh')
-        cmd = [sys.executable, '-B', cli.SELF, '--data-root', str(self.store.root), 'join', ticket]
-        result = subprocess.run(cmd, env=env, cwd=self.cwd, capture_output=True, timeout=30)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        text = result.stdout.decode('utf-8')
-        for command in ('discover', 'ask', 'answer', 'take', 'watch', 'collect', 'leave'):
-            self.assertIn(command, text)
-        self.assertNotIn(ticket, text)
-        self.assertNotIn('external-test', text)
-
     def test_leave_frees_claim_for_next_caller(self):
         sent = self.question()
         native_ask.take_one(self.store, self.first)
@@ -238,7 +198,7 @@ class TestNativeAsk(unittest.TestCase):
         peers.configure(self.store, 'https://example.test', 'x' * 43)
         settings = peers.config(self.store)
         peers.update(self.store, settings, 'alice', [card])
-        self.assertEqual(self.run_cli('codex', 'projection', 'discover', 'axis'), [card])
+        self.assertEqual(native_ask.discover(self.store, self.caller, 'axis'), [card])
         changed = card | {'owner_id': 'carol'}
         other = card | {'agent_id': 'other', 'capabilities': ['units']}
         peers.update(self.store, settings, 'alice', [changed, other])

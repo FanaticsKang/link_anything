@@ -98,20 +98,3 @@ def card(store, user):
         fields.update(allowed_users=users, availability='busy' if unavailable else 'ready')
         result.append(fields)
     return result
-
-
-def publish(store, agent_id: str, allowed_users: list[str]) -> str:
-    """沿用已有名片发起监听验证，验证成功前不会出现在目录中。"""
-    from link import native_wake
-
-    session = sessions.get_session(store, agent_id)
-    if not session:
-        raise ValueError('未找到待发布的会话')
-    return native_wake.publish(store, agent_id, users=allowed_users, name=session['name'],
-                               capabilities=session['capabilities'], description=session['description'])
-
-
-def unpublish(store, agent_id: str) -> None:
-    from link import native_wake
-
-    native_wake.unpublish(store, agent_id)

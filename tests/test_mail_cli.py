@@ -5,7 +5,7 @@ import unittest
 from contextlib import redirect_stdout
 from unittest.mock import patch
 
-from link import mail_store as mail, native_cli, peers
+from link import mail_store as mail, mail_cli, peers
 from tests import test_mail_store
 
 
@@ -18,7 +18,7 @@ class TestMailCli(unittest.TestCase):
     def run_mail(self, *args):
         output = io.StringIO()
         with redirect_stdout(output):
-            code = native_cli.main(['mail', *args, '--json'], self.store, self.old)
+            code = mail_cli.main([*args, '--json'], self.store, self.old)
         return code, json.loads(output.getvalue())
 
     def connect(self):
@@ -101,3 +101,21 @@ class TestMailCli(unittest.TestCase):
             self.assertEqual(self.run_mail('reply', 'first', '--body', 'x')[0], 1)
             self.assertEqual(self.run_mail('send', 'c', '--body', 'x')[0], 1)
         self.assertFalse(mail.pending(self.store))
+
+    def test_recheck_and_handover(self):
+        self.receive(self.item('one'))
+        event = self.run_mail('inbox')[1]['event']
+        with patch('link.mail_sync.check', side_effect=ValueError('revoked')):
+            self.assertEqual(self.run_mail('take', '--event', event)[0], 1)
+        self.assertEqual(mail.event(self.store, self.old), event)
+        with patch('link.mail_sync.check', return_value=event):
+            self.assertEqual(self.run_mail('take', '--event', event)[0], 0)
+        new = self.join()
+        mail.bind(self.store, self.agent, new['agent_id'])
+        self.assertEqual(self.run_mail('inbox')[0], 1)
+        self.old = new
+        handover = self.run_mail('inbox')[1]['handover']
+        self.assertTrue(handover)
+        self.assertEqual(self.run_mail('take', '--event', handover)[0], 0)
+        self.assertIsNone(self.run_mail('inbox')[1]['handover'])
+        self.assertTrue(mail.history(self.store, new)[0]['pending_reply'])

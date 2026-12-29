@@ -1,6 +1,5 @@
 """只读本地桌面会话，发现阶段仅核验索引和首条元数据。"""
 from contextlib import closing
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -163,18 +162,3 @@ def read_session(binding: dict, cache: dict, limit: int = 200) -> dict:
         status, reason = 'invalid', '记录格式不支持或会话身份不匹配'
     cache.clear()
     return dict(status=status, reason=reason, turns=[])
-
-
-def observe(server, data):
-    """旧页面迁移入口，后续随旧工作台删除。"""
-    with server.desktop_lock:
-        if 'key' not in data:
-            sessions = {hashlib.sha256(repr(row).encode()).hexdigest(): row for row in discover()}
-            server.desktop_sessions = sessions
-            return dict(sessions=[dict(key=key, **{k: v for k, v in row.items() if k != 'home'})
-                                  for key, row in sessions.items()], warnings=[])
-        result = read_session(server.desktop_sessions[data['key']], server.desktop_cache)
-        result.pop('cursor', None)
-        if data.get('version') == result.get('version'):
-            result.pop('turns', None)
-        return result

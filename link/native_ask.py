@@ -5,7 +5,7 @@ import uuid
 
 from link import peers, sessions
 from link.ask import ASK_POLL, clamp_timeout, valid_cap_name
-from link.ported import locked, now, read_json, write_json
+from link.ported import locked, now, read_json, valid_key, write_json
 from link.store import MAX_ANSWER_BODY, MAX_BODY
 
 SUMMARY_FIELDS = ('ask', 'id', 'agent_id', 'caller', 'cap', 'conversation_id', 'status',
@@ -38,9 +38,18 @@ def _private(store, caller):
         raise ValueError('A private task session is required.')
 
 
+def _listener_state(store, agent_id):
+    # 仅核验旧协议中已经签发的领取凭据，避免绕过原授权。
+    if not valid_key(agent_id):
+        raise ValueError('会话编号无效')
+    return read_json(store.root / 'native' / 'listeners' / (agent_id + '.json'), {})
+
+
 def waiting_for_watch(store, session):
-    from link import native_wake
-    return native_wake.waiting_for_watch(store, session)
+    if not session or session['runtime'] == 'codex':
+        return False
+    state = _listener_state(store, session['agent_id'])
+    return bool(state and state.get('until', 0) <= now())
 
 
 def _cards(store, caller):
@@ -182,8 +191,12 @@ def take_one(store, agent_id: str, event=None) -> dict | None:
         rec = next_pending(store, agent_id)
         if not rec:
             return None
-        from link import native_wake
-        if not native_wake.matches_question(store, agent_id, rec, event):
+        state = _listener_state(store, agent_id)
+        if not state and event is not None:
+            return None
+        if state and not (event and state.get('event') == event and state.get('sent')
+                          and state.get('question') == rec['ask']
+                          and state.get('revision') == rec['revision'] and state.get('deadline', 0) > now()):
             return None
         # 不同远端用户可以使用相同的消息编号，给本机回答命令分配独立编号。
         claim_id = uuid.uuid4().hex if rec['direction'] == 'incoming' else rec['id']

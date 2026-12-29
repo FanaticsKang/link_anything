@@ -1,4 +1,7 @@
-"""隔离两个设备的数据目录，使用回环 Center、真实路由和原生通讯命令。"""
+"""隔离设备数据，使用临时回环服务验证独立通讯协议。"""
+import contextlib
+import io
+import threading
 import json
 import os
 import secrets
@@ -10,7 +13,7 @@ import time
 import unittest
 from pathlib import Path
 
-from link import cli, mail_store as mail, mail_sync, mail_workspace, peers, sessions
+from link import mail_cli, mail_store as mail, mail_sync, peers, sessions
 from tests.test_peers import make_user
 
 
@@ -66,8 +69,17 @@ class TestMailE2e(unittest.TestCase):
 
         self.wait_for(ready, self.center)
 
-    def router(self, store):
-        return self.spawn(store.root, dict(self.env, LINK_DATA=str(store.root)), cli.SELF, 'serve')
+    def sync(self, store):
+        stop = threading.Event()
+        worker = threading.Thread(target=mail_sync.run, args=(store, stop), daemon=True)
+        worker.start()
+
+        def close():
+            stop.set()
+            worker.join(15)
+
+        self.addCleanup(close)
+        return close
 
     def device(self, name, user):
         store, agent = make_user(self.root, name)
@@ -79,16 +91,17 @@ class TestMailE2e(unittest.TestCase):
     def configure(self, store, agent, name, files):
         card = dict(agent_id=agent, name=name, visibility='protected', users=['alice'],
                     direction='both', images=False, files=files)
-        mail_workspace.handle(store, '/api/mail_configure', dict(
-            agent_id=agent, instance=mail.context(store)['instance'], confirmed=True, card=card))
+        mail.bind(store, agent, agent)
+        mail_sync.configure(store, card)
         mail_sync.publish(store)
 
     def command(self, store, *args, native_id=None, rejected=False):
-        env = dict(self.env, CODEX_THREAD_ID=native_id or 'private-' + store.root.name)
-        result = subprocess.run([sys.executable, '-B', cli.SELF, '--data-root', store.root,
-                                 'mail', *args, '--json'], cwd=store.root, env=env, capture_output=True, timeout=90)
-        self.assertEqual(result.returncode, int(rejected), (result.stdout, result.stderr))
-        return json.loads(result.stdout)
+        env = {'CODEX_THREAD_ID': native_id or 'private-' + store.root.name}
+        session = sessions.session_for(store, env)
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            code = mail_cli.main([*args, '--json'], store, session)
+        self.assertEqual(code, int(rejected), output.getvalue())
+        return json.loads(output.getvalue())
 
     def stored(self, store, mid):
         session = sessions.session_for(store, {'CODEX_THREAD_ID': 'private-' + store.root.name})
@@ -118,13 +131,13 @@ class TestMailE2e(unittest.TestCase):
         a = self.device('developer', 'alice')
         b = self.device('reviewer', reviewer)
         self.assertNotEqual(mail.device_id(a), mail.device_id(b))
-        sender = self.router(a)
+        sender = self.sync(a)
         cid = self.command(a, 'connect', 'reviewer')['connection_id']
         pr = 'fixture/demo PR #17 '
         request = self.command(a, 'send', cid, '--type', 'request', '--body', pr + 'a' * 40)
         request_id = request['message_id']
         self.stored(a, request_id)
-        self.stop(sender)
+        sender()
         self.stop(self.center)
         self.start_center()
         # 模拟接收端刚提交本地事务就退出，未向中心确认。路由重启后会再拉取同一条。
@@ -132,7 +145,7 @@ class TestMailE2e(unittest.TestCase):
         self.assertEqual(first['message_id'], request_id)
         self.assertTrue(mail.ingest(b, first))
         self.assertEqual(self.command(b, 'inbox')['items'], [])
-        self.router(b)
+        self.sync(b)
         item = self.receive(b, request_id)
         self.assertEqual(item['body'], pr + 'a' * 40)
         self.assertIsNone(self.command(b, 'inbox')['event'])
@@ -147,7 +160,7 @@ class TestMailE2e(unittest.TestCase):
         mail.bind(a, old['agent_id'], new['agent_id'])
         self.assertTrue(self.command(a, 'history', rejected=True)['error'])
         self.assertTrue(self.command(a, 'history', native_id='replacement')['items'][0]['pending_reply'])
-        self.router(a)
+        self.sync(a)
 
         def inherited():
             return self.command(a, 'inbox', native_id='replacement')['event']
@@ -182,7 +195,7 @@ class TestMailE2e(unittest.TestCase):
         other = sessions.join_session(b, ticket, {'CODEX_THREAD_ID': 'other'}, b.root)
         self.configure(b, other['agent_id'], 'other', False)
         settings = peers.config(b)
-        self.router(a)
+        self.sync(a)
         first = self.command(a, 'connect', 'reviewer')['connection_id']
         second = self.command(a, 'connect', 'other')['connection_id']
         mid = self.command(a, 'send', first, '--body', 'One')['message_id']
@@ -207,7 +220,7 @@ class TestMailE2e(unittest.TestCase):
     def test_attachment_requires_manual_restore(self):
         a = self.device('developer', 'alice')
         b = self.device('reviewer', 'bob')
-        self.router(a)
+        self.sync(a)
         cid = self.command(a, 'connect', 'reviewer')['connection_id']
         path = a.root / 'review.txt'
         path.write_bytes(b'fixture/demo PR #17')
@@ -215,15 +228,14 @@ class TestMailE2e(unittest.TestCase):
         self.stored(a, mid)
         agent, = mail_sync.state(b)['agents']
         self.configure(b, agent['agent_id'], 'reviewer', False)
-        self.router(b)
+        self.sync(b)
         self.wait_for(lambda: mail_sync.call(b, 'frozen', {})['items'])
         self.assertFalse((b.root / 'mail_in').exists())
         self.configure(b, agent['agent_id'], 'reviewer', True)
         item, = mail_sync.call(b, 'frozen', {})['items']
         self.assertEqual(item['message_id'], mid)
         self.assertFalse(self.command(b, 'inbox')['items'])
-        mail_workspace.handle(b, '/api/mail_restore', dict(
-            instance=mail.context(b)['instance'], confirmed=True, agent_id=agent['agent_id'],
+        mail_sync.call(b, 'restore', dict(
             sender=item['sender'], message_id=mid, connection_id=cid))
         attachment, = self.receive(b, mid)['attachments']
         self.assertEqual(Path(attachment['path']).read_bytes(), path.read_bytes())

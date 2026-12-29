@@ -6,12 +6,14 @@ import socket
 import uuid
 from pathlib import Path
 
-from link.adapters import SESSION_ENV
 from link.ported import locked, now, read_json, valid_key, write_json
 
 JOIN_TTL = 300
 ROLES = ('private', 'probing', 'serving', 'retiring')
 PROFILE_FIELDS = {'name', 'description', 'users', 'capabilities', 'revision', 'role'}
+
+
+SESSION_ENV = {'codex': 'CODEX_THREAD_ID', 'claude': 'CLAUDE_CODE_SESSION_ID', 'dsh': 'DSH_SESSION_ID'}
 
 
 def _state(store):

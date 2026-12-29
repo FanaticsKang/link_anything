@@ -1,19 +1,10 @@
-"""remote.py 测试：安装三步（拷代码、写 install.json、hooks on）、钩子条目的结构判定，
-与 ssh 一段（拼命令行、跑 ssh、探环境脚本、公钥部署弹窗、本机 ~/.ssh 的三个读法），
-以及对面安装（反向隧道送文件、无 Python 送便携版、install_remote／uninstall_remote）。
-配置一律用临时目录里的假 config（真实 config 内含 API 密钥，绝不读、绝不写）；ssh
-一段全部不连真机——外部进程（subprocess.run／Popen）一律 patch，会走到 ~/.ssh 的
-地方一律把 link.remote.ssh_dir patch 到临时目录（里面有密钥类文件，绝不碰）；
-FileServer 的测试只连 127.0.0.1。"""
+"""独立传输协议测试。使用模拟 SSH 和本机回环地址。"""
 import base64
-import contextlib
 import hashlib
 import io
-import json
 import re
 import socket
 import subprocess
-import sys
 import tempfile
 import unittest
 import urllib.error
@@ -22,11 +13,11 @@ import zlib
 from pathlib import Path
 from unittest import mock
 
-from link import cli, machines, remote
+from link import remote
 from link.store import Store
 # 假 ssh 与帮手从 tests/fakessh.py 来（R6：test_remote／fakessh／test_e2e 三处共用，
 # 搬过去之后行为不变）
-from tests.fakessh import PROBE_OK, FakeSsh, _FakeSsh, _decode_ps, _OPENER
+from tests.fakessh import PROBE_OK, _FakeSsh, _decode_ps, _OPENER
 
 
 class _RecordingSsh(_FakeSsh):
@@ -41,23 +32,6 @@ class _RecordingSsh(_FakeSsh):
         return super().__call__(host, port=port, key=key, command=command, **kwargs)
 
 
-class _RecordingFakeSsh(FakeSsh):
-    """同 FakeSsh（真做的那几个分支），同样把每条命令留一份。"""
-
-    def __init__(self, remote_home):
-        super().__init__(remote_home)
-        self.seen = []
-
-    def __call__(self, host, port=None, key=None, command='', **kwargs):
-        self.seen.append(command)
-        return super().__call__(host, port=port, key=key, command=command, **kwargs)
-
-# ZCode 的 hooks.events.<事件> 是「组」的数组，每组 {'hooks': [内层条目, ...]}；
-# 我们的内层条目散在组的 hooks 里，按结构认（is_ours），不看路径
-USER_HOOK = {'hooks': [{'type': 'process', 'command': 'user-tool', 'args': ['x'],
-                        'timeoutMs': 5000}]}
-
-
 class _Home(unittest.TestCase):
 
     def setUp(self):
@@ -68,116 +42,11 @@ class _Home(unittest.TestCase):
         patcher = mock.patch('link.remote.install_root', return_value=self.home)
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.cfg = self.tmp / 'config.json'
-        self.cfg.write_text(json.dumps({'apiKey': 'SECRET', 'hooks': {'events': {
-            'PreToolUse': [USER_HOOK]}}}), encoding='utf-8')
-
-    def config(self):
-        return json.loads(self.cfg.read_text(encoding='utf-8'))
-
-    def our_entries(self, event):
-        """配置里所有组中「我们的」内层条目（结构判定，跨组收集）。"""
-        return [h for g in self.config()['hooks']['events'][event]
-                for h in g.get('hooks', []) if cli.is_ours(h, event)]
-
-
-class TestInstall(_Home):
-
-    def test_hook_paths_none_without_record(self):
-        self.assertIsNone(remote.hook_paths())
-
-    def test_install_local_copies_code_writes_record_points_hooks_at_it(self):
-        rec = remote.install_local(self.cfg)
-        self.assertTrue((self.home / 'link' / 'cli.py').is_file())
-        self.assertEqual(rec['cli'], (self.home / 'link' / 'cli.py').as_posix())
-        self.assertEqual(rec['python'], Path(sys.executable).as_posix())
-        self.assertEqual(remote.hook_paths(), (rec['python'], rec['cli']))
-        entries = self.config()['hooks']['events']['PreToolUse']
-        self.assertEqual(entries, [USER_HOOK, {'hooks': [cli.hook_cmd('PreToolUse')]}])
-        self.assertEqual(entries[1]['hooks'][0]['command'], rec['python'])
-        self.assertTrue(self.cfg.with_name('config.json.link-bak').is_file())
-        self.assertNotIn('SECRET', json.dumps(rec))
-
-    def test_install_never_echoes_config(self):
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            remote.install_local(self.cfg)
-        self.assertNotIn('SECRET', out.getvalue())
-
-    def test_install_local_leaves_no_launcher(self):
-        # 唯一启动器定在检出树根（start.cmd 自钉 LINK_DATA 起本检出的托盘）：
-        # install 不再带启动器——安装根下不得长出第二份可双击的
-        remote.install_local(self.cfg)
-        self.assertFalse((self.home / 'start.cmd').exists())
-
-    def test_start_cmd_launches_native_workspace(self):
-        # 双击用 ASCII 和 CRLF。按本机环境定位解释器，优先使用仓库虚拟环境。
-        # 显式指定的数据根优先，否则落到当前用户的数据根，避免读写仓库目录。
-        raw = (Path(remote.__file__).resolve().parent.parent / 'start.cmd').read_bytes()
-        self.assertTrue(raw.isascii(), raw)
-        self.assertNotIn(b'\n', raw.replace(b'\r\n', b''))
-        self.assertEqual(raw.decode('ascii').splitlines(), [
-            '@echo off',
-            'setlocal',
-            'cd /d "%~dp0"',
-            r'if not defined LINK_DATA set "LINK_DATA=%USERPROFILE%\.link_anything\data"',
-            'set "LINK_WORKSPACE=1"',
-            'set "PYTHONUTF8=1"',
-            r'if exist "%~dp0.venv\Scripts\pythonw.exe" (',
-            r'    start "" "%~dp0.venv\Scripts\pythonw.exe" "%~dp0link\cli.py" tray',
-            ') else (',
-            r'    start "" pyw.exe -3.12 "%~dp0link\cli.py" tray',
-            ')'])
-
-
-class TestIsOurs(_Home):
-
-    def test_structural_match_ignores_paths(self):
-        legacy = {'type': 'process', 'command': 'C:/old/python.exe',
-                  'args': ['C:/old/link/cli.py', 'hook', 'PreToolUse'], 'timeoutMs': 10000}
-        self.assertTrue(cli.is_ours(legacy, 'PreToolUse'))
-        self.assertFalse(cli.is_ours(legacy, 'UserPromptSubmit'))
-        self.assertFalse(cli.is_ours(USER_HOOK, 'PreToolUse'))   # 组对象没有 type 键
-        self.assertFalse(cli.is_ours('hook', 'PreToolUse'))
-
-    def test_hooks_on_replaces_legacy_and_off_removes_any_path(self):
-        legacy = {'hooks': [{'type': 'process', 'command': 'C:/old/python.exe',
-                             'args': ['C:/old/link/cli.py', 'hook', 'PreToolUse'],
-                             'timeoutMs': 10000}]}
-        cfg = self.config()
-        cfg['hooks']['events']['PreToolUse'].insert(0, legacy)
-        self.cfg.write_text(json.dumps(cfg), encoding='utf-8')
-        with mock.patch('link.remote.hook_paths', return_value=('py', 'C:/new/cli.py')):
-            cli.hooks_on(self.cfg)
-            self.assertEqual(self.our_entries('PreToolUse'),
-                             [{'type': 'process', 'command': 'py',
-                               'args': ['C:/new/cli.py', 'hook', 'PreToolUse'],
-                               'timeoutMs': 10000}])
-            # 旧条目留在原组原位（组 0 的 hooks 里原地换成新的），不是另追一个组
-            wanted = {'type': 'process', 'command': 'py',
-                      'args': ['C:/new/cli.py', 'hook', 'PreToolUse'], 'timeoutMs': 10000}
-            self.assertEqual(self.config()['hooks']['events']['PreToolUse'][0]['hooks'], [wanted])
-            # 混装组：同一组的 hooks 里既有用户条目又有我们的旧条目——off 后组还在，
-            # 只剩用户条目
-            cfg = self.config()
-            cfg['hooks']['events']['PreToolUse'].append(
-                {'hooks': [USER_HOOK['hooks'][0], legacy['hooks'][0]]})
-            self.cfg.write_text(json.dumps(cfg), encoding='utf-8')
-            cli.hooks_off(self.cfg)
-            self.assertEqual(self.config()['hooks']['events']['PreToolUse'],
-                             [USER_HOOK, {'hooks': [USER_HOOK['hooks'][0]]}])
-
-    def test_hooks_on_without_record_errors(self):
-        with self.assertRaises(RuntimeError):
-            cli.hooks_on(self.cfg)
-        self.assertIn('apiKey', self.config())  # 没写坏
-
-
 class TestSsh(unittest.TestCase):
 
     def test_quote_cmd_quotes_paths_but_never_wraps_the_whole(self):
-        self.assertEqual(remote.quote_cmd(['C:/Program Files/py.exe', 'C:/x/cli.py', 'hooks', 'on']),
-                         '"C:/Program Files/py.exe" "C:/x/cli.py" hooks on')
+        self.assertEqual(remote.quote_cmd(['C:/Program Files/py.exe', 'C:/x/cli.py', 'sync-probe']),
+                         '"C:/Program Files/py.exe" "C:/x/cli.py" sync-probe')
         self.assertEqual(remote.quote_cmd(['C:\\py\\python.exe', '-c', 'print(12345)']),
                          '"C:\\py\\python.exe" -c "print(12345)"')
         self.assertEqual(remote.quote_cmd(['echo', 'LINK_OK']), 'echo LINK_OK')
@@ -763,25 +632,11 @@ class TestEnsurePython(_Home):
                     remote.ensure_python(self.store, 'OFFICE-PC', host='h', info=info)
 
 
-class TestInstallRemote(_Home):
-    """对面安装与卸载：install_remote 的完整序列（探 → 送便携版 → 取代码包 → 解 →
-    两份 JSON → hooks on → sync-probe → ready）与机器记录的落字段。"""
-
-    def setUp(self):
-        super().setUp()
-        self.store = Store(self.tmp / 'data')
-        patcher = mock.patch('link.ops.this_machine', return_value='ZHUANZ')
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
-    def _patched(self, fake):
-        return (mock.patch('link.remote.run_ssh', fake),
-                mock.patch('link.remote.run_tunnel_ssh', fake))
-
+class TestTransferPackage(_Home):
     def test_zip_has_code_but_no_bytecode(self):
         names = zipfile.ZipFile(io.BytesIO(remote.zip_link_dir())).namelist()
         self.assertIn('link/cli.py', names)
-        self.assertIn('link/static/index.html', names)
+        self.assertIn('link/static/workspace.html', names)
         self.assertFalse([n for n in names if '__pycache__' in n or n.endswith('.pyc')])
         # 两次打包字节一致（条目时间戳固定）：对面的哈希核对才立得住
         self.assertEqual(remote.zip_link_dir(), remote.zip_link_dir())
@@ -805,34 +660,6 @@ class TestInstallRemote(_Home):
             with self.assertRaises(AssertionError):
                 fake('h', command=cmd)
 
-    def test_fetch_file_gets_python_for_code_but_not_for_portable(self):
-        # 送代码包时 ensure_python 已保证有 Python → fetch_file 带 python=；送便携版
-        # Python 包本身时对面还没有 Python → 不带（走 curl 那条）
-        machines.new_machine_record(self.store, 'OFFICE-PC', 'kang@office-pc')
-        blob = b'fake embed zip bytes'
-        vendor = self.home / 'vendor'
-        vendor.mkdir(parents=True)
-        (vendor / remote.BUNDLED_PYTHON['file']).write_bytes(blob)
-        info = dict(remote.parse_probe(PROBE_OK), python='')
-        calls = []
-
-        def rec(*args, **kwargs):
-            calls.append(kwargs.get('python'))
-            return 20001
-
-        fake = _FakeSsh()
-        with mock.patch.dict(remote.BUNDLED_PYTHON,
-                             {'sha256': hashlib.sha256(blob).hexdigest()}), \
-                mock.patch('link.remote.fetch_file', side_effect=rec), \
-                mock.patch('link.remote.run_ssh', fake), \
-                mock.patch('link.remote.run_tunnel_ssh', fake):
-            rec_result = remote.install_remote(self.store, 'OFFICE-PC',
-                                               host='kang@office-pc', info=info)
-        self.assertEqual(calls, [None, 'C:/Users/kang/.link_anything/python/python.exe'])
-        self.assertEqual((rec_result['python'], rec_result['python_version'],
-                          rec_result['phase']),
-                         ('C:/Users/kang/.link_anything/python/python.exe', '3.12', 'ready'))
-
     def test_sync_command(self):
         self.assertEqual(remote.sync_command('C:/py/python.exe', 'C:/l/cli.py', 'OFFICE-PC'),
                          '"C:/py/python.exe" "C:/l/cli.py" sync --machine OFFICE-PC')
@@ -846,127 +673,6 @@ class TestInstallRemote(_Home):
         self.assertEqual(remote.sync_command('C:/py/python.exe', 'C:/l/cli.py', 'OFFICE-PC', url),
                          base + ' --url ' + url)
 
-    def test_install_escapes_an_apostrophe_user_dir(self):
-        # F2：O'Brien 这样的用户目录走一遍完整安装——解包脚本解码后单引号写成了两个，
-        # 代码真的解到那个目录里（FakeSsh 的解包按转义还原后的路径解）
-        home = self.tmp / "O'Brien"
-        fake = _RecordingFakeSsh(home)
-        store = Store(self.tmp / 'data-obrien')
-        machines.new_machine_record(store, 'OFFICE-PC', 'kang@office-pc')
-        up = home.as_posix()
-        # _Home 夹具把 install_root patch 到它自己的 home——hooks on 真跑时要在 O'Brien
-        # 那份安装里找 install.json，这里指回去
-        with mock.patch('link.remote.run_ssh', fake), \
-                mock.patch('link.remote.run_tunnel_ssh', fake), \
-                mock.patch('link.remote.install_root', return_value=home / '.link_anything'):
-            remote.install_remote(store, 'OFFICE-PC')
-        scripts = [_decode_ps(c) for c in fake.seen if 'EncodedCommand' in c]
-        [unzip] = [s for s in scripts if 'LINK_UNZIP_OK' in s]
-        self.assertIn("-LiteralPath '" + up.replace("'", "''")
-                      + "/.link_anything/link-code.zip'", unzip)
-        self.assertIn("-DestinationPath '" + up.replace("'", "''")
-                      + "/.link_anything'", unzip)
-        self.assertTrue((home / '.link_anything' / 'link' / 'cli.py').is_file())
-        self.assertEqual(machines.get_machine(store, 'OFFICE-PC')['phase'], 'ready')
-
-    def test_probe_without_computer_line_is_an_ssh_error(self):
-        # F3-4：探测输出被截断缺 computer 行——KeyError 会绕过 SshError 的落点、
-        # 从流程线程裸抛；改成 .get，缺了抛 SshError
-        machines.new_machine_record(self.store, 'OFFICE-PC', 'kang@office-pc')
-        info = dict(remote.parse_probe(PROBE_OK))
-        del info['computer']
-        with self.assertRaisesRegex(remote.SshError, '探测输出里没有对面的计算机名'):
-            remote.install_remote(self.store, 'OFFICE-PC', info=info)
-
-    def test_install_sequence_and_record(self):
-        machines.new_machine_record(self.store, 'OFFICE-PC', 'kang@office-pc')
-        fake = _FakeSsh()
-        rs, rt = self._patched(fake)
-        with rs, rt:
-            rec = remote.install_remote(self.store, 'OFFICE-PC')
-        self.assertEqual([c[0] for c in fake.calls],
-                         ['probe', 'fetch', 'unzip', 'json', 'json', 'hooks on', 'sync-probe'])
-        # fetch 那步真从 FileServer 取回了整份代码包（字节级一致）
-        self.assertEqual(fake.fetched[0][1], remote.zip_link_dir())
-        self.assertEqual((rec['python'], rec['cli'], rec['config'], rec['python_version']),
-                         ('C:/py/python.exe', 'C:/Users/kang/.link_anything/link/cli.py',
-                          'C:/Users/kang/.zcode/cli/config.json', '3.12.9'))
-        self.assertEqual((rec['hooks_installed'], rec['phase']), (True, 'ready'))
-        scripts = [c[1] for c in fake.calls if c[0] == 'json']
-        self.assertIn('install.json', scripts[0])
-        self.assertIn('C:/py/python.exe', scripts[0])
-        self.assertIn('link/cli.py', scripts[0])
-        self.assertIn('machine.json', scripts[1])
-        self.assertIn('OFFICE-PC', scripts[1])
-
-    def test_install_stops_at_hooks_failure(self):
-        machines.new_machine_record(self.store, 'OFFICE-PC', 'kang@office-pc')
-        fake = _FakeSsh(hooks_rc=1)
-        rs, rt = self._patched(fake)
-        with rs, rt:
-            with self.assertRaisesRegex(remote.SshError, '对面装钩子失败：boom'):
-                remote.install_remote(self.store, 'OFFICE-PC')
-        self.assertEqual([c[0] for c in fake.calls][-1], 'hooks on')
-        self.assertEqual(machines.get_machine(self.store, 'OFFICE-PC')['phase'], 'deploying')
-
-    def test_install_stops_when_install_json_write_fails(self):
-        # 真机钉子：写完没打印 LINK_JSON_OK 就是失败（第一个 json＝install.json）
-        machines.new_machine_record(self.store, 'OFFICE-PC', 'kang@office-pc')
-        fake = _FakeSsh(json_ok=False)
-        rs, rt = self._patched(fake)
-        with rs, rt:
-            with self.assertRaisesRegex(remote.SshError, '对面写 install.json 失败'):
-                remote.install_remote(self.store, 'OFFICE-PC')
-        self.assertEqual([c[0] for c in fake.calls], ['probe', 'fetch', 'unzip', 'json'])
-
-    def test_install_stops_when_machine_json_write_fails(self):
-        # 第二个 json＝data/machine.json：回执缺失同样抛，序列停在第二个 json
-        machines.new_machine_record(self.store, 'OFFICE-PC', 'kang@office-pc')
-        fake = _FakeSsh(machine_json_ok=False)
-        rs, rt = self._patched(fake)
-        with rs, rt:
-            with self.assertRaisesRegex(remote.SshError, '对面写 machine.json 失败'):
-                remote.install_remote(self.store, 'OFFICE-PC')
-        self.assertEqual([c[0] for c in fake.calls],
-                         ['probe', 'fetch', 'unzip', 'json', 'json'])
-        self.assertEqual(machines.get_machine(self.store, 'OFFICE-PC')['phase'], 'deploying')
-
-    def test_install_rejects_mismatched_echo(self):
-        machines.new_machine_record(self.store, 'OFFICE-PC', 'kang@office-pc')
-        fake = _FakeSsh(probe_out=PROBE_OK.replace('OFFICE-PC', 'OTHER-PC'))
-        rs, rt = self._patched(fake)
-        with rs, rt:
-            with self.assertRaisesRegex(remote.SshError, '机器名与预期不一致'):
-                remote.install_remote(self.store, 'OFFICE-PC')
-        self.assertEqual([c[0] for c in fake.calls], ['probe'])
-
-    def test_install_rejects_center_name_clash(self):
-        machines.new_machine_record(self.store, 'OFFICE-PC', 'kang@office-pc')
-        patcher = mock.patch('link.ops.this_machine', return_value='OFFICE-PC')
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        fake = _FakeSsh()
-        rs, rt = self._patched(fake)
-        with rs, rt:
-            with self.assertRaisesRegex(remote.SshError, '已有同名机器'):
-                remote.install_remote(self.store, 'OFFICE-PC')
-        self.assertEqual([c[0] for c in fake.calls], ['probe'])
-
-    def test_uninstall(self):
-        machines.new_machine_record(self.store, 'OFFICE-PC', 'kang@office-pc')
-        machines.update_machine(self.store, 'OFFICE-PC', python='C:/py/python.exe',
-                                cli='C:/l/cli.py')
-        fake = _FakeSsh()
-        with mock.patch('link.remote.run_ssh', fake):
-            self.assertTrue(remote.uninstall_remote(self.store, 'OFFICE-PC'))
-        self.assertEqual(fake.calls, [('hooks off', None)])
-        # quote_cmd（Task 5b 后不再整体包一层）：各段自己带引号，命令词裸放
-        self.assertEqual(fake.command, '"C:/py/python.exe" "C:/l/cli.py" hooks off')
-
-    def test_uninstall_without_install_info_errors(self):
-        machines.new_machine_record(self.store, 'HOME-PC', 'kang@home')
-        with self.assertRaisesRegex(remote.SshError, '还没有安装信息'):
-            remote.uninstall_remote(self.store, 'HOME-PC')
 
     def test_ps_write_json_shape(self):
         cmd = remote.ps_write_json(str(self.tmp / 'x' / 'y.json'), '{"a": "中文 it\'s"}')
@@ -1009,15 +715,6 @@ class TestPosix(_Home):
                                        'a' * 64, 'http://x/y', style='posix')
         self.assertTrue(cmd.startswith("/usr/bin/python3 '/root/a b/cli.py' blob-send "))
 
-    def test_uninstall_posix_uses_sh_quoting(self):
-        machines.new_machine_record(self.store, '171docker', 'triton-docker')
-        machines.update_machine(self.store, '171docker', python='/usr/bin/python3',
-                                cli='/root/a b/cli.py', kind='source')
-        fake = _FakeSsh()
-        with mock.patch('link.remote.run_ssh', fake):
-            self.assertTrue(remote.uninstall_remote(self.store, '171docker'))
-        self.assertEqual(fake.command, "/usr/bin/python3 '/root/a b/cli.py' hooks off")
-
     def test_posix_probe_ok(self):
         with mock.patch.object(remote, 'run_ssh',
                                return_value=(0, '\n'.join(PROBE_POSIX), '')) as rs:
@@ -1057,91 +754,3 @@ class TestPosix(_Home):
         self.assertIn('link/cli.py', names)
         self.assertTrue(all(n.startswith('link/') for n in names))
         self.assertFalse(any('__pycache__' in n or n.endswith('.pyc') for n in names))
-
-    def test_install_remote_posix_sequence(self):
-        machines.new_machine_record(self.store, '171docker', 'triton-docker')
-        seen = []
-
-        def fake_run(host, port, key, command, stdin=None, timeout=20.0):
-            seen.append((command, stdin))
-            if command.endswith('sync-probe'):
-                return (0, 'LINK_SYNC_PROBE machine=171docker python=3.10', '')
-            return (0, '', '')
-
-        info = dict(zip(('os', 'user', 'home', 'python', 'pyver', 'config', 'server', 'host'),
-                        ('Linux', 'root', '/root', '/usr/bin/python3', '3.10.18',
-                         '/root/.zcode/cli/config.json', '/root/.zcode/server', '6cc3b9a62a0b')))
-        with mock.patch.object(remote, 'run_ssh', side_effect=fake_run):
-            rec = remote.install_remote_posix(self.store, '171docker', info=info)
-        self.assertEqual(rec['phase'], 'ready')
-        self.assertTrue(rec['hooks_installed'])
-        self.assertEqual((rec['python'], rec['cli'], rec['config']),
-                         ('/usr/bin/python3', '/root/.link_anything/link/cli.py',
-                          '/root/.zcode/cli/config.json'))
-        self.assertEqual((rec['computer'], rec['python_version']),
-                         ('6cc3b9a62a0b', '3.10.18'))
-        cmds = [c for c, _s in seen]
-        self.assertTrue(cmds[0].startswith('mkdir -p /root/.link_anything'))
-        self.assertIn('tar -C /root/.link_anything -xf -', cmds[1])
-        self.assertIsInstance(seen[1][1], bytes)
-        install = [s for c, s in seen if '/root/.link_anything/install.json' in c][0]
-        self.assertEqual(json.loads(install)['python'], '/usr/bin/python3')
-        mj = [s for c, s in seen if '/root/.link_anything/data/machine.json' in c][0]
-        self.assertEqual(json.loads(mj)['kind'], 'source')
-        self.assertEqual(json.loads(mj)['machine'], '171docker')
-        self.assertIn('hooks on', cmds[-2])
-        self.assertIn('sync-probe', cmds[-1])
-
-    def test_install_remote_posix_rejects_empty_home(self):
-        machines.new_machine_record(self.store, '171docker', 'triton-docker')
-        info = {'os': 'Linux', 'user': 'root', 'home': '', 'python': '/usr/bin/python3',
-                'pyver': '3.10.18', 'config': '/root/.zcode/cli/config.json',
-                'server': '/root/.zcode/server', 'host': 'h'}
-        with mock.patch.object(remote, 'run_ssh') as rs:
-            with self.assertRaisesRegex(remote.SshError, r'\$HOME'):
-                remote.install_remote_posix(self.store, '171docker', info=info)
-        rs.assert_not_called()
-
-    def test_install_remote_posix_failures(self):
-        machines.new_machine_record(self.store, '171docker', 'triton-docker')
-        info = {'os': 'Linux', 'user': 'root', 'home': '/root', 'python': '/usr/bin/python3',
-                'pyver': '3.10.18', 'config': '/root/.zcode/cli/config.json',
-                'server': '/root/.zcode/server', 'host': 'h'}
-
-        # (a) mkdir 成功后 tar 失败
-        def fail_tar(host, port, key, command, stdin=None, timeout=20.0):
-            if command.startswith('mkdir -p '):
-                return (0, '', '')
-            return (1, '', 'disk full')
-        with mock.patch.object(remote, 'run_ssh', side_effect=fail_tar):
-            with self.assertRaisesRegex(remote.SshError, '代码包'):
-                remote.install_remote_posix(self.store, '171docker', info=info)
-
-        # (b) mkdir 与 tar 成功后写 install.json 失败
-        def fail_json(host, port, key, command, stdin=None, timeout=20.0):
-            if 'install.json' in command:
-                return (1, '', 'read-only file system')
-            return (0, '', '')
-        with mock.patch.object(remote, 'run_ssh', side_effect=fail_json):
-            with self.assertRaisesRegex(remote.SshError, 'install.json'):
-                remote.install_remote_posix(self.store, '171docker', info=info)
-
-        # (c) 装钩子失败
-        def fail_hooks(host, port, key, command, stdin=None, timeout=20.0):
-            if 'hooks on' in command:
-                return (1, '', 'no config')
-            if 'sync-probe' in command:
-                return (0, 'LINK_SYNC_PROBE machine=WRONG python=3.10', '')
-            return (0, '', '')
-        with mock.patch.object(remote, 'run_ssh', side_effect=fail_hooks):
-            with self.assertRaisesRegex(remote.SshError, '钩子'):
-                remote.install_remote_posix(self.store, '171docker', info=info)
-
-        # (d) 其余都成功、sync-probe 回的机器前缀不对
-        def wrong_probe(host, port, key, command, stdin=None, timeout=20.0):
-            if 'sync-probe' in command:
-                return (0, 'LINK_SYNC_PROBE machine=WRONG python=3.10', '')
-            return (0, '', '')
-        with mock.patch.object(remote, 'run_ssh', side_effect=wrong_probe):
-            with self.assertRaisesRegex(remote.SshError, '自检'):
-                remote.install_remote_posix(self.store, '171docker', info=info)

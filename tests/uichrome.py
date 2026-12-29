@@ -17,7 +17,6 @@ import urllib.request
 from pathlib import Path
 
 from link import ui
-from link.store import Store
 from tests import cdp
 
 
@@ -81,7 +80,6 @@ TOKEN = 'tok-page'
 # 页面拆分（2026-12-03）后脚本走 /static/ 外部文件异步加载：导航返回时脚本可能还没执行，原来的
 # "!#list.hidden" 会在脚本执行前瞬间为真（标记本来不带 hidden，首渲染才藏）。真等两件事：脚本执行完
 # （poll 已定义）、第一份快照到手（state 非空——取到后左栏才显示）
-READY = "typeof poll === 'function' && state !== null"
 
 
 @unittest.skipUnless(CHROME, '本机找不到 Chrome，跳过页面行为测试')
@@ -122,37 +120,19 @@ class UiChromeCase(unittest.TestCase):
         shutil.rmtree(cls.user_data_dir, ignore_errors=True)
 
     def start_ui(self):
-        """起界面服务：临时数据根、随机端口。self.store 是它的 Store，测试往里造数据。"""
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
-        self.store = Store(Path(self._tmp.name))
         self.server = ui.make_server(self._tmp.name, token=TOKEN, port=0)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 
-    def open_ui(self):
-        """把 Chrome 的标签导航到界面地址，等第一份快照上屏。之后用 self.js 取 DOM、self.click 点。"""
-        self.page = cdp.CDPPage(cdp.find_page(self.port, '', timeout=10.0), timeout=10.0)
-        self.addCleanup(self.page.close)
-        self.page.send('Page.navigate', {'url': self.server.url})
-        self.wait(READY)
-
     def js(self, expr):
         return self.page.evaluate(expr)
-
-    def texts(self, selector):
-        """页面里一组元素的文字。"""
-        return self.js('[...document.querySelectorAll(%s)].map((n) => n.textContent)' % json.dumps(selector))
 
     def click(self, selector):
         """点页面里的一个元素（按 id 或选择器）。"""
         self.page.evaluate('document.querySelector(%s).click()' % json.dumps(selector))
-
-    def click_modal_button(self, label):
-        """点弹层里文字是 label 的按钮。"""
-        self.js("[...document.querySelectorAll('#modal button')]"
-                ".find((b) => b.textContent === %s).click()" % json.dumps(label))
 
     def wait(self, cond, timeout=10.0):
         """等页面里的 JS 表达式为真；导航换执行上下文的窗口期会抛 CDPError，稍后重试。"""

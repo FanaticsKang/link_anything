@@ -13,7 +13,7 @@ def _parse(argv):
     parser.add_argument('--json', action='store_true')
     commands = parser.add_subparsers(dest='command', required=True)
     for command in ('contacts', 'connect', 'connections', 'disconnect', 'send', 'reply', 'inbox', 'history',
-                    'take', 'watch'):
+                    'take'):
         sub = commands.add_parser(command, allow_abbrev=False)
         sub.add_argument('--json', action='store_true', default=argparse.SUPPRESS)
         if command in ('connect', 'disconnect', 'send', 'reply'):
@@ -30,9 +30,6 @@ def _parse(argv):
             sub.add_argument('--before', type=int)
         if command == 'take':
             sub.add_argument('--event', required=True)
-        if command == 'watch':
-            sub.add_argument('--once', action='store_true')
-            sub.add_argument('--timeout', type=float, default=1200)
     return parser.parse_args(argv)
 
 
@@ -79,6 +76,41 @@ def _send(store, session, agent, args):
     return dict(message_id=message_id, conversation_id=item['conversation_id'], status='pending')
 
 
+def _notice(db, store, session):
+    mail._scope(db, store)
+    owner = mail.bound_identity(db, session['agent_id'])
+    key = (owner['agent_id'], owner['binding_version'])
+    db.execute('INSERT OR IGNORE INTO mail_notices(agent_id,version) VALUES(?,?)', key)
+    row = db.execute('SELECT * FROM mail_notices WHERE agent_id=? AND version=?', key).fetchone()
+    if not row:
+        raise ValueError('Mail binding changed.')
+    return row
+
+
+def handover(store, session):
+    with mail.transaction(store) as db:
+        row = _notice(db, store, session)
+        if not row['handover']:
+            return None
+        if mail.needs_handover(db, session['agent_id']):
+            return row['handover']
+        db.execute('UPDATE mail_notices SET handover=NULL WHERE agent_id=?', (row['agent_id'],))
+        return None
+
+
+def take(store, session, event):
+    if event and event.startswith('h'):
+        with mail.transaction(store) as db:
+            row = _notice(db, store, session)
+            if row['handover'] != event:
+                raise ValueError('Invalid handover.')
+            db.execute('UPDATE mail_notices SET handover=NULL WHERE agent_id=?', (row['agent_id'],))
+            return []
+    if not event or mail_sync.check(store, session) != event:
+        raise ValueError('Invalid mail event.')
+    return mail.take(store, session, event)
+
+
 def _run(args, store, session):
     owner = mail.identity(store, session)
     agent = dict(agent_id=owner['agent_id'])
@@ -86,12 +118,10 @@ def _run(args, store, session):
     if command == 'history':
         return local_items(store, mail.history(store, session, args.conversation, args.before))
     if command == 'inbox':
-        from link import mail_wake
         return {'items': mail.inbox(store, session), 'event': mail.event(store, session),
-                'handover': mail_wake.handover(store, session), 'state': mail_wake.status(store, session)}
+                'handover': handover(store, session)}
     if command == 'take':
-        from link import mail_wake
-        items = mail_wake.take(store, session, args.event)
+        items = take(store, session, args.event)
         if not items:
             return {'handover': 'Check history and verify prior actions before continuing pending requests.'}
         return local_items(store, items)
@@ -121,12 +151,6 @@ def _run(args, store, session):
 def main(argv, store, session):
     args = _parse(argv)
     try:
-        if args.command == 'watch':
-            from link import mail_wake
-            event = mail_wake.watch(store, session, args.timeout)
-            if event:
-                print(event)
-            return 0
         result = _run(args, store, session)
     except (ValueError, OSError, http.client.HTTPException) as exc:
         print(json.dumps({'error': str(exc)}))
