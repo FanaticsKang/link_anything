@@ -53,7 +53,7 @@ input::placeholder { color: var(--sub); }
 .down { margin-left: auto; }
 [aria-expanded=false] .down { transform: rotate(-90deg); }
 .session { color: var(--text); }
-#sessions span, #project, h1, #status, .session small { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+#sessions span, #project, #identity, #status, .session small { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
 .session small { margin-left: auto; flex: none; max-width: 33%; color: var(--sub); font-size: 11px; font-weight: 400; }
 footer { padding: 13px 9px; color: var(--sub); border-top: 1px solid var(--line); font-size: 12px; }
 footer b { color: var(--text); font-variant-numeric: tabular-nums; }
@@ -66,8 +66,8 @@ main { flex: 1; }
 header { height: 48px; flex: none; padding: 0 16px 0 24px; border-bottom: 1px solid var(--line); }
 #heading { min-width: 0; flex: 1; }
 #project { max-width: 30%; color: var(--sub); font: 13px Consolas, monospace; }
-h1 { margin: 0; font-size: 14px; font-weight: 600; }
-h1::before { content: "/"; color: var(--sub); margin-right: 10px; font-weight: 400; }
+#identity { margin: 0; font-size: 14px; font-weight: 600; }
+#identity::before { content: "/"; color: var(--sub); margin-right: 10px; font-weight: 400; }
 #status { margin-left: auto; color: var(--sub); font-size: 12px; max-width: 33%; flex: none; }
 #summary { height: 39px; flex: none; gap: 20px; padding: 0 26px; background: var(--side); border-bottom: 1px solid var(--line); color: var(--sub); font-size: 12px; }
 #summary b { color: var(--accent); line-height: 37px; border-bottom: 2px solid; }

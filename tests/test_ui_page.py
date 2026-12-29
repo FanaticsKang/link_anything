@@ -88,7 +88,9 @@ class PageTest(DesktopFiles, UiChromeCase):
 
     def test_markdown(self):
         self.codex()
-        answer = """## 部署 DeepSeek V4.1 Flash 需要多少内存？
+        answer = """# 本地部署大语言模型时如何估算内存、显存及固态硬盘的容量需求
+
+## 部署 DeepSeek V4.1 Flash 需要多少内存？
 
 | 部分 | 大小 | 放在哪里 |
 | --- | ---: | --- |
@@ -139,6 +141,12 @@ def example():
         self.assertTrue(self.js("performance.getEntriesByType('resource').every(x => new URL(x.name).origin === location.origin)"))
         self.assertAlmostEqual(self.js('feed.scrollHeight - feed.clientHeight - feed.scrollTop'), 0, delta=1)
         self.viewport(390)
+        self.assertEqual(self.js("""(() => {
+            const title = feed.querySelector('h1');
+            return [getComputedStyle(title, '::before').content,
+                    title.offsetHeight > parseFloat(getComputedStyle(title).lineHeight) * 1.5,
+                    title.scrollWidth <= title.clientWidth];
+        })()"""), ['none', True, True])
         self.assertEqual(self.js('feed.scrollWidth'), self.js('feed.clientWidth'))
         self.assertTrue(self.js("""[feed.querySelector('table').parentElement, feed.querySelectorAll('pre')[2]]
             .every(n => n.scrollWidth > n.clientWidth && getComputedStyle(n).overflowX === 'auto')"""))
