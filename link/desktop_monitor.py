@@ -10,6 +10,8 @@ from link import desktop_observer
 
 INTERVAL = 1
 RETRY_INTERVAL = 10
+NATIVE_FIELDS = ('status', 'reason', 'updated', 'version', 'cursor', 'task', 'inputs',
+                 'replies', 'turns', 'archived', 'native_title', 'title_stale')
 
 
 def _identity(row):
@@ -17,7 +19,9 @@ def _identity(row):
 
 
 def _public(row):
-    return {key: value for key, value in row.items() if key not in ('home', 'turns', 'cursor')}
+    result = {key: value for key, value in row.items() if key not in ('home', 'turns', 'cursor')}
+    result['display_name'] = row['custom_name'] or row['native_title'] or f"会话 {row['number']}"
+    return result
 
 
 class DesktopMonitor:
@@ -26,6 +30,8 @@ class DesktopMonitor:
         self.lock = Lock()
         self.db = None
         self.candidates = {}
+        self.identities = {}
+        self.next_number = 1
         self.rows = {}
         self.stops = {}
         self.workers = set()
@@ -38,19 +44,34 @@ class DesktopMonitor:
             db = sqlite3.connect(self.path, check_same_thread=False)
             db.row_factory = sqlite3.Row
             try:
+                # 显式开启事务，让建表、加列和补号能一起回滚。
+                db.execute('BEGIN IMMEDIATE')
                 db.execute("""CREATE TABLE IF NOT EXISTS sessions (
                     key TEXT PRIMARY KEY, runtime TEXT NOT NULL, home TEXT NOT NULL,
                     sid TEXT NOT NULL, root TEXT NOT NULL, updated REAL, archived INTEGER,
                     inputs INTEGER DEFAULT 0, replies INTEGER DEFAULT 0, status TEXT, task TEXT,
                     file_id TEXT, offset INTEGER, witness TEXT, UNIQUE(runtime, home, sid))""")
-                saved = db.execute("""SELECT key, runtime, home, sid, root, updated,
-                                   archived, inputs, replies FROM sessions""").fetchall()
+                columns = {row['name'] for row in db.execute('PRAGMA table_info(sessions)')}
+                if 'custom_name' not in columns:
+                    db.execute('ALTER TABLE sessions ADD COLUMN custom_name TEXT')
+                if 'number' not in columns:
+                    db.execute("""ALTER TABLE sessions ADD COLUMN number INTEGER NOT NULL DEFAULT 1
+                                  CHECK(typeof(number)='integer' AND number>0)""")
+                    keys = db.execute('SELECT key FROM sessions ORDER BY key').fetchall()
+                    db.executemany('UPDATE sessions SET number=? WHERE key=?',
+                                   enumerate((row['key'] for row in keys), 1))
+                db.execute('CREATE UNIQUE INDEX IF NOT EXISTS session_number ON sessions(number)')
+                saved = db.execute("""SELECT key, runtime, home, sid, root, updated, archived,
+                                   inputs, replies, number, custom_name FROM sessions""").fetchall()
+                db.commit()
             except Exception:
                 db.close()
                 raise
             self.db = db
+            self.next_number = max((row['number'] for row in saved), default=0) + 1
             for row in saved:
-                self._watch(dict(row))
+                self.identities[_identity(row)] = row['key'], row['number']
+                self._watch(dict(row, native_title=None, title_stale=False))
 
     def close(self):
         with self.lock:
@@ -61,6 +82,7 @@ class DesktopMonitor:
             self.stops.clear()
             self.rows.clear()
             self.candidates.clear()
+            self.identities.clear()
             self.db.close()
             self.db = None
             workers = list(self.workers)
@@ -74,11 +96,20 @@ class DesktopMonitor:
         with self.lock:
             if self.db is None:
                 raise RuntimeError('Monitor closed')
-            keys = {_identity(row): key for key, row in {**self.candidates, **self.rows}.items()}
             self.candidates.clear()
             for row in candidates:
-                key = keys.setdefault(_identity(row), uuid4().hex)
-                self.candidates[key] = dict(row, key=key, home=os.path.normcase(row['home']))
+                identity = _identity(row)
+                if identity not in self.identities:
+                    self.identities[identity] = uuid4().hex, self.next_number
+                    self.next_number += 1
+                key, number = self.identities[identity]
+                bound = self.rows.get(key)
+                candidate = dict(row, key=key, home=identity[1], number=number, custom_name=None)
+                if bound:
+                    candidate['custom_name'] = bound['custom_name']
+                    if bound['status'] != 'waiting':
+                        candidate.update(native_title=bound['native_title'], title_stale=bound['title_stale'])
+                self.candidates[key] = candidate
             return [_public(row) for row in self.candidates.values()]
 
     def add(self, key):
@@ -87,10 +118,23 @@ class DesktopMonitor:
                 return _public(self.rows[key])
             row = self.candidates[key]
             with self.db:
-                self.db.execute("""INSERT INTO sessions (key, runtime, home, sid, root, updated, archived)
-                                VALUES (:key, :runtime, :home, :sid, :root, :updated, :archived)""", row)
+                self.db.execute("""INSERT INTO sessions (key, runtime, home, sid, root, updated, archived, number)
+                                VALUES (:key, :runtime, :home, :sid, :root, :updated, :archived, :number)""", row)
             self._watch(dict(row, inputs=0, replies=0))
             return _public(self.rows[key])
+
+    def rename(self, key, name):
+        if not isinstance(name, str) or ''.join(name.splitlines()) != name or len(name.strip()) > 80:
+            raise ValueError
+        name = name.strip() or None
+        with self.lock:
+            row = self.rows[key]
+            with self.db:
+                self.db.execute('UPDATE sessions SET custom_name=? WHERE key=?', (name, key))
+            row['custom_name'] = name
+            if key in self.candidates:
+                self.candidates[key]['custom_name'] = name
+            return _public(row)
 
     def remove(self, key):
         with self.lock:
@@ -100,7 +144,8 @@ class DesktopMonitor:
                 self.db.execute('DELETE FROM sessions WHERE key=?', (key,))
             self.stops.pop(key).set()
             self.candidates.pop(key, None)
-            del self.rows[key]
+            row = self.rows.pop(key)
+            self.identities[_identity(row)] = uuid4().hex, row['number']
             return True
 
     def snapshot(self):
@@ -143,7 +188,7 @@ class DesktopMonitor:
                         return
                     row = self.rows[key]
                     updated = dict(row, task='unknown', version='', archived=None, cursor={})
-                    updated.update(result)
+                    updated.update((field, result[field]) for field in NATIVE_FIELDS if field in result)
                     delay = RETRY_INTERVAL if updated['archived'] or updated['status'] != 'ready' else INTERVAL
                     if updated != row:
                         try:

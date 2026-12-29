@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 
-ACTIONS = {'discover', 'snapshot', 'add', 'remove', 'detail'}
+ACTIONS = {'discover', 'snapshot', 'add', 'remove', 'detail', 'rename'}
 
 
 def _host_alive(tid):
@@ -65,6 +65,10 @@ def handle(monitor, action, data):
             raise ValueError
         return getattr(monitor, action)()
     allowed = {'key', 'version'} if action == 'detail' else {'key'}
+    if action == 'rename':
+        allowed = {'key', 'name'}
+        if 'name' not in data:
+            raise ValueError
     if data.keys() - allowed or not data.get('key') or not all(isinstance(v, str) for v in data.values()):
         raise ValueError
     return getattr(monitor, action)(**data)

@@ -51,6 +51,88 @@ class DesktopMonitorTest(DesktopFiles):
         with closing(sqlite3.connect(self.index)) as db:
             return sorted(db.execute('SELECT runtime, inputs, replies FROM sessions').fetchall())
 
+    def test_migration_rollback_and_order(self):
+        self.monitor.close()
+        with closing(sqlite3.connect(self.index)) as db:
+            db.executescript("""
+                DROP TABLE sessions;
+                CREATE TABLE sessions (
+                    key TEXT PRIMARY KEY, runtime TEXT NOT NULL, home TEXT NOT NULL,
+                    sid TEXT NOT NULL, root TEXT NOT NULL, updated REAL, archived INTEGER,
+                    inputs INTEGER DEFAULT 0, replies INTEGER DEFAULT 0, status TEXT, task TEXT,
+                    file_id TEXT, offset INTEGER, witness TEXT, UNIQUE(runtime, home, sid));
+                CREATE TRIGGER fail BEFORE UPDATE ON sessions WHEN OLD.key='z'
+                    BEGIN SELECT RAISE(ABORT, 'blocked'); END;
+            """)
+            db.executemany("""INSERT INTO sessions(key, runtime, home, sid, root, updated, inputs)
+                              VALUES (?, 'codex', ?, ?, ?, 1, 7)""",
+                           [(key, str(self.home), key, str(self.home)) for key in ('z', 'a')])
+            db.commit()
+            with self.assertRaises(sqlite3.IntegrityError):
+                self.monitor.start()
+            self.assertEqual(len(db.execute('PRAGMA table_info(sessions)').fetchall()), 14)
+            db.execute('DROP TRIGGER fail')
+            self.monitor.start()
+            rows = db.execute('SELECT key, number, inputs FROM sessions ORDER BY key').fetchall()
+            self.assertEqual(rows, [('a', 1, 7), ('z', 2, 7)])
+            self.assertGreater(min(row['number'] for row in self.monitor.discover()), 2)
+
+    def test_numbers_and_names(self):
+        candidates = self.monitor.discover()
+        numbers = {row['key']: row['number'] for row in candidates}
+        self.assertEqual(sorted(numbers.values()), [1, 2])
+        with patch.object(desktop_observer, 'discover', return_value=[]):
+            self.assertEqual(self.monitor.discover(), [])
+        self.assertEqual({r['number'] for r in self.monitor.discover()}, {1, 2})
+        self.assertEqual(self.counts(), [])
+        name = '中文😀' * 26 + '名称'
+        for key, number in numbers.items():
+            with self.assertRaises(KeyError):
+                self.monitor.rename(key, name)
+            self.assertEqual(self.monitor.add(key)['display_name'], f'会话 {number}')
+            self.assertEqual(self.monitor.rename(key, ' ' + name + ' ')['display_name'], name)
+            for invalid in (name + '😀', 'a\nb', 'x\r', 'a\u2028b', None):
+                with self.assertRaises(ValueError):
+                    self.monitor.rename(key, invalid)
+        self.monitor.close()
+        self.start_monitor()
+        for row in self.monitor.discover() + self.monitor.snapshot():
+            self.assertEqual(row['custom_name'], name)
+            self.assertEqual(row['number'], numbers[row['key']])
+        self.monitor.remove(self.first)
+        with self.assertRaises(KeyError):
+            self.monitor.rename(self.first, name)
+        fresh = next(r for r in self.monitor.discover() if r['runtime'] == 'codex')
+        self.assertNotEqual(self.first, fresh['key'])
+        self.assertFalse(fresh['custom_name'])
+
+    def test_rename_during_read_and_restore(self):
+        self.db.execute('ALTER TABLE threads ADD COLUMN title')
+        self.db.execute("UPDATE threads SET title='private-title'")
+        self.db.commit()
+        started, release = Event(), Event()
+        read = desktop_observer.read_session
+
+        def delayed(binding, cache, *, stop):
+            result = read(binding, cache, stop=stop)
+            started.set()
+            release.wait(3)
+            return result
+
+        with patch.object(desktop_observer, 'read_session', delayed), patch('link.desktop_monitor.INTERVAL', .05):
+            self.monitor.add(self.first)
+            self.assertTrue(started.wait(2))
+            self.monitor.rename(self.first, '本地')
+            release.set()
+            self.wait_for(self.first, native_title='private-title', display_name='本地')
+            self.db.execute("UPDATE threads SET title='private-new'")
+            self.db.commit()
+            self.wait_for(self.first, native_title='private-new', display_name='本地')
+            row = self.monitor.rename(self.first, ' 　')
+            self.assertEqual(row['display_name'], 'private-new')
+            self.assertFalse(row['custom_name'])
+            self.assertNotIn(b'private-', self.index.read_bytes())
+
     def test_background_append_restart_and_privacy(self):
         with self.assertNoLogs():
             for key in [self.first, self.second, self.first]:
@@ -88,11 +170,11 @@ class DesktopMonitorTest(DesktopFiles):
         archive.parent.mkdir()
         with patch('link.desktop_monitor.RETRY_INTERVAL', .05), patch('link.desktop_monitor.INTERVAL', .05):
             self.monitor.add(self.first)
-            self.wait_for(self.first, status='ready', archived=False)
+            number = self.wait_for(self.first, status='ready', archived=False)['number']
             self.codex_path.rename(archive)
             self.db.execute('UPDATE threads SET archived=1')
             self.db.commit()
-            self.wait_for(self.first, archived=True)
+            self.wait_for(self.first, archived=True, number=number)
             self.monitor.remove(self.first)
             self.first = next(r['key'] for r in self.monitor.discover() if r['runtime'] == 'codex')
             self.monitor.add(self.first)

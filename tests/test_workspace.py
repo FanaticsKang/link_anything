@@ -8,6 +8,12 @@ from tests.test_transcript import DesktopFiles
 
 
 class MigrationTest(DesktopFiles):
+    def test_rename_fields(self):
+        for data in (dict(key='k'), dict(name='n'), dict(key='k', name=5),
+                     dict(key='k', name='n', native_title='x')):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                workspace.handle(None, 'rename', data)
+
     def test_router(self):
         path = self.home / 'router.heartbeat'
         path.write_text(json.dumps(dict(pid=os.getpid(), ts=10)))
