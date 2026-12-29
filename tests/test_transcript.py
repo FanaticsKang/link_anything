@@ -331,3 +331,41 @@ class TranscriptTest(DesktopFiles):
                 stream.write(lines(event('turn_aborted')))
             self.assertEqual(self.read()['task'], 'interrupted')
             self.assertEqual(loads.call_count, 1)
+
+    def test_paired_echo_cannot_match_again_after_trim(self):
+        self.codex()
+        pair = lines(event('agent_message', message='same'),
+                     response('message', role='assistant', content='same'))
+        self.file.write_bytes(lines(self.header) + pair * 2500 + lines(event('user_message', message='next')))
+        self.assertEqual(self.read()['replies'], 2500)
+        with self.file.open('ab') as stream:
+            stream.write(lines(response('message', role='assistant', content='same')))
+        self.assertEqual(self.read()['replies'], 2501)
+
+    def test_replay_beyond_digest_window(self):
+        self.codex()
+        self.header['payload']['history_mode'] = 'paginated'
+
+        def item(index):
+            return lines(event('item_completed', item=dict(type='AgentMessage', id=str(index), content='text')))
+
+        with self.file.open('wb') as stream:
+            stream.write(lines(self.header))
+            stream.writelines(item(i) for i in range(72000))
+        self.assertEqual(self.read()['replies'], 72000)
+        with self.file.open('ab') as stream:
+            stream.write(item(0))
+        self.assertEqual(self.read()['replies'], 72000)
+
+    def test_dsh_message_id_before_step(self):
+        self.dsh()
+
+        def answer(seq, uid, step, text):
+            return dsh_event('assistant/message', seq, turn=1, step=step, message=dict(id=uid, content=text))
+
+        self.file.write_bytes(zstd.compress(lines(
+            self.header, answer(1, 'a', 0, 'partial'), answer(2, 'b', 0, 'second'),
+            answer(3, 'a', 1, 'first'), answer(4, None, 2, 'part'), answer(5, None, 2, 'third'))))
+        result = self.read()
+        self.assertEqual(texts(result), [('agent', 'first'), ('agent', 'second'), ('agent', 'third')])
+        self.assertEqual(result['replies'], 3)
