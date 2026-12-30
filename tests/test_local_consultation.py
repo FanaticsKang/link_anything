@@ -1,5 +1,6 @@
 """本机问答仅允许已配对的原会话在当前任务内收发。"""
 from argparse import Namespace
+from contextlib import chdir
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import threading
@@ -10,6 +11,23 @@ from unittest.mock import patch
 from link.consult_cli import _call
 from link.local_consultation import Exchange, run
 from link.ported import read_json, write_json
+from tests.test_transcript import DesktopFiles, SID, event, lines
+
+
+class LocalTurnTest(DesktopFiles):
+    def test_task_switch(self):
+        from link.local_consultation import _turn
+        self.codex()
+        self.enterContext(chdir(self.root))
+        self.file.write_bytes(lines(self.header, event('task_started', turn_id='first')))
+        cache = {}
+        self.assertEqual(_turn(SID, cache), 'first')
+        with self.file.open('ab') as stream:
+            stream.write(lines(event('turn_aborted', turn_id='first')))
+        self.assertIsNone(_turn(SID, cache))
+        with self.file.open('ab') as stream:
+            stream.write(lines(event('task_started', turn_id='next')))
+        self.assertEqual(_turn(SID, cache), 'next')
 
 
 class LocalConsultationTest(TestCase):
@@ -37,6 +55,12 @@ class LocalConsultationTest(TestCase):
         self.assertEqual(self.call(state='closed'), dict(status='waiting_confirmation'))
         self.assertNotIn('body', self.call(state='idle'))
 
+    def test_closed_before_reply(self):
+        first = self.call(state='idle')
+        reverse = self.call('result', id=first['id'], answer='ok', question='commit?')
+        self.assertEqual(self.call(state='closed'), dict(status='waiting_confirmation'))
+        self.assertIn('error', self.call('reply', id=reverse['id'], body='too late'))
+
     def test_revoke(self):
         item = self.call(state='idle')
         self.valid = False
@@ -47,6 +71,14 @@ class LocalConsultationTest(TestCase):
         self.link.deadline = 0
         self.assertEqual(self.call(state='idle'), dict(error='expired'))
         self.assertTrue(self.link.done)
+        self.assertEqual(self.link.status, 'expired')
+
+    def test_busy_before_delivery(self):
+        first = self.call(state='idle')
+        self.assertEqual(self.call('result', id=first['id'], error='busy'), dict(status='queued'))
+        self.assertEqual(self.call(state='idle'), first)
+        self.assertEqual(self.call('result', id=first['id'], error='failed'), dict(status='failed'))
+        self.assertNotIn('body', self.call(state='idle'))
 
     def test_reverse(self):
         item = self.call(state='idle')
@@ -69,6 +101,7 @@ class LocalConsultationTest(TestCase):
         address = folder / 'local.json'
         write_json(folder / 'dsh_plugin' / 'pair.json', self.pair)
         self.enterContext(patch('link.local_consultation._valid', return_value=True))
+        self.enterContext(patch('link.local_consultation._turn', return_value='turn'))
         caller = self.enterContext(patch('link.local_consultation._caller', return_value=False))
         args = Namespace(op='local', target='selected', body='question')
         self.assertEqual(run(args, root), dict(error='unauthorized'))

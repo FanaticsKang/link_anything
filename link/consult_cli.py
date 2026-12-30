@@ -55,7 +55,7 @@ def main(argv, root):
         from link import local_consultation
         result = local_consultation.run(args, root)
         print(json.dumps(result), flush=True)
-        return int(result.get('status') not in ('complete', 'queued'))
+        return int(result.get('status') != ('complete' if args.op == 'local' else 'queued'))
     try:
         config = read_json(root / 'desktop_observer' / 'consultation' / 'command.json')
         sid = os.environ.get('CODEX_THREAD_ID')

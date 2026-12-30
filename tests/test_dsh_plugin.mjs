@@ -47,6 +47,40 @@ test('领取与发送之间关闭，不恢复、不重投', async () => {
   assert.equal(agent.status, 'idle');
 });
 
+test('已领取但尚未发送时变忙，明确告知本机队列', async () => {
+  const { agent, ctx, post, log } = harness();
+  await deliver(ctx, pair, async data => {
+    agent.status = 'running';
+    return post(data);
+  });
+  assert.deepEqual(log[1], { op: 'result', id: 'x', error: 'busy' });
+});
+
+test('等待时过期会解除监听，原会话可以自行继续执行', async () => {
+  const { agent, ctx, post, log, events } = harness();
+  const controller = new AbortController();
+  agent.followup = () => {};
+  let finish;
+  agent.whenIdle = () => new Promise(resolve => { finish = resolve; });
+  const active = deliver(ctx, pair, post, controller.signal);
+  await new Promise(resolve => setImmediate(resolve));
+  controller.abort();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(events.listenerCount('session/event'), 0);
+  finish();
+  await active;
+  assert.equal(log.length, 1);
+});
+
+test('网络返回时已经过期则不投递', async () => {
+  const { agent, ctx, post, log } = harness();
+  let sent = false;
+  agent.followup = () => { sent = true; };
+  await deliver(ctx, pair, post, undefined, Date.now() - 1);
+  assert.equal(sent, false);
+  assert.equal(log.length, 1);
+});
+
 test('只取配对会话对应问题的最后一条助手回复', async () => {
   const { agent, ctx, post, log, emit, events } = harness();
   agent.followup = message => {
@@ -78,4 +112,17 @@ test('错误问题号或中断均不返回答案', async () => {
     assert.equal(log[1].error, 'failed');
     assert.equal(log[1].answer, undefined);
   }
+});
+
+test('同一会话插入用户消息后不会串回其他回答', async () => {
+  const { agent, ctx, post, log, emit } = harness();
+  agent.followup = message => {
+    emit('user/message', message);
+    emit('user/message', { id: 'other', role: 'user' });
+    const text = JSON.stringify({ id: 'x', answer: 'unrelated' });
+    emit('assistant/message', { message: { content: [{ type: 'text', text }] } });
+    emit('turn/end', { reason: { kind: 'completed' } });
+  };
+  await deliver(ctx, pair, post);
+  assert.equal(log[1].error, 'failed');
 });

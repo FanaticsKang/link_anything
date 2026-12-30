@@ -9,7 +9,7 @@ import secrets
 import sqlite3
 import time
 
-from link import consult_runtime, desktop_observer
+from link import consult_runtime, desktop_observer, transcript
 from link.consult_cli import _call
 from link.desktop_consultation import LIFETIME, _id, _text
 from link.ported import locked, read_json, write_json
@@ -35,14 +35,15 @@ class Exchange:
             return dict(error='unauthorized')
         if time.monotonic() >= self.deadline or not self.valid():
             self.done = True
-            return dict(error='expired' if time.monotonic() >= self.deadline else 'revoked')
+            self.status = 'expired' if time.monotonic() >= self.deadline else 'revoked'
+            return dict(error=self.status)
         op = data.get('op')
         if op == 'pull':
-            if self.status != 'queued' or data.get('state') == 'busy':
-                return dict(status=self.status)
             if data.get('state') == 'closed':
                 self.done = True
                 self.status = 'waiting_confirmation'
+                return dict(status=self.status)
+            if self.status != 'queued' or data.get('state') == 'busy':
                 return dict(status=self.status)
             if data.get('state') != 'idle':
                 return dict(error='invalid')
@@ -56,6 +57,10 @@ class Exchange:
             return dict(status=self.status)
         if op != 'result' or self.status != 'processing':
             return dict(error='invalid')
+        if data.get('error') == 'busy':
+            # 插件只在尚未调用 followup 时报告忙碌。投递结果未知时禁止重发。
+            self.status = 'queued'
+            return dict(status=self.status)
         if data.get('error'):
             self.done = True
             self.status = 'waiting_confirmation' if data['error'] == 'closed' else 'failed'
@@ -74,13 +79,23 @@ class Exchange:
         return dict(status=self.status, id=self.item['id'])
 
 
+def _row(sid):
+    home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex').resolve()
+    return dict(runtime='codex', home=str(home), sid=sid, root=str(Path.cwd()), archived=False)
+
+
+def _turn(sid, cache):
+    path = consult_runtime._local(_row(sid))
+    result = transcript.load(cache, 'codex', Path.cwd(), sid, path)
+    if result.get('task') == 'running':
+        return cache['decoder'].turn
+
+
 def _caller(sid, op, target):
     if (not sid or os.environ.get('DSH_SESSION_ID') or os.environ.get('CLAUDE_CODE_SESSION_ID')
             or os.environ.get('CODEX_THREAD_ID') != sid):
         return False
-    home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex').resolve()
-    row = dict(runtime='codex', home=str(home), sid=sid, root=str(Path.cwd()), archived=False)
-    return bool(consult_runtime.invocation(row, op, target))
+    return bool(consult_runtime.invocation(_row(sid), op, target))
 
 
 def _valid(folder, pair):
@@ -144,10 +159,18 @@ def run(args, root):
             return _call(config, identity, op='reply', id=args.id, body=args.body)
         if args.target != pair['dsh'] or not _caller(pair['codex'], 'local', args.target):
             return dict(error='unauthorized')
+        cache = {}
+        turn = _turn(pair['codex'], cache)
+        if not turn:
+            return dict(error='inactive')
+
+        def valid():
+            return _valid(folder, pair) and _turn(pair['codex'], cache) == turn
+
         with HTTPServer(('127.0.0.1', 0), _Handler) as server:
             server.timeout = 1
             server.token = secrets.token_urlsafe(32)
-            server.link = link = Exchange(identity, args.body, lambda: _valid(folder, pair))
+            server.link = link = Exchange(identity, args.body, valid)
             config = dict(port=server.server_port, token=server.token, expires=time.time() + LIFETIME)
             with locked(folder):
                 if read_json(address, {}).get('expires', 0) > time.time():
@@ -159,6 +182,8 @@ def run(args, root):
                     if time.monotonic() >= link.deadline or not link.valid():
                         return dict(error='expired' if time.monotonic() >= link.deadline else 'revoked')
                     server.handle_request()
+                if link.status in ('expired', 'revoked'):
+                    return dict(error=link.status)
                 return dict(status='complete' if link.status == 'answered' else link.status)
             finally:
                 with locked(folder):

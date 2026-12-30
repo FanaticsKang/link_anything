@@ -19,7 +19,7 @@ function prompt(item) {
   };
 }
 
-export async function deliver(ctx, pair, post, signal) {
+export async function deliver(ctx, pair, post, signal, deadline = Infinity) {
   // 只查已加载对象。通用 prompt 会恢复关闭的会话。
   const agent = ctx.agents.get(pair.dsh);
   const live = () => agent && agent.session.id === pair.dsh && agent.session.header.cwd === pair.root
@@ -28,7 +28,7 @@ export async function deliver(ctx, pair, post, signal) {
   const idle = () => agent.status === 'idle' && !agent.inbox.hasPending;
   const state = !live() ? 'closed' : idle() ? 'idle' : 'busy';
   const item = await post({ op: 'pull', state });
-  if (state !== 'idle' || !item.id || !item.body || signal?.aborted) return;
+  if (state !== 'idle' || !item.id || !item.body || signal?.aborted || Date.now() >= deadline) return;
   const result = { op: 'result', id: item.id };
   if (!live()) return post({ ...result, error: 'closed' });
   if (!idle()) return post({ ...result, error: 'busy' });
@@ -39,7 +39,7 @@ export async function deliver(ctx, pair, post, signal) {
     const { type, data } = event;
     if (type === 'user/message') {
       if (data.id === message.id) started = true;
-      else if (started && data.source?.kind === 'user') ended = true;
+      else if (started && (!data.source || data.source.kind === 'user')) ended = true;
     }
     if (!started) return;
     if (type === 'assistant/message') {
@@ -50,9 +50,13 @@ export async function deliver(ctx, pair, post, signal) {
       completed = data.reason?.kind === 'completed';
     }
   });
+  let abort;
   try {
+    const stopped = new Promise(resolve => { abort = resolve; });
+    signal?.addEventListener('abort', abort, { once: true });
     agent.followup(message);
-    await agent.whenIdle();
+    // 到期只释放本次监听，原端自己的任务与审批仍由原端管理。
+    await Promise.race([agent.whenIdle(), stopped]);
     if (!completed || !live()) throw new Error();
     const reply = JSON.parse(text.trim().replace(/^```(?:json)?\s*|\s*```$/gi, ''));
     if (reply.id !== item.id || typeof reply.answer !== 'string' || !reply.answer.trim()
@@ -63,6 +67,7 @@ export async function deliver(ctx, pair, post, signal) {
   } catch {
     result.error = 'failed';
   } finally {
+    signal?.removeEventListener('abort', abort);
     off();
   }
   if (!signal?.aborted) await post(result);
@@ -90,7 +95,10 @@ export function apply(ctx) {
           });
           return response.ok ? response.json() : {};
         };
-        await deliver(ctx, pair, post, controller.signal);
+        const remaining = Math.ceil(expires * 1000 - Date.now());
+        if (remaining <= 0 || controller.signal.aborted) return;
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(remaining)]);
+        await deliver(ctx, pair, post, signal, expires * 1000);
       } catch (error) {
         // 没有本机任务时不访问网络，临时断线也不重发已交给原端的问题。
         if (error.code !== 'ENOENT' && !controller.signal.aborted) {
