@@ -44,7 +44,8 @@ class DesktopFiles(unittest.TestCase):
         self.root = self.home / 'test 项目'
         self.root.mkdir()
         self.cwd = str(self.root)
-        self.enterContext(patch.dict(os.environ, dict(CODEX_HOME=tmp.name, DSH_HOME=tmp.name)))
+        self.enterContext(patch.dict(os.environ, dict(CODEX_HOME=tmp.name, DSH_HOME=tmp.name,
+                                                     ZCODE_HOME=tmp.name)))
 
     def read(self, limit=200):
         if not hasattr(self, 'cache'):

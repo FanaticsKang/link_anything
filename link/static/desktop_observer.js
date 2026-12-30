@@ -11,7 +11,7 @@ const alias = by_id('alias');
 const removal = by_id('removal');
 const narrow = matchMedia('(max-width: 760px)');
 const collapsed = new Set();
-const names = {codex: 'ChatGPT Desktop', dsh: 'DSH 本地'};
+const names = {codex: 'ChatGPT Desktop', dsh: 'DSH 本地', zcode: 'ZCode 本地'};
 const tasks = {running: '执行中', completed: '已完成', interrupted: '已中断', failed: '失败', unknown: '未知'};
 const roles = {user: '用户输入', agent: '助手回复', progress: '公开进度'};
 const paths = {
@@ -26,6 +26,7 @@ const paths = {
   lock: 'M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 14v3',
   codex: 'M3 12a9 9 0 1 1 18 0 9 9 0 1 1-18 0M8 9l3 3-3 3m5 0h3',
   dsh: 'M3 6h7a6 6 0 1 1 0 12H3l4-6zM16 7l4-3v4',
+  zcode: 'M5 5h14L5 19h14',
 };
 
 function icon(name) {

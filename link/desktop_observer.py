@@ -1,5 +1,6 @@
 """只读桌面会话，发现时仅核验索引、标题投影和记录头。"""
 from contextlib import closing
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -187,6 +188,57 @@ def _candidate(runtime, home, sid, root, archived, path, title=None, paths=None)
                 archived=archived, native_title=title, title_stale=False)
 
 
+def _zcode_sessions(home, sid=None):
+    db = _checked(home / 'cli/db/db.sqlite', home)
+    db.stat()
+    with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True, timeout=.2)) as con:
+        con.execute('BEGIN')
+        query = """SELECT id, directory, title, time_updated, time_archived FROM session
+                   WHERE parent_id IS NULL AND time_deleted IS NULL AND task_type='interactive'"""
+        if sid is not None:
+            query += ' AND id=?'
+        for key, directory, title, updated, archived in con.execute(query, () if sid is None else (sid,)):
+            if not isinstance(directory, str) or not native_path(directory).is_absolute():
+                continue
+            if not isinstance(key, str) or not key.startswith(('sess_', 'session_')) or not isinstance(updated, int):
+                continue
+            yield con, dict(runtime='zcode', home=str(home), sid=key, root=str(native_path(directory)),
+                            updated=updated / 1000, archived=archived is not None,
+                            native_title=title or None, title_stale=False)
+
+
+def _read_zcode(home, root, sid, limit, stop):
+    with closing(_zcode_sessions(home, sid)) as sessions:
+        con, row = next(sessions, (None, None))
+        if row is None:
+            raise FileNotFoundError()
+        if native_path(row['root']) != root:
+            raise ValueError()
+        # 一条消息可拆成多个文本段，排除工具、推理和系统合成内容。
+        query = """
+            SELECT m.id, json_extract(m.data, '$.role'), json_extract(p.data, '$.text')
+            FROM message m JOIN part p ON p.message_id=m.id AND p.session_id=m.session_id
+            WHERE m.session_id=? AND json_extract(p.data, '$.type')='text'
+              AND NOT coalesce(json_extract(p.data, '$.synthetic'), 0)
+              AND NOT coalesce(json_extract(p.data, '$.ignored'), 0)
+            ORDER BY m.sequence, m.time_created, m.id, p.sequence, p.time_created, p.id"""
+        messages = {}
+        for mid, role, content in con.execute(query, (sid,)):
+            if stop and stop.is_set():
+                raise InterruptedError()
+            if role not in ('user', 'assistant') or not isinstance(content, str) or not content:
+                continue
+            messages.setdefault((mid, role), []).append(content)
+        turns = [dict(role='user' if role == 'user' else 'agent', text=''.join(parts))
+                 for (mid, role), parts in messages.items()]
+        inputs = sum(turn['role'] == 'user' for turn in turns)
+        visible = turns[-limit:]
+        version = hashlib.sha256(repr(visible).encode()).hexdigest()[:24]
+        return dict(status='ready', reason='', updated=row['updated'], archived=row['archived'],
+                    native_title=row['native_title'], title_stale=False, version=version,
+                    inputs=inputs, replies=len(turns) - inputs, turns=visible)
+
+
 def discover() -> list[dict]:
     rows = []
     try:
@@ -219,6 +271,11 @@ def discover() -> list[dict]:
                 continue
     except (OSError, *_ERRORS):
         pass
+    try:
+        home = Path(os.getenv('ZCODE_HOME') or Path.home() / '.zcode').resolve()
+        rows.extend(row for _, row in _zcode_sessions(home))
+    except (OSError, sqlite3.Error, *_ERRORS):
+        pass
     return sorted(rows, key=lambda row: -row['updated'])
 
 
@@ -230,6 +287,8 @@ def read_session(binding: dict, cache: dict, limit: int = 200, *, stop=None) -> 
         if home.resolve() != home or not root.is_absolute() or type(limit) is not int or limit < 1:
             raise ValueError()
         title, stale = None, False
+        if runtime == 'zcode':
+            return _read_zcode(home, root, sid, limit, stop)
         if runtime == 'codex':
             threads = _threads(home, sid)
             if not threads:
