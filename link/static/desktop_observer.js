@@ -131,9 +131,9 @@ function project_key(root) {
   return /^[a-z]:|^\/\//i.test(path) ? path.toLowerCase() : path;
 }
 
-function project_labels() {
+function project_labels(items = rows) {
   const projects = new Map();
-  for (const row of rows) {
+  for (const row of items) {
     const path = project(row);
     const key = project_key(path);
     projects.set(key, path.split(/[\\/]+/).filter(Boolean));
@@ -170,15 +170,19 @@ function session_button(row) {
   return button;
 }
 
-function tree(labels = project_labels()) {
-  const query = search.value.trim().toLowerCase();
+function project_groups(items) {
   const groups = new Map();
-  for (const row of rows) {
-    if (!matches(row, query)) continue;
+  for (const row of items) {
     const key = project_key(project(row));
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(row);
   }
+  return groups;
+}
+
+function tree(labels = project_labels()) {
+  const query = search.value.trim().toLowerCase();
+  const groups = project_groups(rows.filter(row => matches(row, query)));
   const focus = document.activeElement.dataset.key;
   const nodes = [];
   for (const [key, group] of groups) {
@@ -373,11 +377,13 @@ function choices() {
     return button;
   }));
   const found = matches_query.filter(row => row.runtime === source);
+  const groups = project_groups(found);
+  const labels = project_labels(found);
   if (!found.some(row => row.key === selected)) selected = '';
   by_id('confirm').disabled = !selected;
   const list = by_id('choices');
   list.scrollTop = 0;
-  list.replaceChildren(...found.map(row => {
+  const choice_button = row => {
     const button = element('button', '');
     const title = element('strong', row.display_name, 'row');
     title.prepend(icon(row.runtime));
@@ -392,6 +398,24 @@ function choices() {
       by_id('confirm').disabled = false;
     };
     return button;
+  };
+  list.replaceChildren(...Array.from(groups, ([key, group]) => {
+    const folder = element('details', '');
+    const heading = element('summary', '', 'row');
+    heading.title = project(group[0]);
+    heading.append(icon('folder'), element('span', labels.get(key)),
+      element('small', String(group.length)), icon('down'));
+    folder.open = groups.size === 1 || !!query || group.some(row => row.key === selected);
+    folder.append(heading, ...group.map(choice_button));
+    folder.ontoggle = () => {
+      if (folder.open || !folder.isConnected) return;
+      const active = folder.querySelector('[aria-pressed=true]');
+      if (!active) return;
+      active.setAttribute('aria-pressed', false);
+      selected = '';
+      by_id('confirm').disabled = true;
+    };
+    return folder;
   }));
   if (!found.length) list.textContent = candidates.length ? '没有匹配的会话' : '未找到本机会话';
 }

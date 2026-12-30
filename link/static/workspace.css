@@ -157,7 +157,13 @@ dd { margin: 2px 0; }
 }
 #filter { margin: 14px 0; }
 #choices { height: 52dvh; overflow: auto; }
-#choices button { width: 100%; display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; text-align: left; padding: 12px; }
+#choices summary { padding: 9px 10px; border-radius: 8px; cursor: pointer; font-weight: 600; }
+#choices summary:hover { background: #353641; }
+#choices summary span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#choices summary .folder { color: var(--accent); }
+#choices summary .down { color: var(--sub); }
+#choices details:not([open]) .down { transform: rotate(-90deg); }
+#choices button { width: 100%; display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; text-align: left; padding: 10px 10px 10px 36px; }
 #choices small { font-weight: 400; }
 @media (max-width: 760px) {
   aside { position: fixed; inset: 0 auto 0 0; width: min(290px, 86vw); z-index: 1; box-shadow: 0 0 0 100vw #090a1099; }
