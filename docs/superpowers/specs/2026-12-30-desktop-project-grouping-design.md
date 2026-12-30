@@ -91,3 +91,33 @@
 3. 详情里保留「会话目录」一行（仅 worktree 时显示），既指向项目路径又不丢 worktree 信息。
 4. 导入弹窗候选行不显示项目路径，留作后续。
 5. 实施在从 `main` 新建的分支 `project-grouping` 上进行（当前工作区原先检出的旧提交 a845b80 没有这套界面）。
+
+## 验收记录（2026-12-30）
+
+分支 `project-grouping`（Task 1 `6fdee0a`、Task 2 `c2318b4`、Task 3 `85f0279`）。
+
+### 自动测试
+
+- 命令：`$env:PYTHONUTF8='1'`，`python -m unittest tests.test_desktop_observer tests.test_desktop_monitor tests.test_ui_page tests.test_ui tests.test_workspace`
+  → `Ran 36 tests in 20.040s` / `OK`，**0 skipped**（按模块：observer 15、monitor 9、ui_page 5、ui 4、workspace 3）。
+- 用例数说明：实施前的基线（提交 `d2af74c`）实际是 32 个（13 + 8 + 4 + 4 + 3），不是计划里写的 28；本计划新增 4 个（`test_project_path_follows_linked_worktree_only`、`test_discover_reports_project`、`test_project_persisted_after_worktree_removal`、`test_worktree_sessions_join_project_group`），32 + 4 = 36。计划里「1 个跳过照旧」在用 base 解释器时不再出现——改用 `.venv\Scripts\python.exe` 跑 `tests.test_ui_page` 实测得到 `Ran 0 tests … OK (skipped=1)`（整类被 skip，5 个页面用例一个都没跑，约 11 秒），原因见下一条。
+- `node --check link/static/desktop_observer.js`、`git diff --check`：均无输出，退出码 0。
+- 页面测试（无头 Chrome）须用 base 解释器 `C:\Users\kang\AppData\Local\Programs\Python\Python312\python.exe` 并设 `PYTHONPATH=<仓库根>\.venv\Lib\site-packages`：`.venv\Scripts\python.exe` 是 venvlauncher，会把子进程放进 job object，无头 Chrome 的沙箱在其中崩溃，`UiChromeCase.setUpClass` 整类 skip（表现为 `OK (skipped=1)`）。
+
+### 真机核验（临时监控库，只读真实 `~/.codex`、`~/.dsh`）
+
+数据根用 `tempfile.mkdtemp()`，未碰正式索引 `C:\Users\kang\.link_anything\data\desktop_observer\desktop_monitor.sqlite3`。`discover()` 共 88 个候选，三条命中：
+
+| 来源 | 会话目录 `root` | 项目路径 `project` |
+|---|---|---|
+| DSH（运行中） | `C:\Users\kang\Documents\project\link_anything` | `C:\Users\kang\Documents\project\link_anything` |
+| Codex（已归档） | `C:\Users\kang\.codex\worktrees\1f33\link_anything` | `C:\Users\kang\Documents\project\link_anything` |
+| DSH | `C:\Users\kang\Documents\默认位置` | `C:\Users\kang\Documents\默认位置` |
+
+- 侧栏恰两组：`link_anything`（2 条——DSH「导入会话分组展示与搜索优化 · 执行中」与 Codex「你再总结一个orca有的东西… · 已归档」，各带来源图标）与 `默认位置`（1 条——DSH「使用 dsh 连接远程 SSH」）。
+- 点开 Codex 会话的详情：「项目路径」= `C:\Users\kang\Documents\project\link_anything`；「会话目录」= `C:\Users\kang\.codex\worktrees\1f33\link_anything`。
+- 截图：`C:\Users\kang\AppData\Local\Temp\la-grouping.png`（1177×780）。
+
+### 操作者步骤
+
+从本分支重启托盘（`start.cmd`）后，正式清单里的「在 dsh 中连接阿里云服务…」与「你再总结一个orca有的东西…」应同在 `link_anything` 组（旧库由启动迁移回填 `project`）。
