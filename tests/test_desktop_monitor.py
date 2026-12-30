@@ -9,7 +9,7 @@ from unittest.mock import patch
 from link import desktop_observer
 from link.desktop_monitor import DesktopMonitor
 from link.transcript import TranscriptDecoder
-from tests.test_transcript import DesktopFiles, lines, event, dsh_event, texts, zstd
+from tests.test_transcript import DesktopFiles, SID, lines, event, dsh_event, texts, zstd
 
 
 def append(path, data):
@@ -53,6 +53,10 @@ class DesktopMonitorTest(DesktopFiles):
 
     def test_migration_rollback_and_order(self):
         self.monitor.close()
+        worktree = self.home / 'worktrees' / 'wt'
+        worktree.mkdir(parents=True)
+        (worktree / '.git').write_text(
+            'gitdir: %s\n' % str(self.home / 'main' / '.git' / 'worktrees' / 'wt').replace('\\', '/'))
         with closing(sqlite3.connect(self.index)) as db:
             db.executescript("""
                 DROP TABLE sessions;
@@ -66,16 +70,41 @@ class DesktopMonitorTest(DesktopFiles):
             """)
             db.executemany("""INSERT INTO sessions(key, runtime, home, sid, root, updated, inputs)
                               VALUES (?, 'codex', ?, ?, ?, 1, 7)""",
-                           [(key, str(self.home), key, str(self.home)) for key in ('z', 'a')])
+                           [(key, str(self.home), key, str(worktree if key == 'z' else self.home))
+                            for key in ('z', 'a')])
             db.commit()
             with self.assertRaises(sqlite3.IntegrityError):
                 self.monitor.start()
             self.assertEqual(len(db.execute('PRAGMA table_info(sessions)').fetchall()), 14)
             db.execute('DROP TRIGGER fail')
             self.monitor.start()
+            self.assertIn('project', [row[1] for row in db.execute('PRAGMA table_info(sessions)')])
+            self.assertEqual([tuple(row) for row in db.execute('SELECT key, project FROM sessions ORDER BY key')],
+                             [('a', str(self.home)), ('z', str(self.home / 'main'))])
             rows = db.execute('SELECT key, number, inputs FROM sessions ORDER BY key').fetchall()
             self.assertEqual(rows, [('a', 1, 7), ('z', 2, 7)])
             self.assertGreater(min(row['number'] for row in self.monitor.discover()), 2)
+
+    def test_project_persisted_after_worktree_removal(self):
+        worktree = self.home / 'worktrees' / 'wt'
+        worktree.mkdir(parents=True)
+        (worktree / '.git').write_text(
+            'gitdir: %s\n' % str(self.home / 'main' / '.git' / 'worktrees' / 'wt').replace('\\', '/'))
+        self.cwd = str(worktree)
+        self.db.execute('UPDATE threads SET cwd=?', (self.cwd,))
+        self.db.commit()
+        self.codex_path.write_bytes(lines(
+            dict(type='session_meta', payload=dict(id=SID, cwd=self.cwd))))
+        candidate = next(r for r in self.monitor.discover() if r['runtime'] == 'codex')
+        self.assertEqual(candidate['project'], str(self.home / 'main'))
+        added = self.monitor.add(candidate['key'])
+        self.assertEqual((added['root'], added['project']), (str(worktree), str(self.home / 'main')))
+        self.assertEqual(self.monitor.detail(candidate['key'])['project'], str(self.home / 'main'))
+        (worktree / '.git').unlink()
+        self.monitor.close()
+        self.start_monitor()
+        kept = next(r for r in self.monitor.snapshot() if r['key'] == candidate['key'])
+        self.assertEqual(kept['project'], str(self.home / 'main'))
 
     def test_numbers_and_names(self):
         candidates = self.monitor.discover()

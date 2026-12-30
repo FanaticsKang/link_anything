@@ -7,6 +7,7 @@ from time import monotonic
 from uuid import uuid4
 
 from link import desktop_observer
+from link.transcript_decoder import native_path
 
 INTERVAL = 1
 RETRY_INTERVAL = 10
@@ -60,9 +61,15 @@ class DesktopMonitor:
                     keys = db.execute('SELECT key FROM sessions ORDER BY key').fetchall()
                     db.executemany('UPDATE sessions SET number=? WHERE key=?',
                                    enumerate((row['key'] for row in keys), 1))
+                if 'project' not in columns:
+                    # 导入时解析一次的所属项目，旧库按已存 root 回填，之后不再重算。
+                    db.execute('ALTER TABLE sessions ADD COLUMN project TEXT')
+                    db.executemany('UPDATE sessions SET project=? WHERE key=?',
+                                   ((str(desktop_observer.project_path(native_path(row['root']))), row['key'])
+                                    for row in db.execute('SELECT key, root FROM sessions').fetchall()))
                 db.execute('CREATE UNIQUE INDEX IF NOT EXISTS session_number ON sessions(number)')
                 saved = db.execute("""SELECT key, runtime, home, sid, root, updated, archived,
-                                   inputs, replies, number, custom_name FROM sessions""").fetchall()
+                                   inputs, replies, number, custom_name, project FROM sessions""").fetchall()
                 db.commit()
             except Exception:
                 db.close()
@@ -118,8 +125,8 @@ class DesktopMonitor:
                 return _public(self.rows[key])
             row = self.candidates[key]
             with self.db:
-                self.db.execute("""INSERT INTO sessions (key, runtime, home, sid, root, updated, archived, number)
-                                VALUES (:key, :runtime, :home, :sid, :root, :updated, :archived, :number)""", row)
+                self.db.execute("""INSERT INTO sessions (key, runtime, home, sid, root, updated, archived, number, project)
+                                VALUES (:key, :runtime, :home, :sid, :root, :updated, :archived, :number, :project)""", row)
             self._watch(dict(row, inputs=0, replies=0))
             return _public(self.rows[key])
 
