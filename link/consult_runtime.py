@@ -182,7 +182,7 @@ def _local(row, archived=False):
 
 def invocation(row, op, target=''):
     """只认原会话近期未结束的命令调用。仅取调用编号，不保留参数或工具输出。"""
-    if op not in ('ask', 'discover', 'collect') or not isinstance(target, str):
+    if op not in ('ask', 'discover', 'collect', 'local', 'reply') or not isinstance(target, str):
         return None
     pattern = r'''(?:\blink\.cli|\bcli\.py)\\?['"]?\s+consult\s+''' + op
     if target:

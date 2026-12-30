@@ -37,14 +37,25 @@ def main(argv, root):
     ask.add_argument('--conversation')
     collect = commands.add_parser('collect', help='Wait for an existing answer')
     collect.add_argument('id')
+    local = commands.add_parser('local', help='Ask the paired local DSH session')
+    local.add_argument('target')
+    reply = commands.add_parser('reply', help='Answer a local follow-up question')
+    reply.add_argument('id')
+    for cmd in (local, reply):
+        cmd.add_argument('--body', required=True, help='Message, or - for stdin')
     for cmd in (ask, collect):
         cmd.add_argument('--timeout', type=int, default=300, help='Seconds to wait (0-600)')
     args = parser.parse_args(argv)
     timeout = vars(args).pop('timeout', 0)
     if not 0 <= timeout <= 600:
         parser.error('Timeout must be between 0 and 600 seconds.')
-    if args.op == 'ask' and args.body == '-':
+    if args.op in ('ask', 'local', 'reply') and args.body == '-':
         args.body = sys.stdin.read()
+    if args.op in ('local', 'reply'):
+        from link import local_consultation
+        result = local_consultation.run(args, root)
+        print(json.dumps(result), flush=True)
+        return int(result.get('status') not in ('complete', 'queued'))
     try:
         config = read_json(root / 'desktop_observer' / 'consultation' / 'command.json')
         sid = os.environ.get('CODEX_THREAD_ID')
