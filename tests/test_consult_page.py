@@ -151,6 +151,9 @@ class ConsultPageTest(DesktopFiles, UiChromeCase):
         self.click('#qa_inbox [data-decision=later]')
         self.wait("!by_id('qa_inbox').open")
         self.click('#qa_pending')
+        # 原生 close 事件可能排在下一次打开之后才到达。
+        self.js("by_id('qa_inbox').dispatchEvent(new Event('close'))")
+        self.assertTrue(self.js("!!document.querySelector('#qa_inbox [data-decision=resume]')"))
         self.click('#qa_inbox [data-decision=resume]')
         self.wait("!by_id('qa_inbox').textContent.includes('提问 q1')")
         if not self.js("by_id('qa_inbox').open"):
@@ -167,12 +170,15 @@ class ConsultPageTest(DesktopFiles, UiChromeCase):
         self.js("""remote.bindings = [{key:current, role:'serving', name:'资料库', description:'查询',
                    capabilities:['查询'], users:['alice'], revision:'r1'}]; true""")
         self.wait("by_id('remove').innerText.includes('断开')")
+        self.click('#info')
         self.click('#remove')
+        self.assertTrue(self.js("by_id('qa_removal').open"))
         self.assertIn('子会话', self.js("by_id('qa_removal').innerText"))
         self.js("remote.bindings[0].revision = 'r2'")
         self.wait("!by_id('qa_removal').open")
         self.click('#qa_archive')
         self.assertEqual(self.js("qa_calls"), [])
+        self.click('#info')
         self.click('#remove')
         self.click('#qa_archive')
         self.wait("document.body.innerText.includes('已断开，未归档')")
@@ -181,6 +187,7 @@ class ConsultPageTest(DesktopFiles, UiChromeCase):
         self.js("""remote.bindings = [{key:current, role:'private', revision:'r3'}];
             remote.connected = false; remote.error = 'offline'""")
         self.wait("by_id('remove').innerText.includes('断开')")
+        self.click('#info')
         self.click('#remove')
         self.click('#qa_unlink')
         self.wait("qa_calls.length === 2")

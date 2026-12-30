@@ -251,6 +251,7 @@ function setup_consultation() {
     render();
   };
   inbox.onclose = () => {
+    if (inbox.open) return;
     shown = null;
     by_id('qa_questions').replaceChildren();
   };
