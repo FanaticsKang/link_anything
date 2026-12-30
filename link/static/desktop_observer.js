@@ -248,8 +248,22 @@ function highlight_code(code, language) {
 
 function create_markdown() {
   const parser = window.markdownit({html: false, linkify: false, highlight: highlight_code});
-  parser.disable(['autolink', 'link', 'image', 'reference']);
+  parser.disable(['autolink', 'reference']);
   const rules = parser.renderer.rules;
+  parser.validateLink = url => /^https?:\/\//i.test(url);
+  // 只在行内解析阶段识别转义链接，保留代码块和行内代码原文。
+  parser.core.ruler.before('inline', 'escaped_links', state => {
+    for (const token of state.tokens) {
+      if (token.type !== 'inline') continue;
+      token.content = token.content.replace(/\]\\\((https?\\:\/\/[^\s()]+)\)/gi,
+        (_, url) => '](' + url.replace(/\\([:/.])/g, '$1') + ')');
+    }
+  });
+  rules.link_open = (tokens, index) => {
+    const href = parser.utils.escapeHtml(tokens[index].attrGet('href'));
+    return `<a href="${href}" target="_blank" rel="noopener noreferrer">`;
+  };
+  rules.image = (tokens, index) => parser.utils.escapeHtml(tokens[index].content);
   rules.table_open = () => '<div class="table"><table>\n';
   rules.table_close = () => '</table></div>\n';
   // 将表格对齐转换为固定类名，避免内联样式。

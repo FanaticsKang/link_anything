@@ -150,3 +150,6 @@ dd { margin: 2px 0; }
   #feed { padding: 18px 16px 36px; }
   dialog { padding: 16px; }
 }
+
+.markdown a { color: #a9caff; text-underline-offset: 3px; overflow-wrap: anywhere; }
+.markdown a:hover { color: #dceaff; }

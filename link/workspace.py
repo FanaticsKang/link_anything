@@ -42,12 +42,22 @@ def check_legacy(root):
         try:
             data = json.loads((root / name).read_text(encoding='utf-8'))
             if name == 'router.heartbeat':
-                alive = _router_alive(data.get('pid'))
+                pid = data['pid']
+                if type(pid) is not int or not 0 < pid <= 0xffffffff:
+                    raise ValueError()
+                alive = _router_alive(pid)
             else:
-                alive = any(_host_alive(row.get('terminal_id')) for row in data['agents'].values()
-                            if isinstance(row, dict))
+                alive = False
+                for row in data['agents'].values():
+                    tid = row['terminal_id']
+                    if not isinstance(tid, str) or not re.fullmatch('[a-zA-Z0-9_-]+', tid):
+                        raise ValueError()
+                    if _host_alive(tid):
+                        alive = True
+                        break
             if alive:
                 raise RuntimeError('Exit the previous LA host or delivery process before starting.')
+            continue
         except FileNotFoundError:
             if not (root / name).exists():
                 continue

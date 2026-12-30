@@ -27,7 +27,7 @@ class MigrationTest(DesktopFiles):
                         pass
             output.return_value = b'python another_link/cli.py serve'
             with ui.make_server(self.home) as server:
-                self.assertTrue(server.warning)
+                self.assertFalse(server.warning)
                 self.assertNotEqual(server.monitor.path.parent, self.home)
         self.assertEqual(json.loads(path.read_text())['ts'], 10)
 
@@ -37,6 +37,8 @@ class MigrationTest(DesktopFiles):
         with patch.object(workspace, '_host_alive', return_value=True):
             with self.assertRaises(RuntimeError):
                 ui.make_server(self.home)
+        with patch.object(workspace, '_host_alive', return_value=False):
+            self.assertFalse(workspace.check_legacy(self.home))
         path.write_text('{')
         with ui.make_server(self.home) as server:
             self.assertTrue(server.warning)

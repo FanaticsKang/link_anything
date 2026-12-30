@@ -109,6 +109,9 @@ class PageTest(DesktopFiles, UiChromeCase):
 > 注意内存
 
 <script>window.injected=true</script><img src="https://example.invalid/x">
+价格参考：[官方 ¥90,499]\\(https\\://www\\.apple.com.cn/shop)、[第三方](https://example.invalid/item)
+[危险](javascript:alert(1))
+
 ![图片](https://example.invalid/y) [资料](https://example.invalid/z) <https://example.invalid>
 
 ```python
@@ -135,7 +138,10 @@ def example():
             self.assertTrue(self.js(f"!!feed.querySelector('.agent {selector}')"), selector)
         self.assertEqual(self.js("feed.querySelectorAll('pre')[1].textContent.trim()"),
                          '</code><script>bad()</script>')
-        self.assertFalse(self.js("!!window.injected || !!feed.querySelector('script,img,a,[style]')"))
+        self.assertFalse(self.js("!!window.injected || !!feed.querySelector('script,img,[style]')"))
+        self.assertEqual(self.js("Array.from(feed.querySelectorAll('a'), a => [a.textContent,a.href])"),
+                         [['官方 ¥90,499', 'https://www.apple.com.cn/shop'], ['第三方', 'https://example.invalid/item'],
+                          ['资料', 'https://example.invalid/z']])
         for text in ['**原文**', '# 进度', '图片', '资料', '<script>', 'https://example.invalid']:
             self.assertIn(text, self.js("feed.innerText"))
         self.assertTrue(self.js("performance.getEntriesByType('resource').every(x => new URL(x.name).origin === location.origin)"))
