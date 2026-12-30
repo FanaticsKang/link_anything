@@ -1,0 +1,3 @@
+- insert:
+    - id: link-anything-local
+      name: '@local/link-anything'
