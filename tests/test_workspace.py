@@ -8,6 +8,13 @@ from tests.test_transcript import DesktopFiles
 
 
 class MigrationTest(DesktopFiles):
+    def test_plan_quota_action(self):
+        with self.assertRaises(ValueError):
+            workspace.handle(None, 'plan_quota', {'url': 'https://example.org'})
+        with patch('link.workspace.get_plan_quotas', return_value=[]) as query:
+            self.assertEqual(workspace.handle(None, 'plan_quota', {}), {'items': []})
+            query.assert_called_once_with()
+
     def test_rename_fields(self):
         for data in (dict(key='k'), dict(name='n'), dict(key='k', name=5),
                      dict(key='k', name='n', native_title='x')):

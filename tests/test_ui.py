@@ -3,6 +3,7 @@ import http.client
 import json
 import re
 import threading
+from unittest.mock import patch
 
 from link import ui
 from tests.test_transcript import DesktopFiles, lines
@@ -42,6 +43,14 @@ class ServerTest(DesktopFiles):
             return data
         finally:
             conn.close()
+
+    def test_plan_quota_auth(self):
+        rows = [{'name': 'GLM', 'detail': '暂无法查询'}]
+        with patch('link.plan_quota._query') as query:
+            self.request('plan_quota', status=403, Authorization='')
+            query.assert_not_called()
+        with patch('link.workspace.get_plan_quotas', return_value=rows):
+            self.assertEqual(json.loads(self.request('plan_quota')), {'items': rows})
 
     def test_access(self):
         self.assertEqual(self.host, '127.0.0.1')

@@ -6,7 +6,9 @@ from pathlib import Path
 import re
 import subprocess
 
-ACTIONS = {'discover', 'snapshot', 'add', 'remove', 'detail', 'rename'}
+from link.plan_quota import get_plan_quotas
+
+ACTIONS = {'discover', 'snapshot', 'add', 'remove', 'detail', 'rename', 'plan_quota'}
 
 
 def _host_alive(tid):
@@ -70,6 +72,10 @@ def check_legacy(root):
 def handle(monitor, action, data):
     if action not in ACTIONS:
         raise KeyError(action)
+    if action == 'plan_quota':
+        if data:
+            raise ValueError
+        return {'items': get_plan_quotas()}
     if action in ('discover', 'snapshot'):
         if data:
             raise ValueError
