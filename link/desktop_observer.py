@@ -218,11 +218,13 @@ def _zcode_sessions(home, sid=None):
         if sid is not None:
             query += ' AND id=?'
         for key, directory, title, updated, archived in con.execute(query, () if sid is None else (sid,)):
-            if not isinstance(directory, str) or not native_path(directory).is_absolute():
+            root = native_path(directory) if isinstance(directory, str) else None
+            if root is None or not root.is_absolute():
                 continue
             if not isinstance(key, str) or not key.startswith(('sess_', 'session_')) or not isinstance(updated, int):
                 continue
-            yield con, dict(runtime='zcode', home=str(home), sid=key, root=str(native_path(directory)),
+            yield con, dict(runtime='zcode', home=str(home), sid=key, root=str(root),
+                            project=str(project_path(root)),
                             updated=updated / 1000, archived=archived is not None,
                             native_title=title or None, title_stale=False)
 

@@ -1,7 +1,9 @@
 """只在临时目录中验证桌面候选的身份和归档迁移。"""
+from contextlib import closing
 import json
 import os
 from pathlib import Path
+import sqlite3
 from unittest.mock import patch
 
 from link import desktop_observer as observer
@@ -280,3 +282,21 @@ class DesktopObserverTest(DesktopFiles):
         self.assertEqual({r['sid']: r['archived'] for r in rows}, {SID: True, 'session-' + SID: False})
         for row in rows:
             self.assertEqual(observer.read_session(row, {})['archived'], row['sid'] == SID)
+
+    def test_zcode_candidate_reports_project(self):
+        main = self.home / 'main'
+        worktree = self.home / 'worktrees' / 'wt'
+        worktree.mkdir(parents=True)
+        (worktree / '.git').write_text(
+            'gitdir: %s\n' % str(main / '.git' / 'worktrees' / 'wt').replace('\\', '/'))
+        db = self.home / 'cli' / 'db' / 'db.sqlite'
+        db.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(db)) as con:
+            con.execute("""CREATE TABLE session (id TEXT, directory TEXT, title TEXT, time_updated INTEGER,
+                           time_archived INTEGER, parent_id TEXT, time_deleted INTEGER, task_type TEXT)""")
+            con.execute("INSERT INTO session VALUES ('sess_1', ?, '标题', 5000, NULL, NULL, NULL, 'interactive')",
+                        (str(worktree),))
+            con.commit()
+        row, = [r for r in observer.discover() if r['runtime'] == 'zcode']
+        self.assertEqual(row['root'], str(worktree))
+        self.assertEqual(row['project'], str(main))
