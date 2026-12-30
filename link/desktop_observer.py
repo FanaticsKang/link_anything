@@ -14,6 +14,7 @@ from link.transcript_decoder import check_header, native_path
 
 _UUID = re.compile(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}')
 _ERRORS = (ValueError, TypeError, AttributeError, KeyError, RecursionError, RuntimeError)
+_GITDIR = re.compile(r'gitdir: ([^\r\n]+?)[ \t]*\r*\n*')
 
 
 def _threads(home, sid=None):
@@ -173,6 +174,24 @@ def _dsh_title(home, sid, root, identity, cache, paths=None, event=None):
     return (value[1] if value else None), False
 
 
+def project_path(root: Path) -> Path:
+    # linked worktree 的 .git 文件指向主仓库 …/.git/worktrees/<名>，其余一律归目录自身。
+    try:
+        with (root / '.git').open('rb') as stream:
+            match = _GITDIR.fullmatch(stream.read(4096).decode('utf-8'))
+    except (OSError, UnicodeDecodeError):
+        return root
+    if not match:
+        return root
+    gitdir = native_path(match[1])
+    # 词法规范化消掉相对路径的 .. 段，不走文件系统、不改大小写。
+    gitdir = Path(os.path.normpath(gitdir if gitdir.is_absolute() else root / gitdir))
+    parts = gitdir.parts
+    if len(parts) >= 3 and parts[-3] == '.git' and parts[-2] == 'worktrees':
+        return Path(*parts[:-3])
+    return root
+
+
 def _candidate(runtime, home, sid, root, archived, path, title=None, paths=None):
     header, updated = transcript.read_header(path)
     if runtime == 'dsh':
@@ -185,7 +204,8 @@ def _candidate(runtime, home, sid, root, archived, path, title=None, paths=None)
         identity = header.get('createdAt'), header.get('version', 0)
         title, _ = _dsh_title(home, sid, root, identity, {}, paths)
     return dict(runtime=runtime, home=str(home), sid=sid, root=str(root), updated=updated,
-                archived=archived, native_title=title, title_stale=False)
+                archived=archived, native_title=title, title_stale=False,
+                project=str(project_path(root)))
 
 
 def _zcode_sessions(home, sid=None):

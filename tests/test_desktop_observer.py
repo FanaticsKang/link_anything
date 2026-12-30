@@ -1,6 +1,7 @@
 """只在临时目录中验证桌面候选的身份和归档迁移。"""
 import json
 import os
+from pathlib import Path
 from unittest.mock import patch
 
 from link import desktop_observer as observer
@@ -140,7 +141,8 @@ class DesktopObserverTest(DesktopFiles):
         self.file.write_bytes(lines(self.header) + b'invalid body\n')
         row, = observer.discover()
         self.assertEqual(set(row), {'home', 'sid', 'root', 'runtime', 'updated', 'archived',
-                                    'native_title', 'title_stale'})
+                                    'native_title', 'title_stale', 'project'})
+        self.assertEqual(row['project'], row['root'])
         self.assertFalse(row['archived'])
         self.file.write_bytes(lines(self.header, event('user_message', message='private')))
         cache = {}
@@ -182,6 +184,48 @@ class DesktopObserverTest(DesktopFiles):
         self.db.execute('UPDATE threads SET rollout_path=?', (str(outside),))
         self.db.commit()
         self.assertFalse(observer.discover())
+
+    def test_project_path_follows_linked_worktree_only(self):
+        main = self.home / '主仓库' / 'shared'
+        worktree = self.home / '.codex' / 'worktrees' / '1f33' / 'shared'
+        worktree.mkdir(parents=True)
+        git = worktree / '.git'
+        forward = str(main).replace('\\', '/')
+        for text, expected in [
+            (f'gitdir: {forward}/.git/worktrees/wt1\n', main),
+            (f'gitdir: {forward}/.git/worktrees/wt1\r\n', main),
+            (f'gitdir: {forward}/.git/worktrees/wt1', main),
+            (f'gitdir: ../../../../主仓库/shared/.git/worktrees/wt1\n', main),
+            (f'gitdir: {forward}/.git/modules/sub\n', worktree),
+            (f'gitdir: {forward}/worktrees/wt1\n', worktree),
+            (f'gitdir: {forward}/.git/worktrees/wt1\nextra\n', worktree),
+            ('', worktree),
+            ('x' * 5000 + f'\ngitdir: {forward}/.git/worktrees/wt1\n', worktree),
+        ]:
+            git.write_text(text, encoding='utf-8')
+            self.assertEqual(observer.project_path(worktree), expected, text[:40])
+        git.write_bytes(b'\xff\xfe gitdir: x')
+        self.assertEqual(observer.project_path(worktree), worktree)
+        git.unlink()
+        self.assertEqual(observer.project_path(worktree), worktree)
+        git.mkdir()
+        self.assertEqual(observer.project_path(worktree), worktree)
+        git.rmdir()
+        worktree.rmdir()
+        self.assertEqual(observer.project_path(worktree), worktree)
+        (main / '.git').mkdir(parents=True)
+        self.assertEqual(observer.project_path(main / 'sub'), main / 'sub')
+
+    def test_discover_reports_project(self):
+        self.cwd = str(self.home / '.codex' / 'worktrees' / '1f33' / 'shared')
+        Path(self.cwd).mkdir(parents=True)
+        (Path(self.cwd) / '.git').write_text(
+            'gitdir: %s\n' % str(self.home / 'main' / '.git' / 'worktrees' / 'wt1').replace('\\', '/'))
+        self.codex()
+        self.file.write_bytes(lines(self.header))
+        row, = observer.discover()
+        self.assertEqual(row['root'], self.cwd)
+        self.assertEqual(row['project'], str(self.home / 'main'))
 
     def test_dsh_archive_and_metadata(self):
         self.dsh()
