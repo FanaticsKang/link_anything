@@ -48,3 +48,26 @@ def test_zero_and_week():
     week = {'type': 'TOKENS_LIMIT', 'unit': 6, 'number': 1, 'percentage': 55}
     short = dict(week, unit=3, number=5, percentage=100)
     assert _glm({'limits': [week, short]}) == '5 小时剩余 0% · 本周剩余 45%'
+
+
+def test_partial_window_and_small_balance():
+    from link.plan_quota import _balance, _glm
+    week = {'type': 'TOKENS_LIMIT', 'unit': 6, 'number': 1, 'percentage': 12}
+    assert _glm({'limits': [week, {'type': 'TOKENS_LIMIT'}]}) == '5 小时剩余 未知 · 本周剩余 88%'
+    assert _balance({'balance_infos': [{'currency': 'CNY', 'total_balance': '0.004'}]}) == '余额 ¥0.004'
+
+
+def test_profile_overrides(tmp_path, monkeypatch):
+    monkeypatch.setenv('DSH_HOME', str(tmp_path))
+    monkeypatch.setenv('CODEX_HOME', str(tmp_path))
+    for profile in ('desktop', 'dsh-tui', 'headless'):
+        folder = tmp_path / 'profiles' / profile
+        folder.mkdir(parents=True)
+        base = 'https://example.org' if profile == 'desktop' else 'https://example.net'
+        (folder / 'cordis.patch.yml').write_text(
+            f'- config: {{providers: {{deepseek: {{displayName: test, baseURL: "{base}"}}}}}}')
+    with patch('link.plan_quota._query') as query:
+        assert get_plan_quotas()[1:] == [
+            {'name': 'test (desktop)', 'detail': '不支持查询'},
+            {'name': 'test (dsh-tui)', 'detail': '不支持查询'}]
+        query.assert_not_called()

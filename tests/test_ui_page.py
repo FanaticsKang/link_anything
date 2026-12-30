@@ -24,6 +24,8 @@ class PageTest(DesktopFiles, UiChromeCase):
     def test_plan_quota_bar(self):
         self.codex()
         self.file.write_bytes(lines(self.header, event('task_started')))
+        self.dsh()
+        self.file.write_bytes(zstd.compress(lines(self.header)))
         self.open_workspace("""
             const original_fetch = window.fetch;
             window.fetch = (url, opts) => url.endsWith('/plan_quota')
@@ -36,7 +38,11 @@ class PageTest(DesktopFiles, UiChromeCase):
         self.viewport(630)
         self.wait("plan_quota.scrollWidth > plan_quota.clientWidth")
         self.assertTrue(self.js("plan_quota.textContent.startsWith('GLM A') && !plan_quota.querySelector('i')"))
-        self.server.monitor.add(self.server.monitor.discover()[0]['key'])
+        for row in self.server.monitor.discover():
+            self.server.monitor.add(row['key'])
+        self.wait("!feed.hidden")
+        self.wait("sessions.querySelectorAll('button[aria-pressed]').length === 2")
+        self.click("#sessions button[aria-pressed=false]")
         self.wait("!feed.hidden")
         self.js("feed.scrollTop = feed.scrollHeight")
         self.assertTrue(self.js("feed.getBoundingClientRect().bottom <= plan_quota.getBoundingClientRect().top"))

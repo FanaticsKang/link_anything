@@ -2,6 +2,7 @@
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from urllib.request import Request, build_opener
 
@@ -46,14 +47,18 @@ def _balance(data):
     for info in data['balance_infos']:
         currency = info['currency']
         prefix = {'CNY': '¥', 'USD': '$'}.get(currency, currency + ' ')
-        parts.append(f"{prefix}{float(info['total_balance']):.2f}")
+        amount = Decimal(str(info['total_balance']))
+        if not amount.is_finite():
+            raise ValueError
+        value = format(amount, 'f') if 0 < abs(amount) < Decimal('0.01') else f'{amount:.2f}'
+        parts.append(prefix + value)
     return '余额 ' + ' · '.join(parts) if parts else '未知'
 
 
 def _glm(data):
     # 智谱的次数额度与套餐窗口分开统计。
-    windows = {(item['unit'], item['number']): _percent(item.get('percentage'))
-               for item in data['limits'] if item['type'] == 'TOKENS_LIMIT'}
+    windows = {(item.get('unit'), item.get('number')): _percent(item.get('percentage'))
+               for item in data['limits'] if isinstance(item, dict) and item.get('type') == 'TOKENS_LIMIT'}
     return f"5 小时剩余 {windows.get((3, 5), '未知')} · 本周剩余 {windows.get((6, 1), '未知')}"
 
 
@@ -65,7 +70,7 @@ def _read(path):
 
 
 def _providers(home):
-    providers = {'deepseek': {}}
+    providers = {}
     for profile in ('desktop', 'dsh-tui', 'headless'):
         entries = _read(home / 'profiles' / profile / 'cordis.patch.yml')
         if not isinstance(entries, list):
@@ -78,8 +83,17 @@ def _providers(home):
                 continue
             for name, options in config['providers'].items():
                 if isinstance(options, dict):
-                    providers.setdefault(name, options)
-    return providers
+                    profiles = providers.setdefault(name, {})
+                    if options not in profiles.values():
+                        profiles[profile] = options
+    if 'deepseek' not in providers:
+        yield 'deepseek', 'DeepSeek', {}
+    for name, profiles in providers.items():
+        for profile, options in profiles.items():
+            label = options.get('displayName') or name
+            if len(profiles) > 1:
+                label += f' ({profile})'
+            yield name, label, options
 
 
 def _service(name, options):
@@ -101,15 +115,14 @@ def get_plan_quotas():
     credentials = _read(home / '.credentials.yaml') or {}
     refs = credentials.get('refs') or {} if isinstance(credentials, dict) else {}
     jobs = [('ChatGPT', 'chatgpt', tokens.get('access_token'), tokens.get('account_id'))]
-    for name, options in _providers(home).items():
+    for name, label, options in _providers(home):
         service = _service(name, options)
         if not service:
-            jobs.append((options.get('displayName') or name, None, None, None))
+            jobs.append((label, None, None, None))
             continue
         env = options.get('apiKeyEnv', SERVICES[service][1])
         key = options.get('apiKey') or os.getenv(env) or refs.get(env)
-        jobs.append((options.get('displayName') or ('DeepSeek' if name == 'deepseek' else name),
-                     service, key, None))
+        jobs.append((label, service, key, None))
 
     def fetch(job):
         name, service, key, account = job
@@ -125,7 +138,7 @@ def get_plan_quotas():
                     detail = _balance(data)
                 else:
                     detail = _chatgpt(data)
-            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, InvalidOperation):
                 detail = '暂无法查询'
         return {'name': name, 'detail': detail}
 
