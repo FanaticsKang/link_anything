@@ -75,6 +75,7 @@
 - 主仓库被移动或改名：已存的项目路径不跟随（与 `root` 不跟随一致），解除后重新导入即更新。
 - `.git` 文件格式异常或不可读：回退目录自身。
 - 旧索引升级：迁移回填；回填失败则整笔回滚、旧库原样可用。
+- 主仓库路径由 `gitdir` 文本按词法推出：若 git 记录的拼法与主检出的 cwd 不一致（8.3 短名、junction/符号链接与目标、`\\?\UNC\` 前缀），worktree 会话会落入主检出的兄弟组——`project_key` 已吸收大小写与分隔符差异。
 
 ## 验收
 
@@ -117,6 +118,7 @@
 - 侧栏恰两组：`link_anything`（2 条——DSH「导入会话分组展示与搜索优化 · 执行中」与 Codex「你再总结一个orca有的东西… · 已归档」，各带来源图标）与 `默认位置`（1 条——DSH「使用 dsh 连接远程 SSH」）。
 - 点开 Codex 会话的详情：「项目路径」= `C:\Users\kang\Documents\project\link_anything`；「会话目录」= `C:\Users\kang\.codex\worktrees\1f33\link_anything`。
 - 截图：`C:\Users\kang\AppData\Local\Temp\la-grouping.png`（1177×780）。
+- 搜「project\link_anything」命中前两条一项由自动化页面用例 `test_worktree_sessions_join_project_group`（`alpha`→2、`1f33`→1）覆盖，本次未在真机上单独核验。
 
 ### 操作者步骤
 

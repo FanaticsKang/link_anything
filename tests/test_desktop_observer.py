@@ -202,7 +202,7 @@ class DesktopObserverTest(DesktopFiles):
             ('', worktree),
             ('x' * 5000 + f'\ngitdir: {forward}/.git/worktrees/wt1\n', worktree),
         ]:
-            git.write_text(text, encoding='utf-8')
+            git.write_bytes(text.encode('utf-8'))
             self.assertEqual(observer.project_path(worktree), expected, text[:40])
         git.write_bytes(b'\xff\xfe gitdir: x')
         self.assertEqual(observer.project_path(worktree), worktree)

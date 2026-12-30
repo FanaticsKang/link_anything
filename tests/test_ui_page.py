@@ -1,6 +1,5 @@
 """浏览器仅展示用户选中的会话。"""
 import time
-from pathlib import Path
 
 from tests.test_transcript import SID, DesktopFiles, lines, event, zstd, dsh_event
 from tests.uichrome import UiChromeCase, cdp
