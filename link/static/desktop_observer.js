@@ -483,6 +483,34 @@ by_id('forget').onclick = () => {
   change('remove', removal.dataset.key);
 };
 
+const quota_interval = 300000;
+let quota_pending = false, quota_due = 0, quota_timer;
+
+async function refresh_plan_quota() {
+  if (document.hidden || quota_pending || Date.now() < quota_due) return;
+  quota_pending = true;
+  clearTimeout(quota_timer);
+  const bar = by_id('plan_quota');
+  try {
+    const {items} = await api('plan_quota');
+    bar.replaceChildren(...items.map(({name, detail}) => {
+      const item = element('span');
+      item.append(element('b', name), detail);
+      return item;
+    }));
+  } catch {
+    bar.textContent = '暂无法查询';
+  } finally {
+    quota_pending = false;
+    quota_due = Date.now() + quota_interval;
+    quota_timer = setTimeout(refresh_plan_quota, quota_interval);
+  }
+}
+
 render();
-if (token) refresh();
+if (token) {
+  refresh();
+  refresh_plan_quota();
+  document.addEventListener('visibilitychange', refresh_plan_quota);
+}
 else report_error(new Error('403'));

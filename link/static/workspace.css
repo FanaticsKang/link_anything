@@ -63,6 +63,13 @@ footer b { color: var(--text); font-variant-numeric: tabular-nums; }
 .session .failed, .danger, #error { color: #ff9e9e; }
 
 main { flex: 1; }
+#plan_quota {
+  flex: none; display: flex; align-items: center; overflow-x: auto; white-space: nowrap;
+  min-height: 36px; padding: 7px 20px; border-top: 1px solid var(--line);
+  background: var(--side); color: var(--sub); font-size: 12px; font-variant-numeric: tabular-nums;
+}
+#plan_quota span + span { margin-left: 16px; padding-left: 16px; border-left: 1px solid var(--line); }
+#plan_quota b { color: var(--text); margin-right: 8px; font-weight: 600; }
 header { height: 48px; flex: none; padding: 0 16px 0 24px; border-bottom: 1px solid var(--line); }
 #heading { min-width: 0; flex: 1; }
 #project { max-width: 30%; color: var(--sub); font: 13px Consolas, monospace; }

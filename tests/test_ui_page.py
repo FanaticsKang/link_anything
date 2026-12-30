@@ -6,17 +6,63 @@ from tests.uichrome import UiChromeCase, cdp
 
 
 class PageTest(DesktopFiles, UiChromeCase):
-    def open_workspace(self):
+    def open_workspace(self, init=''):
         self.start_ui()
         self.page = cdp.CDPPage(cdp.find_page(self.port, '', timeout=10), timeout=10)
         self.addCleanup(self.page.close)
         self.viewport(1177)
+        if init:
+            self.page.send('Page.enable')
+            self.page.send('Page.addScriptToEvaluateOnNewDocument', {'source': init})
         self.page.send('Page.navigate', {'url': self.server.url})
         self.wait("document.querySelector('#import') && !location.hash")
 
     def viewport(self, width):
         self.page.send('Emulation.setDeviceMetricsOverride', dict(
             width=width, height=780, deviceScaleFactor=1, mobile=False))
+
+    def test_plan_quota_bar(self):
+        self.codex()
+        self.file.write_bytes(lines(self.header, event('task_started')))
+        self.open_workspace("""
+            const original_fetch = window.fetch;
+            window.fetch = (url, opts) => url.endsWith('/plan_quota')
+                ? Promise.resolve(Response.json({items: [
+                    {name: 'GLM A', detail: '80%'},
+                    {name: 'GLM B', detail: '<i>' + 'x'.repeat(200)}
+                ]})) : original_fetch(url, opts);
+        """)
+        self.wait("document.querySelector('#plan_quota')?.textContent.includes('GLM B')")
+        self.viewport(630)
+        self.wait("plan_quota.scrollWidth > plan_quota.clientWidth")
+        self.assertTrue(self.js("plan_quota.textContent.startsWith('GLM A') && !plan_quota.querySelector('i')"))
+        self.server.monitor.add(self.server.monitor.discover()[0]['key'])
+        self.wait("!feed.hidden")
+        self.js("feed.scrollTop = feed.scrollHeight")
+        self.assertTrue(self.js("feed.getBoundingClientRect().bottom <= plan_quota.getBoundingClientRect().top"))
+        self.assertEqual(self.js("plan_quota.getBoundingClientRect().bottom"), 780)
+
+    def test_plan_quota_refresh(self):
+        self.open_workspace("""
+            let now = Date.now(), calls = 0, hidden_tab = false;
+            Date.now = () => now;
+            Object.defineProperty(document, 'hidden', {get: () => hidden_tab});
+            const original_fetch = window.fetch;
+            window.fetch = (url, opts) => {
+                if (!url.endsWith('/plan_quota')) return original_fetch(url, opts);
+                calls++;
+                if (calls === 2) return Promise.reject(new Error('offline'));
+                return Promise.resolve(Response.json({items: [{name: 'GLM', detail: calls + '%'}]}));
+            };
+        """)
+        self.wait("calls === 1 && plan_quota.textContent.includes('1%')")
+        self.js("hidden_tab = true; now += 300000; refresh_plan_quota()")
+        self.assertEqual(self.js("calls"), 1)
+        self.js("hidden_tab = false; document.dispatchEvent(new Event('visibilitychange')); refresh_plan_quota()")
+        self.wait("plan_quota.textContent.includes('暂无法查询')")
+        self.assertEqual(self.js("calls"), 2)
+        self.js("now += 300000; refresh_plan_quota()")
+        self.wait("plan_quota.textContent.includes('3%')")
 
     def test_project_names_and_edit(self):
         self.cwd = str(self.home / 'alpha' / 'shared')
