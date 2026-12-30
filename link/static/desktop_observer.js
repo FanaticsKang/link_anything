@@ -101,7 +101,7 @@ narrow.onchange = () => sidebar(!narrow.matches);
 sidebar(!narrow.matches);
 
 function matches(row, query) {
-  return [row.custom_name, row.native_title, '会话 ' + row.number, row.runtime, names[row.runtime], row.root, row.sid]
+  return [row.custom_name, row.native_title, '会话 ' + row.number, row.runtime, names[row.runtime], project(row), row.root, row.sid]
     .some(value => value && value.toLowerCase().includes(query));
 }
 
@@ -120,6 +120,11 @@ function state(row) {
   return row.archived ? '已归档' : tasks[row.task];
 }
 
+// linked worktree 由服务端指回主仓库，旧数据回退会话目录。
+function project(row) {
+  return row.project || row.root;
+}
+
 // 原生路径已由服务端规范化，Windows 路径忽略大小写。
 function project_key(root) {
   const path = root.replaceAll('\\', '/').replace(/\/+$/, '') || '/';
@@ -129,8 +134,9 @@ function project_key(root) {
 function project_labels() {
   const projects = new Map();
   for (const row of rows) {
-    const key = project_key(row.root);
-    projects.set(key, row.root.split(/[\\/]+/).filter(Boolean));
+    const path = project(row);
+    const key = project_key(path);
+    projects.set(key, path.split(/[\\/]+/).filter(Boolean));
   }
   const labels = new Map();
   for (const [key, parts] of projects) {
@@ -169,7 +175,7 @@ function tree(labels = project_labels()) {
   const groups = new Map();
   for (const row of rows) {
     if (!matches(row, query)) continue;
-    const key = project_key(row.root);
+    const key = project_key(project(row));
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(row);
   }
@@ -178,7 +184,7 @@ function tree(labels = project_labels()) {
   for (const [key, group] of groups) {
     const button = element('button', '', 'group');
     button.dataset.key = key;
-    button.title = group[0].root;
+    button.title = project(group[0]);
     button.append(icon('folder'), element('span', labels.get(key)), icon('down'));
     const open = !collapsed.has(key);
     button.setAttribute('aria-expanded', open);
@@ -203,7 +209,10 @@ search.oninput = () => {
 function show_info(row) {
   by_id('native').textContent = (row.native_title || '暂无原生标题') + (row.title_stale ? '（暂未更新）' : '');
   by_id('source').textContent = names[row.runtime];
-  by_id('path').textContent = row.root;
+  const path = project(row);
+  by_id('path').textContent = path;
+  by_id('cwd').textContent = row.root;
+  by_id('cwd_row').hidden = row.root === path;
   by_id('sid').textContent = row.sid;
   by_id('monitor').textContent = monitoring(row) + ' · ' + archive(row) + ' · ' + tasks[row.task];
 }
@@ -218,7 +227,7 @@ function render() {
   by_id('empty').hidden = !!active;
   by_id('heading').hidden = by_id('summary').hidden = feed.hidden = !active;
   if (!active) return;
-  by_id('project').textContent = labels.get(project_key(active.root));
+  by_id('project').textContent = labels.get(project_key(project(active)));
   by_id('identity').textContent = by_id('identity').title = active.display_name;
   by_id('status').textContent = active.archived ? '已归档 · ' + tasks[active.task] : state(active);
   by_id('status').className = active.task;
@@ -448,7 +457,7 @@ async function change(action, key, name) {
     rows = rows.filter(row => row.key !== key);
     if (action === 'add') {
       rows.unshift(result);
-      collapsed.delete(project_key(result.root));
+      collapsed.delete(project_key(project(result)));
       search.value = '';
       if (narrow.matches) by_id('collapse').click();
     }

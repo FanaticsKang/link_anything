@@ -1,5 +1,6 @@
 """浏览器仅展示用户选中的会话。"""
 import time
+from pathlib import Path
 
 from tests.test_transcript import SID, DesktopFiles, lines, event, zstd, dsh_event
 from tests.uichrome import UiChromeCase, cdp
@@ -137,6 +138,45 @@ class PageTest(DesktopFiles, UiChromeCase):
         self.click('#sessions [aria-pressed=true]')
         self.wait("!sessions.offsetWidth")
         self.assertEqual(self.js('document.documentElement.scrollWidth'), 390)
+
+    def test_worktree_sessions_join_project_group(self):
+        main = self.home / 'alpha' / 'shared'
+        main.mkdir(parents=True)
+        (main / '.git').mkdir()
+        worktree = self.home / '.codex' / 'worktrees' / '1f33' / 'shared'
+        worktree.mkdir(parents=True)
+        (worktree / '.git').write_text(
+            'gitdir: %s\n' % str(main / '.git' / 'worktrees' / 'wt1').replace('\\', '/'))
+        self.cwd = str(worktree)
+        self.codex()
+        self.file.write_bytes(lines(self.header))
+        self.cwd = str(main)
+        self.dsh()
+        self.file.write_bytes(zstd.compress(lines(self.header)))
+        self.open_workspace()
+        for row in self.server.monitor.discover():
+            self.server.monitor.add(row['key'])
+        self.wait("document.querySelectorAll('#sessions button[aria-pressed]').length === 2")
+        self.assertEqual(self.js("document.querySelectorAll('#sessions [aria-expanded]').length"), 1)
+        self.assertEqual(self.js("""(() => { const b = document.querySelector('#sessions [aria-expanded]');
+        return [b.querySelector('span').textContent, b.title]; })()"""), ['shared', str(main)])
+        self.assertEqual(self.js("['codex','dsh'].map(n => document.querySelectorAll('#sessions button.session svg.' + n).length)"), [1, 1])
+        self.js("Array.from(sessions.querySelectorAll('button.session')).find(b => b.querySelector('svg.codex')).click()")
+        self.wait("document.querySelector('#sessions button.session svg.codex').closest('button').getAttribute('aria-pressed') === 'true'")
+        self.click('#info')
+        self.assertEqual(self.js("[document.querySelector('#path').textContent, document.querySelector('#cwd_row').hidden, document.querySelector('#cwd').textContent]"),
+                         [str(main), False, str(worktree)])
+        self.click('#close')
+        self.js("Array.from(sessions.querySelectorAll('button.session')).find(b => b.querySelector('svg.dsh')).click()")
+        self.wait("document.querySelector('#sessions button.session svg.dsh').closest('button').getAttribute('aria-pressed') === 'true'")
+        self.click('#info')
+        self.assertEqual(self.js("[document.querySelector('#path').textContent, document.querySelector('#cwd_row').hidden]"),
+                         [str(main), True])
+        self.click('#close')
+        for query, count in [('alpha', 2), ('1f33', 1)]:
+            self.js("document.querySelector('#search').value='%s'" % query)
+            self.js("document.querySelector('#search').dispatchEvent(new Event('input'))")
+            self.assertEqual(self.js("document.querySelectorAll('#sessions button[aria-pressed]').length"), count)
 
     def test_markdown(self):
         self.codex()
