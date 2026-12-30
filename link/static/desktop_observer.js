@@ -11,7 +11,8 @@ const alias = by_id('alias');
 const removal = by_id('removal');
 const narrow = matchMedia('(max-width: 760px)');
 const collapsed = new Set();
-const names = {codex: 'ChatGPT Desktop', dsh: 'DSH 本地', zcode: 'ZCode 本地'};
+const names = {dsh: 'DeepSeek', codex: 'Codex', zcode: 'ZCode'};
+let source = 'dsh';
 const tasks = {running: '执行中', completed: '已完成', interrupted: '已中断', failed: '失败', unknown: '未知'};
 const roles = {user: '用户输入', agent: '助手回复', progress: '公开进度'};
 const paths = {
@@ -348,10 +349,25 @@ async function refresh() {
 
 function choices() {
   const query = filter.value.trim().toLowerCase();
-  const found = candidates.filter(row => matches(row, query));
+  const matches_query = candidates.filter(row => matches(row, query));
+  by_id('sources').replaceChildren(...Object.entries(names).map(([runtime, name]) => {
+    const button = element('button', '', 'row');
+    const count = matches_query.filter(row => row.runtime === runtime).length;
+    button.append(icon(runtime), element('span', name), element('small', String(count)));
+    button.setAttribute('aria-pressed', runtime === source);
+    button.onclick = () => {
+      if (runtime === source) return;
+      source = runtime;
+      selected = '';
+      choices();
+    };
+    return button;
+  }));
+  const found = matches_query.filter(row => row.runtime === source);
   if (!found.some(row => row.key === selected)) selected = '';
   by_id('confirm').disabled = !selected;
   const list = by_id('choices');
+  list.scrollTop = 0;
   list.replaceChildren(...found.map(row => {
     const button = element('button', '');
     const title = element('strong', row.display_name, 'row');
@@ -376,13 +392,14 @@ by_id('import').onclick = by_id('start').onclick = async () => {
   const id = ++discovery;
   filter.value = selected = '';
   candidates = [];
-  by_id('confirm').disabled = true;
+  choices();
   by_id('choices').textContent = '正在查找本机记录…';
   picker.showModal();
   try {
     const found = await api('discover');
     if (id !== discovery || !picker.open) return;
     candidates = found;
+    if (!found.some(row => row.runtime === source) && found.length) source = found[0].runtime;
     choices();
   } catch {
     if (id === discovery) by_id('choices').textContent = '无法获取候选，请重新打开导入窗口。';

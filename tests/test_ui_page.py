@@ -186,9 +186,15 @@ def example():
         self.file.write_bytes(zstd.compress(lines(self.header, dsh_event(
             'assistant/message', 1, message=dict(id='x', content='另一条记录')))))
         self.open_workspace()
-        for name in ['DSH', 'ChatGPT']:
+        for name in ['DeepSeek', 'Codex']:
             self.click('#import')
-            self.wait("document.querySelectorAll('#choices button').length === 2")
+            self.wait("document.querySelectorAll('#sources button').length === 3")
+            self.assertEqual(self.js("Array.from(document.querySelectorAll('#sources span'), n => n.textContent)"),
+                             ['DeepSeek', 'Codex', 'ZCode'])
+            self.click('#sources button:last-child')
+            self.wait("!document.querySelector('#choices button')")
+            self.click('#sources button:nth-child(%d)' % (1 if name == 'DeepSeek' else 2))
+            self.wait("document.querySelectorAll('#choices button').length === 1")
             self.js("document.querySelector('#filter').value = '%s'" % name)
             self.js("document.querySelector('#filter').dispatchEvent(new Event('input'))")
             self.wait("document.querySelectorAll('#choices button').length === 1")

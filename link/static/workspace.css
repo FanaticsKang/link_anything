@@ -137,9 +137,19 @@ dd { margin: 2px 0; }
 #path, #sid, .sid { font-family: Consolas, monospace; font-size: 13px; }
 #notice:not(:empty) { margin-top: 6px; color: var(--accent); font-size: 12px; }
 #remove { margin-left: -10px; }
-#picker { width: min(570px, 94vw); }
+#picker { width: min(760px, 94vw); }
+.picker-body { display: grid; grid-template-columns: min(150px, 30%) minmax(0, 1fr); gap: 12px; }
+#sources { border-right: 1px solid var(--line); padding-right: 10px; }
+#sources button { width: 100%; margin-bottom: 4px; }
+#sources small { margin-left: auto; color: var(--sub); }
+@media (max-width: 560px) {
+  .picker-body { grid-template-columns: 88px minmax(0, 1fr); gap: 4px; }
+  #sources { padding-right: 3px; }
+  #sources button { padding: 9px 2px; font-size: 13px; }
+  #sources svg, #sources small { display: none; }
+}
 #filter { margin: 14px 0; }
-#choices { max-height: 52dvh; overflow: auto; }
+#choices { height: 52dvh; overflow: auto; }
 #choices button { width: 100%; display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; text-align: left; padding: 12px; }
 #choices small { font-weight: 400; }
 @media (max-width: 760px) {
