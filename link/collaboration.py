@@ -3,10 +3,10 @@ from copy import deepcopy
 import json
 import sqlite3
 from threading import Event, Thread
-from time import time
+from time import monotonic, time
 from uuid import uuid4
 
-from link import collaboration_guard, desktop_observer, device_pairs
+from link import codex_collaboration, collaboration_guard, desktop_observer, device_pairs
 from link.ported import valid_key
 from link.transcript_decoder import native_path
 
@@ -84,6 +84,204 @@ def _reply(root, kind, body='', **fields):
         event.update(source=root['target'], target=root['source'],
                      source_instance=root['target_instance'], target_instance=root['source_instance'])
     return event
+
+
+DSH_VERSION = '0.3.0-rc.2'
+PLUGIN_FIELDS = {'op', 'dsh', 'home', 'root', 'host_id', 'version'}
+PLUGIN_ACTIONS = {'pull': {'state', 'turn_id', 'call_id'}, 'finish': {'id', 'result'}, 'detach': set(),
+                  'command': {'turn_id', 'call_id', 'command'}}
+COMMAND_FIELDS = {'pairs': set(), 'send': {'pair_id', 'body'}, 'respond': {'question_id', 'body'},
+                  'result': {'message_id'}}
+
+
+class CollaborationRuntime:
+    """原端边界。DSH 的对象、调用和推理请求只在本机内存中短暂关联。"""
+    def __init__(self, monitor, link):
+        self.monitor = monitor
+        self.link = link
+        self.hosts = {}
+
+    def _host(self, row):
+        host = self.hosts.get(row['key'])
+        if not host:
+            return None
+        if host['until'] <= monotonic() or host['identity'] != _identity(row):
+            self._detach(row['key'])
+            return None
+        return host
+
+    def _detach(self, key):
+        host = self.hosts.pop(key, None)
+        if host and host.get('job'):
+            host['job']['done'].set()
+
+    def _ready(self, row):
+        # 调用者持有监控锁。只有探测、投递和等待中的快速核验在锁内。
+        current = self.monitor.rows.get(row['key'])
+        return (current and current['status'] == row['status'] == 'ready'
+                and current['archived'] is row['archived'] is False and _identity(current) == _identity(row)
+                and _project_ok(current))
+
+    def state(self, row: dict) -> str:
+        with self.monitor.lock:
+            if not self._ready(row):
+                return 'unavailable'
+            if row['runtime'] == 'dsh':
+                host = self._host(row)
+                return host['state'] if host else 'closed'
+        return codex_collaboration.state(row) if row['runtime'] == 'codex' else 'unavailable'
+
+    def probe(self, row: dict) -> dict:
+        state = self.state(row)
+        identify = state != 'unavailable' and (row['runtime'] == 'codex' or state != 'closed')
+        return dict(state=state, capabilities=dict(identify=identify,
+                    read=identify and row['runtime'] == 'dsh', execute=False))
+
+    def turn_active(self, row: dict, turn_id: str) -> bool:
+        with self.monitor.lock:
+            if not self._ready(row) or not valid_key(turn_id):
+                return False
+            if row['runtime'] == 'dsh':
+                host = self._host(row)
+                return bool(host and host['state'] == 'busy' and host['turn_id'] == turn_id)
+        return row['runtime'] == 'codex' and codex_collaboration.turn_active(row, turn_id)
+
+    def _pull(self, row, host, data):
+        state, turn_id, call = data['state'], data['turn_id'], data['call_id']
+        if (state not in ('idle', 'busy') or (turn_id != '' and (
+                not valid_key(turn_id) or not turn_id.startswith(data['host_id'] + '-') or state != 'busy'))
+                or (call != '' and (not turn_id or not valid_key(call)))):
+            raise ValueError('unavailable')
+        if not host:
+            host = self.hosts[row['key']] = dict(identity=_identity(row), host_id=data['host_id'], calls=set())
+        if host.get('turn_id') != turn_id:
+            host['calls'].clear()
+            host.pop('pending_call', None)
+        host.update(state=state, turn_id=turn_id, until=monotonic() + 5)
+        if call and call not in host['calls']:
+            host['pending_call'] = call
+        job = host.get('job')
+        if job and state != 'idle':
+            if not job['sent']:
+                job['result'] = dict(error='busy')
+            job['done'].set()
+        if not job or job['sent'] or job['done'].is_set() or job['item']['expires_at'] <= time():
+            return None
+        job['sent'] = True
+        return job
+
+    def _issue(self, row, host, job):
+        # 等插件轮询期间可能已撤销配对。网络核验不能占用监控锁。
+        if not job:
+            return {}
+        if self.link.check(job['event']) is True:
+            with self.monitor.lock:
+                if (self._ready(row) and self._host(row) is host and host.get('job') is job
+                        and not job['done'].is_set() and host['state'] == 'idle'
+                        and time() < job['item']['expires_at']):
+                    return job['item']
+        job['done'].set()
+        return {}
+
+    def plugin(self, data: dict, command) -> dict:
+        """只供已验专用凭据的本机插件调用。凭据、对象和原轮次不传给 Center。"""
+        op = data.get('op')
+        if (not isinstance(op, str) or op not in PLUGIN_ACTIONS or data.keys() != PLUGIN_FIELDS | PLUGIN_ACTIONS[op]
+                or data['version'] != DSH_VERSION or not valid_key(data['host_id'])):
+            raise ValueError('unavailable')
+        with self.monitor.lock:
+            matches = [r for r in self.monitor.rows.values() if r['runtime'] == 'dsh' and r['sid'] == data['dsh']
+                       and r['root'] == data['root'] and r['home'] == data['home']]
+            if len(matches) != 1 or not self._ready(matches[0]):
+                raise ValueError('unavailable')
+            row = matches[0]
+            host = self._host(row)
+            if host and host['host_id'] != data['host_id']:
+                raise ValueError('unavailable')
+            if op == 'pull':
+                job = self._pull(row, host, data)
+                row = dict(row)
+            elif not host:
+                raise ValueError('unavailable')
+            elif op == 'detach':
+                self._detach(row['key'])
+                return {}
+            elif op == 'finish':
+                job = host.get('job')
+                if (not job or not job['sent'] or job['done'].is_set() or job['item']['id'] != data['id']
+                        or job['item']['expires_at'] <= time() or host['state'] != 'idle'):
+                    raise ValueError('unavailable')
+                job['result'] = data['result']
+                job['done'].set()
+                return {}
+            else:
+                args = data['command']
+                action = args.get('op') if isinstance(args, dict) else None
+                if (not isinstance(action, str) or action not in COMMAND_FIELDS
+                        or args.keys() != {'op'} | COMMAND_FIELDS[action] or not valid_key(data['call_id'])
+                        or host.get('pending_call') != data['call_id'] or host['turn_id'] != data['turn_id']):
+                    raise ValueError('unavailable')
+                host['calls'].add(host.pop('pending_call'))
+        if op == 'pull':
+            return self._issue(row, host, job)
+        return command(row['key'], data['turn_id'], args)
+
+    @staticmethod
+    def _result(result):
+        if not isinstance(result, dict):
+            return False
+        kind = result.get('kind')
+        if kind == 'query':
+            return result.keys() == {'kind', 'query'} and isinstance(result['query'], dict)
+        try:
+            _body(result.get('body'))
+        except ValueError:
+            return False
+        if kind in ('answer', 'question'):
+            return result.keys() == {'kind', 'body'}
+        return (kind == 'proposal' and result.keys() == {'kind', 'operation', 'body'}
+                and isinstance(result['operation'], dict))
+
+    def inspect_message(self, row: dict, event: dict) -> dict:
+        with self.monitor.lock:
+            if row['runtime'] != 'dsh' or not self._ready(row):
+                raise ValueError('unavailable')
+            host = self._host(row)
+            if not host:
+                raise ValueError('closed')
+            if host.get('job') or host['state'] != 'idle':
+                raise ValueError('busy')
+            item = dict(id=uuid4().hex, body=_body(event['body']), expires_at=event['expires_at'],
+                        clarifications=event.get('clarifications', []), queries=event.get('queries', []))
+            job = host['job'] = dict(item=item, event=event, done=Event(), sent=False)
+        try:
+            while time() < item['expires_at']:
+                job['done'].wait(min(.5, item['expires_at'] - time()))
+                with self.monitor.lock:
+                    if self._host(row) is not host or not self._ready(row) or time() >= item['expires_at']:
+                        break
+                    if not job['done'].is_set():
+                        continue
+                result = job.get('result')
+                if result == dict(error='busy'):
+                    raise ValueError('busy')
+                if self._result(result) and self.link.check(event) is True:
+                    with self.monitor.lock:
+                        if (self._host(row) is host and self._ready(row) and host['state'] == 'idle'
+                                and time() < item['expires_at']):
+                            return result
+                break
+            raise ValueError('unavailable')
+        finally:
+            with self.monitor.lock:
+                host.pop('job', None)
+
+    def verify_work(self, row, event):
+        # 实测两个原端都无法保证在全部真实工具执行前阻断，不能签发任何工作范围。
+        return []
+
+    def execute(self, row: dict, event: dict, before_tool) -> dict:
+        return dict(state='unavailable')
 
 
 class Collaboration:
@@ -875,7 +1073,13 @@ class Collaboration:
             if 'operation' in rec:
                 self._review(rec, row, rec['operation'], rec['summary'])
                 return
-            result = self.runtime.inspect_message(row, event)
+            try:
+                result = self.runtime.inspect_message(row, event)
+            except ValueError as exc:
+                if str(exc) not in ('busy', 'closed'):
+                    raise
+                self._wait(rec, 'queued' if str(exc) == 'busy' else 'waiting_open')
+                return
             if not _project_ok(row):
                 self._emit(rec, 'result', state='unavailable')
                 return
