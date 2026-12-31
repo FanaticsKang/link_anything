@@ -7,6 +7,7 @@ import stat
 import tomllib
 
 from link import desktop_observer
+from link.transcript_decoder import native_path
 
 MAX_BYTES = 8192
 MAX_MATCHES = 50
@@ -15,8 +16,10 @@ TEXT_SUFFIXES = {'.py', '.js', '.mjs', '.jsx', '.ts', '.tsx', '.go', '.rs', '.c'
                  '.java', '.cs', '.sh', '.ps1', '.html', '.css', '.md', '.rst', '.txt'}
 SENSITIVE = re.compile(r'credential|secret|password|passwd|token|privatekey|apikey|accesskey|serviceaccount'
                        r'|id(?:rsa|dsa|ecdsa|ed25519)|密钥|密码|凭据')
-SENSITIVE_PARTS = {'env', 'ssh', 'auth', 'key', 'keys', 'cookie', 'cookies', 'pem', 'p12', 'pfx'}
+SENSITIVE_PARTS = {'env', 'ssh', 'auth', 'key', 'keys', 'cookie', 'cookies', 'pem', 'p12', 'pfx', 'netrc', 'ppk'}
 CREDENTIALS = re.compile(rb'-----BEGIN [A-Z ]*PRIVATE KEY-----'
+                         rb'|PuTTY-User-Key-File-\d+:'
+                         rb'|\b(?:machine\s+\S+|default)\s+(?:#[^\n]*\n\s*)*(?:login|password|account)\s+\S+'
                          rb'|(?:api[-_]?key|access[-_]?key|token|secret|password|passwd|authorization)["\']?\s*[:=]', re.I)
 HOST = r'\w[\w-]*(?:\.\w[\w-]*)*'
 MANIFESTS = {'python': 'pyproject.toml', 'node': 'package.json'}
@@ -47,6 +50,28 @@ def _check_path(path, *, directory=False):
     return info
 
 
+def _project_path(root):
+    # 与监控的工作树归属规则一致。只解析已核验的句柄内容，不再按路径重开标记。
+    path = root / '.git'
+    try:
+        marker = _inspect(path)
+    except FileNotFoundError:
+        return root
+    if stat.S_ISDIR(marker.st_mode):
+        return root
+    try:
+        match = desktop_observer._GITDIR.fullmatch(_read_bytes(path, marker, 4096).decode('utf-8'))
+    except UnicodeDecodeError:
+        return root
+    if not match:
+        return root
+    gitdir = native_path(match[1])
+    gitdir = Path(os.path.normpath(gitdir if gitdir.is_absolute() else root / gitdir))
+    if gitdir.parts[-3:-1] == ('.git', 'worktrees'):
+        return gitdir.parents[2]
+    return root
+
+
 def _root(row):
     if (not isinstance(row, dict) or row.get('status') != 'ready' or row.get('archived') is not False
             or row.get('project_verified', True) != 1):
@@ -61,13 +86,7 @@ def _root(row):
             if ctypes.windll.kernel32.GetDriveTypeW(path.anchor) != 3:
                 raise ValueError()
     _check_path(root, directory=True)
-    # 关联工作树按原监控规则核对归属，读取范围始终限于会话实际工作目录。
-    try:
-        marker = _inspect(root / '.git')
-    except FileNotFoundError:
-        marker = None
-    actual = desktop_observer.project_path(root) if marker and stat.S_ISREG(marker.st_mode) else root
-    if actual != project:
+    if _project_path(root) != project:
         raise ValueError()
     return root
 
@@ -157,14 +176,17 @@ def _open_read(path):
         raise
 
 
-def _contents(path):
-    before = _check_path(path)
+def _read_bytes(path, before, limit):
     with os.fdopen(_open_read(path), 'rb') as stream:
         opened = os.fstat(stream.fileno())
         if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or not os.path.samestat(before, opened)
                 or not os.path.samestat(opened, _check_path(path))):
             raise ValueError()
-        data = stream.read(MAX_FILE_BYTES + 1)
+        return stream.read(limit)
+
+
+def _contents(path):
+    data = _read_bytes(path, _check_path(path), MAX_FILE_BYTES + 1)
     if len(data) > MAX_FILE_BYTES or b'\0' in data or CREDENTIALS.search(data):
         raise ValueError()
     return data.decode('utf-8-sig').replace('\r\n', '\n')

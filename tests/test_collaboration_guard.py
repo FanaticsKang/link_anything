@@ -94,6 +94,26 @@ class CollaborationGuardTest(unittest.TestCase):
         (self.base / 'main.py').write_text('other project')
         self.assertEqual(read_local(bound, read('read_file', 'main.py')), dict(state='unknown'))
 
+    def test_worktree_marker_identity(self):
+        (self.root / '.git').write_text('gitdir: ../.git/worktrees/test\n')
+        row = dict(self.row, project=str(self.base))
+        query = read('system_info', 'system')
+        self.assertEqual(read_local(row, query)['state'], 'ok')
+        # 系统字段不打开任何项目资料，单独验证工作树标记的句柄身份。
+        with patch('os.fstat', return_value=(self.root / 'README.md').stat()):
+            self.assert_blocked(query, row)
+
+    def test_netrc_and_putty_credentials(self):
+        # 文件名和格式分别验证，均无可用帐号、口令或私钥。
+        for name, text in [('netrc.txt', 'placeholder'), ('client.ppk.txt', 'placeholder'),
+                           ('notes.txt', 'machine example.invalid login dummy password placeholder'),
+                           ('notes.txt', 'default\n# sample\n login dummy\n password placeholder'),
+                           ('notes.txt', 'PuTTY-User-Key-File-3: invalid\nComment: placeholder')]:
+            (self.root / name).write_text(text)
+            for query in (read('read_file', name), read('search_text', name, text='placeholder')):
+                with self.subTest(name=name, tool=query['tool'], sample=text[:8]):
+                    self.assertEqual(read_local(self.row, query), dict(state='blocked'))
+
     def test_disguised_key_files(self):
         for name in ('ssh_key.txt', 'account.key.md', 'env.local.txt', 'client.pem.txt', 'user.auth.txt'):
             (self.root / name).write_text('placeholder')
