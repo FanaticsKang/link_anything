@@ -160,10 +160,18 @@ function session_button(row) {
   button.title = names[row.runtime] + ' · ' + row.display_name + ' · ' + state(row);
   button.setAttribute('aria-label', button.title);
   const status = element('small', state(row), row.archived ? '' : row.task);
-  button.append(icon(row.runtime), element('span', row.display_name), status);
+  button.append(icon(row.runtime), element('span', row.display_name));
+  if (row.pair_count) {
+    const links = element('b', row.pair_count, 'pair_badge');
+    links.prepend(icon('link'));
+    links.title = '本机配对 ' + row.pair_count + ' 条';
+    button.append(links);
+    button.setAttribute('aria-label', button.title + ' · ' + links.title);
+  }
+  button.append(status);
   button.onclick = () => {
     if (narrow.matches) by_id('collapse').click();
-    if (current === row.key) return;
+    if (current === row.key && !pairing?.active) return;
     select(row.key);
     refresh();
   };
@@ -226,9 +234,11 @@ function render() {
   const labels = project_labels();
   tree(labels);
   by_id('count').textContent = rows.length;
+  const total = rows.reduce((count, row) => count + (row.runtime === 'codex' ? row.pair_count || 0 : 0), 0);
+  by_id('pair_count').textContent = total || '';
   by_id('running').textContent = rows.filter(row => row.task === 'running').length;
   const active = rows.find(row => row.key === current);
-  by_id('empty').hidden = !!active;
+  by_id('empty').hidden = !!active || pairing?.active;
   by_id('heading').hidden = by_id('summary').hidden = feed.hidden = !active;
   consultation?.render();
   if (!active) return;
@@ -245,6 +255,7 @@ function select(key) {
   removal.close();
   details.close();
   generation++;
+  pairing?.leave();
   current = key;
   version = '';
   feed.replaceChildren();
@@ -344,11 +355,13 @@ async function refresh() {
     if (generation !== id) return;
     const changed = JSON.stringify(updated) !== JSON.stringify(rows);
     rows = updated;
-    if ((current || rows.length) && !rows.some(row => row.key === current)) {
+    if (!pairing?.active && (current || rows.length) && !rows.some(row => row.key === current)) {
       select(rows[0]?.key || '');
       id = generation;
     } else if (changed) render();
-    if (current) {
+    if (pairing?.active) {
+      await pairing.update(id, changed);
+    } else if (current) {
       const data = await api('detail', {key: current, version});
       if (id !== generation) return;
       show_detail(data);
@@ -455,6 +468,7 @@ by_id('info').onclick = () => {
 by_id('close').onclick = () => details.close();
 by_id('remove').onclick = () => {
   if (details.dataset.key !== current) return;
+  pairing?.warn_on_remove(current);
   if (consultation?.remove()) {
     details.close();
     return;
@@ -546,6 +560,7 @@ async function refresh_plan_quota() {
   }
 }
 
+const pairing = token && typeof setup_pairs === 'function' ? setup_pairs() : null;
 const consultation = token && typeof setup_consultation === 'function' ? setup_consultation() : null;
 render();
 if (token) {

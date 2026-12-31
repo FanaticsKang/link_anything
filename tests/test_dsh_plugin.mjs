@@ -1,7 +1,31 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { deliver } from '../link/dsh_plugin/index.js';
+import { deliver, dispatch } from '../link/dsh_plugin/index.js';
+
+test('不同目标并行，同一目标未结束时跳过，撤销只释放该目标', async () => {
+  const live = new Map();
+  const sent = [];
+  const deliverOne = async (entry, signal) => {
+    sent.push(entry.dsh);
+    await new Promise(resolve => signal.addEventListener('abort', resolve, {once:true}));
+  };
+  const first = { dsh:'one', token:'a' };
+  const second = { dsh:'two', token:'b' };
+  dispatch(live, [first, second], deliverOne);
+  dispatch(live, [first, second], deliverOne);
+  assert.deepEqual(sent, ['one','two']);
+  const old = live.get('one');
+  dispatch(live, [second], deliverOne);
+  assert.equal(old.signal.aborted, true);
+  assert.equal(live.get('two').signal.aborted, false);
+  dispatch(live, [first, second], deliverOne);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(live.size, 2);
+  dispatch(live, [], deliverOne);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(live.size, 0);
+});
 
 const pair = { codex: 'a', dsh: 'b', root: 'local' };
 const item = { id: 'x', body: 'host?' };
