@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 export const inject = ['agents'];
-const folder = join(homedir(), '.link_anything', 'data', 'desktop_observer', 'consultation');
+const folder = join(process.env.LINK_DATA || join(homedir(), '.link_anything', 'data'), 'desktop_observer', 'consultation');
 
 function prompt(item) {
   const label = item.reply ? 'Codex 对你反问的答复，请确认收到的内容' : 'Codex 发来的问题';
@@ -73,44 +73,88 @@ export async function deliver(ctx, pair, post, signal, deadline = Infinity) {
   if (!signal?.aborted) await post(result);
 }
 
+// 每个 DSH 独立等待。旧任务的清理不能取消刚刚建立的新任务。
+export function dispatch(active, entries, run) {
+  const next = new Map(entries.map(entry => [entry.dsh, entry]));
+  for (const [sid, task] of active) {
+    if (next.get(sid)?.token !== task.token) {
+      task.abort();
+      active.delete(sid);
+    }
+  }
+  for (const [sid, entry] of next) {
+    if (active.has(sid)) continue;
+    const task = new AbortController();
+    task.token = entry.token;
+    active.set(sid, task);
+    run(entry, task.signal).finally(() => {
+      if (active.get(sid) === task) active.delete(sid);
+    });
+  }
+}
+
+async function routes() {
+  try {
+    return Object.values(JSON.parse(await readFile(join(folder, 'routes.json'), 'utf8')));
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    // 兼容尚未升级的单对命令。
+    const address = JSON.parse(await readFile(join(folder, 'local.json'), 'utf8'));
+    const pair = JSON.parse(await readFile(join(folder, 'dsh_plugin', 'pair.json'), 'utf8'));
+    return [{ ...address, ...pair }];
+  }
+}
+
 export function apply(ctx) {
   ctx.effect(() => {
+    const active = new Map();
     const controller = new AbortController();
-    let running = false;
-    const timer = setInterval(async () => {
-      if (running) return;
-      running = true;
+    const warn = error => {
+      if (error.code !== 'ENOENT' && !controller.signal.aborted) {
+        ctx.logger.warn('LA local request failed: ' + error.name);
+      }
+    };
+    const run = async (entry, signal) => {
       try {
-        const address = JSON.parse(await readFile(join(folder, 'local.json'), 'utf8'));
-        const { port, token, expires } = address;
-        if (!Number.isInteger(port) || !(expires * 1000 > Date.now()) || !token) return;
-        const pair = JSON.parse(await readFile(join(folder, 'dsh_plugin', 'pair.json'), 'utf8'));
-        if (!pair.dsh || !pair.codex || !pair.root) return;
+        const { port, token, expires, codex, dsh } = entry;
+        const deadline = expires * 1000;
+        const remaining = Math.ceil(deadline - Date.now());
+        if (remaining <= 0 || signal.aborted) return;
+        const lifetime = AbortSignal.any([signal, AbortSignal.timeout(remaining)]);
         const post = async data => {
-          if (controller.signal.aborted || expires * 1000 <= Date.now()) return {};
+          if (lifetime.aborted || deadline <= Date.now()) return {};
           const response = await fetch('http://127.0.0.1:' + port + '/api/desktop/qa_command', {
-            method: 'POST', redirect: 'error', signal: AbortSignal.timeout(4000),
+            method: 'POST', redirect: 'error', signal: AbortSignal.any([lifetime, AbortSignal.timeout(4000)]),
             headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
-            body: JSON.stringify({ codex: pair.codex, dsh: pair.dsh, ...data }),
+            body: JSON.stringify({ codex, dsh, ...data }),
           });
           return response.ok ? response.json() : {};
         };
-        const remaining = Math.ceil(expires * 1000 - Date.now());
-        if (remaining <= 0 || controller.signal.aborted) return;
-        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(remaining)]);
-        await deliver(ctx, pair, post, signal, expires * 1000);
+        await deliver(ctx, entry, post, lifetime, deadline);
       } catch (error) {
-        // 没有本机任务时不访问网络，临时断线也不重发已交给原端的问题。
-        if (error.code !== 'ENOENT' && !controller.signal.aborted) {
-          ctx.logger.warn('LA local request failed: ' + error.name);
-        }
+        if (!signal.aborted) warn(error);
+      }
+    };
+    let reading = false;
+    const timer = setInterval(async () => {
+      if (reading) return;
+      reading = true;
+      try {
+        const entries = (await routes()).filter(item => item?.dsh && item.codex && item.root
+          && Number.isInteger(item.port) && item.port > 0 && item.port < 65536 && item.token
+          && Number.isFinite(item.expires) && item.expires * 1000 > Date.now());
+        if (!controller.signal.aborted) dispatch(active, entries, run);
+      } catch (error) {
+        if (error.code === 'ENOENT') dispatch(active, [], run);
+        else warn(error);
       } finally {
-        running = false;
+        reading = false;
       }
     }, 750);
     return () => {
       clearInterval(timer);
       controller.abort();
+      dispatch(active, [], run);
     };
   });
 }

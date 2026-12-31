@@ -1,6 +1,5 @@
 """本机工作台的逐会话授权。只记录经过本机问答通道的消息。"""
-from pathlib import Path
-import sqlite3
+import os
 import time
 from uuid import uuid4
 
@@ -100,6 +99,32 @@ def handle(monitor, action, data):
                 raise KeyError
             return {}
         raise ValueError
+
+
+def resolve(db, source, target=None, question=None):
+    """按当前 Codex 身份和目标或反问号查找唯一授权。"""
+    rows = db.execute("""SELECT p.id AS uid, c.sid AS codex, d.sid AS dsh, d.root, d.key, d.home
+        FROM local_pairs p JOIN sessions c ON c.key=p.codex JOIN sessions d ON d.key=p.dsh
+        WHERE c.runtime='codex' AND c.sid=? AND c.root=? AND c.home=? AND c.archived=0
+        AND d.runtime='dsh' AND d.archived=0 AND (d.sid=? OR p.question=?)""",
+                      (source['sid'], source['root'], os.path.normcase(source['home']), target, question)).fetchall()
+    return dict(rows[0]) if len(rows) == 1 else None
+
+
+def first(db, uid, job):
+    row = db.execute("""SELECT job FROM local_pairs WHERE dsh=(SELECT dsh FROM local_pairs WHERE id=?)
+                     AND job IS NOT NULL AND expires>? ORDER BY expires, rowid LIMIT 1""",
+                     (uid, time.time())).fetchone()
+    return row is not None and row[0] == job
+
+
+def claim(db, uid, job, expires, body):
+    with db:
+        updated = db.execute("""UPDATE local_pairs SET job=?,expires=?,question=NULL WHERE id=?
+                             AND (job IS NULL OR expires<=?)""", (job, expires, uid, time.time()))
+        if not updated.rowcount:
+            return False
+        return record(db, uid, 'queued', [('ask', body)], job=job)
 
 
 def record(db, uid, status, messages, *, job=None, question=None, finished=False):

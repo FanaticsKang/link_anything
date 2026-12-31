@@ -9,7 +9,7 @@ import secrets
 import sqlite3
 import time
 
-from link import consult_runtime, desktop_observer, transcript
+from link import consult_runtime, desktop_observer, local_pairs, transcript
 from link.consult_cli import _call
 from link.desktop_consultation import LIFETIME, _id, _text
 from link.ported import locked, read_json, write_json
@@ -29,6 +29,7 @@ class Exchange:
         self.item = dict(id=_id(), body=body, reply=False)
         self.status = 'queued'
         self.done = False
+        self.save = lambda *items: True
 
     def handle(self, data):
         if self.done or any(data.get(k) != v for k, v in self.pair.items()):
@@ -37,6 +38,27 @@ class Exchange:
             self.done = True
             self.status = 'expired' if time.monotonic() >= self.deadline else 'revoked'
             return dict(error=self.status)
+        before = self.status
+        result = self._process(data)
+        if result.get('error') or before == self.status:
+            return result
+        messages = []
+        if data['op'] == 'reply':
+            messages.append(('reply', data['body']))
+        if self.status in ('answered', 'question'):
+            messages.append(('answer', data['answer']))
+            if self.status == 'question':
+                messages.append(('question', data['question']))
+        if not self.save(*messages):
+            self.done, self.status = True, 'revoked'
+            return dict(error=self.status)
+        if messages and messages[0][0] == 'answer':
+            _report(status='answered', id=data['id'], answer=data['answer'])
+            if self.status == 'question':
+                _report(status=self.status, id=self.item['id'], question=data['question'])
+        return result
+
+    def _process(self, data):
         op = data.get('op')
         if op == 'pull':
             if data.get('state') == 'closed':
@@ -68,14 +90,12 @@ class Exchange:
         answer, question = data.get('answer'), data.get('question', '')
         if not _text(answer, 8192) or (question != '' and not _text(question, 8192)):
             return dict(error='invalid')
-        _report(status='answered', id=self.item['id'], answer=answer)
         if not question:
             self.done = True
             self.status = 'answered'
             return dict(status=self.status)
         self.item = dict(id=_id(), reply=True)
         self.status = 'question'
-        _report(status=self.status, id=self.item['id'], question=question)
         return dict(status=self.status, id=self.item['id'])
 
 
@@ -99,6 +119,15 @@ def _caller(sid, op, target):
 
 
 def _valid(folder, pair):
+    if 'uid' in pair:
+        path = folder.parent / 'desktop_monitor.sqlite3'
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=1)) as db:
+            db.row_factory = sqlite3.Row
+            current = local_pairs.resolve(db, _row(pair['codex']), target=pair['dsh'])
+        if not current or current != pair:
+            return False
+        archived = desktop_observer._archives(Path(pair['home']))
+        return archived is not None and pair['dsh'] not in archived
     if read_json(folder / 'dsh_plugin' / 'pair.json') != pair:
         return False
     path = folder.parent / 'desktop_monitor.sqlite3'
@@ -144,50 +173,111 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
 
+def _exchange(args, folder, pair, db):
+    identity = dict(codex=pair['codex'], dsh=pair['dsh'])
+    managed = db is not None
+    address = folder / ('routes.json' if managed else 'local.json')
+    if args.op == 'reply':
+        routes = read_json(address, {})
+        config = routes.get(pair['dsh']) if managed else routes
+        if not config or not _caller(pair['codex'], 'reply', args.id):
+            return dict(error='unauthorized')
+        return _call(config, identity, op='reply', id=args.id, body=args.body)
+    if args.target != pair['dsh'] or not _caller(pair['codex'], 'local', args.target):
+        return dict(error='unauthorized')
+    cache = {}
+    turn = _turn(pair['codex'], cache)
+    if not turn:
+        return dict(error='inactive')
+
+    def valid():
+        return _valid(folder, pair) and _turn(pair['codex'], cache) == turn
+
+    with HTTPServer(('127.0.0.1', 0), _Handler) as server:
+        server.timeout = 1
+        server.token = secrets.token_urlsafe(32)
+        server.link = link = Exchange(identity, args.body, valid)
+        job = link.item['id']
+        config = dict(port=server.server_port, token=server.token, expires=time.time() + LIFETIME)
+        if managed:
+            config.update(identity, root=pair['root'])
+
+        def save(*messages):
+            if not managed:
+                return True
+            return local_pairs.record(db, pair['uid'], link.status, messages, job=job,
+                                      question=link.item['id'] if link.status == 'question' else None,
+                                      finished=link.done)
+
+        link.save = save
+        if managed and not local_pairs.claim(db, pair['uid'], job, config['expires'], args.body):
+            return dict(error='busy')
+        try:
+            _report(status='queued', id=job)
+            # 同一接收端按进入队列的时间一次处理一轮，反问期间仍由原任务持有。
+            while True:
+                if time.monotonic() >= link.deadline or not link.valid():
+                    link.status = 'expired' if time.monotonic() >= link.deadline else 'revoked'
+                    return dict(error=link.status)
+                if not managed or local_pairs.first(db, pair['uid'], job):
+                    with locked(folder):
+                        routes = read_json(address, {}) if managed else {}
+                        existing = routes.get(pair['dsh'], {}) if managed else read_json(address, {})
+                        if existing.get('expires', 0) <= time.time():
+                            if managed:
+                                routes[pair['dsh']] = config
+                            write_json(address, routes if managed else config)
+                            break
+                        if not managed:
+                            return dict(error='busy')
+                time.sleep(.25)
+            while not link.done:
+                if time.monotonic() >= link.deadline or not link.valid():
+                    link.status = 'expired' if time.monotonic() >= link.deadline else 'revoked'
+                    break
+                server.handle_request()
+            if link.status in ('expired', 'revoked'):
+                return dict(error=link.status)
+            return dict(status='complete' if link.status == 'answered' else link.status)
+        finally:
+            if not link.done:
+                link.done = True
+                if link.status not in ('expired', 'revoked'):
+                    link.status = 'failed'
+                save()
+            with locked(folder):
+                entries = read_json(address, {})
+                if managed and entries.get(pair['dsh']) == config:
+                    del entries[pair['dsh']]
+                    write_json(address, entries)
+                elif not managed and entries == config:
+                    address.unlink(missing_ok=True)
+
+
 def run(args, root):
     folder = root.resolve() / 'desktop_observer' / 'consultation'
-    address = folder / 'local.json'
+    path = folder.parent / 'desktop_monitor.sqlite3'
     try:
+        if not _text(args.body, 8192):
+            return dict(error='invalid')
+        if path.is_file():
+            with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=2)) as db:
+                db.row_factory = sqlite3.Row
+                db.execute('PRAGMA foreign_keys=ON')
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_pairs'").fetchone():
+                    sid = os.environ.get('CODEX_THREAD_ID')
+                    if not sid:
+                        return dict(error='unauthorized')
+                    pair = local_pairs.resolve(db, _row(sid), getattr(args, 'target', None), getattr(args, 'id', None))
+                    if not pair:
+                        return dict(error='unauthorized' if args.op == 'reply' else 'not_paired')
+                    if not _valid(folder, pair):
+                        return dict(error='not_paired')
+                    return _exchange(args, folder, pair, db)
+        # 旧托盘尚未升级时沿用原配置。新库撤权后绝不回退到旧授权。
         pair = read_json(folder / 'dsh_plugin' / 'pair.json')
-        if not pair or not _text(args.body, 8192) or not _valid(folder, pair):
+        if not pair or not _valid(folder, pair):
             return dict(error='not_paired')
-        identity = dict(codex=pair['codex'], dsh=pair['dsh'])
-        if args.op == 'reply':
-            config = read_json(address)
-            if not config or not _caller(pair['codex'], 'reply', args.id):
-                return dict(error='unauthorized')
-            return _call(config, identity, op='reply', id=args.id, body=args.body)
-        if args.target != pair['dsh'] or not _caller(pair['codex'], 'local', args.target):
-            return dict(error='unauthorized')
-        cache = {}
-        turn = _turn(pair['codex'], cache)
-        if not turn:
-            return dict(error='inactive')
-
-        def valid():
-            return _valid(folder, pair) and _turn(pair['codex'], cache) == turn
-
-        with HTTPServer(('127.0.0.1', 0), _Handler) as server:
-            server.timeout = 1
-            server.token = secrets.token_urlsafe(32)
-            server.link = link = Exchange(identity, args.body, valid)
-            config = dict(port=server.server_port, token=server.token, expires=time.time() + LIFETIME)
-            with locked(folder):
-                if read_json(address, {}).get('expires', 0) > time.time():
-                    return dict(error='busy')
-                write_json(address, config)
-            try:
-                _report(status='queued', id=link.item['id'])
-                while not link.done:
-                    if time.monotonic() >= link.deadline or not link.valid():
-                        return dict(error='expired' if time.monotonic() >= link.deadline else 'revoked')
-                    server.handle_request()
-                if link.status in ('expired', 'revoked'):
-                    return dict(error=link.status)
-                return dict(status='complete' if link.status == 'answered' else link.status)
-            finally:
-                with locked(folder):
-                    if read_json(address) == config:
-                        address.unlink(missing_ok=True)
+        return _exchange(args, folder, pair, None)
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, http.client.HTTPException):
         return dict(error='offline')
