@@ -669,3 +669,72 @@ class CollaborationExecutionTest(unittest.TestCase):
             self.demo.write_text('60', encoding='utf-8')
             self.assertEqual(self.result(mid)['state'], expected)
         self.assertEqual(attempts, [True, False])
+
+    def test_retry_terminal_after_sqlite_recheck_failure(self):
+        for revoke in (False, True):
+            with self.subTest(revoke=revoke):
+                self.demo.write_text('30', encoding='utf-8')
+                self.fixture.policy(self.case.x, 'confirm')
+                mid = self.approve()
+                withdrawn = self.service._withdrawn
+                blocked = []
+
+                def unavailable(rec):
+                    if rec.get('posting') and mid not in self.service.records and not blocked:
+                        blocked.append(mid)
+                        raise sqlite3.OperationalError('busy database')
+                    return withdrawn(rec)
+
+                self.service._withdrawn = unavailable
+                self.case.pump()
+                wait_until(lambda: not self.service.workers)
+                self.service._withdrawn = withdrawn
+                self.assertEqual(blocked, [mid])
+                self.assertFalse(any(e['kind'] == 'result' for e in self.case.second.events))
+                with self.monitor.lock:
+                    event_id, = self.monitor.db.execute("""SELECT event_id FROM device_messages
+                        WHERE message_id=? AND kind='result' AND incoming=0""", (mid,)).fetchone()
+                if revoke:
+                    self.fixture.policy(self.case.x, 'deny')
+                for _ in range(6):
+                    self.case.pump()
+                returned = [e['event_id'] for e in self.case.sent if e['kind'] == 'result' and e['message_id'] == mid]
+                self.assertEqual(returned, [] if revoke else [event_id])
+                self.assertNotIn(mid, list(self.service._pending))
+                self.assertEqual(self.case.state(mid), 'running' if revoke else 'completed')
+                self.assertEqual(sum(e['message_id'] == mid for e in self.submitted), 1)
+                self.assertEqual(len(self.writes), 2 if revoke else 1)
+
+    def test_sqlite_failure_before_and_after_terminal_request(self):
+        mid = self.approve()
+        request = self.case.second.request
+        attempts = []
+
+        def uncertain(path, data):
+            if data['event']['kind'] == 'result':
+                attempts.append(data['event']['event_id'])
+                if len(attempts) == 1:
+                    raise ValueError('busy')
+                raise sqlite3.OperationalError('unknown delivery')
+            return request(path, data)
+
+        self.case.second.request = uncertain
+        self.case.pump()
+        wait_until(lambda: not self.service.workers)
+        bound = self.service._bound
+
+        def unreadable(rec):
+            raise sqlite3.OperationalError('busy database')
+
+        self.service._bound = unreadable
+        try:
+            self.service.tick(self.case.now)
+        finally:
+            self.service._bound = bound
+        self.assertEqual(len(attempts), 1)
+        for _ in range(6):
+            self.case.pump()
+        self.assertEqual(attempts, [attempts[0], attempts[0]])
+        self.assertNotIn(mid, list(self.service._pending))
+        self.assertEqual(len(self.submitted), 1)
+        self.assertEqual(len(self.writes), 1)

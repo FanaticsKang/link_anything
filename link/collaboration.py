@@ -223,7 +223,7 @@ class Collaboration:
                 raise
 
     def _flush(self, mid, now):
-        """每条消息按入库顺序发回，明确遇到队满或限流才保留同号事件等下一次 tick。"""
+        """按入库顺序发回。发送前无法读库、明确队满或限流时，保留同号事件待下次复核。"""
         with self.monitor.lock:
             pending = self._pending.get(mid)
             if not pending:
@@ -231,7 +231,11 @@ class Collaboration:
             rec, events = pending
             if rec.get('posting'):
                 return
-            if not self._bound(rec):
+            try:
+                bound = self._bound(rec)
+            except sqlite3.Error:
+                return
+            if not bound:
                 del self._pending[mid]
                 return
             if now >= rec['event']['expires_at']:
@@ -242,6 +246,7 @@ class Collaboration:
                     return
             event = events[0]
             rec['posting'] = True
+        attempted = False
         try:
             if 'task_id' in rec:
                 if self.link.check(rec['event']) is not True:
@@ -252,11 +257,14 @@ class Collaboration:
                                and (rec['state'] not in ACTIVE_WORK or rec.get('local_refusal')))
                     if not self._bound(rec) or (self._withdrawn(rec) and not refusal):
                         raise ValueError('unavailable')
+            attempted = True
             self.link.request('send', dict(event=event))
-        except ValueError as exc:
+        except (ValueError, sqlite3.Error) as exc:
             with self.monitor.lock:
                 rec.pop('posting')
-                if str(exc) in ('busy', 'rate_limited'):
+                if isinstance(exc, sqlite3.Error) and not attempted:
+                    return
+                if isinstance(exc, ValueError) and str(exc) in ('busy', 'rate_limited'):
                     return
                 # 旧状态在请求途中到期，不撤销其后已登记工作的运行通知和结果。
                 if (str(exc) == 'expired' and rec['state'] in ACTIVE_WORK
