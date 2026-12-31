@@ -1,0 +1,412 @@
+"""跨设备协作。监控锁保护会话、配对、活动消息和本机历史，原端与网络调用均在锁外。"""
+from copy import deepcopy
+from hashlib import sha256
+import json
+from threading import Thread
+from time import time
+from uuid import uuid4
+
+from link import desktop_observer, device_pairs
+from link.ported import valid_key
+from link.transcript_decoder import native_path
+
+LIFETIME = 600
+QUEUE_LIMIT = 5
+TURN_ENDED = '原轮次已结束，无法补充资料。'
+IDENTIFIERS = {'event_id', 'message_id', 'pair_id', 'revision', 'source_instance', 'target_instance', 'turn_id'}
+FIELDS = IDENTIFIERS | {'kind', 'source', 'target', 'expires_at', 'body'}
+EXTRA = {'message': set(), 'received': set(), 'question': {'ref'}, 'supplement': {'ref'},
+         'status': {'state'}, 'result': {'state'}}
+STATES = {'status': ('queued', 'waiting_open', 'waiting_confirmation', 'running'),
+          'result': ('completed', 'declined', 'busy', 'expired', 'unavailable', 'unknown')}
+
+
+def _body(text, required=True):
+    if not isinstance(text, str) or (required and not text.strip()):
+        raise ValueError('invalid_body')
+    try:
+        if len(text.encode()) > 8192:
+            raise ValueError('body_too_large')
+    except UnicodeEncodeError:
+        raise ValueError('invalid_body') from None
+    return text
+
+
+def _valid(event, now):
+    if not isinstance(event, dict) or not isinstance(event.get('kind'), str):
+        return False
+    kind = event['kind']
+    if kind not in EXTRA or event.keys() != FIELDS | EXTRA[kind]:
+        return False
+    if (not all(valid_key(event[k]) for k in IDENTIFIERS)
+            or (kind == 'message') != (event['message_id'] == event['event_id'])
+            or ('ref' in event and not valid_key(event['ref']))
+            or (kind in STATES and event['state'] not in STATES[kind])):
+        return False
+    deadline = event['expires_at']
+    if type(deadline) not in (float, int) or not 0 < deadline <= now + LIFETIME:
+        return False
+    try:
+        _body(event['body'], kind in ('message', 'question', 'supplement'))
+    except ValueError:
+        return False
+    return True
+
+
+def _project_ok(row):
+    return desktop_observer.project_path(native_path(row['root'])) == native_path(row['project'])
+
+
+def _reply(root, kind, body='', **fields):
+    # 重送原消息只补同号回执。同号异文、轮次或期限变化不匹配已有回执。
+    uid = (sha256(json.dumps(root, sort_keys=True).encode()).hexdigest()
+           if kind == 'received' else uuid4().hex)
+    event = dict(root, event_id=uid, kind=kind, body=body, **fields)
+    if kind != 'supplement':
+        event.update(source=root['target'], target=root['source'],
+                     source_instance=root['target_instance'], target_instance=root['source_instance'])
+    return event
+
+
+class Collaboration:
+    def __init__(self, monitor, link, runtime):
+        self.monitor = monitor
+        self.link = link
+        self.runtime = runtime
+        self.records = {}
+        self.workers = {}
+
+    def _route(self, pair_id, incoming):
+        """锁内从当前作用域重建路由，不能从来件或旧名片选择目标。"""
+        db, link = self.monitor.db, self.link
+        if not db or not link.online:
+            return None
+        edge = next((e for e in device_pairs.connections(db, link.scope) if e['pair_id'] == pair_id), None)
+        if not edge or not edge['project_verified']:
+            return None
+        row = self.monitor.rows.get(edge['key'])
+        if (not row or row['status'] != 'ready' or row['archived'] is not False
+                or row['root'] != edge['root'] or row['project'] != edge['project']):
+            return None
+        peer = next((d for d in link.devices if d['device_id'] == edge['peer_device_id'] and d['online']), None)
+        if not peer or not peer['instance_id'] or not link.instance_id:
+            return None
+        local = dict(device_id=link.scope[2], agent_id=edge['agent_id'])
+        remote = dict(device_id=peer['device_id'], agent_id=edge['peer_agent_id'])
+        source, target = (remote, local) if incoming else (local, remote)
+        route = dict(pair_id=pair_id, revision=edge['revision'], source=source, target=target,
+                     source_instance=peer['instance_id'] if incoming else link.instance_id,
+                     target_instance=link.instance_id if incoming else peer['instance_id'])
+        return dict(row), route
+
+    def _new(self, row, event, incoming, turn_id=None):
+        return dict(key=row['key'], scope=self.link.scope, generation=self.link.generation,
+                    incoming=incoming, event=event, state='receiving' if incoming else 'sent',
+                    turn_id=turn_id, body='', question_id=None, clarifications=[])
+
+    def _current(self, rec):
+        """调用者持锁。对耗时操作返回的旧引用再次校验，失效时不得投递或回传。"""
+        root = rec['event']
+        if (self.records.get(root['message_id']) is not rec or rec['scope'] != self.link.scope
+                or rec['generation'] != self.link.generation):
+            return None
+        current = self._route(root['pair_id'], rec['incoming'])
+        if not current or any(root[k] != v for k, v in current[1].items()):
+            return None
+        return current[0]
+
+    def _drop(self, rec, state):
+        # 仅标记本机进度，不伪造对端的终态事件或回执。
+        root = rec['event']
+        if self.records.get(root['message_id']) is not rec:
+            return
+        agent = root['target' if rec['incoming'] else 'source']['agent_id']
+        with self.monitor.db as db:
+            db.execute("""UPDATE device_messages SET state=? WHERE seq=(
+                       SELECT MAX(seq) FROM device_messages WHERE agent_id=? AND pair_id=? AND message_id=?)""",
+                       (state, agent, root['pair_id'], root['message_id']))
+        del self.records[root['message_id']]
+
+    def _live(self, rec, now):
+        if not self.monitor.db:
+            return None
+        row = self._current(rec)
+        if not row:
+            self._drop(rec, 'unknown' if rec['state'] == 'running' else 'interrupted')
+            return None
+        if now >= rec['event']['expires_at'] and rec['state'] != 'running':
+            self._drop(rec, 'expired')
+            return None
+        return row
+
+    def _turn_active(self, row, turn_id):
+        try:
+            return _project_ok(row) and self.runtime.turn_active(row, turn_id) is True
+        except (AttributeError, OSError, ValueError, RuntimeError):
+            return False
+
+    def send(self, key: str, pair_id: str, body: str, turn_id: str) -> str:
+        _body(body)
+        if not valid_key(pair_id) or not isinstance(turn_id, str) or not turn_id.strip():
+            raise ValueError('invalid_request')
+        with self.monitor.lock:
+            current = self._route(pair_id, False)
+            if not current or current[0]['key'] != key:
+                raise ValueError('unavailable')
+            row, route = current
+            generation = self.link.generation
+        if not self._turn_active(row, turn_id):
+            raise ValueError('inactive')
+        with self.monitor.lock:
+            current = self._route(pair_id, False)
+            if not current or current[1] != route or generation != self.link.generation:
+                raise ValueError('unavailable')
+            mid = uuid4().hex
+            root = dict(route, kind='message', event_id=mid, message_id=mid, body=body,
+                        turn_id=uuid4().hex, expires_at=time() + LIFETIME)
+            with self.monitor.db as db:
+                if not device_pairs.record(db, self.link.scope, root):
+                    raise ValueError('unavailable')
+            rec = self.records[mid] = self._new(row, root, False, turn_id)
+        self._post(rec, root, command=True)
+        return mid
+
+    def _post(self, rec, event, *, command=False):
+        try:
+            self.link.request('send', dict(event=event))
+        except ValueError:
+            with self.monitor.lock:
+                if rec and self.monitor.db:
+                    self._drop(rec, 'unknown' if rec['state'] == 'running' else 'interrupted')
+            if command:
+                raise
+
+    def _advance(self, rec, event):
+        kind = event['kind']
+        if kind == 'result':
+            del self.records[event['message_id']]
+        elif kind == 'question':
+            rec.update(state='question', question_id=event['event_id'], body=event['body'])
+        elif kind == 'supplement':
+            rec['clarifications'].append(dict(question=rec['body'], supplement=event['body']))
+            rec.update(state='received', question_id=None, body='')
+        else:
+            rec.update(state=event.get('state', kind), body=event['body'])
+
+    def _emit(self, rec, kind, body='', **fields):
+        event = _reply(rec['event'], kind, body, **fields)
+        with self.monitor.lock:
+            if not self._live(rec, time()):
+                return
+            if kind == 'status' and rec['state'] == fields['state']:
+                return
+            with self.monitor.db as db:
+                if not device_pairs.record(db, rec['scope'], event):
+                    return
+            self._advance(rec, event)
+        self._post(rec, event)
+
+    def respond(self, key: str, question_id: str, body: str, turn_id: str) -> None:
+        _body(body)
+        with self.monitor.lock:
+            rec = next((r for r in self.records.values() if not r['incoming'] and r['key'] == key
+                        and r['question_id'] == question_id and r['turn_id'] == turn_id), None)
+            row = rec and self._live(rec, time())
+        if not row or not question_id or not self._turn_active(row, turn_id):
+            raise ValueError('inactive')
+        self._supplement(rec, question_id, body)
+
+    def _supplement(self, rec, question_id, body):
+        event = _reply(rec['event'], 'supplement', body, ref=question_id)
+        with self.monitor.lock:
+            if not self._live(rec, time()) or not question_id or rec['question_id'] != question_id:
+                raise ValueError('unavailable')
+            with self.monitor.db as db:
+                if not device_pairs.record(db, rec['scope'], event):
+                    raise ValueError('unavailable')
+            self._advance(rec, event)
+        self._post(rec, event, command=True)
+
+    def _matches(self, rec, event):
+        root, kind = rec['event'], event['kind']
+        if any(event[k] != root[k] for k in ('turn_id', 'expires_at', 'pair_id', 'revision')):
+            return False
+        if rec['incoming']:
+            return kind == 'supplement' and event['ref'] == rec['question_id']
+        if kind == 'received':
+            return rec['state'] == 'sent'
+        if kind == 'result':
+            return True
+        if rec['state'] in ('running', 'question'):
+            return False
+        if kind == 'question':
+            return event['ref'] == root['message_id'] and rec['state'] != 'waiting_confirmation'
+        return kind == 'status'
+
+    def receive(self, event: dict) -> None:
+        now = time()
+        if not _valid(event, now):
+            return
+        event = deepcopy(event)
+        mid, kind = event['message_id'], event['kind']
+        with self.monitor.lock:
+            current = self._route(event['pair_id'], True)
+            if not current or any(event[k] != v for k, v in current[1].items()):
+                return
+            rec = self.records.get(mid)
+            if kind == 'message':
+                if now >= event['expires_at']:
+                    return
+                receipt = _reply(event, 'received')
+                with self.monitor.db as db:
+                    fresh = device_pairs.record(db, self.link.scope, event)
+                    if fresh:
+                        if rec or not device_pairs.record(db, self.link.scope, receipt):
+                            raise ValueError('event_conflict')
+                    elif not db.execute("""SELECT 1 FROM device_seen WHERE agent_id=? AND pair_id=?
+                                        AND event_id=? AND kind='received' AND incoming=0""",
+                                        (event['target']['agent_id'], event['pair_id'], receipt['event_id'])).fetchone():
+                        return
+                if fresh:
+                    rec = self.records[mid] = self._new(current[0], event, True)
+            else:
+                if not rec or not self._matches(rec, event):
+                    return
+                # Center 在期限前登记开始后，运行通知可能在期限后才随轮询到达。
+                if not (self._current(rec) if event.get('state') == 'running' else self._live(rec, now)):
+                    return
+                with self.monitor.db as db:
+                    if not device_pairs.record(db, rec['scope'], event):
+                        return
+                if kind != 'supplement' or event['body'] != TURN_ENDED:
+                    self._advance(rec, event)
+                    return
+                # 终止补充不入推理上下文，保持原反问占位，避免并发 tick 二次投递。
+                question = rec['body']
+                rec['question_id'] = None
+
+        if kind == 'supplement':
+            text = f'资料不足，无法继续。{question}'
+            self._emit(rec, 'result', text.encode()[:8192].decode(errors='ignore'), state='unavailable')
+            return
+        if not fresh:
+            self._post(None, receipt)
+            return
+        self._post(rec, receipt)
+        with self.monitor.lock:
+            if not self._live(rec, time()):
+                return
+            ahead = [r for r in self.records.values() if r is not rec and r['incoming'] and r['key'] == rec['key']]
+            reverse = [r for r in self.records.values() if not r['incoming']
+                       and r['event']['pair_id'] == event['pair_id'] and r['state'] not in ('running', 'waiting_confirmation')]
+        if len(ahead) > QUEUE_LIMIT or any(self._turn_active(current[0], r['turn_id']) for r in reverse):
+            self._emit(rec, 'result', state='busy')
+        elif any(r['state'] != 'waiting_confirmation' for r in ahead):
+            self._emit(rec, 'status', state='queued')
+        else:
+            with self.monitor.lock:
+                rec['state'] = 'received'
+
+    def collect(self, key: str, message_id: str) -> dict:
+        """仅发起会话可领取，终态只读本地保留的摘要，不依赖原命令继续运行。"""
+        with self.monitor.lock:
+            if not self.link.scope or not valid_key(message_id) or not valid_key(key):
+                raise ValueError('unavailable')
+            binding = device_pairs.bindings(self.monitor.db, self.link.scope).get(key)
+            if not binding or not binding['project_verified']:
+                raise ValueError('unavailable')
+            rec = self.records.get(message_id)
+            if rec and not rec['incoming'] and rec['key'] == key and self._live(rec, time()):
+                result = dict(message_id=message_id, state=rec['state'], body=rec['body'],
+                              expires_at=rec['event']['expires_at'])
+                if rec['question_id']:
+                    result['question_id'] = rec['question_id']
+                return result
+            latest = self.monitor.db.execute("""SELECT m.kind,m.state,m.body FROM device_messages m
+                    JOIN device_bindings b USING(agent_id)
+                    JOIN device_seen s ON s.agent_id=m.agent_id AND s.pair_id=m.pair_id AND s.event_id=m.message_id
+                    WHERE b.center_url=? AND b.user_id=? AND b.device_id=? AND b.key=? AND m.message_id=?
+                    AND s.kind='message' AND s.incoming=0 ORDER BY m.seq DESC LIMIT 1""",
+                    (*self.link.scope, key, message_id)).fetchone()
+            if not latest:
+                raise ValueError('unavailable')
+            if latest['kind'] == 'result':
+                return dict(message_id=message_id, state=latest['state'], body=latest['body'])
+            state = 'unknown' if latest['state'] in ('running', 'unknown') else 'interrupted'
+            return dict(message_id=message_id, state='expired' if latest['state'] == 'expired' else state, body='')
+
+    def tick(self, now: float) -> None:
+        checks = []
+        with self.monitor.lock:
+            occupied = set(self.workers)
+            for rec in list(self.records.values()):
+                row = self._live(rec, now)
+                if not row:
+                    continue
+                if not rec['incoming']:
+                    if rec['question_id']:
+                        checks.append((rec, row, rec['question_id']))
+                    continue
+                key = rec['key']
+                if key in occupied or rec['state'] == 'waiting_confirmation':
+                    continue
+                occupied.add(key)
+                if rec['state'] in ('receiving', 'question', 'running'):
+                    continue
+                self.workers[key] = rec
+                Thread(target=self._process, args=(rec, row), daemon=True).start()
+        for rec, row, question_id in checks:
+            if self._turn_active(row, rec['turn_id']):
+                continue
+            try:
+                self._supplement(rec, question_id, TURN_ENDED)
+            except ValueError:
+                continue
+
+    def _wait(self, rec, state, body=''):
+        self._emit(rec, 'status', body, state=state)
+        with self.monitor.lock:
+            pending = [r for r in self.records.values() if r['incoming'] and r['key'] == rec['key']]
+        if len(pending) > QUEUE_LIMIT:
+            self._emit(pending[-1], 'result', state='busy')
+
+    def _process(self, rec, row):
+        try:
+            state = self.runtime.state(row)
+            if state == 'idle':
+                if not self.link.check(rec['event']) or not _project_ok(row):
+                    self._emit(rec, 'result', state='unavailable')
+                    return
+                # 等待 Center 复核期间，用户可能已经在原会话开始新任务。
+                state = self.runtime.state(row)
+            if state in ('busy', 'closed'):
+                self._wait(rec, 'waiting_open' if state == 'closed' else 'queued')
+                return
+            if state != 'idle':
+                self._emit(rec, 'result', state='unavailable')
+                return
+            with self.monitor.lock:
+                if not self._live(rec, time()):
+                    return
+                event = deepcopy(dict(rec['event'], clarifications=rec['clarifications']))
+            result = self.runtime.inspect_message(row, event)
+            if not _project_ok(row):
+                self._emit(rec, 'result', state='unavailable')
+                return
+            kind = result.get('kind')
+            if kind == 'answer':
+                self._emit(rec, 'result', _body(result['body']), state='completed')
+            elif kind == 'question':
+                self._emit(rec, 'question', _body(result['body']), ref=event['message_id'])
+            elif kind == 'proposal' and isinstance(result.get('operation'), dict):
+                # 受限推理的提案不具备执行权，等待本机授权处理。
+                with self.monitor.lock:
+                    rec['operation'] = deepcopy(result['operation'])
+                self._wait(rec, 'waiting_confirmation', _body(result.get('body', ''), False))
+            else:
+                self._emit(rec, 'result', state='unavailable')
+        except (KeyError, OSError, AttributeError, TypeError, ValueError, RuntimeError):
+            self._emit(rec, 'result', state='unavailable')
+        finally:
+            with self.monitor.lock:
+                self.workers.pop(rec['key'], None)
