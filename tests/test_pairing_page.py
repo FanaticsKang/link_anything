@@ -44,6 +44,8 @@ class PairPageTest(PairFiles, UiChromeCase):
         self.click('#pair_save')
         self.wait("document.querySelectorAll('.pair_group').length === 2")
         self.assertEqual(self.js("document.querySelectorAll('.pair_shared').length"), 2)
+        self.wait(f"""document.querySelector('#sessions [data-key="{self.x}"] .pair_badge')?.textContent === '2'
+                   && by_id('pair_count').textContent === '3'""", timeout=3)
         self.click(f'.pair_group[data-key="{self.a}"] .pair_source')
         self.wait("!!by_id('pair_log')")
         self.assertIn('暂无', self.js("by_id('pair_log').textContent"))
@@ -73,6 +75,23 @@ class PairPageTest(PairFiles, UiChromeCase):
         self.assertFalse(self.js("!!document.querySelector('.pair_shared')"))
         self.click('#sessions .session')
         self.wait("!by_id('feed').hidden && by_id('pair_view').hidden")
+
+    def test_reconnect_invalidates_selected_filter(self):
+        self.add(self.a, self.x, self.y)
+        self.click('#pair_open')
+        self.wait("!!document.querySelector('.pair_target')")
+        self.click(f'.pair_target[data-key="{self.x}"]')
+        self.wait("!!by_id('pair_log')")
+        old = next(e for e in self.view()['pairs'] if e['dsh'] == self.x)
+        self.drop(old['id'])
+        self.add(self.a, self.x)
+        with closing(sqlite3.connect(self.monitor.path)) as db:
+            for edge in self.view()['pairs']:
+                local_pairs.record(db, edge['id'], 'answered', [('answer', 'other')])
+        self.wait("by_id('pair_log').textContent.includes('已断开')", timeout=3)
+        self.assertNotIn('other', self.js("by_id('pair_log').textContent"))
+        self.click('#pair_all')
+        self.assertIn('other', self.js("by_id('pair_log').textContent"))
 
     def test_narrow(self):
         self.page.send('Emulation.setDeviceMetricsOverride', dict(width=390, height=820, deviceScaleFactor=1, mobile=True))

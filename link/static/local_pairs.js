@@ -84,9 +84,9 @@ function setup_pairs() {
       const peer = row_for(edge.dsh);
       const branch = element('div', '', 'pair_branch');
       const target = button('', 'pair_target', () => open_group(source.key,
-        detail && filter_key === peer.key ? '' : peer.key));
+        detail && filter_key === edge.id ? '' : edge.id));
       target.dataset.key = peer.key;
-      if (detail) target.setAttribute('aria-pressed', peer.key === filter_key);
+      if (detail) target.setAttribute('aria-pressed', edge.id === filter_key);
       const description = node(peer);
       const count = shares(peer.key);
       if (count > 1) description.append(element('small', '与 ' + count + ' 个 Codex 配对', 'pair_shared'));
@@ -112,16 +112,22 @@ function setup_pairs() {
     const bar = element('div', '', 'pair_filters');
     bar.append(element('h2', 'Agent 对话'));
     const tabs = element('div', '', 'pair_tabs');
-    for (const key of ['', ...edges.map(edge => edge.dsh)]) {
-      const tab = button(key ? row_for(key).display_name : '全部', '', () => open_group(group, key), key ? '' : 'pair_all');
-      tab.setAttribute('aria-pressed', key === filter_key);
-      if (key) tab.title = row_for(key).sid;
+    for (const edge of [null, ...edges]) {
+      const id = edge?.id || '';
+      const peer = edge && row_for(edge.dsh);
+      const tab = button(peer ? peer.display_name : '全部', '', () => open_group(group, id), peer ? '' : 'pair_all');
+      tab.setAttribute('aria-pressed', id === filter_key);
+      if (peer) tab.title = peer.sid;
       tabs.append(tab);
     }
     bar.append(tabs);
     const log = element('div', '', 'pair_history');
     log.id = 'pair_log';
-    const targets = new Map(edges.filter(p => !filter_key || filter_key === p.dsh).map(p => [p.id, row_for(p.dsh)]));
+    const targets = new Map(edges.filter(p => !filter_key || filter_key === p.id).map(p => [p.id, row_for(p.dsh)]));
+    if (!targets.size) {
+      log.append(element('p', '这条连接已断开，请选择其他会话或查看全部。', 'pair_tip'));
+      return [bar, log];
+    }
     const items = document.createDocumentFragment();
     for (const message of messages) {
       const peer = targets.get(message.pair);
@@ -168,7 +174,6 @@ function setup_pairs() {
       '未在默认目录找到 DSH 插件。转发前请在 DSH 桌面端加载 LA 本机插件。', 'pair_tip'));
     if (group) {
       const source = row_for(group), edges = groups.get(group);
-      if (!edges.some(edge => edge.dsh === filter_key)) filter_key = '';
       const back = button('本机配对', '', () => open_group(''), 'pair_back');
       back.prepend(icon('down'));
       title.textContent = source.display_name;

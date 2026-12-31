@@ -1,12 +1,18 @@
 /* 侧栏与工作台头部沿用原会话样式。 */
 #pair_open { margin-top: 6px; padding: 9px 11px; }
 #pair_count { margin-left: auto; font-size: 12px; }
+.pair_badge { display: inline-flex; gap: 3px; align-items: center; color: var(--live); font-size: 12px; flex: none; }
+.pair_badge svg.link { color: inherit; width: 14px; height: 14px; }
+.session .pair_badge { margin-left: auto; }
+.session .pair_badge + small { margin-left: 0; }
 #pair_heading, .pair_total, .pair_author, .pair_branch, .pair_filters, .pair_tabs,
 #pair_names, .pair_node b, .pair_choice, #pair_editor .line {
   display: flex; align-items: center; gap: 9px; min-width: 0;
 }
 #pair_heading { flex: 1; }
-#pair_heading:not([hidden]) ~ #qa_center { display: none; }
+@media (max-width:760px) {
+  #pair_heading:not([hidden]) ~ #qa_center { display: none; }
+}
 #pair_open { display: flex; align-items: center; gap: 9px; }
 .pair_branch:is(:first-child,:last-child):not(:only-child)::before { display: none; }
 .pair_branch:first-child:not(:only-child)::after { border-top: 1px solid #9589db; border-top-left-radius: 8px; }
@@ -47,6 +53,8 @@
 .pair_source { flex-direction: column; gap: 7px; align-items: stretch; }
 .pair_source > small, .pair_more { color: var(--accent); font-size: 12px; }
 .pair_source:hover, .pair_target:hover { background: transparent; }
+.pair_branch .pair_target[aria-pressed=true] { background: transparent; color: inherit; }
+.pair_node b, .pair_node small, .pair_author > * { min-width: 0; overflow-wrap: anywhere; }
 .pair_origin:has(.pair_source:hover) { border-color: #a69bf8; background: #2c2c41; }
 .pair_add { margin-top: 12px; width: 100%; justify-content: center; padding-block: 6px; background: #ffffff0b; }
 .pair_add:hover { background: #ffffff16; }

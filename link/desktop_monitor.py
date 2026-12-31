@@ -72,6 +72,7 @@ class DesktopMonitor:
                 saved = db.execute("""SELECT key, runtime, home, sid, root, updated, archived,
                                    inputs, replies, number, custom_name, project FROM sessions""").fetchall()
                 local_pairs.setup(db)
+                local_pairs.migrate(db, self.path)
                 db.commit()
             except Exception:
                 db.close()
@@ -129,6 +130,7 @@ class DesktopMonitor:
             with self.db:
                 self.db.execute("""INSERT INTO sessions (key, runtime, home, sid, root, updated, archived, number, project)
                                 VALUES (:key, :runtime, :home, :sid, :root, :updated, :archived, :number, :project)""", row)
+                local_pairs.migrate(self.db, self.path)
             self._watch(dict(row, inputs=0, replies=0))
             return _public(self.rows[key])
 
@@ -159,7 +161,13 @@ class DesktopMonitor:
 
     def snapshot(self):
         with self.lock:
-            return sorted((_public(row) for row in self.rows.values()), key=lambda row: -row['updated'])
+            result = sorted((_public(row) for row in self.rows.values()), key=lambda row: -row['updated'])
+            if result:
+                counts = local_pairs.counts(self.db)
+                for row in result:
+                    if row['key'] in counts:
+                        row['pair_count'] = counts[row['key']]
+            return result
 
     def detail(self, key, version=''):
         with self.lock:

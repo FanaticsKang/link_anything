@@ -3,12 +3,14 @@ from argparse import Namespace
 from contextlib import chdir
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import os
+import shutil
+import sqlite3
+import subprocess
 import threading
 import time
-from unittest import TestCase
+from unittest import TestCase, skipUnless
 from unittest.mock import patch
-
-import os
 
 from link.consult_cli import _call
 from tests.test_local_pairs import PairFiles
@@ -58,6 +60,44 @@ class LocalRouteTest(PairFiles):
             self.assertFalse(worker.is_alive())
         self.assertEqual(read_json(self.address, {}), {})
         return [o[0] for _, o in self.jobs]
+
+    @skipUnless(shutil.which('node'), 'Node unavailable')
+    def test_host_roundtrip(self):
+        destinations = ['session-' + SID, 'session-' + OTHER]
+        for target in destinations:
+            self.begin(target, 'probe')
+        host = Path(__file__).with_name('dsh_pair_host.mjs')
+        with subprocess.Popen(['node', str(host), *destinations], env=dict(os.environ, LINK_DATA=str(self.home)),
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as process:
+            sent = set()
+            try:
+                deadline = time.monotonic() + 12
+                while time.monotonic() < deadline and process.poll() is None:
+                    for edge in self.view()['pairs']:
+                        if edge['status'] != 'question' or edge['id'] in sent:
+                            continue
+                        with self.monitor.lock:
+                            qid = self.monitor.db.execute('SELECT question FROM local_pairs WHERE id=?',
+                                                         (edge['id'],)).fetchone()[0]
+                        args = Namespace(op='reply', id=qid, body='ok')
+                        self.assertEqual(run(args, self.home), dict(status='queued'))
+                        sent.add(edge['id'])
+                    if len(sent) == 2 and not read_json(self.address, {}):
+                        break
+                    time.sleep(.05)
+                self.assertIsNone(process.poll())
+                self.assertEqual(len(sent), 2)
+                self.assertEqual(self.finish(), [dict(status='complete')] * 2)
+                state = self.view(self.a)
+                for edge in state['pairs']:
+                    if edge['codex'] == self.a:
+                        history = [row['body'] for row in state['messages'] if row['pair'] == edge['id']]
+                        name = 'from ' + destinations[0 if edge['dsh'] == self.x else 1]
+                        self.assertEqual(history, ['probe', name, 'where?', 'ok', name])
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                process.communicate(timeout=4)
 
     def test_concurrent_and_reply(self):
         first = self.begin('session-' + SID, 'first')
@@ -118,6 +158,19 @@ class LocalRouteTest(PairFiles):
             second(op='result', id=item['id'], answer='2')
             self.assertEqual(self.finish(), [dict(status='complete')] * 2)
             self.assertEqual([m['body'] for m in self.view(self.b)['messages']], ['two', '2'])
+
+    def test_dead_route_after_repair(self):
+        target = 'session-' + SID
+        write_json(self.address, {target: dict(port=1234, token='old', expires=time.time() + 600)})
+        call = self.begin(target, 'latest')
+        for _ in range(70):
+            if read_json(self.address, {}).get(target, {}).get('token') != 'old':
+                break
+            time.sleep(.02)
+        self.assertNotEqual(read_json(self.address)[target]['token'], 'old')
+        cfg = read_json(self.address)[target]
+        _call(cfg, dict(codex=SID, dsh=target), op='pull', state='closed')
+        self.assertEqual(self.finish(), [dict(status='waiting_confirmation')])
 
     def test_disconnect_and_recreate(self):
         route = self.begin('session-' + SID, 'old')

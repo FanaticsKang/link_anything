@@ -160,7 +160,15 @@ function session_button(row) {
   button.title = names[row.runtime] + ' · ' + row.display_name + ' · ' + state(row);
   button.setAttribute('aria-label', button.title);
   const status = element('small', state(row), row.archived ? '' : row.task);
-  button.append(icon(row.runtime), element('span', row.display_name), status);
+  button.append(icon(row.runtime), element('span', row.display_name));
+  if (row.pair_count) {
+    const links = element('b', row.pair_count, 'pair_badge');
+    links.prepend(icon('link'));
+    links.title = '本机配对 ' + row.pair_count + ' 条';
+    button.append(links);
+    button.setAttribute('aria-label', button.title + ' · ' + links.title);
+  }
+  button.append(status);
   button.onclick = () => {
     if (narrow.matches) by_id('collapse').click();
     if (current === row.key && !pairing?.active) return;
@@ -226,6 +234,8 @@ function render() {
   const labels = project_labels();
   tree(labels);
   by_id('count').textContent = rows.length;
+  const total = rows.reduce((count, row) => count + (row.runtime === 'codex' ? row.pair_count || 0 : 0), 0);
+  by_id('pair_count').textContent = total || '';
   by_id('running').textContent = rows.filter(row => row.task === 'running').length;
   const active = rows.find(row => row.key === current);
   by_id('empty').hidden = !!active || pairing?.active;

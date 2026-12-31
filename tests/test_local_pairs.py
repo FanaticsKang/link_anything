@@ -1,10 +1,7 @@
 """本机授权、共享会话和逐连接的对话隔离。"""
 from contextlib import closing
-import json
-from pathlib import Path
 import sqlite3
 import time
-from unittest.mock import patch
 
 from link import local_pairs
 from link.desktop_monitor import DesktopMonitor
@@ -40,7 +37,7 @@ class PairFiles(DesktopFiles):
             time.sleep(.02)
         else:
             self.fail(str([(r['runtime'], r['status'], r['archived']) for r in rows]))
-        keys = {r['sid']:r['key'] for r in rows}
+        keys = {r['sid']: r['key'] for r in rows}
         self.a, self.b = keys[SID], keys[OTHER]
         self.x, self.y = keys['session-' + SID], keys['session-' + OTHER]
 
@@ -89,12 +86,37 @@ class LocalPairsTest(PairFiles):
     def test_legacy(self):
         old = self.monitor.path.parent / 'consultation' / 'dsh_plugin' / 'pair.json'
         write_json(old, dict(codex=SID, dsh='session-' + SID, key=self.x, root=self.cwd))
+        self.monitor.close()
+        self.monitor.start()
+        self.assertEqual(self.monitor.db.execute('SELECT count(*) FROM local_pairs').fetchone()[0], 1)
         edge, = self.view()['pairs']
         self.assertEqual((edge['codex'], edge['dsh']), (self.a, self.x))
         self.drop(edge['id'])
         self.monitor.close()
         self.monitor.start()
         self.assertFalse(self.view()['pairs'])
+
+    def test_plugin_upgrade_and_cursor(self):
+        root = self.monitor.path.parent / 'consultation' / 'dsh_plugin'
+        self.assertEqual(self.view()['plugin'], 'missing')
+        root.mkdir(parents=True, exist_ok=True)
+        entry = root / 'index.js'
+        entry.write_text("const file = 'local.json';", encoding='utf-8')
+        self.assertEqual(self.view()['plugin'], 'outdated')
+        entry.write_text("const file = 'routes.json';", encoding='utf-8')
+        self.assertFalse(self.view()['plugin'])
+        self.add(self.a, self.x, self.y)
+        old = self.view(self.a)
+        def after(mark):
+            return local_pairs.handle(self.monitor, 'pair_state', dict(codex=self.a, cursor=mark))
+        self.assertNotIn('messages', after(old['cursor']))
+        with closing(sqlite3.connect(self.monitor.path)) as db:
+            for edge in old['pairs']:
+                local_pairs.record(db, edge['id'], 'answered', [('answer', 'OK')])
+        state = after(old['cursor'])
+        self.assertEqual(len(state['messages']), 2)
+        self.drop(old['pairs'][0]['id'])
+        self.assertEqual(len(after(state['cursor'])['messages']), 1)
 
     def test_history(self):
         self.add(self.a, self.x, self.y)

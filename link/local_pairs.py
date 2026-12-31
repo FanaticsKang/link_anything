@@ -23,27 +23,35 @@ def setup(db):
     db.execute('CREATE TABLE IF NOT EXISTS local_migration (name TEXT PRIMARY KEY)')
 
 
+def counts(db):
+    totals = {}
+    for edge in db.execute('SELECT codex,dsh FROM local_pairs'):
+        for key in edge:
+            totals[key] = totals.get(key, 0) + 1
+    return totals
+
+
 def _insert(db, codex, dsh):
     db.execute('INSERT INTO local_pairs (id, codex, dsh) VALUES (?, ?, ?) ON CONFLICT(codex,dsh) DO NOTHING',
                (uuid4().hex, codex, dsh))
 
 
-def _legacy(monitor):
+def migrate(db, path):
     # 旧配置只有接收端的监控键，必须先找到唯一的监控中发起端。迁移后即使断开也不能再导入。
-    db = monitor.db
     if db.execute("SELECT 1 FROM local_migration WHERE name='pair'").fetchone():
         return False
     try:
-        old = read_json(monitor.path.parent / 'consultation' / 'dsh_plugin' / 'pair.json')
+        old = read_json(path.parent / 'consultation' / 'dsh_plugin' / 'pair.json')
     except (OSError, ValueError, RecursionError):
         return True
     if not old:
         return False
     if not isinstance(old, dict):
         return True
-    source = [r for r in monitor.rows.values() if r['runtime'] == 'codex' and r['sid'] == old.get('codex')]
-    target = [r for r in monitor.rows.values() if r['runtime'] == 'dsh' and r['key'] == old.get('key')
-              and r['sid'] == old.get('dsh') and r['root'] == old.get('root')]
+    source = [r for r in db.execute("SELECT key,sid FROM sessions WHERE runtime='codex'")
+              if r['sid'] == old.get('codex')]
+    target = [r for r in db.execute("SELECT key,sid,root FROM sessions WHERE runtime='dsh'")
+              if r['key'] == old.get('key') and r['sid'] == old.get('dsh') and r['root'] == old.get('root')]
     if len(source) != 1 or len(target) != 1:
         return True
     _insert(db, source[0]['key'], target[0]['key'])
@@ -68,7 +76,7 @@ def _plugin(folder):
 
 def _state(monitor, codex, cursor):
     db = monitor.db
-    pending = _legacy(monitor)
+    pending = migrate(db, monitor.path)
     pairs = []
     for row in db.execute('SELECT id,codex,dsh,status,expires FROM local_pairs ORDER BY rowid'):
         item = dict(row)
@@ -113,7 +121,7 @@ def handle(monitor, action, data):
                     or not all(isinstance(k, str) and _available(monitor.rows.get(k), 'dsh') for k in targets)
                     or len(set(targets)) != len(targets)):
                 raise ValueError
-            _legacy(monitor)
+            migrate(db, monitor.path)
             for target in targets:
                 _insert(db, codex, target)
             return {}

@@ -223,13 +223,15 @@ def _exchange(args, folder, pair, db):
                     with locked(folder):
                         routes = read_json(address, {}) if managed else {}
                         existing = routes.get(pair['dsh'], {}) if managed else read_json(address, {})
-                        if existing.get('expires', 0) <= time.time():
-                            if managed:
-                                routes[pair['dsh']] = config
-                            write_json(address, routes if managed else config)
-                            break
-                        if not managed:
+                        if not managed and existing.get('expires', 0) > time.time():
                             return dict(error='busy')
+                        if managed:
+                            # 只有数据库当前队首可发布地址。死进程遗留的端口不能阻塞新授权。
+                            if not local_pairs.first(db, pair['uid'], job):
+                                continue
+                            routes[pair['dsh']] = config
+                        write_json(address, routes if managed else config)
+                        break
                 time.sleep(.25)
             while not link.done:
                 if time.monotonic() >= link.deadline or not link.valid():
