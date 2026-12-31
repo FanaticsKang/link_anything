@@ -525,3 +525,34 @@ class CollaborationTest(PairFiles):
         self.right.tick(self.now)
         self.assertEqual(self.second.events, [])
         self.assertFalse(self.runtime.calls)
+
+    def test_expiring_inflight_status_preserves_reserved_work(self):
+        mid = self.left.send(self.a, 'ax', '长任务', 'original')
+        self.right.receive(self.first.events.pop())
+        self.left.receive(self.second.events.pop())
+        request = self.second.request
+        attempts = []
+
+        def delayed(path, data):
+            attempts.append(deepcopy(data['event']))
+            if len(attempts) == 1:
+                raise ValueError('busy')
+            if len(attempts) == 2:
+                self.now += 1
+                raise ValueError('expired')
+            return request(path, data)
+
+        self.second.request = delayed
+        rec = self.right.records[mid]
+        self.right._emit(rec, 'status', state='waiting_confirmation')
+        self.now += 599
+        self.right._emit(rec, 'status', state='running')
+        self.right._emit(rec, 'result', '已完成', state='completed')
+        self.right.tick(self.now)
+        self.assertEqual(attempts[0], attempts[1])
+        self.assertEqual(self.state(mid), 'expired')
+        for _ in range(3):
+            self.pump()
+        self.assertEqual([e['state'] for e in self.sent], ['running', 'completed'])
+        self.assertEqual(self.state(mid), 'completed')
+        self.assertFalse(self.runtime.calls)

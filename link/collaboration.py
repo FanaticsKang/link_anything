@@ -218,6 +218,13 @@ class Collaboration:
                 rec.pop('posting')
                 if str(exc) in ('busy', 'rate_limited'):
                     return
+                # 旧状态在请求途中到期，不撤销其后已登记工作的运行通知和结果。
+                if (str(exc) == 'expired' and rec['state'] == 'running'
+                        and event['kind'] == 'status' and event['state'] != 'running'):
+                    events.pop(0)
+                    if not events:
+                        del self._pending[mid]
+                    return
                 del self._pending[mid]
                 if self.monitor.db:
                     self._drop(rec, 'unknown' if rec['state'] == 'running' else 'interrupted')
