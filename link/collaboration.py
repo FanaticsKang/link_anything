@@ -100,6 +100,7 @@ class CollaborationRuntime:
         self.monitor = monitor
         self.link = link
         self.hosts = {}
+        self.detached_hosts = set()
 
     def _host(self, row):
         host = self.hosts.get(row['key'])
@@ -192,20 +193,25 @@ class CollaborationRuntime:
         with self.monitor.lock:
             matches = [r for r in self.monitor.rows.values() if r['runtime'] == 'dsh' and r['sid'] == data['dsh']
                        and r['root'] == data['root'] and r['home'] == data['home']]
-            if len(matches) != 1 or not self._ready(matches[0]):
+            if len(matches) != 1:
                 raise ValueError('unavailable')
             row = matches[0]
             host = self._host(row)
-            if host and host['host_id'] != data['host_id']:
+            binding = (row['home'], row['root'], row['sid'], data['host_id'])
+            # 卸载通知可能早于首次轮询。只在本机运行期记住已卸载对象，迟到请求不能复活它。
+            if op == 'detach':
+                self.detached_hosts.add(binding)
+                if host and host['host_id'] == data['host_id']:
+                    self._detach(row['key'])
+                return {}
+            if (binding in self.detached_hosts or not self._ready(row)
+                    or (host and host['host_id'] != data['host_id'])):
                 raise ValueError('unavailable')
             if op == 'pull':
                 job = self._pull(row, host, data)
                 row = dict(row)
             elif not host:
                 raise ValueError('unavailable')
-            elif op == 'detach':
-                self._detach(row['key'])
-                return {}
             elif op == 'finish':
                 job = host.get('job')
                 if (not job or not job['sent'] or job['done'].is_set() or job['item']['id'] != data['id']

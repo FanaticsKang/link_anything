@@ -166,11 +166,35 @@ class DshRuntimeTest(DesktopFiles):
             future.result(1)
         with self.assertRaises(ValueError):
             self.post('finish', id=job['id'], result=dict(kind='answer', body='late'))
+        self.host['host_id'] = 'new-host'
         self.pull()
         self.row['project'] = str(self.home)
         self.assertEqual(self.runtime.state(self.row), 'unavailable')
         with self.assertRaises(ValueError):
             self.pull()
+
+    def test_late_pull_cannot_restore_detached_host(self):
+        self.pull()
+        self.post('detach')
+        with self.assertRaisesRegex(ValueError, '^unavailable$'):
+            self.pull()
+        self.assertEqual(self.runtime.probe(self.row), dict(state='closed', capabilities=dict(
+            identify=False, read=False, execute=False)))
+        self.pull(host_id='replacement')
+        self.post('detach')
+        self.assertEqual(self.runtime.state(self.row), 'idle')
+        self.post('detach', host_id='replacement')
+        with self.assertRaises(ValueError):
+            self.pull(state='busy', turn_id='host-1-5', call_id='call')
+        self.assertFalse(self.runtime.turn_active(self.row, 'host-1-5'))
+
+    def test_detach_before_first_pull(self):
+        self.post('detach')
+        with self.assertRaisesRegex(ValueError, '^unavailable$'):
+            self.pull()
+        self.assertEqual(self.runtime.state(self.row), 'closed')
+        self.pull(host_id='new-host')
+        self.assertTrue(self.runtime.probe(self.row)['capabilities']['read'])
 
     def test_check_before_pull_and_after_finish_outside_lock(self):
         for limit in (1, 2):
