@@ -5,7 +5,7 @@ import json
 import os
 from unittest.mock import patch
 
-from link import cli, consult_runtime
+from link import cli, codex_collaboration, consult_runtime
 from tests.test_collaboration_api import CollaborationFixture
 from tests.test_consult_cli import invocation
 from tests.test_desktop_consultation import wait_until
@@ -90,3 +90,41 @@ class CollaborationCliTest(CollaborationFixture):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             self.invoke('send', 'p1', '--body', 'hello', '--execute')
         self.assertNotIn('send', [path for path, *_ in self.calls])
+
+    def end_during_check(self, uid, replacement=None):
+        original = codex_collaboration.invocation
+
+        def finish(*args):
+            active = original(*args)
+            if active == ('original', uid):
+                with self.file.open('ab') as stream:
+                    stream.write(lines(response('function_call_output', call_id=uid, output='')))
+                if replacement:
+                    self.append(*replacement)
+            return active
+
+        return patch.object(codex_collaboration, 'invocation', finish)
+
+    def test_send_requires_same_pending_call_and_arguments(self):
+        self.login()
+        for uid, replacement in [('ended', None), ('changed', ('send p1 --body other', 'changed')),
+                                 ('replaced', ('send p1 --body hi', 'later'))]:
+            with self.subTest(uid=uid), self.end_during_check(uid, replacement):
+                self.append('send p1 --body hi', uid)
+                self.assertEqual(self.invoke('send', 'p1', '--body', 'hi', code=1)['error'], 'unauthorized')
+        self.assertNotIn('send', [path for path, *_ in self.calls])
+        self.assertEqual(self.manage('state')['messages'], [])
+
+    def test_respond_requires_pending_call_despite_active_turn(self):
+        self.login()
+        self.append('send p1 --body hi', 'sent')
+        mid = self.invoke('send', 'p1', '--body', 'hi')['message_id']
+        root, = [data['event'] for path, data, _ in self.calls if path == 'send']
+        self.events = [dict(root, source=self.edge['left'], target=self.edge['right'], source_instance='remote',
+                            target_instance='local', kind='question', event_id='ask', ref=mid, body='unit?')]
+        wait_until(lambda: self.manage('state')['messages'][-1]['kind'] == 'question')
+        self.append('respond ask --body Hz', 'answer')
+        with self.end_during_check('answer'):
+            self.assertEqual(self.invoke('respond', 'ask', '--body', 'Hz', code=1)['error'], 'unauthorized')
+        self.assertEqual([data['event']['kind'] for path, data, _ in self.calls if path == 'send'], ['message'])
+        self.assertEqual(self.manage('state')['messages'][-1]['kind'], 'question')

@@ -68,6 +68,12 @@ def _identity(row):
     return tuple(row[key] for key in ('key', 'runtime', 'home', 'sid', 'root', 'project'))
 
 
+def _check_invocation(row, turn_id, call_id, op, target, body=None):
+    # Codex 同一轮内可结束一次调用并开始另一条相同命令。只接受最初核实的调用和参数。
+    if call_id is not None and codex_collaboration.invocation(row, op, target, body) != (turn_id, call_id):
+        raise ValueError('unauthorized')
+
+
 def _work_scope(rec, row, operation, operations):
     if not isinstance(operations, list) or not operations:
         raise ValueError('unavailable')
@@ -441,10 +447,22 @@ class Collaboration:
         fields = ('key', 'agent_id', 'peer_device_id', 'peer_agent_id', 'pair_id', 'revision')
         state['pairs'] = [{k: edge[k] for k in fields} for edge in device_pairs.connections(db, link.scope)]
         state['messages'] = [dict(m) for m in db.execute("""SELECT seq,created,pair_id,message_id,event_id,
-            incoming,kind,body,ref,state FROM device_messages JOIN device_bindings USING(agent_id)
+            incoming,kind,body,ref,m.state,t.state AS work_state FROM device_messages m
+            JOIN device_bindings USING(agent_id) LEFT JOIN device_tasks t USING(agent_id,pair_id,message_id)
             WHERE center_url=? AND user_id=? AND device_id=? ORDER BY seq""", link.scope)]
+        latest = {}
         for message in state['messages']:
             message['incoming'] = bool(message['incoming'])
+            latest[message['pair_id'], message['message_id']] = message, message.pop('work_state')
+        # 异常退出时可能来不及落盘中断标记。只修正最后一条进度的展示，保留历史事件和终态。
+        for (pair_id, mid), (message, work_state) in latest.items():
+            if message['kind'] == 'result' or message['state'] == 'expired':
+                continue
+            rec = self.records.get(mid)
+            if rec and rec['event']['pair_id'] == pair_id and self._current(rec):
+                continue
+            uncertain = message['state'] in ('running', 'unknown') or work_state in ('submitted', 'running', 'unknown')
+            message['state'] = 'unknown' if uncertain else 'interrupted'
         for rec in self.records.values():
             if (not rec['incoming'] or rec['state'] != 'waiting_confirmation' or not rec.get('decision_id')
                     or rec['event']['expires_at'] <= time() or not self._current(rec) or self._policy(rec) == 'deny'):
@@ -524,9 +542,9 @@ class Collaboration:
                 raise ValueError('unauthorized')
             # 原命令只在最近 90 秒内有效。先占用调用号，网络回包丢失也不能重发。
             self._calls[key, call_id] = now + 100
-        return self._command(generation, key, turn_id, data)
+        return self._command(generation, key, turn_id, data, call_id)
 
-    def _command(self, generation, key, turn_id, args):
+    def _command(self, generation, key, turn_id, args, call_id=None):
         op = args['op']
         with self.monitor.lock:
             row = self.monitor.rows.get(key)
@@ -535,6 +553,8 @@ class Collaboration:
             row = dict(row)
         if not self._turn_active(row, turn_id):
             raise ValueError('inactive')
+        if op in ('pairs', 'result'):
+            _check_invocation(row, turn_id, call_id, op, args.get('message_id', ''))
         with self.monitor.lock:
             link = self.link
             if not link.scope or generation != link.generation or self._stop.is_set():
@@ -557,9 +577,10 @@ class Collaboration:
                 mid = next((m for m, rec in self.records.items() if rec['key'] == key and not rec['incoming']
                             and rec['question_id'] == args['question_id']), None)
         if op == 'send':
-            return dict(message_id=self.send(key, args['pair_id'], args['body'], turn_id, generation=generation))
+            return dict(message_id=self.send(key, args['pair_id'], args['body'], turn_id,
+                                             generation=generation, call_id=call_id))
         if op == 'respond':
-            self.respond(key, args['question_id'], args['body'], turn_id)
+            self.respond(key, args['question_id'], args['body'], turn_id, call_id=call_id)
             return dict(message_id=mid)
         if op == 'result':
             return self.collect(key, args['message_id'], generation=generation)
@@ -655,7 +676,7 @@ class Collaboration:
         except (AttributeError, OSError, ValueError, RuntimeError):
             return False
 
-    def send(self, key: str, pair_id: str, body: str, turn_id: str, *, generation=None) -> str:
+    def send(self, key: str, pair_id: str, body: str, turn_id: str, *, generation=None, call_id=None) -> str:
         _body(body)
         if not valid_key(pair_id) or not isinstance(turn_id, str) or not turn_id.strip():
             raise ValueError('invalid_request')
@@ -669,6 +690,7 @@ class Collaboration:
             generation = self.link.generation
         if not self._turn_active(row, turn_id):
             raise ValueError('inactive')
+        _check_invocation(row, turn_id, call_id, 'send', pair_id, body)
         with self.monitor.lock:
             current = self._route(pair_id, False)
             if not current or current[1] != route or generation != self.link.generation:
@@ -789,7 +811,7 @@ class Collaboration:
                 return
         self._flush(mid, time())
 
-    def respond(self, key: str, question_id: str, body: str, turn_id: str) -> None:
+    def respond(self, key: str, question_id: str, body: str, turn_id: str, *, call_id=None) -> None:
         _body(body)
         with self.monitor.lock:
             rec = next((r for r in self.records.values() if not r['incoming'] and r['key'] == key
@@ -797,6 +819,7 @@ class Collaboration:
             row = rec and self._live(rec, time())
         if not row or not question_id or not self._turn_active(row, turn_id):
             raise ValueError('inactive')
+        _check_invocation(row, turn_id, call_id, 'respond', question_id, body)
         self._supplement(rec, question_id, body)
 
     def _supplement(self, rec, question_id, body):

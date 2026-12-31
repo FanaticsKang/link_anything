@@ -10,7 +10,7 @@ import threading
 import time
 from unittest.mock import patch
 
-from link import ui
+from link import device_pairs, ui
 from link.ported import read_json, write_json
 from tests import test_device_link
 from tests.test_desktop_consultation import wait_until
@@ -338,3 +338,48 @@ class CollaborationApiTest(CollaborationFixture):
         self.assertEqual(self.manage('decide', **choice), dict(error='stale_decision'))
         self.assertFalse(self.manage('state')['pending'])
         self.assertEqual(self.manage('state')['messages'][-1]['state'], 'declined')
+
+    def test_restart_projects_only_last_unfinished_event(self):
+        self.login()
+        # 模拟异常关停后的落盘记录，内存任务和待办均已丢失。
+        monitor = self.server.monitor
+        scope = self.server.collaboration.link.scope
+        with monitor.lock, monitor.db as db:
+            for mid in ('waiting', 'running', 'completed', 'submitted'):
+                root = message(self.edge, mid)
+                if mid != 'submitted':
+                    root.update(source=self.edge['right'], target=self.edge['left'],
+                                source_instance='local', target_instance='remote')
+                self.assertTrue(device_pairs.record(db, scope, root))
+                reply = dict(root, source=root['target'], target=root['source'], source_instance=root['target_instance'],
+                             target_instance=root['source_instance'])
+                receipt = dict(reply, kind='received', event_id=device_pairs.receipt_id(root), body='')
+                self.assertTrue(device_pairs.record(db, scope, receipt))
+                status = 'running' if mid == 'running' else 'waiting_confirmation'
+                self.assertTrue(device_pairs.record(db, scope, dict(reply, event_id='s-' + mid, kind='status',
+                                                                     state=status, body='30 Hz')))
+                if mid == 'completed':
+                    self.assertTrue(device_pairs.record(db, scope, dict(reply, event_id='done', kind='result',
+                                                                         state='completed', body='60 Hz')))
+                if mid == 'submitted':
+                    self.assertTrue(device_pairs.reserve(db, scope, root))
+                    db.execute("UPDATE device_tasks SET state='submitted' WHERE message_id=?", (mid,))
+        self.server.shutdown()
+        self.server.server_close()
+        self.start()
+        wait_until(lambda: self.manage('state')['connection']['online'])
+        state = self.manage('state')
+        self.assertFalse(state['pending'])
+        histories = {}
+        for item in state['messages']:
+            histories.setdefault(item['message_id'], []).append(item)
+        for mid, expected in [('waiting', 'interrupted'), ('running', 'unknown'), ('completed', 'completed'),
+                              ('submitted', 'unknown')]:
+            with self.subTest(mid=mid):
+                latest = histories[mid][-1]
+                self.assertEqual(latest['state'], expected)
+                self.assertEqual(latest['body'], '60 Hz' if mid == 'completed' else '30 Hz')
+                self.assertNotIn('work_state', latest)
+                if mid != 'submitted':
+                    self.assertEqual(self.server.collaboration.collect(self.key, mid)['state'], expected)
+        self.assertEqual(histories['completed'][-2]['state'], 'waiting_confirmation')
