@@ -24,5 +24,5 @@
 
 - [x] 在 tests/test_local_pairs.py 构造多对多与陈旧授权。运行 python -m unittest tests.test_local_pairs 确认失败。在 link/local_pairs.py 管理授权、状态和问答，接入 link/ui.py、link/desktop_monitor.py。验证监控删除、迁移与重启。
 - [x] 在 tests/test_local_consultation.py 和 tests/test_dsh_plugin.mjs 编写错投、反问、并发与撤权测试。验证失败后更新 link/local_consultation.py 和 link/dsh_plugin/index.js，保留 consult local、reply 调用方式。执行 python -m unittest tests.test_local_consultation 和 node --test tests/test_dsh_plugin.mjs。
-- [ ] 在 tests/test_pairing_page.py 通过浏览器操作真实临时桌面服务，验证方案 B 和逐组切换。观察缺失入口后在 link/static/workspace.html、desktop_observer.js、配对脚本和样式、link/ui.py 加入入口、列表、多选及筛选。复跑页面及现有交互回归。
+- [x] 在 tests/test_pairing_page.py 通过浏览器操作真实临时桌面服务，验证方案 B 和逐组切换。观察缺失入口后在 link/static/workspace.html、desktop_observer.js、配对脚本和样式、link/ui.py 加入入口、列表、多选及筛选。复跑页面及现有交互回归。
 - [ ] 更新本地操作说明、核对插件升级路径。运行 python -m unittest discover 和 Node 插件测试，核对版本和工作区差异，执行只读审查并修正影响交付的问题。

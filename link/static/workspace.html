@@ -8,6 +8,8 @@
   <script defer src="/static/vendor/markdown-it.min.js"></script>
   <script defer src="/static/vendor/highlight.min.js"></script>
   <script defer src="/static/consultation.js"></script>
+  <link rel="stylesheet" href="/static/local_pairs.css">
+  <script defer src="/static/local_pairs.js"></script>
   <script defer src="/static/desktop_observer.js"></script>
 </head>
 <body>
@@ -16,6 +18,7 @@
       <button id="collapse" data-icon="panel" title="收起侧栏" aria-label="收起侧栏"></button>
     </div>
     <button id="import" data-icon="plus">导入会话</button>
+    <button id="pair_open" data-icon="link" aria-pressed="false">本机配对 <span id="pair_count"></span></button>
     <label class="search" data-icon="search"><input id="search" type="search" placeholder="搜索会话" aria-label="搜索会话" autocomplete="off"></label>
     <nav id="sessions" aria-label="项目与会话"></nav>
     <footer>监控 <b id="count">0</b><span class="live">执行中 <b id="running">0</b></span></footer>
@@ -23,6 +26,7 @@
   <main>
     <header>
       <button id="toggle" data-icon="panel" title="展开侧栏" aria-label="展开侧栏" aria-controls="sidebar"></button>
+      <div id="pair_heading" hidden></div>
       <div id="heading" hidden>
         <span id="project"></span><h1 id="identity"></h1><span id="status"></span>
         <button id="qa_role" aria-haspopup="dialog" hidden>问答设置</button>
@@ -39,6 +43,7 @@
     <div id="summary" hidden><b>会话记录</b><span id="inputs"></span><span id="replies"></span><span data-icon="lock">本机只读</span></div>
     <div role="alert" id="error"></div>
     <div id="feed" tabindex="0" aria-label="近期消息" hidden></div>
+    <section id="pair_view" hidden aria-label="本机配对"></section>
     <div id="empty">
       <span data-icon="link"></span><h2>还没有监控中的会话</h2>
       <p>导入本机的 ChatGPT 开发会话或 DSH 记录，查看近期输入、公开进度和回复。</p>
@@ -46,6 +51,23 @@
     </div>
     <div id="plan_quota" aria-label="套餐剩余额度" tabindex="0">正在查询额度…</div>
   </main>
+  <dialog id="pair_editor" aria-labelledby="pair_title">
+    <div class="line"><h2 id="pair_title">新建配对</h2><button id="pair_close" data-icon="close" aria-label="关闭"></button></div>
+    <div class="pair_form">
+      <section><h3>选择 Codex 会话</h3><div id="pair_sources"></div></section>
+      <section><h3>选择 DSH 会话（可多选）</h3><div id="pair_targets"></div></section>
+    </div>
+    <p>配对后，Codex 可在当前任务中向所选 DSH 提问。共享的 DSH 会沿用原会话上下文。LA 在本机保留每条连接最近 200 条问答。</p>
+    <div role="alert"></div>
+    <div class="actions"><button id="pair_abandon">取消</button><button id="pair_save" class="primary" disabled>确认配对</button></div>
+  </dialog>
+  <dialog id="pair_removal" aria-labelledby="pair_remove_title">
+    <h2 id="pair_remove_title">断开这条连接？</h2>
+    <div id="pair_names"></div>
+    <p>同时清除此连接在 LA 的问答记录，并停止后续转发。原端已接收的任务仍由原端管理。</p>
+    <div role="alert"></div>
+    <div class="actions"><button id="pair_cancel" autofocus>取消</button><button class="danger" id="pair_disconnect">确认断开</button></div>
+  </dialog>
   <dialog id="picker" aria-labelledby="picker_title">
     <h2 id="picker_title">导入本机会话</h2>
     <input id="filter" type="search" placeholder="筛选名称、项目路径或会话 ID" aria-label="筛选会话" autocomplete="off" autofocus>
@@ -76,6 +98,7 @@
   <dialog id="removal" aria-labelledby="removal_title">
     <h2 id="removal_title">解除此会话的监控？</h2>
     <strong id="target"></strong>
+    <p class="pair_warning">相关本机配对和这些连接的 LA 问答记录将一并删除。</p>
     <p>将停止跟随并删除这条本地索引和自定义名称。原应用中的记录不受影响。</p>
     <div class="actions"><button id="keep" autofocus>取消</button><button class="danger" id="forget">解除监控</button></div>
   </dialog>
@@ -136,6 +159,7 @@
   <dialog id="qa_removal" aria-labelledby="qa_removal_title">
     <h2 id="qa_removal_title">断开此会话的连接？</h2>
     <div class="summary" id="qa_removal_target"></div>
+    <p class="pair_warning">相关本机配对和这些连接的 LA 问答记录将一并删除。</p>
     <p>两种操作都会撤销所有人的授权、停止问答和监控，并移除本地索引。已送达的内容无法撤回。</p>
     <p>仅断开会保留原会话现状。归档会在原应用中执行，可能一并归档子会话。两种操作都不会删除原始对话。</p>
     <div role="alert"></div>

@@ -55,7 +55,18 @@ def _available(row, runtime):
     return row and row['runtime'] == runtime and row['status'] == 'ready' and row['archived'] is False
 
 
-def _state(monitor, codex):
+def _plugin(folder):
+    # 保留原端插件的安装选择，只检测默认链接目录中的协议版本。
+    try:
+        source = folder / 'dsh_plugin' / 'index.js'
+        if not source.is_file():
+            return 'missing'
+        return '' if 'routes.json' in source.read_text(encoding='utf-8') else 'outdated'
+    except (ValueError, OSError):
+        return 'unavailable'
+
+
+def _state(monitor, codex, cursor):
     db = monitor.db
     pending = _legacy(monitor)
     pairs = []
@@ -66,13 +77,23 @@ def _state(monitor, codex):
         if not all(_available(monitor.rows.get(row[role]), role) for role in ('codex', 'dsh')):
             item['status'] = 'unavailable'
         pairs.append(item)
-    messages = []
-    if codex:
-        if monitor.rows[codex]['runtime'] != 'codex':
-            raise ValueError
-        messages = [dict(r) for r in db.execute("""SELECT seq,pair,created,kind,body FROM local_messages
-                    JOIN local_pairs ON local_pairs.id=local_messages.pair WHERE codex=? ORDER BY seq""", (codex,))]
-    return dict(pairs=pairs, messages=messages, legacy_pending=pending)
+    state = dict(pairs=pairs, messages=[], legacy_pending=pending,
+                 plugin=_plugin(monitor.path.parent / 'consultation'))
+    if not codex:
+        return state
+    if monitor.rows[codex]['runtime'] != 'codex':
+        raise ValueError
+    # 授权代次也参与比较，断开旧连接时即使末条序号未变也要刷新。
+    latest = db.execute("""SELECT max(seq) FROM local_messages JOIN local_pairs
+                         ON local_pairs.id=local_messages.pair WHERE codex=?""", (codex,)).fetchone()[0]
+    state['cursor'] = str(latest) + '/' + '/'.join(p['id'] for p in pairs if p['codex'] == codex)
+    if cursor == state['cursor']:
+        del state['messages']
+        return state
+    state['messages'] = [dict(r) for r in db.execute("""SELECT seq,pair,created,kind,body FROM local_messages
+                         JOIN local_pairs ON local_pairs.id=local_messages.pair WHERE codex=? AND seq<=?
+                         ORDER BY seq""", (codex, latest))]
+    return state
 
 
 def handle(monitor, action, data):
@@ -81,8 +102,10 @@ def handle(monitor, action, data):
         codex = data.get('codex', '')
         if not isinstance(codex, str):
             raise ValueError
-        if action == 'pair_state' and not data.keys() - {'codex'}:
-            return _state(monitor, codex)
+        if action == 'pair_state' and not data.keys() - {'codex', 'cursor'}:
+            if not isinstance(data.get('cursor', ''), str):
+                raise ValueError
+            return _state(monitor, codex, data.get('cursor', ''))
         if action == 'pair_add' and data.keys() == {'codex', 'targets'}:
             targets = data['targets']
             if (not _available(monitor.rows.get(codex), 'codex')
