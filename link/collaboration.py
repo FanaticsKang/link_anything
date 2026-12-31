@@ -6,7 +6,7 @@ from threading import Thread
 from time import time
 from uuid import uuid4
 
-from link import desktop_observer, device_pairs
+from link import collaboration_guard, desktop_observer, device_pairs
 from link.ported import valid_key
 from link.transcript_decoder import native_path
 
@@ -19,6 +19,8 @@ EXTRA = {'message': set(), 'received': set(), 'question': {'ref'}, 'supplement':
          'status': {'state'}, 'result': {'state'}}
 STATES = {'status': ('queued', 'waiting_open', 'waiting_confirmation', 'running'),
           'result': ('completed', 'declined', 'busy', 'expired', 'unavailable', 'unknown')}
+WORK_NAMES = {'write_file': '文件写入', 'run_script': '脚本运行', 'run_tests': '测试', 'ssh': 'SSH 命令',
+              'deploy': '部署'}
 
 
 def _body(text, required=True):
@@ -55,6 +57,19 @@ def _valid(event, now):
 
 def _project_ok(row):
     return desktop_observer.project_path(native_path(row['root'])) == native_path(row['project'])
+
+
+def _identity(row):
+    return tuple(row[key] for key in ('key', 'runtime', 'home', 'sid', 'root', 'project'))
+
+
+def _work_scope(rec, row, operation, operations):
+    if not isinstance(operations, list) or not operations:
+        raise ValueError('unavailable')
+    steps = tuple(collaboration_guard.work_key(row, op) for op in operations)
+    if collaboration_guard.work_key(row, operation) not in steps:
+        raise ValueError('unavailable')
+    return rec['scope'], rec['generation'], json.dumps(rec['event'], sort_keys=True), _identity(row), steps
 
 
 def _reply(root, kind, body='', **fields):
@@ -409,11 +424,71 @@ class Collaboration:
                 raise ValueError('unavailable')
             if latest['kind'] == 'result':
                 return dict(message_id=message_id, state=latest['state'], body=latest['body'])
+            if latest['state'] == 'expired':
+                # 保留已收到的查询摘要，不从本机超时推断对端是否已开始执行。
+                body = latest['body'] if latest['kind'] == 'status' else ''
+                return dict(message_id=message_id, state='expired', body=body)
             state = 'unknown' if latest['state'] in ('running', 'unknown') else 'interrupted'
-            return dict(message_id=message_id, state='expired' if latest['state'] == 'expired' else state, body='')
+            return dict(message_id=message_id, state=state, body='')
+
+    def _policy(self, rec):
+        binding = device_pairs.bindings(self.monitor.db, rec['scope']).get(rec['key'])
+        if not binding or binding['agent_id'] != rec['event']['target']['agent_id']:
+            return 'deny'
+        return binding['policy']
+
+    def _authorize_work(self, rec, row, operation, operations):
+        """锁内逐项核对。operations 只能来自本机核验器，不能采用推理提案附带的范围。"""
+        current = self._live(rec, time())
+        if not current or not rec['incoming'] or _identity(current) != _identity(row):
+            return 'unavailable'
+        # 拒绝已经消费了决定编号，终态回传前也不能重新进入自动放行。
+        if rec['state'] == 'waiting_confirmation' and not rec.get('decision_id'):
+            return 'deny'
+        try:
+            scope = _work_scope(rec, current, operation, operations)
+        except ValueError:
+            return 'unavailable'
+        policy = self._policy(rec)
+        # 放宽档位不追认正在等待的任务，改变范围后也不可恢复旧同意。
+        if rec.get('decision_id'):
+            return 'deny' if policy == 'deny' else 'wait'
+        if rec.get('approval') != scope:
+            rec.pop('approval', None)
+        action = collaboration_guard.authorize(policy, 'work', rec.get('approval') == scope)
+        rec.update(operation=deepcopy(operation), operations=deepcopy(operations))
+        if action == 'wait':
+            rec.update(decision_id=uuid4().hex, requested=scope)
+        return action
+
+    def decide(self, message_id: str, decision_id: str, allow: bool) -> None:
+        """仅由接收端工作台调用。两窗口竞争时只消费一次，不在工作台线程投递工作。"""
+        if not valid_key(message_id) or not valid_key(decision_id) or type(allow) is not bool:
+            raise ValueError('invalid_decision')
+        with self.monitor.lock:
+            rec = self.records.get(message_id)
+            if (not rec or not rec['incoming'] or rec['state'] != 'waiting_confirmation'
+                    or rec.get('decision_id') != decision_id):
+                raise ValueError('stale_decision')
+            row = self._live(rec, time())
+            if not row or self._policy(rec) == 'deny':
+                raise ValueError('stale_decision')
+            if allow and _work_scope(rec, row, rec['operation'], rec['operations']) != rec['requested']:
+                raise ValueError('stale_decision')
+            del rec['decision_id']
+            scope = rec.pop('requested')
+            if allow:
+                rec.update(approval=scope, state='received')
+                return
+        self._decline(rec)
+
+    def _decline(self, rec):
+        names = dict.fromkeys(WORK_NAMES[op['tool']] for op in rec.get('operations', []))
+        text = f'未执行{"、".join(names) or "所请求的工作"}。' + rec['summary']
+        self._emit(rec, 'result', text.encode()[:8192].decode(errors='ignore'), state='declined')
 
     def tick(self, now: float) -> None:
-        checks = []
+        checks, declines = [], []
         with self.monitor.lock:
             for mid, rec in list(self._expired.items()):
                 if not self._bound(rec):
@@ -432,13 +507,20 @@ class Collaboration:
                         checks.append((rec, row, rec['question_id']))
                     continue
                 key = rec['key']
-                if key in occupied or rec['state'] == 'waiting_confirmation':
+                if rec['state'] == 'waiting_confirmation':
+                    if 'summary' in rec and self._policy(rec) == 'deny':
+                        rec.pop('decision_id', None)
+                        declines.append(rec)
+                    continue
+                if key in occupied:
                     continue
                 occupied.add(key)
                 if rec['event']['message_id'] in self._pending or rec['state'] in ('receiving', 'question', 'running'):
                     continue
                 self.workers[key] = rec
                 Thread(target=self._process, args=(rec, row), daemon=True).start()
+        for rec in declines:
+            self._decline(rec)
         for rec, row, question_id in checks:
             if self._turn_active(row, rec['turn_id']):
                 continue
@@ -453,6 +535,47 @@ class Collaboration:
             pending = [r for r in self.records.values() if r['incoming'] and r['key'] == rec['key']]
         if len(pending) > QUEUE_LIMIT:
             self._emit(pending[-1], 'result', state='busy')
+
+    def _query(self, rec, query):
+        if not self.link.check(rec['event']):
+            raise ValueError('unavailable')
+        with self.monitor.lock:
+            row = self._live(rec, time())
+            if not row:
+                return
+        result = collaboration_guard.read_local(row, query)
+        if result['state'] == 'blocked':
+            raise ValueError('unavailable')
+        # 只在下一次受限推理时带上资料，继续使用本轮期限和执行位置。
+        with self.monitor.lock:
+            if self._live(rec, time()):
+                rec.setdefault('queries', []).append(dict(query=query, result=result))
+
+    def _review(self, rec, row, operation, summary):
+        if collaboration_guard.classify(row, operation) != 'work':
+            raise ValueError('unavailable')
+        with self.monitor.lock:
+            if not self._live(rec, time()):
+                return
+        legacy = not hasattr(self.runtime, 'verify_work')
+        # 本机适配器独立核实原始委托与原端能力。提案、查询、补充和自报权限不传给核验器。
+        operations = None if legacy else deepcopy(self.runtime.verify_work(dict(row), deepcopy(rec['event'])))
+        with self.monitor.lock:
+            if not self._live(rec, time()):
+                return
+            rec['summary'] = summary
+            if legacy and self._policy(rec) == 'confirm':
+                # 旧受限适配器仅保留提案进度，不产生可用的决定编号。
+                action = 'wait'
+            else:
+                action = self._authorize_work(rec, row, operation, operations)
+        if action == 'wait':
+            self._wait(rec, 'waiting_confirmation', summary)
+        elif action == 'deny':
+            self._decline(rec)
+        else:
+            # 原端投递和实际工具拦截未接入前，即使本层允许也不能执行。
+            self._emit(rec, 'result', summary, state='unavailable')
 
     def _process(self, rec, row):
         try:
@@ -473,6 +596,11 @@ class Collaboration:
                 if not self._live(rec, time()):
                     return
                 event = deepcopy(dict(rec['event'], clarifications=rec['clarifications']))
+                if 'queries' in rec:
+                    event['queries'] = deepcopy(rec['queries'])
+            if 'operation' in rec:
+                self._review(rec, row, rec['operation'], rec['summary'])
+                return
             result = self.runtime.inspect_message(row, event)
             if not _project_ok(row):
                 self._emit(rec, 'result', state='unavailable')
@@ -482,11 +610,10 @@ class Collaboration:
                 self._emit(rec, 'result', _body(result['body']), state='completed')
             elif kind == 'question':
                 self._emit(rec, 'question', _body(result['body']), ref=event['message_id'])
+            elif kind == 'query':
+                self._query(rec, deepcopy(result['query']))
             elif kind == 'proposal' and isinstance(result.get('operation'), dict):
-                # 受限推理的提案不具备执行权，等待本机授权处理。
-                with self.monitor.lock:
-                    rec['operation'] = deepcopy(result['operation'])
-                self._wait(rec, 'waiting_confirmation', _body(result.get('body', ''), False))
+                self._review(rec, row, deepcopy(result['operation']), _body(result.get('body', ''), False))
             else:
                 self._emit(rec, 'result', state='unavailable')
         except (KeyError, OSError, AttributeError, TypeError, ValueError, RuntimeError):

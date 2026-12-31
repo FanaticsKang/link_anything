@@ -162,6 +162,24 @@ def classify(row: dict, operation: dict) -> str:
         return 'blocked'
 
 
+def authorize(policy: str, operation_kind: str, approved: bool) -> str:
+    """只处理本机分类与本机决定，调用者另行核实委托、会话和原端能力。"""
+    if operation_kind == 'read':
+        return 'proceed'
+    if operation_kind != 'work' or policy not in ('confirm', 'allow'):
+        return 'deny'
+    return 'proceed' if policy == 'allow' or approved is True else 'wait'
+
+
+def work_key(row: dict, operation: dict) -> str:
+    """先核对当前目标，再固定完整操作。只统一文件分隔符和字段顺序，参数值逐项保留。"""
+    if classify(row, operation) != 'work':
+        raise ValueError('unavailable')
+    if operation['tool'] in ('write_file', 'run_script'):
+        operation = dict(operation, target=operation['target'].replace('\\', '/'))
+    return json.dumps(operation, sort_keys=True)
+
+
 def _open_read(path):
     if os.name != 'nt':
         return os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
