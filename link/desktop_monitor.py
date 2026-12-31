@@ -6,7 +6,7 @@ from threading import Event, Lock, Thread, current_thread
 from time import monotonic
 from uuid import uuid4
 
-from link import desktop_observer
+from link import desktop_observer, local_pairs
 from link.transcript_decoder import native_path
 
 INTERVAL = 1
@@ -44,6 +44,7 @@ class DesktopMonitor:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             db = sqlite3.connect(self.path, check_same_thread=False)
             db.row_factory = sqlite3.Row
+            db.execute('PRAGMA foreign_keys=ON')
             try:
                 # 显式开启事务，让建表、加列和补号能一起回滚。
                 db.execute('BEGIN IMMEDIATE')
@@ -70,6 +71,7 @@ class DesktopMonitor:
                 db.execute('CREATE UNIQUE INDEX IF NOT EXISTS session_number ON sessions(number)')
                 saved = db.execute("""SELECT key, runtime, home, sid, root, updated, archived,
                                    inputs, replies, number, custom_name, project FROM sessions""").fetchall()
+                local_pairs.setup(db)
                 db.commit()
             except Exception:
                 db.close()

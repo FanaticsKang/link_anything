@@ -11,7 +11,7 @@ import sys
 import time
 import webbrowser
 
-from link import workspace
+from link import local_pairs, workspace
 from link.desktop_monitor import DesktopMonitor
 
 HOST = '127.0.0.1'
@@ -105,7 +105,7 @@ class _Handler(BaseHTTPRequestHandler):
             return self._reply(405)
         action = path.removeprefix('/api/desktop/')
         qa = self.server.consultation
-        if action not in workspace.ACTIONS | qa.actions or path == action:
+        if action not in workspace.ACTIONS | qa.actions | local_pairs.ACTIONS or path == action:
             return self._reply(404)
         command = action == 'qa_command'
         if self.headers.get_all('Authorization') != ['Bearer ' + (qa.secret if command else self.server.token)]:
@@ -124,7 +124,9 @@ class _Handler(BaseHTTPRequestHandler):
             data = json.loads(raw.decode('utf-8'))
             if len(raw) != length or not isinstance(data, dict):
                 return self._reply(400)
-            if action in qa.actions:
+            if action in local_pairs.ACTIONS:
+                result = local_pairs.handle(self.server.monitor, action, data)
+            elif action in qa.actions:
                 result = qa.handle(action, data)
             else:
                 result = workspace.handle(self.server.monitor, action, data)
