@@ -26,6 +26,8 @@ def _public(row):
 
 
 class DesktopMonitor:
+    device_enabled = False
+
     def __init__(self, data_root):
         self.path = Path(data_root) / 'desktop_monitor.sqlite3'
         self.lock = Lock()
@@ -199,7 +201,12 @@ class DesktopMonitor:
                 project_state = 'unknown'
                 try:
                     result = desktop_observer.read_session(binding, cache, stop=stop)
-                    if result['status'] == 'ready' and binding['runtime'] in ('codex', 'dsh'):
+                    with self.lock:
+                        if self.stops.get(key) is not stop:
+                            return
+                        paired = self.db.execute('SELECT 1 FROM device_bindings WHERE key=?', (key,)).fetchone()
+                        verify = self.device_enabled or paired
+                    if verify and result['status'] == 'ready' and binding['runtime'] in ('codex', 'dsh'):
                         # 本机分组沿用导入值。跨机另核实当前归属，读不到工作树标记时只暂停。
                         root = native_path(binding['root'])
                         actual = desktop_observer.project_path(root)
@@ -207,16 +214,11 @@ class DesktopMonitor:
                             project_state = 'verified'
                         elif actual != root:
                             project_state = 'changed'
-                    elif result['status'] in ('invalid', 'missing'):
-                        with self.lock:
-                            if self.stops.get(key) is not stop:
-                                return
-                            paired = self.db.execute('SELECT 1 FROM device_bindings WHERE key=?', (key,)).fetchone()
+                    elif paired and result['status'] in ('invalid', 'missing'):
                         # 解析失败本身不能撤权。锁外复核原生索引和记录头，只认唯一匹配的新根目录。
-                        if paired:
-                            matches = [r for r in desktop_observer.discover() if _identity(r) == _identity(binding)]
-                            if len(matches) == 1 and native_path(matches[0]['root']) != native_path(binding['root']):
-                                project_state = 'changed'
+                        matches = [r for r in desktop_observer.discover() if _identity(r) == _identity(binding)]
+                        if len(matches) == 1 and native_path(matches[0]['root']) != native_path(binding['root']):
+                            project_state = 'changed'
                 except Exception:
                     # 原生异常可能携带正文，禁止把异常详情写入日志或索引。
                     cache.clear()

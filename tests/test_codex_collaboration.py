@@ -51,14 +51,19 @@ class CodexCollaborationTest(DesktopFiles):
         assert executed_thread == original_thread
         self.assertTrue(all(p['threadId'] == SID for _, p in self.calls))
         self.assertFalse(self.runtime.turn_active(self.row, 'later'))
-        self.assertEqual(self.runtime.probe(self.row), dict(state='busy', capabilities=dict(
-            identify=True, read=False, execute=False)))
+        self.assertEqual(self.runtime.state(self.row), 'busy')
         self.assertEqual(self.runtime.verify_work(self.row, self.message), [])
         self.assertEqual(self.runtime.execute(self.row, self.message, self.fail), dict(state='unavailable'))
         with self.assertRaisesRegex(ValueError, '^unavailable$'):
             self.runtime.inspect_message(self.row, self.message)
         unrestricted_calls_before_approval = sum(op not in ('thread/read', 'thread/turns/list') for op, _ in self.calls)
         assert unrestricted_calls_before_approval == 0
+
+    def test_unavailable_directory_does_not_start_codex(self):
+        for _ in range(3):
+            self.assertEqual(self.runtime.probe(self.row), dict(state='unavailable', capabilities=dict(
+                identify=False, read=False, execute=False)))
+        self.assertFalse(self.calls)
 
     def test_idle_closed_and_subagent(self):
         self.thread['status'] = dict(type='idle')
@@ -135,6 +140,30 @@ class DshRuntimeTest(DesktopFiles):
                 return result, item
             sleep(.01)
         self.fail('Missing inspection request')
+
+    def test_project_io_outside_monitor_lock(self):
+        def verify(row):
+            self.assertFalse(self.monitor.lock.locked())
+            return True
+
+        with patch('link.collaboration._project_ok', verify):
+            self.assertEqual(self.runtime.state(self.row), 'closed')
+            self.pull()
+            self.assertFalse(self.runtime.turn_active(self.row, 'other'))
+            future, item = self.job()
+            self.post('finish', id=item['id'], result=dict(kind='answer', body='已收'))
+            self.assertEqual(future.result(2)['kind'], 'answer')
+
+    def test_plugin_receives_local_deadline_only(self):
+        self.link.server_offset = -900
+        self.link.clock_margin = .5
+        local = self.request['expires_at']
+        self.request['expires_at'] = local - 900
+        future, job = self.job()
+        self.assertEqual(job['expires_at'], local - .5)
+        self.assertEqual(self.request['expires_at'], local - 900)
+        self.post('finish', id=job['id'], result=dict(kind='answer', body='已收'))
+        self.assertEqual(future.result(2)['kind'], 'answer')
 
     def test_only_current_plugin_can_inspect_and_return_once(self):
         self.assertEqual(self.runtime.state(self.row), 'closed')

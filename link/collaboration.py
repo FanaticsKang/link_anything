@@ -7,7 +7,8 @@ from threading import Condition, Event, Thread
 from time import monotonic, time
 from uuid import uuid4
 
-from link import codex_collaboration, collaboration_guard, desktop_observer, device_pairs
+from link import codex_collaboration, collaboration_guard, device_pairs
+from link.device_pairs import project_ok as _project_ok
 from link.ported import valid_key, write_json
 from link.transcript_decoder import native_path
 
@@ -60,8 +61,9 @@ def _valid(event, now):
     return True
 
 
-def _project_ok(row):
-    return desktop_observer.project_path(native_path(row['root'])) == native_path(row['project'])
+def _offset(link, incoming):
+    # 旧回环替身没有时差。协议时间原样保留，只将本机等待和展示换算到本机时钟。
+    return getattr(link, 'server_offset', 0) + (getattr(link, 'clock_margin', 0) if incoming else 0)
 
 
 def _identity(row):
@@ -133,13 +135,14 @@ class CollaborationRuntime:
             host['job']['done'].set()
 
     def _ready(self, row):
-        # 调用者持有监控锁。只有探测、投递和等待中的快速核验在锁内。
+        # 只在锁内复核当前绑定。项目文件核验须在进入锁前完成。
         current = self.monitor.rows.get(row['key'])
         return (current and current['status'] == row['status'] == 'ready'
-                and current['archived'] is row['archived'] is False and _identity(current) == _identity(row)
-                and _project_ok(current))
+                and current['archived'] is row['archived'] is False and _identity(current) == _identity(row))
 
     def state(self, row: dict) -> str:
+        if not _project_ok(row):
+            return 'unavailable'
         with self.monitor.lock:
             if not self._ready(row):
                 return 'unavailable'
@@ -149,14 +152,16 @@ class CollaborationRuntime:
         return codex_collaboration.state(row) if row['runtime'] == 'codex' else 'unavailable'
 
     def probe(self, row: dict) -> dict:
-        state = self.state(row)
-        identify = state != 'unavailable' and (row['runtime'] == 'codex' or state != 'closed')
-        return dict(state=state, capabilities=dict(identify=identify,
-                    read=identify and row['runtime'] == 'dsh', execute=False))
+        # Codex 未开放受限读取，目录刷新无需逐个启动代理。
+        state = self.state(row) if row['runtime'] == 'dsh' else 'unavailable'
+        identify = state in ('idle', 'busy')
+        return dict(state=state, capabilities=dict(identify=identify, read=identify, execute=False))
 
     def turn_active(self, row: dict, turn_id: str) -> bool:
+        if not valid_key(turn_id) or not _project_ok(row):
+            return False
         with self.monitor.lock:
-            if not self._ready(row) or not valid_key(turn_id):
+            if not self._ready(row):
                 return False
             if row['runtime'] == 'dsh':
                 host = self._host(row)
@@ -191,7 +196,7 @@ class CollaborationRuntime:
         # 等插件轮询期间可能已撤销配对。网络核验不能占用监控锁。
         if not job:
             return {}
-        if self.link.check(job['event']) is True:
+        if self.link.check(job['event']) is True and _project_ok(row):
             with self.monitor.lock:
                 if (self._ready(row) and self._host(row) is host and host.get('job') is job
                         and not job['done'].is_set() and host['state'] == 'idle'
@@ -214,7 +219,7 @@ class CollaborationRuntime:
                        and native_path(r['home']) == native_path(data['home'])]
             if len(matches) != 1:
                 raise ValueError('unavailable')
-            row = matches[0]
+            row = dict(matches[0])
             host = self._host(row)
             binding = (row['home'], row['root'], row['sid'], data['host_id'])
             # 卸载通知可能早于首次轮询。只在本机运行期记住已卸载对象，迟到请求不能复活它。
@@ -223,12 +228,17 @@ class CollaborationRuntime:
                 if host and host['host_id'] == data['host_id']:
                     self._detach(row['key'])
                 return {}
+        if not _project_ok(row):
+            raise ValueError('unavailable')
+        with self.monitor.lock:
+            if generation is not None and generation != self.link.generation:
+                raise ValueError('stale_connection')
+            host = self._host(row)
             if (binding in self.detached_hosts or not self._ready(row)
                     or (host and host['host_id'] != data['host_id'])):
                 raise ValueError('unavailable')
             if op == 'pull':
                 job = self._pull(row, host, data)
-                row = dict(row)
             elif not host:
                 raise ValueError('unavailable')
             elif op == 'finish':
@@ -268,20 +278,24 @@ class CollaborationRuntime:
                 and isinstance(result['operation'], dict))
 
     def inspect_message(self, row: dict, event: dict) -> dict:
+        if row['runtime'] != 'dsh' or not _project_ok(row):
+            raise ValueError('unavailable')
         with self.monitor.lock:
-            if row['runtime'] != 'dsh' or not self._ready(row):
+            if not self._ready(row):
                 raise ValueError('unavailable')
             host = self._host(row)
             if not host:
                 raise ValueError('closed')
             if host.get('job') or host['state'] != 'idle':
                 raise ValueError('busy')
-            item = dict(id=uuid4().hex, body=_body(event['body']), expires_at=event['expires_at'],
+            item = dict(id=uuid4().hex, body=_body(event['body']), expires_at=event['expires_at'] - _offset(self.link, True),
                         clarifications=event.get('clarifications', []), queries=event.get('queries', []))
             job = host['job'] = dict(item=item, event=event, done=Event(), sent=False)
         try:
             while time() < item['expires_at']:
                 job['done'].wait(min(.5, item['expires_at'] - time()))
+                if not _project_ok(row):
+                    break
                 with self.monitor.lock:
                     if self._host(row) is not host or not self._ready(row) or time() >= item['expires_at']:
                         break
@@ -290,7 +304,7 @@ class CollaborationRuntime:
                 result = job.get('result')
                 if result == dict(error='busy'):
                     raise ValueError('busy')
-                if self._result(result) and self.link.check(event) is True:
+                if self._result(result) and self.link.check(event) is True and _project_ok(row):
                     with self.monitor.lock:
                         if (self._host(row) is host and self._ready(row) and host['state'] == 'idle'
                                 and time() < item['expires_at']):
@@ -465,11 +479,11 @@ class Collaboration:
             message['state'] = 'unknown' if uncertain else 'interrupted'
         for rec in self.records.values():
             if (not rec['incoming'] or rec['state'] != 'waiting_confirmation' or not rec.get('decision_id')
-                    or rec['event']['expires_at'] <= time() or not self._current(rec) or self._policy(rec) == 'deny'):
+                    or rec['deadline'] <= time() or not self._current(rec) or self._policy(rec) == 'deny'):
                 continue
-            fields = ('message_id', 'pair_id', 'source', 'target', 'body', 'expires_at')
+            fields = ('message_id', 'pair_id', 'source', 'target', 'body')
             item = {k: rec['event'][k] for k in fields}
-            state['pending'].append(dict(item, key=rec['key'], decision_id=rec['decision_id'],
+            state['pending'].append(dict(item, key=rec['key'], expires_at=rec['deadline'], decision_id=rec['decision_id'],
                                          operations=deepcopy(rec['operations'])))
         return state
 
@@ -494,6 +508,17 @@ class Collaboration:
                         raise ValueError('invalid_policy')
                     with self.monitor.db as db:
                         revision = device_pairs.set_policy(db, self.link.scope, **data)
+                    if data['policy'] == 'deny':
+                        # 数据库已撤销登记过的任务。尚在队列中的批准和待办也须在释放锁前废止。
+                        for rec in self.records.values():
+                            if (rec['incoming'] and rec['key'] == data['key'] and 'summary' in rec
+                                    and rec['scope'] == self.link.scope and rec['generation'] == generation):
+                                rec['denied'] = True
+                                rec.pop('approval', None)
+                                rec.pop('decision_id', None)
+                                rec.pop('requested', None)
+                                if rec.get('tool_gate'):
+                                    self._resume(rec, False)
                     return dict(card_revision=revision)
             if action == 'device_login':
                 return self.link.login(**data)
@@ -611,6 +636,7 @@ class Collaboration:
 
     def _new(self, row, event, incoming, turn_id=None):
         return dict(key=row['key'], scope=self.link.scope, generation=self.link.generation,
+                    deadline=event['expires_at'] - _offset(self.link, incoming),
                     incoming=incoming, event=event, state='receiving' if incoming else 'sent',
                     turn_id=turn_id, body='', question_id=None, clarifications=[])
 
@@ -663,9 +689,9 @@ class Collaboration:
                 self._drop(rec, 'unknown')
                 return None
             rec['denied'] = True
-        if rec.get('tool_gate') and (now >= rec['event']['expires_at'] or rec.get('denied')):
+        if rec.get('tool_gate') and (now >= rec['deadline'] or rec.get('denied')):
             self._resume(rec, False)
-        if now >= rec['event']['expires_at'] and rec['state'] not in ACTIVE_WORK:
+        if now >= rec['deadline'] and rec['state'] not in ACTIVE_WORK:
             self._drop(rec, 'expired')
             return None
         return row
@@ -697,7 +723,7 @@ class Collaboration:
                 raise ValueError('unavailable')
             mid = uuid4().hex
             root = dict(route, kind='message', event_id=mid, message_id=mid, body=body,
-                        turn_id=uuid4().hex, expires_at=time() + LIFETIME)
+                        turn_id=uuid4().hex, expires_at=time() + _offset(self.link, False) + LIFETIME)
             with self.monitor.db as db:
                 if not device_pairs.record(db, self.link.scope, root):
                     raise ValueError('unavailable')
@@ -731,7 +757,7 @@ class Collaboration:
             if not bound:
                 del self._pending[mid]
                 return
-            if now >= rec['event']['expires_at']:
+            if now >= rec['deadline']:
                 events[:] = [e for e in events if rec['state'] in ACTIVE_WORK
                              and (e.get('state') == 'running' or e['kind'] == 'result')]
                 if not events:
@@ -851,17 +877,18 @@ class Collaboration:
 
     def receive(self, event: dict) -> None:
         now = time()
-        if not _valid(event, now):
-            return
-        event = deepcopy(event)
-        mid, kind = event['message_id'], event['kind']
         with self.monitor.lock:
+            server_now = now + _offset(self.link, True)
+            if not _valid(event, server_now):
+                return
+            event = deepcopy(event)
+            mid, kind = event['message_id'], event['kind']
             current = self._route(event['pair_id'], True)
             if not current or any(event[k] != v for k, v in current[1].items()):
                 return
             rec = self.records.get(mid)
             if kind == 'message':
-                if now >= event['expires_at']:
+                if server_now >= event['expires_at']:
                     return
                 receipt = _reply(event, 'received')
                 with self.monitor.db as db:
@@ -918,7 +945,8 @@ class Collaboration:
             active = [r for r in list(self.records.values())
                       if r['key'] == rec['key'] and (r is rec or self._live(r, now))]
             ahead = [r for r in active[:active.index(rec)] if r['incoming']]
-            reverse = [r for r in active if not r['incoming'] and r['event']['pair_id'] == rec['event']['pair_id']
+            # 同一原轮可能正在经另一条配对等待答复，继续排队可造成多会话循环。
+            reverse = [r for r in active if not r['incoming']
                        and r['state'] not in ('running', 'waiting_confirmation')]
         if len(ahead) > QUEUE_LIMIT or any(self._turn_active(row, r['turn_id']) for r in reverse):
             self._emit(rec, 'result', state='busy')
@@ -941,7 +969,7 @@ class Collaboration:
             rec = self.records.get(message_id)
             if rec and not rec['incoming'] and rec['key'] == key and self._live(rec, time()):
                 result = dict(message_id=message_id, state=rec['state'], body=rec['body'],
-                              expires_at=rec['event']['expires_at'])
+                              expires_at=rec['deadline'])
                 if rec['question_id']:
                     result['question_id'] = rec['question_id']
                 return result
@@ -963,8 +991,12 @@ class Collaboration:
             return dict(message_id=message_id, state=state, body=UNKNOWN if state == 'unknown' else '')
 
     def _policy(self, rec):
-        binding = device_pairs.bindings(self.monitor.db, rec['scope']).get(rec['key'])
-        if not binding or binding['agent_id'] != rec['event']['target']['agent_id']:
+        binding = self.monitor.db.execute("""SELECT policy,denial FROM device_bindings
+            LEFT JOIN device_denials USING(agent_id)
+            WHERE center_url=? AND user_id=? AND device_id=? AND key=? AND agent_id=?""",
+            (*rec['scope'], rec['key'], rec['event']['target']['agent_id'])).fetchone()
+        # 首次审查之后即便同一轮调度内先拒绝再放开，之前的决定也已失效。
+        if not binding or rec.setdefault('denial', binding['denial']) != binding['denial']:
             return 'deny'
         return binding['policy']
 
@@ -1052,7 +1084,8 @@ class Collaboration:
                 if rec['state'] == 'declining':
                     continue
                 # 已同意的工作也可能在等空闲或手动打开。先撤销同意，再在锁外回传终态。
-                if 'summary' in rec and rec['state'] not in ACTIVE_WORK and self._policy(rec) == 'deny':
+                if ('summary' in rec and rec['state'] not in ACTIVE_WORK
+                        and (rec.get('denied') or self._policy(rec) == 'deny')):
                     rec['state'] = 'declining'
                     rec.pop('approval', None)
                     rec.pop('decision_id', None)
@@ -1313,13 +1346,13 @@ class Collaboration:
                     return False
                 if action == 'proceed':
                     return self._claim_call(rec, first, step, turn, call, scope, not required)
-                if action != 'wait' or time() >= rec['event']['expires_at']:
+                if action != 'wait' or time() >= rec['deadline']:
                     rec['denied'] = True
                     return False
                 # Center 已登记开始。只在本机展示待办，不回退已发送的运行进度。
                 gate = Event()
                 rec.update(tool_gate=gate, state='waiting_confirmation')
-            if not gate.wait(max(0, rec['event']['expires_at'] - time())):
+            if not gate.wait(max(0, rec['deadline'] - time())):
                 with self.monitor.lock:
                     if rec.get('tool_gate') is gate:
                         self._resume(rec, False)

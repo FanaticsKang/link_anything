@@ -6,13 +6,21 @@ import time
 from uuid import uuid4
 
 from link import desktop_observer
+from link.transcript_decoder import native_path
 
 HISTORY = 200
+
+
+def project_ok(row):
+    # 读取工作树标记可能访问慢盘，调用者不持监控锁。
+    return desktop_observer.project_path(native_path(row['root'])) == native_path(row['project'])
 
 
 def setup(db) -> None:
     # 每次启动重新核实跨机项目，不能沿用上一次运行时的核验结论。
     db.execute('CREATE TEMP TABLE IF NOT EXISTS device_verified_projects (key TEXT PRIMARY KEY)')
+    # 待办和同意只在本进程有效。同一事务保存最近拒绝的版本，不增加持久字段。
+    db.execute('CREATE TEMP TABLE IF NOT EXISTS device_denials (agent_id TEXT PRIMARY KEY, denial TEXT NOT NULL)')
     db.execute("""CREATE TABLE IF NOT EXISTS device_bindings (
         agent_id TEXT PRIMARY KEY, center_url TEXT NOT NULL, user_id TEXT NOT NULL, device_id TEXT NOT NULL,
         key TEXT NOT NULL REFERENCES sessions(key) ON DELETE CASCADE, root TEXT NOT NULL, project TEXT NOT NULL,
@@ -138,6 +146,9 @@ def set_policy(db, scope: tuple, key: str, expected: str, policy: str) -> str:
     if not changed.rowcount:
         raise ValueError('stale_card')
     if policy == 'deny':
+        db.execute("""INSERT OR REPLACE INTO device_denials
+                   SELECT agent_id,card_revision FROM device_bindings
+                   WHERE center_url=? AND user_id=? AND device_id=? AND key=?""", (*scope, key))
         # 终态可能还在等回传。即便随后再次放宽权限，原任务也不能恢复回传。
         db.execute("""UPDATE device_tasks SET revoked=1 WHERE agent_id=(
                    SELECT agent_id FROM device_bindings WHERE center_url=? AND user_id=? AND device_id=? AND key=?)""",

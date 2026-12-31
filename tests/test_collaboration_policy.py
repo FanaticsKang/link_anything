@@ -222,6 +222,23 @@ class CollaborationPolicyTest(unittest.TestCase):
                 self.assertIn('未执行', result['body'])
                 self.assertNotIn(mid, self.receiver.records)
 
+    def test_deny_between_ticks_persists_for_approval_and_pending_decision(self):
+        case = self.case
+        for approved in (False, True):
+            with self.subTest(approved=approved):
+                case.runtime.states[case.x] = 'idle'
+                mid = self.send()
+                decision = self.waiting(mid)
+                if approved:
+                    self.receiver.decide(mid, decision, True)
+                self.policy(case.x, 'deny')
+                self.policy(case.x, 'confirm')
+                if not approved:
+                    with self.assertRaisesRegex(ValueError, 'stale_decision'):
+                        self.receiver.decide(mid, decision, True)
+                self.assertEqual(self.review(mid, WRITE), 'deny')
+                case.until(lambda: case.state(mid) == 'declined')
+
     def test_expired_approved_wait_keeps_summary(self):
         case = self.case
         for state in ('busy', 'closed'):

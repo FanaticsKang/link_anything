@@ -46,6 +46,23 @@ class CollaborationGuardTest(unittest.TestCase):
                 self.assertTrue(result['value'])
         assert child_processes == []
 
+    @unittest.skipUnless(os.name == 'nt', '需要 Windows 文件属性')
+    def test_hidden_attributes_block_file_and_parent(self):
+        import ctypes
+        import stat
+        for target, hidden in [('draft.txt', 'draft.txt'), ('src/demo.py', 'src')]:
+            path = self.root / hidden
+            if target == hidden:
+                path.write_text('draft')
+            attributes = path.stat().st_file_attributes
+            self.assertTrue(ctypes.windll.kernel32.SetFileAttributesW(
+                str(path), attributes | stat.FILE_ATTRIBUTE_HIDDEN))
+            try:
+                self.assert_blocked(read('read_file', target))
+                self.assert_blocked(read('search_text', target, text='draft'))
+            finally:
+                ctypes.windll.kernel32.SetFileAttributesW(str(path), attributes)
+
     def test_declared_versions_only(self):
         (self.root / 'package.json').write_text('{"engines":{"node":">=22"},"other":"private"}')
         manifest = self.root / 'pyproject.toml'

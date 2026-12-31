@@ -51,6 +51,15 @@ class DesktopMonitorTest(DesktopFiles):
         with closing(sqlite3.connect(self.index)) as db:
             return sorted(db.execute('SELECT runtime, inputs, replies FROM sessions').fetchall())
 
+    def test_without_device_pairing_does_not_check_projects_each_poll(self):
+        with patch('link.desktop_monitor.INTERVAL', .03), patch.object(
+                desktop_observer, 'project_path', wraps=desktop_observer.project_path) as project:
+            for key in (self.first, self.second):
+                self.monitor.add(key)
+                self.wait_for(key, status='ready')
+            time.sleep(.18)
+            project.assert_not_called()
+
     def test_migration_rollback_and_order(self):
         self.monitor.close()
         worktree = self.home / 'worktrees' / 'wt'

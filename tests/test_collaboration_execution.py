@@ -66,6 +66,32 @@ class CollaborationExecutionTest(unittest.TestCase):
         self.case.pump()
         return self.case.left.collect(self.case.a, mid)
 
+    def test_deny_then_confirm_between_ticks_invalidates_work(self):
+        case = self.case
+        case.second.error = ''
+        self.service._refresh = lambda: None
+        for approved in (True, False):
+            with self.subTest(approved=approved):
+                case.runtime.states[case.x] = 'idle'
+                if approved:
+                    mid = self.fixture.approved_wait('busy')
+                else:
+                    mid = self.fixture.send()
+                    decision = self.fixture.waiting(mid)
+                self.assertIsNone(self.task(mid))
+                for policy_name in ('deny', 'confirm'):
+                    with self.monitor.lock:
+                        binding = device_pairs.bindings(self.monitor.db, case.second.scope)[case.x]
+                    change = dict(key=case.x, policy=policy_name, expected=binding['card_revision'])
+                    self.assertIn('card_revision', self.service.handle('device_policy', change))
+                if not approved:
+                    with self.assertRaisesRegex(ValueError, 'stale_decision'):
+                        self.service.decide(mid, decision, True)
+                case.runtime.states[case.x] = 'idle'
+                self.assertEqual(self.result(mid)['state'], 'declined')
+                self.assertIsNone(self.task(mid))
+                self.assertFalse(self.submitted or self.writes)
+
     def test_changed_after_confirmation(self):
         mid = self.fixture.send()
         decision = self.fixture.waiting(mid)

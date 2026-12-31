@@ -146,6 +146,10 @@ class Workstation:
         self.calls = {}
 
         def probe(row):
+            if row['runtime'] == 'codex':
+                state = runtime.state(row)
+                ready = state != 'unavailable'
+                return dict(state=state, capabilities=dict(identify=ready, read=ready, execute=ready))
             result = runtime.probe(row)
             if result['capabilities']['identify']:
                 result['capabilities'].update(read=True, execute=True)

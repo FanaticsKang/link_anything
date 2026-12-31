@@ -2,8 +2,10 @@
 import json
 import sqlite3
 import time
+from unittest.mock import patch
 
 from link import device_pairs
+from link.desktop_monitor import DesktopMonitor
 from link.ported import write_json
 from tests.test_local_pairs import PairFiles
 from tests.test_transcript import OTHER, SID, lines
@@ -25,6 +27,10 @@ def message(edge, uid='m'):
 
 
 class DevicePairsTest(PairFiles):
+    def setUp(self):
+        self.enterContext(patch.object(DesktopMonitor, 'device_enabled', True))
+        super().setUp()
+
     def card(self, key, scope=SCOPE, **fields):
         with self.monitor.lock, self.monitor.db as db:
             row = dict(self.monitor.rows[key], **fields)

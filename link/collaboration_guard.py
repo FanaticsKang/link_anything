@@ -27,10 +27,13 @@ EFFECTS = {'read_file': 'read', 'search_text': 'read', 'system_info': 'read', 'p
            'write_file': 'write', 'run_script': 'execute', 'run_tests': 'execute', 'ssh': 'ssh', 'deploy': 'deploy'}
 
 
-def _inspect(path):
+def _inspect(path, root=None):
     info = path.lstat()
-    if (stat.S_ISLNK(info.st_mode)
-            or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+    attributes = getattr(info, 'st_file_attributes', 0)
+    if stat.S_ISLNK(info.st_mode) or attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError()
+    # Windows 盘符根目录本身可能隐藏。只过滤项目下的资料和中间目录。
+    if root and root in path.parents and attributes & stat.FILE_ATTRIBUTE_HIDDEN:
         raise ValueError()
     if stat.S_ISDIR(info.st_mode):
         return info
@@ -39,12 +42,12 @@ def _inspect(path):
     return info
 
 
-def _check_path(path, *, directory=False):
+def _check_path(path, *, directory=False, root=None):
     # 先逐级拒绝联接，再做规范化比对，避免预先解析到网络路径或短文件名别名。
     for parent in reversed(path.parents):
-        if not stat.S_ISDIR(_inspect(parent).st_mode):
+        if not stat.S_ISDIR(_inspect(parent, root).st_mode):
             raise ValueError()
-    info = _inspect(path)
+    info = _inspect(path, root)
     if directory != stat.S_ISDIR(info.st_mode) or path.resolve(strict=True) != path:
         raise ValueError()
     return info
@@ -127,7 +130,7 @@ def _plan(row, operation):
         path = _local_file(root, target)
     elif tool == 'write_file' and args.keys() == {'content'} and isinstance(args['content'], str):
         path = _local_file(root, target)
-        _check_path(path.parent, directory=True)
+        _check_path(path.parent, directory=True, root=root)
     elif tool == 'ssh' and args.keys() == {'command'}:
         if (not re.fullmatch(r'(?:\w[\w.-]*@)?' + HOST, target)
                 or not isinstance(args['command'], str) or not args['command'].strip() or '\0' in args['command']):
@@ -138,7 +141,7 @@ def _plan(row, operation):
         if not isinstance(argv, list) or not all(isinstance(arg, str) and '\0' not in arg for arg in argv):
             raise ValueError()
         if tool == 'run_script':
-            _check_path(_local_file(root, target))
+            _check_path(_local_file(root, target), root=root)
             return 'work', None
         if (tool == 'run_tests' and target == '.' and argv and argv[0].strip()
                 or tool == 'deploy' and re.fullmatch(HOST, target)):
@@ -147,7 +150,7 @@ def _plan(row, operation):
     else:
         raise ValueError()
     try:
-        _check_path(path)
+        _check_path(path, root=root)
     except FileNotFoundError:
         # 不存在的普通资料可以查询但会返回未知。新建文件仍须工作授权。
         pass
@@ -194,17 +197,17 @@ def _open_read(path):
         raise
 
 
-def _read_bytes(path, before, limit):
+def _read_bytes(path, before, limit, root=None):
     with os.fdopen(_open_read(path), 'rb') as stream:
         opened = os.fstat(stream.fileno())
         if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or not os.path.samestat(before, opened)
-                or not os.path.samestat(opened, _check_path(path))):
+                or not os.path.samestat(opened, _check_path(path, root=root))):
             raise ValueError()
         return stream.read(limit)
 
 
-def _contents(path):
-    data = _read_bytes(path, _check_path(path), MAX_FILE_BYTES + 1)
+def _contents(path, root):
+    data = _read_bytes(path, _check_path(path, root=root), MAX_FILE_BYTES + 1, root)
     if len(data) > MAX_FILE_BYTES or b'\0' in data or CREDENTIALS.search(data):
         raise ValueError()
     return data.decode('utf-8-sig').replace('\r\n', '\n')
@@ -283,7 +286,7 @@ def read_local(row: dict, query: dict) -> dict:
             value = _system_info(target)
         else:
             try:
-                text = _contents(path)
+                text = _contents(path, Path(row['root']))
             except FileNotFoundError:
                 return dict(state='unknown')
             if tool == 'read_file':

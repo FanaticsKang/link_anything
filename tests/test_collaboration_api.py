@@ -74,6 +74,7 @@ class CollaborationFixture(DesktopFiles):
         reply = self.manage('login', url=self.url, username='alice', password='test-only', device_name='PC')
         self.assertEqual(reply['device_id'], self.device)
         wait_until(lambda: self.manage('state')['connection']['online'])
+        wait_until(lambda: any(card['device_id'] == self.device for card in self.server.collaboration.link.cards))
         self.command = read_json(self.folder / 'command.json')['token']
         self.plugin = read_json(self.folder / 'plugin.json')['token']
 

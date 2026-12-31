@@ -20,14 +20,18 @@ test('test_native_turn_boundary', {
   assert.equal(pkg.name, '@deepseek-ai/dsh');
   assert.equal(pkg.version, '0.3.0-rc.2');
   const root = await mkdtemp(join(tmpdir(), 'la-dsh-'));
+  let host;
+  t.after(async () => {
+    try {
+      await host?.fiber.dispose();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
   const { Context } = await load('cordis');
   const { defineTool } = await load('dsh-tools');
   const { createUserMessage } = await load('dsh-llm');
-  const host = new Context();
-  t.after(async () => {
-    await host.fiber.dispose();
-    await rm(root, { recursive: true, force: true });
-  });
+  host = new Context();
   for (const name of ['session-data-persisted', 'session-store', 'session-projection', 'system-prompt',
     'llm', 'tools', 'tool-registry-native', 'agent', 'agent-loop', 'user-approval']) {
     const plugin = await load('dsh-' + name);

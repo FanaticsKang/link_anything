@@ -7,7 +7,7 @@ import math
 import re
 import secrets
 import sqlite3
-from threading import Lock
+from threading import Lock, Thread
 import time
 from urllib.parse import urlsplit
 
@@ -15,6 +15,8 @@ from link import device_pairs
 from link.ported import read_json, valid_key, write_json
 
 IO_TIMEOUT = 5
+PROBE_WAIT = .05
+PROBE_TTL = 5
 MAX_BODY = 4 * 1024 * 1024
 ERRORS = {400: ('body_too_large', 'invalid_request', 'invalid_event', 'invalid_body', 'invalid_deadline'),
           401: ('invalid_credentials', 'device_removed'),
@@ -195,6 +197,7 @@ class DeviceLink:
     def __init__(self, monitor):
         self.monitor = monitor
         self.probe = None
+        self._probe_worker = None
         self._path = monitor.path.parent / 'collaboration' / 'credentials.json'
         self._logout_marker = self._path.with_suffix('.logout')
         self._login = Lock()
@@ -248,7 +251,10 @@ class DeviceLink:
     def _reset(self, error):
         self.generation += 1
         self._directory_revision = 0
+        self._observations = {}
+        self.server_offset = self.clock_margin = 0
         self.instance_id = self.epoch = ''
+        self.monitor.device_enabled = False
         self._synced = 0
         self._received = []
         self.cards, self.devices = [], []
@@ -323,7 +329,8 @@ class DeviceLink:
                         raise
                     session = None
             if not session:
-                result = send('logout', send('open', {}))
+                opened = send('open', {})
+                result = send('logout', {key: opened[key] for key in ('instance_id', 'epoch')})
         except ValueError as exc:
             with self.monitor.lock:
                 guard()
@@ -394,7 +401,12 @@ class DeviceLink:
                             for k in ('user_id', 'device_id'))):
                 return
         elif path == 'open':
-            if reply.keys() == {'epoch', 'instance_id'} and all(map(valid_key, reply.values())):
+            fields = {'epoch', 'instance_id'}
+            stamp = reply.get('server_time')
+            legacy = reply.keys() == fields and urlsplit(profile['url']).hostname == '127.0.0.1'
+            timed = (reply.keys() == fields | {'server_time'} and type(stamp) in (int, float)
+                     and 0 < stamp < 253402300800)
+            if (timed or legacy) and all(valid_key(reply[k]) for k in fields):
                 return
         elif path == 'poll':
             return _directory(reply, self.scope[2], self.instance_id)
@@ -457,10 +469,17 @@ class DeviceLink:
             return dict(user_id=result['user_id'], device_id=result['device_id'], expires_at=result['expires_at'])
 
     def _open(self, generation):
+        started = time.time()
         reply = self._call(generation, 'open', {})
         with self.monitor.lock:
             self._current(generation)
+            # 发送取时差下界，接收取上界。保守扣除打开实例的往返时间，不能借时差延长等待。
+            if 'server_time' in reply:
+                received = time.time()
+                self.server_offset = reply['server_time'] - received
+                self.clock_margin = max(0, received - started)
             self.instance_id, self.epoch = reply['instance_id'], reply['epoch']
+            self.monitor.device_enabled = True
 
     def _match(self, event, outgoing=False):
         """仅认可当前双方实例及仍在监控、项目已核实的本机端点。"""
@@ -546,25 +565,51 @@ class DeviceLink:
         except (ValueError, KeyError, sqlite3.Error):
             return False
 
+    def _observe(self, generation, probe, rows, unbound):
+        for key, row in rows.items():
+            started = time.monotonic()
+            verified = False
+            try:
+                # 登录后首轮目录可能早于监控线程的下次核验。只为尚未绑定的项目补验一次。
+                verified = key in unbound and device_pairs.project_ok(row)
+                seen = probe(dict(row)) if probe else None
+            except (ValueError, OSError, RuntimeError):
+                seen = None
+            with self.monitor.lock:
+                if generation != self.generation or probe != self.probe:
+                    return
+                self._observations[key] = row, seen, started, verified
+
     def _publication(self, generation):
+        # 慢探测最多占用一个后台线程。超时用暂不可用的名片维持轮询和撤销。
         with self.monitor.lock:
             self._current(generation)
-            rows = {k: dict(row) for k, row in self.monitor.rows.items()}
-        observations = {}
-        if self.probe:
-            for key, row in rows.items():
-                try:
-                    observations[key] = self.probe(dict(row))
-                except (ValueError, OSError, RuntimeError):
-                    continue
+            worker = self._probe_worker
+            unbound = self.monitor.rows.keys() - {r[0] for r in self.monitor.db.execute('SELECT key FROM device_bindings')}
+            if not worker or not worker.is_alive():
+                rows = {k: dict(row) for k, row in self.monitor.rows.items() if row['status'] == 'ready'
+                        and row['archived'] is False and row['runtime'] in ('codex', 'dsh')}
+                if rows and (self.probe or unbound):
+                    worker = self._probe_worker = Thread(
+                        target=self._observe, args=(generation, self.probe, rows, unbound), daemon=True)
+                    worker.start()
+        if worker:
+            worker.join(PROBE_WAIT)
         with self.monitor.lock:
             self._current(generation)
-            current = {}
+            current, verified = {}, []
+            now = time.monotonic()
+            self._observations = {k: value for k, value in self._observations.items()
+                                  if self.monitor.rows.get(k) == value[0] and now - value[2] < PROBE_TTL}
             for key, row in self.monitor.rows.items():
-                seen = observations.get(key) if row == rows.get(key) else None
+                observed = self._observations.get(key)
+                if observed and observed[3] and key in unbound:
+                    verified.append((key,))
+                seen = observed[1] if observed and self.probe else None
                 current[key] = (dict(row, state=seen.get('state'), capabilities=seen.get('capabilities', {}))
                                 if seen else row)
             with self.monitor.db as db:
+                db.executemany('INSERT OR IGNORE INTO device_verified_projects VALUES (?)', verified)
                 cards = device_pairs.cards(db, self.scope, current)
                 pending = device_pairs.pending(db, self.scope)
                 # L3 已在同一数据库去重接收后才允许确认，不能仅凭上轮取件就删除服务端事件。

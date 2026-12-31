@@ -14,8 +14,10 @@ import unittest
 from unittest.mock import patch
 
 from link import device_pairs
+from link.collaboration import Collaboration
 from link.desktop_monitor import DesktopMonitor
 from link.device_link import DeviceLink
+from tests.test_collaboration import Runtime
 from tests.test_desktop_consultation import wait_until
 from tests.test_device_pairs import message, pair
 from tests.test_local_pairs import PairFiles
@@ -103,6 +105,57 @@ class DeviceLinkTest(PairFiles):
     def delivery(self, path, data):
         code, response = self.reply(path, data)
         return code, dict(response, pairs=[self.pair], events=[self.event])
+
+    def test_open_clock_offset_reset_and_logout(self):
+        for skew in (-900, .1, 900):
+            def opened(path, data):
+                status, response = self.reply(path, data)
+                return status, dict(response, server_time=time.time() + skew)
+
+            self.replies['open'] = opened
+            self.login()
+            self.assertAlmostEqual(self.link.server_offset, skew, delta=.1)
+            self.link.close()
+            self.link = DeviceLink(self.monitor)
+            self.addCleanup(self.link.close)
+            self.link.request('logout', {})
+            self.assertEqual(set(self.calls[-1][1]), {'v', 'instance_id', 'epoch'})
+        self.replies['open'] = self.reply
+        self.login()
+        self.assertEqual(self.link.server_offset, 0)
+
+    def test_invalid_clock_is_not_accepted_as_legacy(self):
+        for stamp in (None, True, 0, -1, 10 ** 400):
+            with self.subTest(stamp=stamp):
+                self.replies['open'] = 200, dict(v=3, ok=True, epoch=self.epoch, instance_id=self.local,
+                                                 server_time=stamp)
+                with self.assertRaisesRegex(ValueError, 'invalid_response'):
+                    self.login()
+                self.assertFalse(self.link.online)
+
+    def test_blocked_probe_keeps_polling_without_more_workers(self):
+        self.login()
+        entered, release = threading.Event(), threading.Event()
+        calls = []
+
+        def blocked(row):
+            calls.append(row['key'])
+            entered.set()
+            release.wait(3)
+
+        self.link.probe = blocked
+        with ThreadPoolExecutor(1) as pool:
+            sync = pool.submit(self.link.sync_once)
+            try:
+                self.assertTrue(entered.wait(1))
+                sync.result(timeout=1)
+                pool.submit(self.link.sync_once).result(timeout=1)
+                self.assertEqual(len(calls), 1)
+                self.assertTrue(self.link.online)
+                self.assertEqual([p for p, *_ in self.calls[-2:]], ['poll', 'poll'])
+                self.assertTrue(all(c['state'] == 'unavailable' for c in self.link.cards))
+            finally:
+                release.set()
 
     def test_probe_before_password(self):
         for reply in [(404, {}), (200, dict(v=2, ok=True)), (200, dict(v=3, ok=True, collaboration=True))]:
@@ -662,9 +715,12 @@ class DeviceLinkTest(PairFiles):
         wait_until(lambda: monitor.snapshot()[0]['status'] == 'ready')
         other = DeviceLink(monitor)
         self.addCleanup(other.close)
-        for link in (self.link, other):
+        real_time = time.time
+        for link, skew in ((self.link, -900), (other, 900)):
             link.probe = lambda row: dict(state='idle', capabilities=dict(identify=True, read=True, execute=False))
-            link.login(url, 'alice', self.password, 'PC')
+            # 只模拟 LA 时钟，真实回环 Center 子进程仍用自己的时间。
+            with patch('link.device_link.time.time', lambda: real_time() + skew):
+                link.login(url, 'alice', self.password, 'PC')
             link.sync_once()
             self.assertTrue(link.online, link.error)
 
@@ -685,6 +741,22 @@ class DeviceLinkTest(PairFiles):
         self.assertFalse(other.check(event, start=True))
         self.assertEqual(self.link.sync_once(), [event])
         self.assertTrue(self.link.check(event, start=True))
+        sender = Collaboration(monitor, other, Runtime())
+        receiver = Collaboration(self.monitor, self.link, Runtime())
+        key, = monitor.rows
+        with patch('link.collaboration.time', lambda: real_time() + 900):
+            mid = sender.send(key, edge['pair_id'], '跨时钟', 'original')
+        root, = [item for item in self.link.sync_once() if item['message_id'] == mid]
+        self.assertAlmostEqual(root['expires_at'], real_time() + 600, delta=3)
+        with patch('link.collaboration.time', lambda: real_time() - 900):
+            receiver.receive(root)
+            self.assertAlmostEqual(receiver.records[mid]['deadline'], real_time() - 300, delta=3)
+            receiver._emit(receiver.records[mid], 'result', '已接收', state='completed')
+        with patch('link.collaboration.time', lambda: real_time() + 900):
+            for item in other.sync_once():
+                self.assertEqual(item['expires_at'], root['expires_at'])
+                sender.receive(item)
+            self.assertEqual(sender.collect(key, mid)['state'], 'completed')
         self.link.request('devices/remove', dict(device_id=other.scope[2]))
         self.assertFalse(self.link.check(event))
         other.sync_once()

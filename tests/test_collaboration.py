@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from link import device_pairs
 from link.collaboration import Collaboration
+from link.desktop_monitor import DesktopMonitor
 from tests.test_desktop_consultation import wait_until
 from tests.test_local_pairs import PairFiles
 
@@ -54,6 +55,7 @@ class Runtime:
 
 class CollaborationTest(PairFiles):
     def setUp(self):
+        self.enterContext(patch.object(DesktopMonitor, 'device_enabled', True))
         super().setUp()
         self.now = 1000.0
         self.enterContext(patch('link.collaboration.time', side_effect=lambda: self.now))
@@ -69,7 +71,7 @@ class CollaborationTest(PairFiles):
             a, b = endpoint(self.first, self.a), endpoint(self.first, self.b)
             x, y = endpoint(self.second, self.x), endpoint(self.second, self.y)
             pairs = [dict(pair_id=p, revision='rev-' + p, left=l, right=r)
-                     for p, l, r in [('ax', a, x), ('bx', b, x), ('ay', a, y)]]
+                     for p, l, r in [('ax', a, x), ('bx', b, x), ('ay', a, y), ('by', b, y)]]
             for link in (self.first, self.second):
                 device_pairs.sync(db, link.scope, pairs)
         self.sent = []
@@ -128,6 +130,47 @@ class CollaborationTest(PairFiles):
         back = self.right.send(self.x, 'ax', '反向提问', 'original')
         self.until(lambda: self.right.collect(self.x, back)['state'] == 'completed')
         self.assertEqual(self.runtime.calls[-1][0], self.a)
+
+    def test_different_local_clocks_keep_original_center_deadline(self):
+        # 发端快 900 秒，收端慢 900 秒。网络重试和补充都不得重算协议时间。
+        self.first.server_offset = -900
+        self.second.server_offset = 900
+        self.now = 3000
+        mid = self.left.send(self.a, 'ax', '时间单位？', 'original')
+        self.assertEqual(self.left.collect(self.a, mid)['expires_at'], 3600)
+        root, = self.first.events
+        self.assertEqual(root['expires_at'], 2700)
+        self.now = 1200
+        self.right.receive(root)
+        self.now += 100
+        self.right.receive(root)
+        self.right._emit(self.right.records[mid], 'question', '请补充', ref=mid)
+        self.now = 3599
+        for event in self.second.events:
+            self.left.receive(event)
+        self.left.respond(self.a, self.left.collect(self.a, mid)['question_id'], '采集', 'original')
+        self.now = 1799
+        self.right.receive(self.first.events[-1])
+        self.assertEqual(len(self.right.records[mid]['clarifications']), 1)
+        self.assertEqual({e['expires_at'] for e in self.first.events + self.second.events}, {2700})
+        self.now = 1800
+        self.right.tick(self.now)
+        self.assertNotIn(mid, self.right.records)
+        self.now = 3600
+        self.assertEqual(self.state(mid), 'expired')
+
+    def test_four_way_wait_across_pairs(self):
+        for key in (self.a, self.x, self.b, self.y):
+            self.runtime.states[key] = 'busy'
+        sends = [(self.left, self.a, 'ax'), (self.right, self.x, 'bx'),
+                 (self.left, self.b, 'by'), (self.right, self.y, 'ay')]
+        messages = [(service, key, service.send(key, pair, '同时发起', 'original'))
+                    for service, key, pair in sends]
+        for _ in range(3):
+            self.pump()
+            wait_until(lambda: not self.left.workers and not self.right.workers)
+        self.assertIn('busy', [service.collect(key, mid)['state'] for service, key, mid in messages])
+        self.assertFalse(self.runtime.calls)
 
     def test_queue_limits_and_cycles(self):
         mid = self.left.send(self.a, 'ax', '时间单位？', 'original')
