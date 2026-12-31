@@ -368,3 +368,160 @@ class CollaborationTest(PairFiles):
                 self.assertTrue(device_pairs.record(db, self.first.scope, root))
         with self.assertRaises(ValueError):
             self.left.collect(self.a, mid)
+
+    def test_expired_sender_accepts_only_original_reserved_work(self):
+        for notice in (False, True):
+            with self.subTest(running_notice=notice):
+                mid = self.left.send(self.a, 'ax', '长任务', 'original')
+                self.right.receive(self.first.events.pop())
+                receipt = self.second.events.pop(0)
+                self.left.receive(receipt)
+                self.now += 600
+                if notice:
+                    self.left.tick(self.now)
+                self.assertEqual(self.state(mid), 'expired')
+                done = dict(receipt, event_id='done-' + mid, kind='result', state='completed', body='已完成')
+                for changes in (dict(turn_id='other'), dict(expires_at=self.now + 1),
+                                dict(source_instance='new'), dict(revision='other'),
+                                dict(kind='status', state='waiting_confirmation')):
+                    self.left.receive(dict(done, **changes))
+                    self.assertEqual(self.state(mid), 'expired')
+                if notice:
+                    self.left.receive(dict(receipt, event_id='go-' + mid, kind='status', state='running'))
+                    self.assertEqual(self.state(mid), 'running')
+                self.now += 3600
+                self.left.tick(self.now)
+                self.left.receive(done)
+                self.left.receive(done)
+                self.assertEqual(self.left.collect(self.a, mid)['body'], '已完成')
+                with self.monitor.lock:
+                    seen = self.monitor.db.execute("""SELECT count(*) FROM device_seen
+                             WHERE event_id=? AND incoming=1""", (done['event_id'],)).fetchone()
+                self.assertEqual(seen[0], 1)
+
+    def test_receipt_busy_retries_same_event_before_dispatch(self):
+        mid = self.left.send(self.a, 'ax', '先收后答', 'original')
+        attempts = []
+        request = self.second.request
+
+        def full(path, data):
+            attempts.append(deepcopy(data['event']))
+            if len(attempts) <= 2:
+                raise ValueError('busy')
+            return request(path, data)
+
+        self.second.request = full
+        self.right.receive(self.first.events.pop())
+        self.right.tick(self.now)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(self.runtime.calls, [])
+        self.now += 10
+        self.until(lambda: self.state(mid) == 'completed')
+        self.assertEqual(attempts[:3], [attempts[0]] * 3)
+        self.assertEqual(attempts[0]['kind'], 'received')
+        self.assertEqual(len(self.runtime.calls), 1)
+
+    def test_redelivery_can_finish_pending_receipt_once(self):
+        mid = self.left.send(self.a, 'ax', '重复收到', 'original')
+        root = self.first.events.pop()
+        request = self.second.request
+
+        def full(path, data):
+            raise ValueError('busy')
+
+        self.second.request = full
+        self.right.receive(root)
+        self.second.request = request
+        self.right.receive(dict(root, body='同号异文'))
+        self.assertEqual(self.second.events, [])
+        self.right.receive(root)
+        self.right.receive(root)
+        self.assertEqual(self.second.events[0], self.second.events[1])
+        self.until(lambda: self.state(mid) == 'completed')
+        self.assertEqual(len(self.runtime.calls), 1)
+
+    def test_busy_running_result_retries_without_resubmission(self):
+        mid = self.left.send(self.a, 'ax', '长任务', 'original')
+        self.right.receive(self.first.events.pop())
+        self.left.receive(self.second.events.pop())
+        # 用 L6 将使用的状态出口模拟 Center 已登记开始，未调用原端执行。
+        rec = self.right.records[mid]
+        self.right._emit(rec, 'status', state='running')
+        self.left.receive(self.second.events.pop())
+        attempts = []
+        request = self.second.request
+
+        def full(path, data):
+            attempts.append(deepcopy(data['event']))
+            if len(attempts) == 1:
+                raise ValueError('busy')
+            return request(path, data)
+
+        self.second.request = full
+        self.right._emit(rec, 'result', '已完成', state='completed')
+        self.assertEqual(self.state(mid), 'running')
+        self.now += 3600
+        self.pump()
+        self.pump()
+        self.assertEqual(self.state(mid), 'completed')
+        self.assertEqual(attempts, [attempts[0]] * 2)
+        self.assertEqual(self.runtime.calls, [])
+
+    def test_admission_ignores_expired_reverse_wait_before_tick(self):
+        old = self.left.send(self.a, 'ax', '旧请求', 'original')
+        self.first.events.clear()
+        self.now += 600
+        new = self.right.send(self.x, 'ax', '新的反向请求', 'original')
+        self.left.receive(self.second.events.pop())
+        self.assertNotIn('busy', [e.get('state') for e in self.first.events])
+        self.until(lambda: self.right.collect(self.x, new)['state'] == 'completed')
+        self.assertEqual(self.state(old), 'expired')
+
+    def test_status_and_question_backpressure_preserves_order(self):
+        request = self.second.request
+        delayed = {}
+
+        def full(path, data):
+            event = data['event']
+            if event['kind'] in ('status', 'question') and event['kind'] not in delayed:
+                delayed[event['kind']] = deepcopy(event)
+                raise ValueError('rate_limited')
+            return request(path, data)
+
+        self.second.request = full
+        self.runtime.states[self.x] = 'closed'
+        mid = self.left.send(self.a, 'ax', '时间单位？', 'original')
+        self.pump()
+        wait_until(lambda: not self.right.workers)
+        self.runtime.states[self.x] = 'idle'
+        self.until(lambda: self.state(mid) == 'question')
+        self.assertEqual(self.sent[2:], [delayed['status'], delayed['question']])
+        self.assertEqual(len(self.runtime.calls), 1)
+
+    def test_preserve_pending_running_before_result_and_drop_after_reconnect(self):
+        mid = self.left.send(self.a, 'ax', '长任务', 'original')
+        self.right.receive(self.first.events.pop())
+        self.left.receive(self.second.events.pop())
+        request = self.second.request
+
+        def full(path, data):
+            raise ValueError('busy')
+
+        self.second.request = full
+        rec = self.right.records[mid]
+        self.right._emit(rec, 'status', state='running')
+        self.second.request = request
+        self.right._emit(rec, 'result', '已完成', state='completed')
+        self.now += 3600
+        self.right.tick(self.now)
+        self.right.tick(self.now)
+        self.assertEqual([e['state'] for e in self.second.events], ['running', 'completed'])
+        self.second.events.clear()
+        self.second.request = full
+        self.left.send(self.a, 'ax', '另一轮', 'original')
+        self.right.receive(self.first.events.pop())
+        self.second.devices[0]['instance_id'] = 'replacement'
+        self.second.request = request
+        self.right.tick(self.now)
+        self.assertEqual(self.second.events, [])
+        self.assertFalse(self.runtime.calls)

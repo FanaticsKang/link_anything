@@ -75,6 +75,8 @@ class Collaboration:
         self.runtime = runtime
         self.records = {}
         self.workers = {}
+        self._expired = {}
+        self._pending = {}
 
     def _route(self, pair_id, incoming):
         """锁内从当前作用域重建路由，不能从来件或旧名片选择目标。"""
@@ -106,9 +108,13 @@ class Collaboration:
 
     def _current(self, rec):
         """调用者持锁。对耗时操作返回的旧引用再次校验，失效时不得投递或回传。"""
+        if self.records.get(rec['event']['message_id']) is not rec:
+            return None
+        return self._bound(rec)
+
+    def _bound(self, rec):
         root = rec['event']
-        if (self.records.get(root['message_id']) is not rec or rec['scope'] != self.link.scope
-                or rec['generation'] != self.link.generation):
+        if rec['scope'] != self.link.scope or rec['generation'] != self.link.generation:
             return None
         current = self._route(root['pair_id'], rec['incoming'])
         if not current or any(root[k] != v for k, v in current[1].items()):
@@ -126,6 +132,10 @@ class Collaboration:
                        SELECT MAX(seq) FROM device_messages WHERE agent_id=? AND pair_id=? AND message_id=?)""",
                        (state, agent, root['pair_id'], root['message_id']))
         del self.records[root['message_id']]
+        if state == 'expired' and not rec['incoming']:
+            # 本机停止等待，但 Center 可能已登记开始。仅保留原实例的关联信息，不保留正文或原生轮次。
+            self._expired[root['message_id']] = dict(rec, event=dict(root, body=''), state='expired',
+                                                    body='', turn_id=None, question_id=None, clarifications=[])
 
     def _live(self, rec, now):
         if not self.monitor.db:
@@ -181,6 +191,45 @@ class Collaboration:
             if command:
                 raise
 
+    def _flush(self, mid, now):
+        """每条消息按入库顺序发回，明确遇到队满或限流才保留同号事件等下一次 tick。"""
+        with self.monitor.lock:
+            pending = self._pending.get(mid)
+            if not pending:
+                return
+            rec, events = pending
+            if rec.get('posting'):
+                return
+            if not self._bound(rec):
+                del self._pending[mid]
+                return
+            if now >= rec['event']['expires_at']:
+                events[:] = [e for e in events if rec['state'] == 'running'
+                             and (e.get('state') == 'running' or e['kind'] == 'result')]
+                if not events:
+                    del self._pending[mid]
+                    return
+            event = events[0]
+            rec['posting'] = True
+        try:
+            self.link.request('send', dict(event=event))
+        except ValueError as exc:
+            with self.monitor.lock:
+                rec.pop('posting')
+                if str(exc) in ('busy', 'rate_limited'):
+                    return
+                del self._pending[mid]
+                if self.monitor.db:
+                    self._drop(rec, 'unknown' if rec['state'] == 'running' else 'interrupted')
+            return
+        with self.monitor.lock:
+            rec.pop('posting')
+            events.pop(0)
+            if not events:
+                del self._pending[mid]
+        if event['kind'] == 'received':
+            self._admit(rec)
+
     def _advance(self, rec, event):
         kind = event['kind']
         if kind == 'result':
@@ -204,7 +253,13 @@ class Collaboration:
                 if not device_pairs.record(db, rec['scope'], event):
                     return
             self._advance(rec, event)
-        self._post(rec, event)
+            # 终态已在本机落库，待发事件不参与调度，不能因网络重试再次执行。
+            mid = event['message_id']
+            events = self._pending.setdefault(mid, (rec, []))[1]
+            events.append(event)
+            if len(events) > 1:
+                return
+        self._flush(mid, time())
 
     def respond(self, key: str, question_id: str, body: str, turn_id: str) -> None:
         _body(body)
@@ -269,15 +324,23 @@ class Collaboration:
                         return
                 if fresh:
                     rec = self.records[mid] = self._new(current[0], event, True)
+                    self._pending[mid] = rec, [receipt]
+                pending = self._pending.get(mid)
+                retry_receipt = pending and pending[1][0] == receipt
             else:
+                # 仅 Center 已登记开始的工作允许在到期后投递运行通知和结果。
+                progress = kind == 'result' or event.get('state') == 'running'
+                if not rec and progress:
+                    rec = self._expired.get(mid)
                 if not rec or not self._matches(rec, event):
                     return
-                # Center 在期限前登记开始后，运行通知可能在期限后才随轮询到达。
-                if not (self._current(rec) if event.get('state') == 'running' else self._live(rec, now)):
+                if not (self._bound(rec) if progress else self._live(rec, now)):
                     return
                 with self.monitor.db as db:
                     if not device_pairs.record(db, rec['scope'], event):
                         return
+                if rec['state'] == 'expired':
+                    self.records[mid] = self._expired.pop(mid)
                 if kind != 'supplement' or event['body'] != TURN_ENDED:
                     self._advance(rec, event)
                     return
@@ -289,17 +352,24 @@ class Collaboration:
             text = f'资料不足，无法继续。{question}'
             self._emit(rec, 'result', text.encode()[:8192].decode(errors='ignore'), state='unavailable')
             return
-        if not fresh:
+        if retry_receipt:
+            self._flush(mid, time())
+        else:
             self._post(None, receipt)
-            return
-        self._post(rec, receipt)
+
+    def _admit(self, rec):
         with self.monitor.lock:
-            if not self._live(rec, time()):
+            now = time()
+            row = self._live(rec, now)
+            if not row or rec['state'] != 'receiving':
                 return
-            ahead = [r for r in self.records.values() if r is not rec and r['incoming'] and r['key'] == rec['key']]
-            reverse = [r for r in self.records.values() if not r['incoming']
-                       and r['event']['pair_id'] == event['pair_id'] and r['state'] not in ('running', 'waiting_confirmation')]
-        if len(ahead) > QUEUE_LIMIT or any(self._turn_active(current[0], r['turn_id']) for r in reverse):
+            # 先收后 tick 时，上一轮可能刚刚到期。旧记录不能占队列或造成互等。
+            active = [r for r in list(self.records.values())
+                      if r['key'] == rec['key'] and (r is rec or self._live(r, now))]
+            ahead = [r for r in active[:active.index(rec)] if r['incoming']]
+            reverse = [r for r in active if not r['incoming'] and r['event']['pair_id'] == rec['event']['pair_id']
+                       and r['state'] not in ('running', 'waiting_confirmation')]
+        if len(ahead) > QUEUE_LIMIT or any(self._turn_active(row, r['turn_id']) for r in reverse):
             self._emit(rec, 'result', state='busy')
         elif any(r['state'] != 'waiting_confirmation' for r in ahead):
             self._emit(rec, 'status', state='queued')
@@ -338,6 +408,13 @@ class Collaboration:
     def tick(self, now: float) -> None:
         checks = []
         with self.monitor.lock:
+            for mid, rec in list(self._expired.items()):
+                if not self._bound(rec):
+                    del self._expired[mid]
+            pending = list(self._pending)
+        for mid in pending:
+            self._flush(mid, now)
+        with self.monitor.lock:
             occupied = set(self.workers)
             for rec in list(self.records.values()):
                 row = self._live(rec, now)
@@ -351,7 +428,7 @@ class Collaboration:
                 if key in occupied or rec['state'] == 'waiting_confirmation':
                     continue
                 occupied.add(key)
-                if rec['state'] in ('receiving', 'question', 'running'):
+                if rec['event']['message_id'] in self._pending or rec['state'] in ('receiving', 'question', 'running'):
                     continue
                 self.workers[key] = rec
                 Thread(target=self._process, args=(rec, row), daemon=True).start()
