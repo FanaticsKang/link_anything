@@ -341,16 +341,15 @@ class CollaborationExecutionTest(unittest.TestCase):
         self.assertEqual(result['state'], 'declined')
         self.assertFalse(self.submitted)
         self.fixture.policy(self.case.x, 'confirm')
-        self.case.second.check = self.check
-        request = self.case.second.request
 
-        def delay(path, data):
-            if data['event'].get('state') == 'running':
+        def delay(event, *, start=False):
+            accepted = self.check(event, start=start)
+            if start:
                 self.case.now += 600
-            return request(path, data)
+            return accepted
 
-        self.case.second.request = delay
-        self.result(self.approve())
+        self.case.second.check = delay
+        self.assertEqual(self.result(self.approve())['state'], 'expired')
         self.assertFalse(self.submitted)
 
     def test_retry_of_pending_result_requires_live_center(self):
@@ -476,3 +475,197 @@ class CollaborationExecutionTest(unittest.TestCase):
                 self.assertEqual(result['state'], 'unknown')
                 self.assertFalse(self.submitted)
                 self.assertFalse(self.writes)
+
+    def test_running_needs_start_evidence(self):
+        seen = []
+        request = self.case.second.request
+
+        def observe(path, data):
+            if data['event'].get('state') == 'running':
+                seen.append('running')
+            return request(path, data)
+
+        def reject(row, event, before_tool):
+            seen.append('refused')
+            return dict(task_id=event['task_id'], native_turn='native', state='declined', body='原端拒绝')
+
+        def accept(*args):
+            seen.append('accepted')
+            return self.execute(*args)
+
+        self.case.second.request = observe
+        self.case.runtime.execute = reject
+        self.assertEqual(self.result(self.approve())['state'], 'declined')
+        self.case.runtime.execute = accept
+        self.assertEqual(self.result(self.approve())['state'], 'completed')
+        self.assertEqual(seen, ['refused', 'accepted', 'running'])
+
+    def test_busy_after_last_confirmation_blocks_delivery(self):
+        # 在最后一次本机复核时收紧原先的自动批准。
+        started = False
+
+        def check(event, *, start=False):
+            nonlocal started
+            if start:
+                started = True
+            return self.check(event, start=start)
+
+        def condition(*args):
+            if started and self.case.runtime.states.get(self.case.x) != 'busy':
+                self.fixture.policy(self.case.x, 'confirm')
+            return self.condition(*args)
+
+        self.case.second.check = check
+        self.case.runtime.check_condition = condition
+        self.fixture.policy(self.case.x, 'allow')
+        mid = self.fixture.send()
+        decision = self.fixture.waiting(mid)
+        self.case.runtime.states[self.case.x] = 'busy'
+        self.service.decide(mid, decision, True)
+        self.case.until(lambda: self.case.state(mid) == 'queued')
+        self.assertFalse(self.submitted)
+        self.assertFalse(self.writes)
+        self.assertFalse(any(e.get('state') == 'running' for e in self.case.sent))
+
+    def test_became_busy_during_final_condition_check(self):
+        after_start = False
+
+        def check(event, *, start=False):
+            nonlocal after_start
+            after_start |= start
+            return self.check(event, start=start)
+
+        def condition(*args):
+            if after_start:
+                self.case.runtime.states[self.case.x] = 'busy'
+            return self.condition(*args)
+
+        self.case.second.check = check
+        self.case.runtime.check_condition = condition
+        mid = self.approve()
+        self.case.pump()
+        wait_until(lambda: not self.service.workers)
+        self.case.pump()
+        self.assertEqual(self.case.state(mid), 'queued')
+        self.assertFalse(self.submitted)
+        self.assertFalse(self.writes)
+
+    def test_revoke_after_native_write_suppresses_result(self):
+        def revoke(*args):
+            result = self.execute(*args)
+            self.fixture.policy(self.case.x, 'deny')
+            return dict(result, body='禁止返回的原端结果')
+
+        self.case.runtime.execute = revoke
+        mid = self.approve()
+        self.result(mid)
+        self.assertEqual(len(self.writes), 1)
+        self.assertFalse(any(e['kind'] == 'result' for e in self.case.sent))
+        self.assertNotIn('禁止返回的原端结果', str(self.case.sent))
+
+    def test_revoke_blocks_retry_of_running_and_result(self):
+        request = self.case.second.request
+        for delayed in ('running', 'completed'):
+            with self.subTest(delayed=delayed):
+                self.fixture.policy(self.case.x, 'confirm')
+                self.demo.write_text('30', encoding='utf-8')
+
+                def full(path, data):
+                    if data['event'].get('state') == delayed:
+                        raise ValueError('busy')
+                    return request(path, data)
+
+                self.case.second.request = full
+                mid = self.approve()
+                self.case.pump()
+                wait_until(lambda: not self.service.workers)
+                self.assertEqual(self.demo.read_text(encoding='utf-8'), '60')
+                self.case.second.events.clear()
+                self.fixture.policy(self.case.x, 'deny')
+                self.fixture.policy(self.case.x, 'allow')
+                self.case.second.request = request
+                for _ in range(3):
+                    self.service.tick(self.case.now)
+                self.assertFalse(any(e['message_id'] == mid for e in self.case.second.events))
+
+    def test_satisfied_write_does_not_skip_requested_tests(self):
+        allowed = []
+
+        def steps(row, event, before_tool):
+            self.submitted.append(event)
+            allowed.append(before_tool(event['message_id'], self.call(event)))
+            allowed.append(before_tool(event['message_id'], self.call(event, policy.TESTS, 'second')))
+            return dict(task_id=event['task_id'], native_turn='native', state='completed', body='运行测试完成')
+
+        self.case.runtime.execute = steps
+        mid = self.approve((policy.WRITE, policy.TESTS))
+        self.demo.write_text('60', encoding='utf-8')
+        result = self.result(mid)
+        self.assertEqual(allowed, [False, True])
+        self.assertEqual(len(self.submitted), 1)
+        self.assertEqual(result['state'], 'completed')
+        self.assertIn('测试', result['body'])
+
+    def test_rejected_scope_change_cannot_shorten_completion(self):
+        allowed = []
+
+        def shrink(row, event, before_tool):
+            mid = event['message_id']
+            allowed.append(before_tool(mid, self.call(event)))
+            self.fixture.verified[row['key'], mid] = [policy.TESTS]
+            allowed.append(before_tool(mid, self.call(event, policy.TESTS, 'second')))
+            return dict(task_id=event['task_id'], native_turn='native', state='completed', body='只执行了第一步')
+
+        self.case.runtime.execute = shrink
+        self.fixture.policy(self.case.x, 'allow')
+        mid = self.fixture.send(operations=(policy.WRITE, policy.TESTS))
+        result = self.result(mid)
+        self.assertEqual(allowed, [True, False])
+        self.assertEqual(result['state'], 'unknown')
+        self.assertNotIn('只执行了第一步', result['body'])
+
+    def test_late_native_refusal_is_not_a_local_decline(self):
+        emit = self.service._emit
+
+        def revoke(rec, kind, body='', **fields):
+            if kind == 'result':
+                self.fixture.policy(self.case.x, 'deny')
+            emit(rec, kind, body, **fields)
+
+        self.service._emit = revoke
+        self.case.runtime.execute = lambda row, event, before_tool: dict(
+            task_id=event['task_id'], native_turn='native', state='declined', body='原端拒绝详情')
+        self.result(self.approve())
+        self.assertFalse(any(e['kind'] == 'result' for e in self.case.sent))
+
+    def test_revoke_after_running_before_next_native_step(self):
+        attempts = []
+
+        def partial(row, event, before_tool):
+            mid = event['message_id']
+            attempts.append(before_tool(mid, self.call(event)))
+            self.fixture.policy(self.case.x, 'deny')
+            self.fixture.policy(self.case.x, 'allow')
+            attempts.append(before_tool(mid, self.call(event, policy.TESTS, 'second')))
+            return dict(task_id=event['task_id'], native_turn='native', state='completed', body='部分结果')
+
+        self.case.runtime.execute = partial
+        self.result(self.approve((policy.WRITE, policy.TESTS)))
+        self.assertEqual(attempts, [True, False])
+        self.assertFalse(any(e['kind'] == 'result' for e in self.case.sent))
+
+    def test_native_skips_only_still_satisfied_prefix(self):
+        attempts = []
+
+        def direct_tests(row, event, before_tool):
+            self.demo.write_text(current, encoding='utf-8')
+            attempts.append(before_tool(event['message_id'], self.call(event, policy.TESTS, 'tests')))
+            return dict(task_id=event['task_id'], native_turn='native', state='completed', body='测试完成')
+
+        self.case.runtime.execute = direct_tests
+        for current, expected in [('60', 'completed'), ('30', 'unknown')]:
+            self.demo.write_text('30', encoding='utf-8')
+            mid = self.approve((policy.WRITE, policy.TESTS))
+            self.demo.write_text('60', encoding='utf-8')
+            self.assertEqual(self.result(mid)['state'], expected)
+        self.assertEqual(attempts, [True, False])

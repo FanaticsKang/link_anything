@@ -43,14 +43,16 @@ def setup(db) -> None:
     db.execute("""CREATE TABLE IF NOT EXISTS device_tasks (
         task_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, pair_id TEXT NOT NULL, revision TEXT NOT NULL,
         message_id TEXT NOT NULL, source_instance TEXT NOT NULL, target_instance TEXT NOT NULL,
-        native_turn TEXT, state TEXT NOT NULL, UNIQUE(agent_id, message_id),
+        native_turn TEXT, state TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, UNIQUE(agent_id, message_id),
         FOREIGN KEY(agent_id, pair_id) REFERENCES device_pairs ON DELETE CASCADE)""")
+    if 'revoked' not in {column['name'] for column in db.execute('PRAGMA table_info(device_tasks)')}:
+        db.execute('ALTER TABLE device_tasks ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0')
     db.execute("""CREATE TABLE IF NOT EXISTS device_calls (
         task_id TEXT NOT NULL REFERENCES device_tasks ON DELETE CASCADE,
         call_id TEXT NOT NULL, step INTEGER NOT NULL, skipped INTEGER NOT NULL,
         PRIMARY KEY(task_id, call_id), UNIQUE(task_id, step))""")
     # 重启后无法确定原端是否已收到投递。禁止恢复未完成的工作。
-    db.execute("UPDATE device_tasks SET state='unknown' WHERE state IN ('reserved','running')")
+    db.execute("UPDATE device_tasks SET state='unknown' WHERE state IN ('reserved','submitted','running')")
     stale = db.execute("""SELECT DISTINCT key FROM device_bindings b JOIN sessions s USING(key)
                        WHERE s.archived=1 OR b.project IS NOT s.project OR b.root IS NOT s.root""").fetchall()
     for row in stale:
@@ -135,6 +137,11 @@ def set_policy(db, scope: tuple, key: str, expected: str, policy: str) -> str:
                          (policy, revision, *scope, key, expected))
     if not changed.rowcount:
         raise ValueError('stale_card')
+    if policy == 'deny':
+        # 终态可能还在等回传。即便随后再次放宽权限，原任务也不能恢复回传。
+        db.execute("""UPDATE device_tasks SET revoked=1 WHERE agent_id=(
+                   SELECT agent_id FROM device_bindings WHERE center_url=? AND user_id=? AND device_id=? AND key=?)""",
+                   (*scope, key))
     return revision
 
 
@@ -217,7 +224,7 @@ def reserve(db, scope: tuple, event: dict) -> bool:
 
 def bind_turn(db, task_id: str, native_turn: str) -> bool:
     """第一次收到原端工具或终态时固定原生轮次，之后只能由相同轮次继续。"""
-    bound = db.execute("""UPDATE device_tasks SET native_turn=? WHERE task_id=? AND state='running'
+    bound = db.execute("""UPDATE device_tasks SET native_turn=? WHERE task_id=? AND state IN ('submitted','running')
                        AND (native_turn IS NULL OR native_turn=?)""", (native_turn, task_id, native_turn))
     return bound.rowcount == 1
 
@@ -252,7 +259,7 @@ def record(db, scope: tuple, event: dict) -> bool:
                    (*key, message_id))
         if not incoming:
             db.execute("""UPDATE device_tasks SET state=? WHERE agent_id=? AND pair_id=? AND message_id=?
-                       AND state IN ('reserved','running')""", (event.get('state'), *key, message_id))
+                       AND state IN ('reserved','submitted','running')""", (event.get('state'), *key, message_id))
     db.execute("""INSERT INTO device_messages(created,agent_id,pair_id,message_id,event_id,incoming,kind,body,ref,state)
                VALUES (?,?,?,?,?,?,?,?,?,?)""",
                (time.time(), *key, message_id, event_id, incoming, kind, event['body'],
