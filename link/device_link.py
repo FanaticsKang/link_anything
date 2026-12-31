@@ -196,6 +196,7 @@ class DeviceLink:
         self.monitor = monitor
         self.probe = None
         self._path = monitor.path.parent / 'collaboration' / 'credentials.json'
+        self._logout_marker = self._path.with_suffix('.logout')
         self._login = Lock()
         self._poll = Lock()
         self._closed = False
@@ -208,6 +209,8 @@ class DeviceLink:
             if encoded:
                 self._profiles = json.loads(_dpapi(b64decode(encoded, validate=True), protect=False))
                 self._profile = next((p for p in self._profiles if p.get('token')), None)
+                if self._profile and self._logout_marker.exists():
+                    self.error = 'logout_pending'
         except (ValueError, OSError, TypeError):
             self.error = 'credentials_unavailable'
 
@@ -227,6 +230,7 @@ class DeviceLink:
         try:
             raw = json.dumps(self._profiles).encode()
             write_json(self._path, b64encode(_dpapi(raw, protect=True)).decode('ascii'))
+            self._logout_marker.unlink(missing_ok=True)
         except (ValueError, OSError):
             raise ValueError('credentials_unavailable') from None
 
@@ -245,8 +249,8 @@ class DeviceLink:
         profile, self._profile = profile or self._profile, None
         if not profile:
             return
-        profile.pop('token', None)
-        profile.pop('expires_at', None)
+        token = profile.pop('token', None)
+        expires = profile.pop('expires_at', None)
         if error == 'device_removed':
             if 'device_id' in profile:
                 scope = profile['url'], profile['user_id'], profile['device_id']
@@ -254,7 +258,19 @@ class DeviceLink:
                     for table in ('device_revocations', 'device_bindings'):
                         db.execute(f'DELETE FROM {table} WHERE center_url=? AND user_id=? AND device_id=?', scope)
             self._profiles.remove(profile)
-        self._save()
+        try:
+            self._save()
+        except ValueError:
+            if not error and token:
+                # 保留重试所需的旧身份，禁止恢复同步。独立的空标记不含凭据。
+                profile.update(token=token, expires_at=expires)
+                self._profile = profile
+                self.error = 'logout_pending'
+                try:
+                    self._logout_marker.touch()
+                except OSError:
+                    pass  # 整个目录不可写时仍允许本进程再次退出。
+            raise
 
     def _current(self, generation):
         if self._closed or self.generation != generation:
@@ -262,6 +278,54 @@ class DeviceLink:
         if self.scope and self._profile['expires_at'] <= time.time():
             self._forget('invalid_credentials')
             raise ValueError('invalid_credentials')
+
+    def _logout(self, generation):
+        with self.monitor.lock:
+            self._current(generation)
+            profile = self._profile
+            url, token = profile['url'], profile['token']
+            session = dict(instance_id=self.instance_id, epoch=self.epoch) if self.instance_id else None
+            try:
+                self._forget('')
+            except ValueError:
+                if self.error != 'logout_pending':
+                    raise
+            generation = self.generation
+
+        def guard():
+            self._current(generation)
+
+        def send(path, data):
+            # 即使本机清理失败，也只用捕获的旧令牌在原站点注销，不再发布任何名片。
+            result = _post(url, path, dict(data, v=3), token, self.monitor.lock, guard)
+            with self.monitor.lock:
+                guard()
+                self._validate(path, data, result, None, profile)
+            return result
+
+        try:
+            if session:
+                try:
+                    result = send('logout', session)
+                except ValueError as exc:
+                    if str(exc) != 'stale_instance':
+                        raise
+                    session = None
+            if not session:
+                result = send('logout', send('open', {}))
+        except ValueError as exc:
+            with self.monitor.lock:
+                guard()
+                if str(exc) == 'device_removed':
+                    self._forget('device_removed', profile)
+                elif self.error != 'logout_pending':
+                    self.error = 'logged_out_locally'
+                raise ValueError(self.error) from None
+        with self.monitor.lock:
+            guard()
+            if self.error == 'logout_pending':
+                raise ValueError(self.error)
+            return result
 
     def _call(self, generation, path, data, *, event=None):
         with self.monitor.lock:
@@ -271,12 +335,6 @@ class DeviceLink:
             req = dict(data, v=3)
             if path not in ('info', 'login', 'open'):
                 req.update(instance_id=self.instance_id, epoch=self.epoch)
-            if path == 'logout':
-                # 本地退出不依赖服务端响应，迟到的退出结果也不能清除新登录。
-                self._forget('')
-                generation = self.generation
-                if not req['instance_id']:
-                    return dict(device_id=profile['device_id'])
 
         def guard():
             self._current(generation)
@@ -307,6 +365,9 @@ class DeviceLink:
                 error = str(exc)
                 if error in ('invalid_credentials', 'device_removed'):
                     self._forget(error, profile)
+                elif error == 'stale_instance' and path in ('send', 'check'):
+                    # 对端也可能先换了实例。下一轮 poll 单独核验本机，保留其他配对的工作。
+                    self.error = error
                 elif error in ('stale_instance', 'offline', 'invalid_response'):
                     self._reset(error)
             raise
@@ -427,6 +488,8 @@ class DeviceLink:
             self._current(generation)
             if not self.scope:
                 raise ValueError('invalid_credentials')
+            if self.error == 'logout_pending' and path != 'logout':
+                raise ValueError('logout_pending')
             if path == 'pairs/remove':
                 with self.monitor.db as db:
                     removed = device_pairs.disconnect(db, self.scope, **data)
@@ -438,6 +501,8 @@ class DeviceLink:
                 _selection(data, self.scope[2])
             elif path == 'devices/remove' and not valid_key(data['device_id']):
                 raise ValueError('invalid_request')
+        if path == 'logout':
+            return self._logout(generation)
         if path == 'pairs/remove':
             return self._revoke(generation, data)
         result = self._call(generation, path, data, event=data.get('event'))
@@ -500,7 +565,7 @@ class DeviceLink:
     def sync_once(self) -> list[dict]:
         with self._poll:
             with self.monitor.lock:
-                if self._closed or self._login.locked() or not self.scope:
+                if self._closed or self._login.locked() or not self.scope or self.error == 'logout_pending':
                     return []
                 generation, opened = self.generation, bool(self.instance_id)
             try:

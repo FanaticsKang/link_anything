@@ -302,6 +302,122 @@ class DeviceLinkTest(PairFiles):
                 old.result(2)
         self.assertEqual(self.link.scope[1], 'bob')
 
+    def test_logout_before_sync_and_after_instance_reset(self):
+        self.login()
+        self.link.close()
+        self.link = DeviceLink(self.monitor)
+        self.addCleanup(self.link.close)
+        for reason in ('restart', 'reset'):
+            if reason == 'reset':
+                self.login()
+                self.replies['poll'] = 409, dict(v=3, ok=False, error='stale_instance')
+                self.link.sync_once()
+            self.assertFalse(self.link.instance_id)
+            self.calls.clear()
+            self.local = 'logout_' + reason
+            self.assertEqual(self.link.request('logout', {}), dict(device_id='desktop'))
+            self.assertEqual(self.calls, [('open', {'v': 3}, 'Bearer ' + self.token),
+                                         ('logout', dict(v=3, instance_id=self.local, epoch='epoch'),
+                                          'Bearer ' + self.token)])
+            self.assertIsNone(self.link.scope)
+
+    def test_logout_persistence_failure_blocks_restore_and_allows_retry(self):
+        for operation, failure in (('_dpapi', ValueError('credentials_unavailable')), ('write_json', OSError())):
+            with self.subTest(operation=operation):
+                self.login()
+                self.calls.clear()
+                with patch('link.device_link.' + operation, side_effect=failure):
+                    with self.assertRaisesRegex(ValueError, 'logout_pending'):
+                        self.link.request('logout', {})
+                self.assertEqual([name for name, *_ in self.calls], ['logout'])
+                self.assertFalse(self.link.online)
+                self.assertEqual(self.link.error, 'logout_pending')
+                self.link.sync_once()
+                self.link.close()
+                self.link = DeviceLink(self.monitor)
+                self.addCleanup(self.link.close)
+                self.assertEqual(self.link.error, 'logout_pending')
+                self.link.sync_once()
+                self.assertEqual([name for name, *_ in self.calls], ['logout'])
+                self.link.request('logout', {})
+                self.assertIsNone(self.link.scope)
+                self.link.close()
+                self.link = DeviceLink(self.monitor)
+                self.addCleanup(self.link.close)
+                self.assertIsNone(self.link.scope)
+
+    def test_logout_with_unconfirmed_remote_result_reports_local_only(self):
+        self.login()
+        self.replies['logout'] = 500, dict(v=3, ok=False, error='internal_error')
+        with self.assertRaisesRegex(ValueError, 'logged_out_locally'):
+            self.link.request('logout', {})
+        self.assertEqual(self.link.error, 'logged_out_locally')
+        self.assertIsNone(self.link.scope)
+        restored = DeviceLink(self.monitor)
+        self.addCleanup(restored.close)
+        self.assertIsNone(restored.scope)
+
+    def test_logout_can_retry_when_storage_and_remote_fail_together(self):
+        self.login()
+        self.replies['logout'] = 500, dict(v=3, ok=False, error='internal_error')
+        with patch('link.device_link.write_json', side_effect=PermissionError()), \
+                patch('pathlib.Path.touch', side_effect=PermissionError()):
+            with self.assertRaisesRegex(ValueError, 'logout_pending'):
+                self.link.request('logout', {})
+        self.assertEqual(self.calls[-1][0], 'logout')
+        self.assertFalse(self.link.online)
+        self.replies.clear()
+        self.assertEqual(self.link.request('logout', {}), dict(device_id='desktop'))
+        self.assertEqual([name for name, *_ in self.calls[-2:]], ['open', 'logout'])
+        self.assertIsNone(self.link.scope)
+
+    def test_logout_reopens_stale_session_once(self):
+        self.login()
+        self.local = 'new'
+        self.calls.clear()
+
+        def stale(path, data):
+            if data['instance_id'] == 'local':
+                return 409, dict(v=3, ok=False, error='stale_instance')
+            return self.reply(path, data)
+
+        self.replies['logout'] = stale
+        self.assertEqual(self.link.request('logout', {}), dict(device_id='desktop'))
+        self.assertEqual([name for name, *_ in self.calls], ['logout', 'open', 'logout'])
+        self.assertEqual(self.calls[-1][1]['instance_id'], 'new')
+        self.assertIsNone(self.link.scope)
+
+    def test_delayed_logout_open_cannot_revoke_relogin(self):
+        self.login()
+        self.link.close()
+        self.link = DeviceLink(self.monitor)
+        self.addCleanup(self.link.close)
+        entered, resume = threading.Event(), threading.Event()
+
+        def delayed(path, data):
+            result = self.reply(path, data)
+            entered.set()
+            resume.wait(4)
+            return result
+
+        self.replies['open'] = delayed
+        with ThreadPoolExecutor() as pool:
+            old = pool.submit(self.link.request, 'logout', {})
+            self.assertTrue(entered.wait(2))
+            try:
+                self.replies.clear()
+                self.local = 'fresh'
+                self.token = secrets.token_hex(32)
+                self.login()
+            finally:
+                resume.set()
+            with self.assertRaisesRegex(ValueError, 'stale_connection'):
+                old.result(2)
+        self.assertNotIn('logout', [path for path, *_ in self.calls])
+        self.assertEqual(self.link.instance_id, 'fresh')
+        self.link.sync_once()
+        self.assertTrue(self.link.online)
+
     def test_timeout_blocks_delivery_and_old_login_identity_is_checked(self):
         self.connect()
         with patch('link.device_link.IO_TIMEOUT', .03):
@@ -447,6 +563,40 @@ class DeviceLinkTest(PairFiles):
         self.assertEqual(self.link.sync_once(), [self.event])
         self.assertTrue(self.link.check(self.event))
 
+    def test_stale_peer_never_reopens_local_instance(self):
+        self.connect()
+        second = pair(dict(self.binding, device_id=self.device), 'p2')
+        second['left']['device_id'] = 'third'
+        other = dict(message(second, 'third_message'), expires_at=time.time() + 600, source_instance='third_live')
+
+        def peers(path, data):
+            code, response = self.delivery(path, data)
+            response['devices'].append(dict(device_id='third', name='PC 3', online=True, instance_id='third_live'))
+            response['pairs'].append(second)
+            return code, response
+
+        self.replies['poll'] = peers
+        self.link.sync_once()
+        generation = self.link.generation
+        self.calls.clear()
+        stale = 409, dict(v=3, ok=False, error='stale_instance')
+        self.replies['send'] = stale
+        outgoing = dict(self.event, source=self.event['target'], target=self.event['source'],
+                        source_instance='local', target_instance='remote')
+        with self.assertRaisesRegex(ValueError, 'stale_instance'):
+            self.link.request('send', dict(event=outgoing))
+        self.assertEqual(self.link.generation, generation)
+        self.replies['check'] = stale
+        self.assertFalse(self.link.check(self.event))
+        self.assertEqual(self.link.generation, generation)
+        self.assertTrue(self.link.online)
+        self.replies['check'] = 200, dict(v=3, ok=True, valid=True, source_instance='third_live',
+                                          target_instance='local')
+        self.assertTrue(self.link.check(other))
+        self.link.sync_once()
+        self.assertNotIn('open', [name for name, *_ in self.calls])
+        self.assertEqual((self.link.instance_id, self.link.error), ('local', ''))
+
     def test_reject_unrelated_pair_result_and_unknown_paths(self):
         self.connect()
         self.replies['pairs/add'] = 200, dict(v=3, ok=True, pairs=[self.pair])
@@ -512,3 +662,13 @@ class DeviceLinkTest(PairFiles):
         other.sync_once()
         self.assertIsNone(other.scope)
         self.assertEqual(other.error, 'device_removed')
+        # 保留一份已在内存解封的旧身份，独立验证 Center 是否真的撤销了该令牌。
+        self.link.close()
+        restarted = DeviceLink(self.monitor)
+        previous = DeviceLink(self.monitor)
+        self.addCleanup(restarted.close)
+        self.addCleanup(previous.close)
+        self.assertEqual(restarted.request('logout', {}), dict(device_id=previous.scope[2]))
+        previous.sync_once()
+        self.assertEqual(previous.error, 'invalid_credentials')
+        self.assertIsNone(previous.scope)
