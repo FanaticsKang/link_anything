@@ -119,8 +119,9 @@ class Workstation:
             assert reply.status == 200, reply.status
             return json.loads(reply.read())
 
-    def import_agents(self, case, dsh):
+    def import_agents(self, case, dsh, synthetic):
         self.sid = str(uuid4())
+        self.sessions = {'codex': (self.sid, self.demo)}
         self.turn = ''
         self.file = self.home / 'sessions' / f'rollout-2026-01-01T00-00-00-{self.sid}.jsonl'
         self.file.parent.mkdir()
@@ -137,9 +138,12 @@ class Workstation:
                 monitor.add(row['key'])
         case.assertCountEqual([r['runtime'] for r in monitor.snapshot()], ['codex', 'dsh'] if dsh else ['codex'])
         wait_until(lambda: all(r['status'] == 'ready' for r in monitor.snapshot()))
+        if not synthetic:
+            return
         service = self.server.collaboration
         runtime = service.runtime
         inspect_dsh = runtime.inspect_message
+        self.calls = {}
 
         def probe(row):
             result = runtime.probe(row)
@@ -147,10 +151,15 @@ class Workstation:
                 result['capabilities'].update(read=True, execute=True)
             return result
 
-        # 只向这一个工作台声明合成原端的能力。身份、忙闲和命令的核实仍走原实现。
+        def inspect(row, data):
+            result = inspect_dsh(row, data) if row['runtime'] == 'dsh' else self.inspect(data)
+            if result.get('query') == READ:
+                self.calls.setdefault(data['message_id'], []).append(('read', row['runtime'], row['sid']))
+            return result
+
+        # 仅在合成矩阵和故障试验声明读写能力。正式能力回环保留原适配器和探测结果。
         service.link.probe = probe
-        runtime.inspect_message = lambda row, data: (
-            inspect_dsh(row, data) if row['runtime'] == 'dsh' else self.inspect(data))
+        runtime.inspect_message = inspect
         runtime.verify_work = self.verify
         runtime.check_condition = self.condition
         runtime.execute = self.execute
@@ -162,10 +171,13 @@ class Workstation:
 
     def launch_host(self, case):
         sid = self.dsh_sid = 'session-' + str(uuid4())
-        folder = desktop_observer._dsh_folder(self.home, self.root, sid)
+        root = self.home / 'dsh-project'
+        root.mkdir()
+        self.sessions['dsh'] = sid, root / 'demo.txt'
+        folder = desktop_observer._dsh_folder(self.home, root, sid)
         folder.mkdir(parents=True)
         (folder / 'session.v4.jsonl').write_bytes(lines(dict(
-            type='session', version=4, cwd=str(self.root), id=sid, delegationDepth=0)))
+            type='session', version=4, cwd=str(root), id=sid, delegationDepth=0)))
         write_json(self.home / 'storages' / 'workspace.json', dict(archivedSessionIds=[]))
         for name in ['dsh', 'dsh-agent', 'dsh-agent-loop', 'dsh-llm', 'dsh-tools']:
             path = self.home if name == 'dsh' else self.home / 'node_modules' / '@deepseek-ai' / name
@@ -173,7 +185,7 @@ class Workstation:
         entry = self.home / 'lib' / 'bin.js'
         entry.parent.mkdir()
         entry.touch()
-        env = dict(os.environ, SID=sid, ROOT=str(self.root), DSH_HOME=str(self.home), LINK_DATA=str(self.home),
+        env = dict(os.environ, SID=sid, ROOT=str(root), DSH_HOME=str(self.home), LINK_DATA=str(self.home),
                    STEPS=json.dumps([READ, WRITE]))
         self.host = subprocess.Popen(
             ['node', '--input-type=module', '-e', DSH_HOST, entry], cwd=PROJECT,
@@ -243,8 +255,9 @@ class Workstation:
         return dict(kind='proposal', operation=WRITE, body=hz + ' Hz')
 
     def verify(self, row, data):
-        expected = self.sid if row['runtime'] == 'codex' else self.dsh_sid
-        if Path(row['root']) != self.root or row['sid'] != expected:
+        if (data['target']['agent_id'], row['runtime'], row['sid']) != self.selected:
+            return []
+        if Path(row['root']) != self.sessions[row['runtime']][1].parent:
             return []
         return {REQUEST: [WRITE], WITH_TESTS: [WRITE, TESTS]}.get(data['body'], [])
 
@@ -260,7 +273,9 @@ class Workstation:
 
     def execute(self, row, data, before_tool):
         mid = data['message_id']
+        self.calls[mid].append(('submit', row['runtime'], row['sid']))
         self.submitted.append(mid)
+        demo = self.sessions[row['runtime']][1]
         identity = dict(task_id=data['task_id'], native_turn=uuid4().hex)
         if self.refuse:
             return dict(identity, state='declined', body='原端拒绝')
@@ -269,12 +284,13 @@ class Workstation:
             self.resume.wait(10)
         call = dict(WRITE, **identity, call_id=uuid4().hex)
         if before_tool(mid, call) is True:
-            self.demo.write_text('60', encoding='utf-8')
+            demo.write_text('60', encoding='utf-8')
+            self.calls[mid].append(('write', row['runtime'], row['sid']))
             self.writes.append(mid)
         if data['body'] == WITH_TESTS:
             # 合成第二步只核对临时项目的频率，不启动真实测试进程。
             check = dict(TESTS, **identity, call_id=uuid4().hex)
-            if before_tool(mid, check) is True and self.demo.read_text(encoding='utf-8') == '60':
+            if before_tool(mid, check) is True and demo.read_text(encoding='utf-8') == '60':
                 return dict(identity, state='completed', body='测试通过')
             return dict(identity, state='unknown', body='测试未通过')
         if mid not in self.writes:
@@ -296,7 +312,6 @@ class CrossDeviceLiveTest(unittest.TestCase):
         self.db = self.root / 'device.db'
         self.logs = self.root / 'logs'
         self.devices = {}
-        self.enterContext(patch.object(consult_runtime, '_proxy', lambda home: nullcontext(self.devices[home].rpc)))
 
     def relay(self, drop):
         relay = self.enterContext(ThreadingHTTPServer((HOST, 0), RelayConnection))
@@ -354,10 +369,12 @@ class CrossDeviceLiveTest(unittest.TestCase):
     def login(self, pc, account='alice'):
         return pc.manage('login', url=self.url, username=account, password=self.users[account], device_name=pc.name)
 
-    def device(self, name, account='alice', *, dsh=False):
+    def device(self, name, account='alice', *, dsh=False, synthetic=True):
+        if synthetic and not self.devices:
+            self.enterContext(patch.object(consult_runtime, '_proxy', lambda home: nullcontext(self.devices[home].rpc)))
         pc = Workstation(self, name)
         self.devices[pc.home] = pc
-        pc.import_agents(self, dsh)
+        pc.import_agents(self, dsh, synthetic)
         result = self.login(pc, account)
         self.assertIn('device_id', result)
         pc.device_id = result['device_id']
@@ -379,6 +396,9 @@ class CrossDeviceLiveTest(unittest.TestCase):
         result = a.manage('pair', source=source, targets=[target])
         self.assertIn('pairs', result)
         edge, = result['pairs']
+        # 用配对时明确选择的两侧会话固定预期，不能根据投递时传进来的会话推导。
+        a.selected = source['agent_id'], left, a.sessions[left][0]
+        b.selected = target['agent_id'], right, b.sessions[right][0]
         for pc, runtime, remote in [(a, left, right), (b, right, left)]:
             local, = wait_until(lambda: pc.manage('state')['pairs'])
             self.assertEqual(local['revision'], edge['revision'])
@@ -441,8 +461,12 @@ class CrossDeviceLiveTest(unittest.TestCase):
 
     def exchange(self, edge, source, sender, target, receiver, policy):
         self.policy(target, receiver, policy)
+        sid, demo = target.sessions[receiver]
+        others = [path for name, (_, path) in target.sessions.items() if name != receiver]
+        for path in others:
+            path.write_text('93', encoding='utf-8')
         for initial in ('60', '30'):
-            target.demo.write_text(initial, encoding='utf-8')
+            demo.write_text(initial, encoding='utf-8')
             receipt = source.command(sender, 'send', edge['pair_id'])
             self.assertEqual(set(receipt), {'message_id'})
             mid = receipt['message_id']
@@ -455,10 +479,16 @@ class CrossDeviceLiveTest(unittest.TestCase):
             body = self.result(source, sender, target, mid, 'declined' if declined else 'completed')
             self.assertIn('30 Hz' if declined else '60 Hz', body)
             expected_writes = int(initial == '30' and policy != 'deny')
+            expected_calls = [('read', receiver, sid)]
+            if expected_writes:
+                expected_calls.extend([('submit', receiver, sid), ('write', receiver, sid)])
+            self.assertEqual(target.calls[mid], expected_calls)
             self.assertEqual(target.submitted.count(mid), expected_writes)
             writes = target.writes.count(mid)
             assert writes == expected_writes
-            self.assertEqual(target.demo.read_text(encoding='utf-8'), '30' if declined else '60')
+            self.assertEqual(demo.read_text(encoding='utf-8'), '30' if declined else '60')
+            for path in others:
+                self.assertEqual(path.read_text(encoding='utf-8'), '93')
             states = [m['state'] for m in self.messages(source, mid)]
             self.assertEqual(states.count('running'), expected_writes)
             self.assertEqual(states.count('waiting_confirmation'), int(initial == '30' and policy == 'confirm'))
@@ -478,7 +508,40 @@ class CrossDeviceLiveTest(unittest.TestCase):
         self.assertFalse(pc.manage('state')['connection']['device_id'])
         self.assertEqual(requests, [('/v3/info', ['v'])])
 
+    def test_production_capabilities(self):
+        # 使用生产能力和工作适配器。临时 Codex 目录没有控制套接字，DSH 宿主和模型流为合成数据。
+        self.start_center()
+        a = self.device('first', dsh=True, synthetic=False)
+        b = self.device('second', dsh=True, synthetic=False)
+        for pc, peer in [(a, b), (b, a)]:
+            dsh = self.card(pc, 'dsh', peer)
+            self.assertEqual(dsh['capabilities'], dict(identify=True, read=True, execute=False))
+            codex, = [c for c in pc.manage('state')['cards']
+                      if c['runtime'] == 'codex' and c['device_id'] == peer.device_id]
+            self.assertEqual(codex['state'], 'unavailable')
+            self.assertEqual(codex['capabilities'], dict(identify=False, read=False, execute=False))
+            target = {k: codex[k] for k in ('device_id', 'agent_id', 'card_revision')}
+            self.assertEqual(pc.manage('pair', source=self.endpoint(pc, 'dsh'), targets=[target]),
+                             dict(error='unavailable'))
+        edge = self.pair(a, 'dsh', b, 'dsh')
+        for source, target in [(a, b), (b, a)]:
+            self.policy(target, 'dsh', 'allow')
+            demo = target.sessions['dsh'][1]
+            for hz, state in [('72', 'completed'), ('30', 'unavailable')]:
+                demo.write_text(hz, encoding='utf-8')
+                mid = source.command('dsh', 'send', edge['pair_id'])['message_id']
+                self.assertEqual(self.result(source, 'dsh', target, mid, state), hz + ' Hz')
+                self.assertEqual(demo.read_text(encoding='utf-8'), hz)
+                self.assertFalse(target.demo.exists())
+                self.assertNotIn('running', [m['state'] for m in self.messages(source, mid)])
+        for pc in (a, b):
+            monitor = pc.server.monitor
+            with monitor.lock:
+                self.assertEqual(monitor.db.execute('SELECT count(*) FROM device_tasks').fetchone()[0], 0)
+        self.disconnect(a, b, edge)
+
     def test_mixed_message_matrix(self):
+        # 合成原端的调度矩阵只验证跨机协作层，不能作为真实原端的工作能力证据。
         self.start_center()
         a, b, other = self.device('first', dsh=True), self.device('second', dsh=True), self.device('third', 'carol')
         for left, right in [('codex', 'codex'), ('codex', 'dsh'), ('dsh', 'dsh')]:
