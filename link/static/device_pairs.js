@@ -26,7 +26,8 @@ function setup_device_pairs() {
     rate_limited: '操作过于频繁，请稍后重试。', 403: '请从托盘重新打开工作台。',
   };
   let active = false, saving = false, serial = 0, reading, state, selected = '', editing;
-  let directory = '', shown = '', approvals = '';
+  let directory = '', shown = '';
+  const approvals = new Map();
   const local_id = () => state.connection.device_id;
   const device = id => state.devices.find(row => row.device_id === id);
   const card = (id, agent) => state.cards.find(row => row.device_id === id && row.agent_id === agent);
@@ -129,17 +130,31 @@ function setup_device_pairs() {
     return box;
   }
 
+  function finish_pending(decision_id, label) {
+    const actions = approvals.get(decision_id)?.querySelector('.actions');
+    if (!actions?.querySelector('button:enabled')) return;
+    const done = element('button', label);
+    done.disabled = true;
+    actions.replaceChildren(done);
+  }
+
   function draw_pending() {
     const items = waiting();
     pending.hidden = !items.length;
     pending.textContent = '跨电脑待确认 ' + items.length;
     if (!inbox.open) return;
-    const version = JSON.stringify(items.map(item => [item, identity(item.source), identity(item.target)]));
-    if (approvals === version) return;
-    approvals = version;
+    // 本次开窗只追加新行。已处理、到期或在别处失效的待办保留原位，避免连点落到下一项。
     const list = by_id('device_requests');
-    list.replaceChildren(...items.map(request));
-    if (!items.length) list.textContent = '暂无待确认的工作。';
+    const current_ids = new Set(items.map(item => item.decision_id));
+    for (const id of approvals.keys()) {
+      if (!current_ids.has(id)) finish_pending(id, '已处理或已失效');
+    }
+    for (const item of items) {
+      if (approvals.has(item.decision_id)) continue;
+      const row = request(item);
+      approvals.set(item.decision_id, row);
+      list.append(row);
+    }
   }
 
   function timeline(edge) {
@@ -380,6 +395,7 @@ function setup_device_pairs() {
         return alert(box, errors[result.error] || '操作未完成，请刷新并核对当前状态。');
       }
       if (box !== login && box !== inbox) box.close();
+      if (action === 'decide') finish_pending(data.decision_id, data.allow ? '已同意本次工作' : '已拒绝本次工作');
       if (account.open) account.close();
       if (action === 'pair') notice.textContent = '已提交所选配对。';
       if (action === 'unpair') notice.textContent = '本机已断开此连接。';
@@ -396,11 +412,12 @@ function setup_device_pairs() {
   }
 
   function warn_on_remove(key) {
-    const count = state?.pairs.filter(row => row.key === key).length;
+    // 解除监控按本机会话清理所有站点的绑定，当前登录的名片和配对无法反映完整范围。
+    const supported = rows.some(row => row.key === key && ['codex', 'dsh'].includes(row.runtime));
     for (const warning of document.querySelectorAll('.device_warning')) {
-      warning.hidden = !!state && !recipient(key) && !count;
-      warning.textContent = '将撤销此会话的跨电脑工作权限及' + (count ? ' ' + count + ' 条' : '相关') +
-        '跨电脑配对，两端 LA 将清除这些连接的转发记录。离线端上线后同步，已开始的操作可能继续。';
+      warning.hidden = !supported;
+      warning.textContent = '若此会话有跨电脑配对或工作权限，将在所有 Center 站点和账号下撤销。' +
+        '两端 LA 将清除相关连接的转发记录。离线端上线后同步，已开始的操作可能继续。';
     }
   }
 
@@ -428,7 +445,6 @@ function setup_device_pairs() {
       by_id('device_count').textContent = '';
       access.hidden = true;
       draw_pending();
-      if (removal.open || by_id('qa_removal').open) warn_on_remove(current);
       if (active) notice.textContent = errors[error.message] || '暂时无法读取跨电脑配对，请检查本机服务。';
       return;
     } finally {
@@ -442,7 +458,6 @@ function setup_device_pairs() {
     state = next;
     by_id('device_count').textContent = state.pairs.length || '';
     access.hidden = !recipient(current);
-    if (removal.open || by_id('qa_removal').open) warn_on_remove(current);
     if (policy.open && recipient(editing.key)?.card_revision !== editing.card_revision) stale(policy);
     if (editor.open && directory !== directory_version()) stale(editor);
     draw_pending();
@@ -496,14 +511,18 @@ function setup_device_pairs() {
     '停止本机跨电脑协作，未完成的授权失效。保留现有配对与会话工作权限。', 'logout', {});
   by_id('device_new').onclick = choose;
   access.onclick = () => edit_policy(current);
+  function clear_pending() {
+    if (inbox.open) return;
+    approvals.clear();
+    by_id('device_requests').replaceChildren();
+  }
   pending.onclick = () => {
+    // 快速重开时，上次关闭事件可能还未派发。
+    clear_pending();
+    if (!waiting().length) return draw_pending();
     show(inbox);
     draw_pending();
   };
-  inbox.onclose = () => {
-    if (inbox.open) return;
-    approvals = '';
-    by_id('device_requests').replaceChildren();
-  };
+  inbox.onclose = clear_pending;
   return {get active() { return active; }, update, leave, warn_on_remove};
 }

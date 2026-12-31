@@ -151,6 +151,77 @@ class DevicePairsPageTest(CollaborationFixture, UiChromeCase):
             decide.assert_called_once_with(message_id='m', decision_id=pending['decision_id'], allow=False)
         self.assertFalse(self.js("!!document.querySelector('.device_approve')"))
 
+    def test_double_click_cannot_approve_next_request(self):
+        self.page.send('Emulation.setDeviceMetricsOverride', dict(width=1366, height=850, deviceScaleFactor=1, mobile=False))
+        self.addCleanup(self.page.send, 'Emulation.clearDeviceMetricsOverride', {})
+        self.connect()
+        # 合成三个等高待办，只记录页面发送的决定，不把同意交给任何执行端。
+        self.js("""
+            const real_api = api, decisions = [];
+            let remaining = [1, 2, 3];
+            const expires_at = Date.now() / 1000 + 120;
+            api = async (action, data) => {
+              if (action === 'device_decide') {
+                decisions.push(data);
+                await new Promise(done => setTimeout(done, 10));
+                remaining = remaining.filter(i => data.decision_id !== 'dec' + i);
+                return {};
+              }
+              const result = await real_api(action, data);
+              if (action !== 'device_state') return result;
+              await new Promise(done => setTimeout(done, 10));
+              const edge = result.pairs[0];
+              result.pending = remaining.map(i => ({
+                key: edge.key, message_id: 'm' + i, decision_id: 'dec' + i, pair_id: edge.pair_id,
+                source: {device_id: edge.peer_device_id, agent_id: edge.peer_agent_id},
+                target: {device_id: result.connection.device_id, agent_id: edge.agent_id},
+                body: '更新配置 ' + i, expires_at,
+                operations: [{tool:'write_file', target:'demo.txt', args:{content:String(i)}, effect:'write'}]
+              }));
+              return result;
+            };
+        """)
+        self.wait("by_id('device_pending').innerText.includes('3')")
+        self.click('#device_pending')
+        point = self.js("""(() => {
+            by_id('device_inbox').scrollTop = 0;
+            const rect = document.querySelector('.device_approve').getBoundingClientRect();
+            return {x: rect.x + rect.width / 2, y: rect.y + rect.height / 2};
+        })()""")
+        for count in [1, 2]:
+            if count == 2:
+                time.sleep(.08)
+            for event in ['mousePressed', 'mouseReleased']:
+                self.page.send('Input.dispatchMouseEvent', dict(type=event, button='left', clickCount=count, **point))
+        self.wait("decisions.length > 0 && !by_id('device_inbox').inert")
+        self.assertEqual(self.js("decisions"), [dict(message_id='m1', decision_id='dec1', allow=True)])
+        self.assertTrue(self.js("document.elementFromPoint(%s, %s).disabled" % (point['x'], point['y'])))
+        self.click('#device_later')
+        self.click('#device_pending')
+        self.assertEqual(self.js("document.querySelectorAll('.device_approve:enabled').length"), 2)
+        self.assertNotIn('更新配置 1', self.js("by_id('device_inbox').innerText"))
+
+    def test_logout_still_warns_about_cross_account_removal(self):
+        self.connect()
+        scope = self.service.link.scope
+        self.click('#device_manage')
+        self.click('#device_logout')
+        self.click('#device_accept')
+        self.wait("!by_id('device_login').hidden")
+        self.assertFalse(self.manage('state')['pairs'])
+        self.click('#sessions .session')
+        self.click('#info')
+        self.click('#remove')
+        self.wait("by_id('removal').open")
+        warning = self.js("by_id('removal').innerText")
+        for label in ['所有', '账号', '跨电脑', '两端', '转发记录']:
+            self.assertIn(label, warning)
+        self.assertNotIn('alice', warning)
+        self.click('#forget')
+        self.wait('rows.length === 0')
+        with self.server.monitor.lock:
+            self.assertEqual(len(device_pairs.pending(self.server.monitor.db, scope)), 2)
+
     def test_stale_card_requires_reselection(self):
         self.choose()
         self.remote_policy = 'deny'
