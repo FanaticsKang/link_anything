@@ -1,5 +1,6 @@
 """跨电脑配对的本地状态。调用方持有监控锁并统一提交事务，本模块不访问网络。"""
 from hashlib import sha256
+import json
 from pathlib import PureWindowsPath
 import time
 from uuid import uuid4
@@ -38,6 +39,18 @@ def setup(db) -> None:
         kind TEXT NOT NULL, incoming INTEGER NOT NULL, finished INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY(agent_id, pair_id, event_id),
         FOREIGN KEY(agent_id, pair_id) REFERENCES device_pairs ON DELETE CASCADE)""")
+    # 任务和工具调用只登记本机标识及进度，不存消息、参数、审批和原端输出。
+    db.execute("""CREATE TABLE IF NOT EXISTS device_tasks (
+        task_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, pair_id TEXT NOT NULL, revision TEXT NOT NULL,
+        message_id TEXT NOT NULL, source_instance TEXT NOT NULL, target_instance TEXT NOT NULL,
+        native_turn TEXT, state TEXT NOT NULL, UNIQUE(agent_id, message_id),
+        FOREIGN KEY(agent_id, pair_id) REFERENCES device_pairs ON DELETE CASCADE)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS device_calls (
+        task_id TEXT NOT NULL REFERENCES device_tasks ON DELETE CASCADE,
+        call_id TEXT NOT NULL, step INTEGER NOT NULL, skipped INTEGER NOT NULL,
+        PRIMARY KEY(task_id, call_id), UNIQUE(task_id, step))""")
+    # 重启后无法确定原端是否已收到投递。禁止恢复未完成的工作。
+    db.execute("UPDATE device_tasks SET state='unknown' WHERE state IN ('reserved','running')")
     stale = db.execute("""SELECT DISTINCT key FROM device_bindings b JOIN sessions s USING(key)
                        WHERE s.archived=1 OR b.project IS NOT s.project OR b.root IS NOT s.root""").fetchall()
     for row in stale:
@@ -174,6 +187,41 @@ def sync(db, scope: tuple, pairs: list) -> None:
     db.executemany('INSERT INTO device_pairs VALUES (?,?,?,?,?)', active - previous)
 
 
+def receipt_id(event: dict) -> str:
+    """回执同时绑定完整原消息，历史裁剪后仍能拒绝同号异文或替换实例。"""
+    return sha256(json.dumps(event, sort_keys=True).encode()).hexdigest()
+
+
+def reserve(db, scope: tuple, event: dict) -> bool:
+    """调用方已核验在线实例和授权。仅对本机已接收、未结束的原消息首次占用。"""
+    if (event.get('kind') != 'message' or not event.get('message_id')
+            or event.get('event_id') != event['message_id']
+            or not event.get('source_instance') or not event.get('target_instance')):
+        return False
+    edge = next((r for r in connections(db, scope) if r['pair_id'] == event.get('pair_id')), None)
+    if (not edge or not edge['project_verified'] or edge['policy'] == 'deny'
+            or edge['revision'] != event.get('revision')
+            or event.get('target') != dict(device_id=scope[2], agent_id=edge['agent_id'])
+            or event.get('source') != dict(device_id=edge['peer_device_id'], agent_id=edge['peer_agent_id'])):
+        return False
+    inserted = db.execute("""INSERT INTO device_tasks
+            (task_id,agent_id,pair_id,revision,message_id,source_instance,target_instance,state)
+            SELECT ?,agent_id,pair_id,?,m.event_id,?,?,'reserved'
+            FROM device_seen m JOIN device_seen r USING(agent_id,pair_id)
+            WHERE agent_id=? AND pair_id=? AND m.event_id=? AND m.kind='message' AND m.incoming=1 AND m.finished=0
+            AND r.event_id=? AND r.kind='received' AND r.incoming=0 ON CONFLICT DO NOTHING""",
+            (uuid4().hex, edge['revision'], event['source_instance'], event['target_instance'],
+             edge['agent_id'], edge['pair_id'], event['message_id'], receipt_id(event)))
+    return inserted.rowcount == 1
+
+
+def bind_turn(db, task_id: str, native_turn: str) -> bool:
+    """第一次收到原端工具或终态时固定原生轮次，之后只能由相同轮次继续。"""
+    bound = db.execute("""UPDATE device_tasks SET native_turn=? WHERE task_id=? AND state='running'
+                       AND (native_turn IS NULL OR native_turn=?)""", (native_turn, task_id, native_turn))
+    return bound.rowcount == 1
+
+
 def record(db, scope: tuple, event: dict) -> bool:
     """只向当前配对代次追加新事件，断开后拒绝迟到回执。"""
     edge = next((r for r in connections(db, scope) if r['pair_id'] == event['pair_id']), None)
@@ -202,6 +250,9 @@ def record(db, scope: tuple, event: dict) -> bool:
     if kind == 'result':
         db.execute('UPDATE device_seen SET finished=1 WHERE agent_id=? AND pair_id=? AND event_id=?',
                    (*key, message_id))
+        if not incoming:
+            db.execute("""UPDATE device_tasks SET state=? WHERE agent_id=? AND pair_id=? AND message_id=?
+                       AND state IN ('reserved','running')""", (event.get('state'), *key, message_id))
     db.execute("""INSERT INTO device_messages(created,agent_id,pair_id,message_id,event_id,incoming,kind,body,ref,state)
                VALUES (?,?,?,?,?,?,?,?,?,?)""",
                (time.time(), *key, message_id, event_id, incoming, kind, event['body'],

@@ -1,8 +1,8 @@
 """跨设备协作。监控锁保护会话、配对、活动消息和本机历史，原端与网络调用均在锁外。"""
 from copy import deepcopy
-from hashlib import sha256
 import json
-from threading import Thread
+import sqlite3
+from threading import Event, Thread
 from time import time
 from uuid import uuid4
 
@@ -10,6 +10,9 @@ from link import collaboration_guard, desktop_observer, device_pairs
 from link.ported import valid_key
 from link.transcript_decoder import native_path
 
+RUNNING = '已开始的操作可能继续，请在原应用中管理。'
+UNKNOWN = '结果未知，请在原应用中核实。' + RUNNING
+SATISFIED = '已重新核实，条件已满足，跳过执行。'
 LIFETIME = 600
 QUEUE_LIMIT = 5
 TURN_ENDED = '原轮次已结束，无法补充资料。'
@@ -74,8 +77,7 @@ def _work_scope(rec, row, operation, operations):
 
 def _reply(root, kind, body='', **fields):
     # 重送原消息只补同号回执。同号异文、轮次或期限变化不匹配已有回执。
-    uid = (sha256(json.dumps(root, sort_keys=True).encode()).hexdigest()
-           if kind == 'received' else uuid4().hex)
+    uid = device_pairs.receipt_id(root) if kind == 'received' else uuid4().hex
     event = dict(root, event_id=uid, kind=kind, body=body, **fields)
     if kind != 'supplement':
         event.update(source=root['target'], target=root['source'],
@@ -146,6 +148,12 @@ class Collaboration:
             db.execute("""UPDATE device_messages SET state=? WHERE seq=(
                        SELECT MAX(seq) FROM device_messages WHERE agent_id=? AND pair_id=? AND message_id=?)""",
                        (state, agent, root['pair_id'], root['message_id']))
+            if 'task_id' in rec:
+                db.execute('UPDATE device_tasks SET state=? WHERE task_id=?', (state, rec['task_id']))
+        if rec.get('tool_gate'):
+            self._resume(rec, False)
+        if not rec.get('posting'):
+            self._pending.pop(root['message_id'], None)
         del self.records[root['message_id']]
         if state == 'expired' and not rec['incoming']:
             # 本机停止等待，但 Center 可能已登记开始。仅保留原实例的关联信息，不保留正文或原生轮次。
@@ -157,8 +165,10 @@ class Collaboration:
             return None
         row = self._current(rec)
         if not row:
-            self._drop(rec, 'unknown' if rec['state'] == 'running' else 'interrupted')
+            self._drop(rec, 'unknown' if rec['state'] == 'running' or rec.get('tool_gate') else 'interrupted')
             return None
+        if rec.get('tool_gate') and (now >= rec['event']['expires_at'] or self._policy(rec) == 'deny'):
+            self._resume(rec, False)
         if now >= rec['event']['expires_at'] and rec['state'] != 'running':
             self._drop(rec, 'expired')
             return None
@@ -202,7 +212,7 @@ class Collaboration:
         except ValueError:
             with self.monitor.lock:
                 if rec and self.monitor.db:
-                    self._drop(rec, 'unknown' if rec['state'] == 'running' else 'interrupted')
+                    self._drop(rec, 'unknown' if rec['state'] == 'running' or rec.get('tool_gate') else 'interrupted')
             if command:
                 raise
 
@@ -227,6 +237,8 @@ class Collaboration:
             event = events[0]
             rec['posting'] = True
         try:
+            if 'task_id' in rec and self.link.check(rec['event']) is not True:
+                raise ValueError('unavailable')
             self.link.request('send', dict(event=event))
         except ValueError as exc:
             with self.monitor.lock:
@@ -242,7 +254,7 @@ class Collaboration:
                     return
                 del self._pending[mid]
                 if self.monitor.db:
-                    self._drop(rec, 'unknown' if rec['state'] == 'running' else 'interrupted')
+                    self._drop(rec, 'unknown' if rec['state'] == 'running' or rec.get('tool_gate') else 'interrupted')
             return
         with self.monitor.lock:
             rec.pop('posting')
@@ -431,7 +443,7 @@ class Collaboration:
                 body = latest['body'] if latest['kind'] == 'status' else ''
                 return dict(message_id=message_id, state='expired', body=body)
             state = 'unknown' if latest['state'] in ('running', 'unknown') else 'interrupted'
-            return dict(message_id=message_id, state=state, body='')
+            return dict(message_id=message_id, state=state, body=UNKNOWN if state == 'unknown' else '')
 
     def _policy(self, rec):
         binding = device_pairs.bindings(self.monitor.db, rec['scope']).get(rec['key'])
@@ -473,12 +485,17 @@ class Collaboration:
                     or rec.get('decision_id') != decision_id):
                 raise ValueError('stale_decision')
             row = self._live(rec, time())
-            if not row or self._policy(rec) == 'deny':
+            if not row or rec['state'] != 'waiting_confirmation' or self._policy(rec) == 'deny':
                 raise ValueError('stale_decision')
             if allow and _work_scope(rec, row, rec['operation'], rec['operations']) != rec['requested']:
                 raise ValueError('stale_decision')
             del rec['decision_id']
             scope = rec.pop('requested')
+            if rec.get('tool_gate'):
+                if allow:
+                    rec['approval'] = scope
+                self._resume(rec, allow)
+                return
             if allow:
                 rec.update(approval=scope, state='received')
                 return
@@ -560,7 +577,7 @@ class Collaboration:
                 rec.setdefault('queries', []).append(dict(query=query, result=result))
 
     def _review(self, rec, row, operation, summary):
-        if collaboration_guard.classify(row, operation) != 'work':
+        if collaboration_guard.classify(row, operation) != 'work' or self.link.check(rec['event']) is not True:
             raise ValueError('unavailable')
         with self.monitor.lock:
             if not self._live(rec, time()):
@@ -581,9 +598,217 @@ class Collaboration:
             self._wait(rec, 'waiting_confirmation', summary)
         elif action == 'deny':
             self._decline(rec)
+        elif action == 'proceed' and callable(getattr(self.runtime, 'execute', None)):
+            self._execute(rec, row, operation)
         else:
-            # 原端投递和实际工具拦截未接入前，即使本层允许也不能执行。
             self._emit(rec, 'result', summary, state='unavailable')
+
+    def _recheck(self, rec, row, operation):
+        """从受信任的本机适配器重读条件，不能沿用审批前的查询或模型给出的判断。"""
+        root = rec['event']
+        if self.link.check(root) is not True:
+            with self.monitor.lock:
+                if self.monitor.db:
+                    self._drop(rec, 'unknown' if rec.get('executing') else 'interrupted')
+            raise ValueError('unavailable')
+        if not _project_ok(row):
+            raise ValueError('unavailable')
+        operations = deepcopy(self.runtime.verify_work(dict(row), deepcopy(root)))
+        _work_scope(rec, row, operation, operations)
+        condition = self.runtime.check_condition(dict(row), deepcopy(root), deepcopy(operation))
+        if condition not in ('proceed', 'satisfied'):
+            raise ValueError('unavailable')
+        return operations, condition
+
+    def _ready(self, rec, row, operation):
+        """首次持久占用和 Center 登记开始之后，都要核实授权和执行条件。"""
+        root = rec['event']
+        operations, condition = self._recheck(rec, row, operation)
+        with self.monitor.lock:
+            action = self._authorize_work(rec, row, operation, operations)
+            if action == 'proceed' and condition == 'proceed':
+                if 'task_id' in rec:
+                    return True
+                with self.monitor.db as db:
+                    if not device_pairs.reserve(db, rec['scope'], root):
+                        raise ValueError('unavailable')
+                    task = db.execute("""SELECT task_id FROM device_tasks WHERE agent_id=? AND message_id=?""",
+                                      (root['target']['agent_id'], root['message_id'])).fetchone()
+                rec['task_id'] = task['task_id']
+                return True
+        if action == 'wait':
+            self._wait(rec, 'waiting_confirmation', rec['summary'])
+        elif action == 'deny':
+            self._decline(rec)
+        elif action == 'proceed' and condition == 'satisfied':
+            self._emit(rec, 'result', SATISFIED, state='completed')
+        else:
+            raise ValueError('unavailable')
+        return False
+
+    def _execute(self, rec, row, operation):
+        if not self._ready(rec, row, operation):
+            return
+        root = rec['event']
+        if self.link.check(root, start=True) is not True:
+            raise ValueError('unavailable')
+        state = self.runtime.state(dict(row))
+        if state in ('busy', 'closed'):
+            self._wait(rec, 'queued' if state == 'busy' else 'waiting_open', rec['summary'])
+            return
+        if state != 'idle':
+            raise ValueError('unavailable')
+        if not self._ready(rec, row, operation):
+            return
+
+        # 原端只投递一次。先提交开始状态，再在实际投递前排除状态回传期间的变化。
+        self._emit(rec, 'status', RUNNING, state='running')
+        if self.runtime.state(dict(row)) != 'idle':
+            raise ValueError('unavailable')
+        if not self._admit_step(rec, row, operation):
+            if rec.get('denied'):
+                self._decline(rec)
+            elif rec.get('satisfied'):
+                self._emit(rec, 'result', SATISFIED, state='completed')
+            elif time() >= root['expires_at']:
+                self._emit(rec, 'result', '未执行，等待已到期。', state='expired')
+            else:
+                self._emit(rec, 'result', state='unavailable')
+            return
+        try:
+            result = self.runtime.execute(dict(row), deepcopy(dict(root, task_id=rec['task_id'])), self.before_tool)
+        except Exception:
+            # 原端异常可能发生在工具执行之后。不可泄漏异常内容、重新投递或推断执行失败。
+            result = None
+        finally:
+            with self.monitor.lock:
+                rec.pop('executing', None)
+        if self.link.check(root) is not True:
+            with self.monitor.lock:
+                if self.monitor.db:
+                    self._drop(rec, 'unknown')
+            return
+        with self.monitor.lock:
+            if not self._live(rec, time()):
+                return
+            state, body = self._outcome(rec, result)
+        self._emit(rec, 'result', body, state=state)
+
+    def _outcome(self, rec, result):
+        """仅认可同一任务及原生轮次的最终摘要。被拦截的调用不能靠原端声称成功。"""
+        if (rec.get('failed') or not isinstance(result, dict) or result.get('task_id') != rec['task_id']
+                or not valid_key(result.get('native_turn'))):
+            return 'unknown', UNKNOWN
+        with self.monitor.db as db:
+            if not device_pairs.bind_turn(db, rec['task_id'], result['native_turn']):
+                return 'unknown', UNKNOWN
+            count, skipped = db.execute('SELECT count(*),sum(skipped) FROM device_calls WHERE task_id=?',
+                                        (rec['task_id'],)).fetchone()
+        if rec.get('denied'):
+            text = RUNNING + '后续操作未执行。' if count > (skipped or 0) else '未执行所请求的工作。'
+            return 'declined', (text + rec['summary']).encode()[:8192].decode(errors='ignore')
+        if count == skipped == len(rec['operations']):
+            return 'completed', SATISFIED
+        state = result.get('state')
+        if state == 'completed' and count != len(rec['operations']):
+            return 'unknown', UNKNOWN
+        if state not in ('completed', 'declined', 'unavailable'):
+            return 'unknown', UNKNOWN
+        return state, _body(result.get('body', ''))
+
+    def before_tool(self, message_id: str, operation: dict) -> bool:
+        """本机原端回调。实际参数来自当前原生工具事件，任务号和调用号不得由模型代填。"""
+        if not valid_key(message_id) or not isinstance(operation, dict):
+            return False
+        operation = deepcopy(operation)
+        task, turn, call = (operation.pop(k, None) for k in ('task_id', 'native_turn', 'call_id'))
+        if not all(valid_key(k) for k in (task, turn, call)):
+            return False
+        with self.monitor.lock:
+            rec = self.records.get(message_id)
+            if (not rec or not rec.get('executing') or rec.get('checking') or rec.get('denied') or rec.get('failed')
+                    or rec.get('task_id') != task or rec['state'] != 'running'):
+                return False
+            rec['checking'] = True
+        try:
+            with self.monitor.lock:
+                row = self._live(rec, time())
+                if not row:
+                    return False
+            return self._admit_step(rec, row, operation, turn, call)
+        except sqlite3.Error:
+            with self.monitor.lock:
+                rec['failed'] = True
+            return False
+        except (KeyError, OSError, AttributeError, TypeError, ValueError, RuntimeError):
+            return False
+        finally:
+            with self.monitor.lock:
+                rec.pop('checking', None)
+
+    def _admit_step(self, rec, row, operation, turn=None, call=None):
+        """同一原端投递只保留一次审批上下文。途中收紧为逐次确认时仅暂停当前调用。"""
+        while True:
+            operations, condition = self._recheck(rec, row, operation)
+            with self.monitor.lock:
+                if (rec['state'] != 'running' or rec.get('denied') or (not call and time() >= rec['event']['expires_at'])
+                        or (call and not rec.get('executing'))):
+                    return False
+                scope = _work_scope(rec, row, operation, operations)
+                if call and scope[:-1] != rec['executing'][:-1]:
+                    return False
+                action = self._authorize_work(rec, row, operation, operations)
+                if action == 'deny':
+                    rec['denied'] = True
+                    return False
+                if action == 'proceed':
+                    if call:
+                        return self._claim_call(rec, row, operation, turn, call, scope, condition == 'satisfied')
+                    if condition == 'satisfied':
+                        rec['satisfied'] = True
+                        return False
+                    # 发送运行通知期间占用也可能失效。只有原占用首次转为运行后才投递。
+                    with self.monitor.db as db:
+                        changed = db.execute("""UPDATE device_tasks SET state='running'
+                                              WHERE task_id=? AND state='reserved'""", (rec['task_id'],))
+                        if not changed.rowcount:
+                            raise ValueError('unknown')
+                    rec['executing'] = scope
+                    return True
+                if action != 'wait' or time() >= rec['event']['expires_at']:
+                    rec['denied'] = True
+                    return False
+                # Center 已登记开始。只在本机展示待办，不回退已发送的运行进度。
+                gate = Event()
+                rec.update(tool_gate=gate, state='waiting_confirmation')
+            if not gate.wait(max(0, rec['event']['expires_at'] - time())):
+                with self.monitor.lock:
+                    if rec.get('tool_gate') is gate:
+                        self._resume(rec, False)
+
+    def _resume(self, rec, allow):
+        rec.update(state='running', denied=not allow)
+        rec.pop('decision_id', None)
+        rec.pop('requested', None)
+        rec.pop('tool_gate').set()
+
+    def _claim_call(self, rec, row, operation, turn, call, scope, skipped):
+        task = rec['task_id']
+        with self.monitor.db as db:
+            step = db.execute('SELECT count(*) FROM device_calls WHERE task_id=?', (task,)).fetchone()[0]
+            # 重新确认只能改变尚未执行的步骤，不能重排已占用的位置。
+            steps = scope[-1]
+            if (step >= len(steps) or steps[:step] != rec['executing'][-1][:step]
+                    or collaboration_guard.work_key(row, operation) != steps[step]):
+                return False
+            if not device_pairs.bind_turn(db, task, turn):
+                return False
+            inserted = db.execute("""INSERT INTO device_calls VALUES (?,?,?,?) ON CONFLICT DO NOTHING""",
+                                  (task, call, step, skipped))
+        if not inserted.rowcount:
+            return False
+        rec['executing'] = scope
+        return not skipped
 
     def _process(self, rec, row):
         try:
@@ -624,8 +849,17 @@ class Collaboration:
                 self._review(rec, row, deepcopy(result['operation']), _body(result.get('body', ''), False))
             else:
                 self._emit(rec, 'result', state='unavailable')
-        except (KeyError, OSError, AttributeError, TypeError, ValueError, RuntimeError):
-            self._emit(rec, 'result', state='unavailable')
+        except (KeyError, OSError, AttributeError, TypeError, ValueError, RuntimeError, sqlite3.Error):
+            try:
+                if rec['state'] == 'running':
+                    self._emit(rec, 'result', UNKNOWN, state='unknown')
+                else:
+                    self._emit(rec, 'result', state='unavailable')
+            except sqlite3.Error:
+                # 连终态也无法落盘时，不让下一轮调度再次投递。
+                with self.monitor.lock:
+                    if self.records.get(rec['event']['message_id']) is rec:
+                        del self.records[rec['event']['message_id']]
         finally:
             with self.monitor.lock:
                 self.workers.pop(rec['key'], None)
