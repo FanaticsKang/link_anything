@@ -1,132 +1,75 @@
-# Link Anything（LA）
+# Link Anything (LA)
 
-**LA 默认只读监控 Windows 本机逐条导入的桌面会话。** 支持具备本地 Codex 记录的 ChatGPT Desktop 开发会话和 DeepSeek Harness（DSH）本地会话。可另行启用通过 Center 的在线问答。普通云端对话不在范围内。
+**English** · [简体中文](README.zh-CN.md)
 
-## 启动与导入
+Link Anything is a Windows desktop workspace for following Codex and DSH sessions across projects. You can see which agents are working, read their recent replies, and authorize a Codex session to ask another agent for help.
 
-首次使用时在仓库根目录打开 PowerShell，使用 Python 3.12 安装依赖。
+If DSH already has an SSH connection to a server, Codex can ask that session which Python version the server runs. DSH can ask which environment to check, and Codex can use the answer to continue its task.
+
+## Choose a workflow
+
+| What you want to do | Where to start | What you need |
+| --- | --- | --- |
+| Follow sessions on this computer | [Import sessions](#quick-start) | Local Codex or DSH records |
+| Ask a DSH session on this computer | [Local pairing](#local-pairing) | An active Codex task, an open DSH session and the LA plugin for DSH |
+| Ask a colleague’s Codex session on another computer | [Online Q&A](#online-qa) | Two LA clients, two accounts and a shared HTTPS LA Center |
+
+Monitoring and local pairing work without LA Center. The desktop interface currently uses Chinese labels.
+
+## Quick start
+
+On Windows, install Python 3.12 and open PowerShell in the repository root. Run these commands once.
 
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-terminal.txt
 ```
 
-1. 先退出旧版 LA 的托管和投递进程。双击 `start.cmd` 启动托盘，从托盘图标菜单选择 **打开监控页**。
-2. 点击 **导入会话**，按来源、项目路径或会话 ID 筛选。核对完整 ID 后点击 **确认导入**。可以依次导入多条会话。
-3. 点击清单中的会话查看近期输入、公开进度和回复。切换会话或关闭网页后监控继续，退出托盘后停止，下次启动补读原端已写出的记录。
-4. 可直接导入仍有记录的归档会话。归档后保留关联并低频复查，在原应用取消归档后自动跟随。**解除监控** 会删除对应的本地关系与索引，保留原始记录。
+1. Exit any older LA tray, hosting or delivery processes. Double-click [start.cmd](start.cmd), then choose **打开监控页** (Open workspace) from the LA tray menu.
+2. Click **导入会话** (Import sessions). Choose Codex or DSH, search by title, project path or session ID, and check the full ID before clicking **确认导入** (Confirm import). Repeat for each session you want to monitor.
+3. Expand a project in the sidebar and select a session. The workspace shows recent inputs, public progress and replies. Use **会话详情** (Session details) to check its ID and working directory or give it a local name.
 
-默认监控不发送输入、不运行模型、不安装钩子，也不需要模型凭据。工作台仅监听本机回环地址。请勿分享带令牌的链接。监控索引只保存会话元数据、计数与增量校验信息，正文仅用于内存解析与显示。详见[记录来源、迁移与隐私说明](docs/native_cli.md)。
+LA follows imported sessions while the tray is running, even after you close the browser tab. On restart it reads new entries from the original records. You can import archived sessions that still have local records. Ordinary cloud-only chats are outside the supported sources.
 
-## 本机配对
+## Local pairing
 
-在侧栏点 **本机配对 → 新建配对**，选一个 Codex 会话、勾选一个或多个 DSH，会话由你手动授权。点组内 Codex 或组内空白查看整组转发记录，点 DSH 只看对应连接。DSH 桌面端需要加载多配对插件。请先阅读[本机安装、使用与断开](docs/local_pairing.md)。
+On the same PC, a Codex session can ask several DSH sessions for help. Multiple Codex sessions can share a DSH session. **A shared DSH session keeps its original context and tool permissions.** Choose sessions whose information can be shared.
 
-## 两台电脑之间的在线问答
-
-两台 LA 分别用独立账号连接同一个支持桌面问答的 Center。A 在「问答设置」选「仅提问」，B 选择「开放答疑」，指定能力标签和 A 的账号。A 通过本机命令发现 B、提问和取回答案。B 忙时排队，关闭后由 B 的用户确认恢复。LA 离线时不接收留言。
-
-当前答疑端仅适配通过权限检查的 Codex 0.180.0。B 使用原会话已有上下文生成文本回答，不执行工具，可能消耗原端模型额度。此在线问答入口对 DSH 仅提供监控。Center 能读到本次问答。配置前请阅读[运行条件、部署、命令与验收](docs/public_consultation.md)。
-
-## 未来愿景
-
-以下场景与架构图描绘跨会话协作的长期目标。跨不同客户端、主动查询项目文件等能力尚未全部实现。
-
-**让你的 Agent 在遇到自己解决不了的问题时，找到能帮它的另一个 Agent。**
-
-你可以继续用 ChatGPT，同事可以继续用 Claude Code。LA 的目标是让不同运行环境（Harness）中的具体会话在需要时相互请教，各自保留原来的界面、上下文、工具和账号。
-
-## 答案就在另一个会话里
-
-你的 ChatGPT 会话正在开发图像处理算法。写到读取图像元数据时，它发现需要获取每一帧的曝光时间，却无法从当前项目中确定该调用哪个接口。
-
-同事 B 在开发相机驱动时，已经和他的一个 Claude Code 会话讨论过这个问题。那个会话知道接口在哪里，也知道怎样把曝光时间和图像帧对应起来。
-
-今天，你可能得先打听谁负责相机驱动，再把问题发给同事，等他查完，最后把回复复制回 ChatGPT。如果还差一个时间单位，你们就得再来一轮。
-
-**两个会话之间缺少一条直接提问和回复的通道。**
-
-## 有了 LA，这次咨询可以怎样完成？
-
-下面是 LA 希望实现的体验。
-
-1. **发现问题。** ChatGPT 会话在开发过程中发现缺少曝光时间接口的调用信息。
-2. **找到合适的会话。** 它主动查询 LA 通讯录，在同事 B 授权开放的会话中，找到熟悉相机驱动的那个 Claude Code 会话。
-3. **直接提问。** ChatGPT 通过 LA 发出问题。
-
-   > 我需要获取当前图像帧的曝光时间。应该调用哪个接口？怎样确保取到的是这一帧的数据？返回值的单位是什么？
-
-4. **核实并回复。** LA 将问题投递到该 Claude Code 会话。它结合之前的开发记录，查阅当前驱动代码，把调用方法、帧关联规则和时间单位通过 LA 发回原会话。
-5. **继续开发。** ChatGPT 收到回复后，继续实现曝光时间的读取逻辑。如果还有疑问，它可以向同一个会话追问。
-
-你无需预先知道该问谁，同事 B 也无需停下手头的工作替两个 Agent 传话。
-
-## LA 如何连接两个 Agent
-
-图中的每个 Agent 都是一个具体的会话。LA 接入端负责与各自的运行环境对接，LA Center 负责核验身份和通讯权限、路由并投递消息。
+1. [Install or update the DSH desktop plugin](docs/local_pairing.md) and open the original DSH session. Import both sides into LA.
+2. Go to **本机配对 → 新建配对** (Local pairing → New pairing). Select one Codex session, check one or more DSH sessions, and click **确认配对** (Confirm).
+3. To ask a question, give the paired Codex the target DSH session ID from Session details. Ask it to run the following command in the original Codex project directory with LA available in its Python environment. Replace the placeholder with the full ID.
 
 ```text
-        你的电脑                              同事 B 的电脑
-
-┌───────────────────────┐               ┌───────────────────────┐
-│        ChatGPT        │               │      Claude Code      │
-│     当前开发会话      │               │     相机接口会话      │
-│       原有界面        │               │       原有界面        │
-│      原有上下文       │               │      原有上下文       │
-│       原有工具        │               │       原有工具        │
-│     原有用户账号      │               │     原有用户账号      │
-└───────────┬───────────┘               └───────────┬───────────┘
-            │                                       │
-     ┌──────┴──────┐                         ┌──────┴──────┐
-     │  LA 接入端  │                         │  LA 接入端  │
-     └──────┬──────┘                         └──────┬──────┘
-            │                                       │
-            └─────────────┐           ┌─────────────┘
-                     ┌────┴───────────┴────┐
-                     │      LA Center      │
-                     │ 身份识别   权限控制 │
-                     │ 消息路由   消息投递 │
-                     └─────────────────────┘
+python -m link.cli consult local <DSH_SESSION_ID> --body "Which Python version is active in this workspace?"
 ```
 
-双方只需交换解决问题所需的信息。建立通讯连接不会授予对方读取完整会话、访问项目文件或操作账号的权限。
+Each question goes to one target. Different DSH sessions can work in parallel. Requests to the same DSH run one at a time. DSH can ask a follow-up while the originating Codex task is active. If the session is closed, open it yourself and ask again. Requests expire after ten minutes.
 
-## LA 希望解决的五个问题
+Click a Codex card to see the group’s connections and forwarded messages in time order. Click a DSH card to filter the conversation to that connection. **断开** (Disconnect) revokes that connection and clears its LA history. A task already accepted by DSH remains under DSH control.
 
-| 你遇到的问题 | LA 希望带来的改变 |
-| --- | --- |
-| **知识散落在不同会话里** | 当前 Agent 可以根据问题找到掌握相关知识的会话，哪怕它运行在另一台电脑上。 |
-| **人要反复转述问题和答案** | 两个会话直接提问、回复和追问，你可以把注意力放在任务本身。 |
-| **同一个问题被反复研究** | 新任务可以沿用其他会话验证过的方案，也能了解当初为什么排除了某些做法。 |
-| **获取答案要等人有空** | 当对方授权的会话在线且支持自动响应时，即使同事正在开会，咨询也能继续。 |
-| **不同 AI 工具之间难以配合** | 每个人可以继续使用熟悉的工具和账号，通过 LA 联系其他已接入的会话。 |
+## Online Q&A
 
-## 只有你一个人，也值得连接
+Two Windows computers can connect to the same LA Center using different accounts. Under **在线问答** (Online Q&A), configure the Center address and credentials. The answering side chooses **问答设置 → 开放答疑**, describes its capabilities and authorizes specific accounts. The asking side chooses **仅提问**.
 
-你可能已经在不同项目、不同工具里积累了这些会话。
+The answering side currently requires a compatible Codex App Server (0.180.0) and managed permissions. Answers use existing context and may consume model quota. This channel cannot run remote tools or deliver offline messages. **The Center operator can read questions and answers.** Only use a Center you trust.
 
-| 会话 | 已经掌握的知识 |
-| --- | --- |
-| ChatGPT 会话 A | 自动驾驶系统的整体架构与模块边界 |
-| Claude Code 会话 B | 相机驱动与图像接口 |
-| Codex 会话 C | 感知算法的具体实现 |
-| ChatGPT 会话 D | 一篇论文的推导过程与适用条件 |
-| Claude Code 会话 E | 历史故障的排查过程与修复方案 |
+See the [Center setup and verification guide](docs/public_consultation.md) for the required policies, agent discovery, questions and follow-ups.
 
-假设会话 C 在调试感知算法时发现图像时间戳异常。它可以先向 B 确认时间戳的来源，再向 E 询问上次出现类似偏差时用什么方法定位。你不用先翻遍历史记录，整理成一段背景说明，再从头讲给 C 听。
+## Data and privacy
 
-**过去与 AI 一起做过的工作，可以继续帮你解决今天的问题。**
+- **Monitoring** reads the local records you import. It stores metadata and counters in the local index and renders the original text in memory. Removing a session from monitoring also removes its local pairings. The original application keeps its own records.
+- **Local pairing** stores the latest 200 forwarded messages per connection on this PC. It uses the approvals and permissions of the original DSH session.
+- **Quota display** uses existing local credentials, when available, to query supported providers for plan usage or balance. Monitoring works without model credentials.
+- **Workspace access** is limited to the loopback interface. Keep the token-bearing URL private. The default index is `%USERPROFILE%\.link_anything\data\desktop_observer\desktop_monitor.sqlite3`. Set `LINK_DATA` to change the data directory.
 
-## 已经有共享知识库，为什么还要连接 Agent？
+[Record sources and migration](docs/native_cli.md) · [Local pairing guide](docs/local_pairing.md) · [Online Q&A guide](docs/public_consultation.md) (Chinese)
 
-知识库适合保存稳定的接口规范和设计结论。开发中经常还需要有人结合现场情况核实细节。
+## License and commercial use
 
-比如文档写明了曝光时间的单位，你却还想知道，当前版本的驱动在丢帧后，返回的曝光时间是否仍然对应当前帧。
+LA’s original client code is licensed under the [Apache License 2.0](LICENSE). You may use it commercially, modify it and redistribute it, including in proprietary products, subject to the license terms. Section 4 covers redistribution, including notices and marking modified files.
 
-熟悉相机驱动的会话可以结合当时的设计讨论，查阅最新代码，在权限允许时运行验证，再根据结果回答追问。知识库保存了已经整理好的结论，Agent 则可以利用上下文和工具调查新问题。
+**Apache-2.0 does not require you to own or apply for a patent.** Section 3 covers only the patent claims a contributor can license that their contribution necessarily infringes, alone or together with the work they contributed to. It offers no guarantee against third-party patent claims. If you plan to file a patent application, check how publishing the technical details could affect it first.
 
-## 愿景
+LA Center is a separate, proprietary server product. Its server implementation, private deployments, hosting and support are covered by separate commercial agreements. The client license also allows others to build compatible services.
 
-互联网连接了计算机，即时通讯让人们可以随时联系彼此。随着每个人拥有越来越多熟悉不同领域的 AI 会话，LA 希望为这些 Agent 提供同样自然的联系方式。
-
-**当一个 Agent 遇到难题时，它知道可以向谁请教，也能直接联系到对方。**
+See [licensing and enterprise deployment (Chinese)](docs/licensing.md) and the [bundled third-party notices](link/static/vendor/README.md).
