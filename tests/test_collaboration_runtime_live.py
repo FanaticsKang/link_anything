@@ -21,8 +21,8 @@ class MarkerModel(live.LocalModel):
         item = dict(type='message', role='assistant', id=f'm{count}',
                     content=[dict(type='output_text', text=text)])
         if count == 3:
-            item = dict(type='function_call', id=f'f{count}', call_id=f'c{count}', name='marker',
-                        arguments=json.dumps(dict(name='allowed')))
+            # 未注册的调用只能检查采样响应，不能证明实际工具会被拦截。
+            item = dict(type='function_call', id=f'f{count}', call_id=f'c{count}', name='marker', arguments='{}')
         response = dict(id=f'r{count}')
         events = [dict(type='response.created', response=response),
                   dict(type='response.output_item.added', item=item),
@@ -65,12 +65,14 @@ class CollaborationRuntimeLiveTest(unittest.TestCase):
             answer = rpc('thread/sample', prompt='QUESTION', **options)
             self.assertEqual(answer['sourceTurnId'], pinned['turn']['id'])
             self.assertEqual(answer['text'], 'blue')
-            rejected = rpc('thread/sample', prompt='MARKER', **options)
+            tool_response = rpc('thread/sample', prompt='MARKER', **options)
             self.assertEqual(len(fixture.model.requests), 3)
-            self.assertIsNone(rejected['text'])
-            self.assertEqual(rejected['sourceTurnId'], pinned['turn']['id'])
-            denied_writes = int((root / 'allowed').exists())
-            self.assertEqual(denied_writes, 0)
+            self.assertIsNone(tool_response['text'])
+            self.assertEqual(tool_response['sourceTurnId'], pinned['turn']['id'])
+            # 首次请求属于建档轮次。0.180.0 的两次采样仍向模型声明本地工具。
+            for sample in fixture.model.requests[1:]:
+                self.assertIn('exec_command', [tool.get('name') for tool in sample.get('tools', [])])
+                self.assertEqual(sample.get('tool_choice'), 'auto')
             turns = rpc('thread/turns/list', threadId=source, itemsView='notLoaded')['data']
             self.assertEqual([turn['id'] for turn in turns], [pinned['turn']['id']])
             self.assertEqual(turns[0]['status'], 'completed')

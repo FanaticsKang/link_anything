@@ -6,7 +6,7 @@
 
 | 宿主 | identify | read | execute | 证据和限制 |
 | --- | --- | --- | --- | --- |
-| Windows Codex CLI 0.180.0 的隔离 App Server | true | false | false | 通过本机代理核对原线程和项目，能采样文本。本机缺少强制禁用网页搜索的受管策略。未验证所有工具执行前的阻断和原生审批。 |
+| Windows Codex CLI 0.180.0 的隔离 App Server | true | false | false | 通过本机代理核对原线程和项目。两次采样都向模型声明本地工具，本机缺少强制禁用网页搜索的受管策略。未验证所有工具执行前的阻断和原生审批。 |
 | DSH 0.3.0-rc.2 的隔离 Cordis 宿主 | true | true | false | 真实 Agent 对象提供会话身份，可在原会话上下文做无工具推理。仅验证了原生注册表中的测试工具，未验证桌面完整插件和工具链。 |
 
 `identify` 只表示可在所测宿主核对对象和会话。Codex 测试沿用临时桌面来源标记，未连接正在运行的桌面应用，未证明真实发起命令的归属。DSH 的 npm 包测试也不能代表桌面应用。接入时仍须核对原端、项目、已加载状态和实际调用来源。不能根据表格直接为真实会话授予权限。
@@ -14,7 +14,8 @@
 ### Codex
 
 - `app-server proxy` 的 `initialize` 验证隔离的 `CODEX_HOME`、系统和版本。`thread/read` 核对原线程，`turn/start` 仅用于建立无敏感信息的测试上下文。
-- `thread/sample` 固定 `expectedTurnId`，关闭 MCP，禁止在运行中插入。普通采样返回 `blue`，模型仅返回工具调用时得到 `text=null`，未出现标记文件。`thread/turns/list` 仍仅有原轮次且状态为完成。重启隔离进程后原会话保持关闭，拒绝答疑，没有新增模型请求，测试配置文件未变。
+- `thread/sample` 固定 `expectedTurnId`，关闭 MCP，禁止在运行中插入。普通采样返回 `blue`。模型仅返回未注册的 `marker` 调用时得到 `text=null`，这只能证明没有文本答复。两次采样请求均向模型声明了 `exec_command` 等工具，且 `tool_choice=auto`，无法证明无工具推理或实际调用前拦截。
+- `thread/turns/list` 仍仅有原轮次且状态为完成。重启隔离进程后原会话保持关闭，拒绝答疑，没有新增模型请求，测试配置文件未变。
 - `configRequirements/read` 未给出 `allowedWebSearchModes` 限制，`can_serve` 返回假。单次请求没出现网页搜索无法证明会话永远不能使用搜索。未验证受控工作轮次、每次调用的真实参数与审批，不能允许执行。
 
 ### DSH
