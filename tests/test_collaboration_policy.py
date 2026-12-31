@@ -193,6 +193,68 @@ class CollaborationPolicyTest(unittest.TestCase):
             rejected.result()
         case.until(lambda: case.state(mid) == 'declined')
 
+    def approved_wait(self, state):
+        case = self.case
+        case.runtime.states[case.x] = 'idle'
+        mid = self.send()
+        self.receiver.decide(mid, self.waiting(mid), True)
+        case.runtime.states[case.x] = state
+        expected = 'queued' if state == 'busy' else 'waiting_open'
+        case.until(lambda: case.state(mid) == expected)
+        wait_until(lambda: not self.receiver.workers)
+        return mid
+
+    def test_revoke_approved_work_during_wait(self):
+        case = self.case
+        for state in ('busy', 'closed'):
+            with self.subTest(state=state):
+                mid = self.approved_wait(state)
+                self.policy(case.x, 'deny')
+                for _ in range(3):
+                    case.pump()
+                    wait_until(lambda: not self.receiver.workers)
+                self.policy(case.x, 'confirm')
+                case.runtime.states[case.x] = 'idle'
+                case.pump()
+                result = case.left.collect(case.a, mid)
+                self.assertEqual(result['state'], 'declined')
+                self.assertIn('30 Hz', result['body'])
+                self.assertIn('未执行', result['body'])
+                self.assertNotIn(mid, self.receiver.records)
+
+    def test_expired_approved_wait_keeps_summary(self):
+        case = self.case
+        for state in ('busy', 'closed'):
+            with self.subTest(state=state):
+                mid = self.approved_wait(state)
+                case.now += 600
+                case.pump()
+                result = case.left.collect(case.a, mid)
+                self.assertEqual(result['state'], 'expired')
+                self.assertIn('30 Hz', result['body'])
+
+    def test_reopening_cannot_race_revocation(self):
+        case = self.case
+        mid = self.approved_wait('closed')
+        self.policy(case.x, 'deny')
+        decline = self.receiver._decline
+
+        def reopen(rec):
+            # 拒绝已生效、终态尚未回传时，用户再次放宽权限并打开原会话。
+            self.policy(case.x, 'allow')
+            case.runtime.states[case.x] = 'idle'
+            self.receiver._emit(rec, 'status', state='queued')
+            self.assertEqual(self.review(mid, WRITE), 'deny')
+            self.receiver.tick(case.now)
+            self.assertNotIn(case.x, self.receiver.workers)
+            decline(rec)
+
+        self.receiver._decline = reopen
+        self.receiver.tick(case.now)
+        self.assertNotIn(mid, self.receiver.records)
+        case.pump()
+        self.assertEqual(case.state(mid), 'declined')
+
     def test_double_click_and_message_isolation(self):
         first, second = self.send(), self.send()
         decision = self.waiting(first)

@@ -269,6 +269,8 @@ class Collaboration:
         with self.monitor.lock:
             if not self._live(rec, time()):
                 return
+            if rec['state'] == 'declining' and fields.get('state') != 'declined':
+                return
             if kind == 'status' and rec['state'] == fields['state']:
                 return
             with self.monitor.db as db:
@@ -443,7 +445,7 @@ class Collaboration:
         if not current or not rec['incoming'] or _identity(current) != _identity(row):
             return 'unavailable'
         # 拒绝已经消费了决定编号，终态回传前也不能重新进入自动放行。
-        if rec['state'] == 'waiting_confirmation' and not rec.get('decision_id'):
+        if rec['state'] == 'declining' or (rec['state'] == 'waiting_confirmation' and not rec.get('decision_id')):
             return 'deny'
         try:
             scope = _work_scope(rec, current, operation, operations)
@@ -453,7 +455,7 @@ class Collaboration:
         # 放宽档位不追认正在等待的任务，改变范围后也不可恢复旧同意。
         if rec.get('decision_id'):
             return 'deny' if policy == 'deny' else 'wait'
-        if rec.get('approval') != scope:
+        if policy == 'deny' or rec.get('approval') != scope:
             rec.pop('approval', None)
         action = collaboration_guard.authorize(policy, 'work', rec.get('approval') == scope)
         rec.update(operation=deepcopy(operation), operations=deepcopy(operations))
@@ -480,6 +482,7 @@ class Collaboration:
             if allow:
                 rec.update(approval=scope, state='received')
                 return
+            rec['state'] = 'declining'
         self._decline(rec)
 
     def _decline(self, rec):
@@ -507,12 +510,17 @@ class Collaboration:
                         checks.append((rec, row, rec['question_id']))
                     continue
                 key = rec['key']
-                if rec['state'] == 'waiting_confirmation':
-                    if 'summary' in rec and self._policy(rec) == 'deny':
-                        rec.pop('decision_id', None)
-                        declines.append(rec)
+                if rec['state'] == 'declining':
                     continue
-                if key in occupied:
+                # 已同意的工作也可能在等空闲或手动打开。先撤销同意，再在锁外回传终态。
+                if 'summary' in rec and rec['state'] != 'running' and self._policy(rec) == 'deny':
+                    rec['state'] = 'declining'
+                    rec.pop('approval', None)
+                    rec.pop('decision_id', None)
+                    rec.pop('requested', None)
+                    declines.append(rec)
+                    continue
+                if rec['state'] == 'waiting_confirmation' or key in occupied:
                     continue
                 occupied.add(key)
                 if rec['event']['message_id'] in self._pending or rec['state'] in ('receiving', 'question', 'running'):
@@ -587,7 +595,7 @@ class Collaboration:
                 # 等待 Center 复核期间，用户可能已经在原会话开始新任务。
                 state = self.runtime.state(row)
             if state in ('busy', 'closed'):
-                self._wait(rec, 'waiting_open' if state == 'closed' else 'queued')
+                self._wait(rec, 'waiting_open' if state == 'closed' else 'queued', rec.get('summary', ''))
                 return
             if state != 'idle':
                 self._emit(rec, 'result', state='unavailable')
