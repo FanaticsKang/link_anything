@@ -6,7 +6,7 @@ import time
 from link import device_pairs
 from link.ported import write_json
 from tests.test_local_pairs import PairFiles
-from tests.test_transcript import SID, lines
+from tests.test_transcript import OTHER, SID, lines
 
 SCOPE = ('https://center.test', 'user', 'desktop')
 OTHER_SITE = ('https://other.test', 'user', 'desktop')
@@ -85,6 +85,12 @@ class DevicePairsTest(PairFiles):
         self.assertEqual(unavailable['agent_id'], card['agent_id'])
         self.assertEqual(unavailable['state'], 'unavailable')
         self.assertFalse(any(unavailable['capabilities'].values()))
+
+    def test_card_hides_other_codex_and_dsh_session_ids(self):
+        for key, title in ((self.a, '参考 ' + OTHER), (self.x, 'DSH session-' + OTHER.upper())):
+            with self.subTest(title=title):
+                card = self.card(key, native_title=title)
+                self.assertEqual(card['name'], '会话 ' + str(self.monitor.detail(key)['number']))
 
     def test_history_is_bounded_but_replay_stays_rejected(self):
         card = self.card(self.x)
@@ -227,3 +233,84 @@ class DevicePairsTest(PairFiles):
         with self.monitor.lock, self.monitor.db as db:
             self.assertFalse(device_pairs.connections(db, SCOPE))
             self.assertEqual(device_pairs.pending(db, SCOPE), [dict(pair_id='p1', revision='rev-p1')])
+
+    def point_worktree_at(self, repo):
+        gitdir = self.home / repo / '.git' / 'worktrees' / 'wt'
+        (self.root / '.git').write_text(f'gitdir: {gitdir.as_posix()}\n', encoding='utf-8')
+
+    def reimport_codex(self):
+        self.monitor.remove(self.a)
+        self.a = next(r['key'] for r in self.monitor.discover() if r['sid'] == SID)
+        self.monitor.add(self.a)
+        self.wait_for(self.a, status='ready')
+
+    def test_same_worktree_new_repo_retires_every_scope(self):
+        self.point_worktree_at('repoA')
+        self.reimport_codex()
+        old = {scope: self.card(self.a, scope) for scope in (SCOPE, OTHER_SITE)}
+        with self.monitor.lock, self.monitor.db as db:
+            previous = dict(self.monitor.rows[self.a])
+            for scope, card in old.items():
+                self.assertEqual(card['project_label'], 'repoA')
+                device_pairs.set_policy(db, scope, self.a, card['card_revision'], 'allow')
+                device_pairs.sync(db, scope, [pair(card)])
+                self.assertTrue(device_pairs.record(db, scope, message(pair(card))))
+        self.monitor.close()
+        self.point_worktree_at('repoB')
+        self.monitor.start()
+        self.wait_for(self.a, status='ready')
+        self.assertEqual(self.monitor.detail(self.a)['project'], str(self.home / 'repoA'))
+        with self.monitor.lock, self.monitor.db as db:
+            for scope in old:
+                self.assertEqual(device_pairs.pending(db, scope), [dict(pair_id='p1', revision='rev-p1')])
+                self.assertFalse(device_pairs.connections(db, scope))
+                self.assertFalse(device_pairs.cards(db, scope, {self.a: previous}))
+                self.assertFalse(device_pairs.cards(db, scope, {self.a: self.monitor.rows[self.a]}))
+                self.assertNotIn(self.a, device_pairs.bindings(db, scope))
+            self.assertIsNone(db.execute('SELECT 1 FROM device_messages').fetchone())
+        self.reimport_codex()
+        fresh = self.card(self.a)
+        self.assertEqual((fresh['project_label'], fresh['policy']), ('repoB', 'confirm'))
+        self.assertNotEqual(fresh['agent_id'], old[SCOPE]['agent_id'])
+
+    def test_missing_worktree_marker_pauses_without_forgetting(self):
+        self.point_worktree_at('repoA')
+        self.reimport_codex()
+        card = self.card(self.a)
+        with self.monitor.lock, self.monitor.db as db:
+            device_pairs.set_policy(db, SCOPE, self.a, card['card_revision'], 'allow')
+            device_pairs.sync(db, SCOPE, [pair(card)])
+        self.monitor.close()
+        (self.root / '.git').unlink()
+        self.monitor.start()
+        self.wait_for(self.a, status='ready')
+        caps = dict(identify=True, read=True, execute=True)
+        paused = self.card(self.a, state='idle', capabilities=caps)
+        self.assertEqual(paused['state'], 'unavailable')
+        self.assertFalse(any(paused['capabilities'].values()))
+        with self.monitor.lock, self.monitor.db as db:
+            self.assertFalse(device_pairs.pending(db, SCOPE))
+            self.assertFalse(device_pairs.bindings(db, SCOPE)[self.a]['project_verified'])
+            self.assertFalse(device_pairs.connections(db, SCOPE)[0]['project_verified'])
+            self.assertFalse(device_pairs.record(db, SCOPE, message(pair(card))))
+        self.point_worktree_at('repoA')
+        end = time.monotonic() + 4
+        while time.monotonic() < end:
+            restored = self.card(self.a, state='idle', capabilities=caps)
+            if restored['state'] == 'idle':
+                break
+            time.sleep(.02)
+        self.assertEqual((restored['state'], restored['agent_id'], restored['policy']),
+                         ('idle', card['agent_id'], 'allow'))
+        with self.monitor.lock, self.monitor.db as db:
+            self.assertTrue(device_pairs.record(db, SCOPE, message(pair(card))))
+        self.point_worktree_at('repoB')
+        end = time.monotonic() + 4
+        while time.monotonic() < end:
+            with self.monitor.lock, self.monitor.db as db:
+                if device_pairs.pending(db, SCOPE):
+                    break
+            time.sleep(.02)
+        with self.monitor.lock, self.monitor.db as db:
+            self.assertEqual(device_pairs.pending(db, SCOPE), [dict(pair_id='p1', revision='rev-p1')])
+            self.assertFalse(device_pairs.connections(db, SCOPE))

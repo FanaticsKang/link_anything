@@ -4,10 +4,14 @@ from pathlib import PureWindowsPath
 import time
 from uuid import uuid4
 
+from link import desktop_observer
+
 HISTORY = 200
 
 
 def setup(db) -> None:
+    # 每次启动重新核实跨机项目，不能沿用上一次运行时的核验结论。
+    db.execute('CREATE TEMP TABLE IF NOT EXISTS device_verified_projects (key TEXT PRIMARY KEY)')
     db.execute("""CREATE TABLE IF NOT EXISTS device_bindings (
         agent_id TEXT PRIMARY KEY, center_url TEXT NOT NULL, user_id TEXT NOT NULL, device_id TEXT NOT NULL,
         key TEXT NOT NULL REFERENCES sessions(key) ON DELETE CASCADE, root TEXT NOT NULL, project TEXT NOT NULL,
@@ -46,18 +50,20 @@ def retire(db, key: str) -> None:
                SELECT center_url,user_id,device_id,pair_id,revision FROM device_pairs
                JOIN device_bindings USING(agent_id) WHERE key=?""", (key,))
     db.execute('DELETE FROM device_bindings WHERE key=?', (key,))
+    db.execute('DELETE FROM device_verified_projects WHERE key=?', (key,))
 
 
 def bindings(db, scope: tuple) -> dict:
     return {r['key']: dict(r) for r in db.execute("""SELECT key,agent_id,root,project,name_hash,
-            policy,card_revision FROM device_bindings WHERE center_url=? AND user_id=? AND device_id=?""", scope)}
+            policy,card_revision,key IN (SELECT key FROM device_verified_projects) AS project_verified
+            FROM device_bindings WHERE center_url=? AND user_id=? AND device_id=?""", scope)}
 
 
 def _label(text, row):
     # 标题可由原应用自动生成，含路径或原生编号时回退到本机显示编号。
     text = text.strip()
     if (not text.isprintable() or PureWindowsPath(text).anchor or '/' in text or '\\' in text
-            or row['sid'].removeprefix('session-').lower() in text.lower() or row['key'] in text):
+            or desktop_observer._UUID.search(text) or row['key'] in text):
         return ''
     return text[:80]
 
@@ -69,16 +75,16 @@ def cards(db, scope: tuple, rows: dict) -> list[dict]:
         if row['runtime'] not in ('codex', 'dsh') or row['archived'] is True:
             continue
         # 运行时探测可能在锁外进行。拒绝已解除监控或已更换项目的旧快照。
-        saved = db.execute("""SELECT status,archived FROM sessions WHERE key=? AND runtime=? AND home=? AND sid=?
-                           AND root=? AND project=?""",
+        saved = db.execute("""SELECT status,archived,key IN (SELECT key FROM device_verified_projects) AS project_verified
+                           FROM sessions WHERE key=? AND runtime=? AND home=? AND sid=? AND root=? AND project=?""",
                            (key, row['runtime'], row['home'], row['sid'], row['root'], row['project'])).fetchone()
         if not saved or saved['archived']:
             continue
         binding = current.get(key)
         if binding and (binding['project'], binding['root']) != (row['project'], row['root']):
             retire(db, key)
-            binding = None
-        ready = (row['status'] == saved['status'] == 'ready'
+            continue
+        ready = (saved['project_verified'] and row['status'] == saved['status'] == 'ready'
                  and row['archived'] is False and saved['archived'] == 0)
         if not binding and not ready:
             continue
@@ -121,6 +127,7 @@ def set_policy(db, scope: tuple, key: str, expected: str, policy: str) -> str:
 
 def connections(db, scope: tuple) -> list[dict]:
     return [dict(r) for r in db.execute("""SELECT key,agent_id,root,project,policy,card_revision,
+            key IN (SELECT key FROM device_verified_projects) AS project_verified,
             pair_id,revision,peer_device_id,peer_agent_id FROM device_pairs JOIN device_bindings USING(agent_id)
             WHERE center_url=? AND user_id=? AND device_id=?""", scope)]
 
@@ -170,7 +177,7 @@ def sync(db, scope: tuple, pairs: list) -> None:
 def record(db, scope: tuple, event: dict) -> bool:
     """只向当前配对代次追加新事件，断开后拒绝迟到回执。"""
     edge = next((r for r in connections(db, scope) if r['pair_id'] == event['pair_id']), None)
-    if not edge or edge['revision'] != event['revision']:
+    if not edge or not edge['project_verified'] or edge['revision'] != event['revision']:
         return False
     local = dict(device_id=scope[2], agent_id=edge['agent_id'])
     peer = dict(device_id=edge['peer_device_id'], agent_id=edge['peer_agent_id'])

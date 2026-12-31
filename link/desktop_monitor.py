@@ -193,12 +193,21 @@ class DesktopMonitor:
     def _poll(self, binding, stop):
         cache = {}
         key = binding['key']
+        previous_project_state = None
         try:
             while not stop.is_set():
-                project_changed = False
+                project_state = 'unknown'
                 try:
                     result = desktop_observer.read_session(binding, cache, stop=stop)
-                    if result['status'] in ('invalid', 'missing'):
+                    if result['status'] == 'ready' and binding['runtime'] in ('codex', 'dsh'):
+                        # 本机分组沿用导入值。跨机另核实当前归属，读不到工作树标记时只暂停。
+                        root = native_path(binding['root'])
+                        actual = desktop_observer.project_path(root)
+                        if actual == native_path(binding['project']):
+                            project_state = 'verified'
+                        elif actual != root:
+                            project_state = 'changed'
+                    elif result['status'] in ('invalid', 'missing'):
                         with self.lock:
                             if self.stops.get(key) is not stop:
                                 return
@@ -206,8 +215,8 @@ class DesktopMonitor:
                         # 解析失败本身不能撤权。锁外复核原生索引和记录头，只认唯一匹配的新根目录。
                         if paired:
                             matches = [r for r in desktop_observer.discover() if _identity(r) == _identity(binding)]
-                            if len(matches) == 1:
-                                project_changed = native_path(matches[0]['root']) != native_path(binding['root'])
+                            if len(matches) == 1 and native_path(matches[0]['root']) != native_path(binding['root']):
+                                project_state = 'changed'
                 except Exception:
                     # 原生异常可能携带正文，禁止把异常详情写入日志或索引。
                     cache.clear()
@@ -220,9 +229,10 @@ class DesktopMonitor:
                     updated = dict(row, task='unknown', version='', archived=None, cursor={})
                     updated.update((field, result[field]) for field in NATIVE_FIELDS if field in result)
                     delay = RETRY_INTERVAL if updated['archived'] or updated['status'] != 'ready' else INTERVAL
-                    if updated != row or project_changed:
+                    if updated != row or project_state != previous_project_state:
                         try:
-                            self._save(updated, project_changed=project_changed)
+                            self._save(updated, project_state=project_state)
+                            previous_project_state = project_state
                         except sqlite3.Error:
                             delay = RETRY_INTERVAL
                             updated.update(status='unavailable', reason='本地索引暂不可写',
@@ -233,13 +243,18 @@ class DesktopMonitor:
             with self.lock:
                 self.workers.discard(current_thread())
 
-    def _save(self, row, *, project_changed=False):
+    def _save(self, row, *, project_state='unknown'):
         cursor = row['cursor']
+        key = row['key']
         with self.db:
-            if row['archived'] is True or project_changed or row['project'] != self.rows[row['key']]['project']:
-                device_pairs.retire(self.db, row['key'])
+            if row['archived'] is True or project_state == 'changed' or row['project'] != self.rows[key]['project']:
+                device_pairs.retire(self.db, key)
+            elif project_state == 'verified':
+                self.db.execute('INSERT OR IGNORE INTO device_verified_projects VALUES (?)', (key,))
+            else:
+                self.db.execute('DELETE FROM device_verified_projects WHERE key=?', (key,))
             self.db.execute("""UPDATE sessions SET updated=?, archived=?, inputs=?, replies=?,
                             status=?, task=?, file_id=?, offset=?, witness=? WHERE key=?""",
                             (row['updated'], row['archived'], row['inputs'], row['replies'],
                              row['status'], row['task'], cursor.get('file_id'), cursor.get('offset'),
-                             cursor.get('witness'), row['key']))
+                             cursor.get('witness'), key))
