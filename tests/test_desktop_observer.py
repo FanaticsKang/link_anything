@@ -241,6 +241,30 @@ class DesktopObserverTest(DesktopFiles):
         self.assertEqual(row['root'], self.cwd)
         self.assertEqual(row['project'], str(self.home / 'main'))
 
+    def test_discover_skips_deleted_worktree_without_losing_session(self):
+        worktree = self.home / 'worktrees' / 'c6eb' / 'shared'
+        worktree.mkdir(parents=True)
+        (worktree / '.git').write_text('gitdir: ../../../main/.git/worktrees/shared\n')
+        self.cwd = str(worktree)
+        self.codex()
+        self.file.write_bytes(lines(self.header))
+        row, = observer.discover()
+        self.assertEqual(row['project'], str(self.home / 'main'))
+        (worktree / '.git').unlink()
+        self.assertEqual([r['sid'] for r in observer.discover()], [SID])
+        worktree.rmdir()
+        self.assertEqual(observer.discover(), [])
+        self.assertEqual(observer.read_session(row, {})['status'], 'ready')
+        worktree.mkdir()
+        self.assertEqual([r['sid'] for r in observer.discover()], [SID])
+
+    def test_discover_keeps_missing_ordinary_directory(self):
+        self.cwd = str(self.home / 'projects' / 'worktrees' / 'c6eb' / 'shared')
+        self.codex()
+        self.file.write_bytes(lines(self.header))
+        row, = observer.discover()
+        self.assertEqual(row['root'], self.cwd)
+
     def test_dsh_archive_and_metadata(self):
         self.dsh()
         self.file.write_bytes(zstd.compress(lines(self.header) + b'invalid body\n'))
@@ -297,7 +321,7 @@ class DesktopObserverTest(DesktopFiles):
 
     def test_zcode_candidate_reports_project(self):
         main = self.home / 'main'
-        worktree = self.home / 'worktrees' / 'wt'
+        worktree = self.home / 'worktrees' / '14ee' / 'shared'
         worktree.mkdir(parents=True)
         (worktree / '.git').write_text(
             'gitdir: %s\n' % str(main / '.git' / 'worktrees' / 'wt').replace('\\', '/'))
@@ -312,3 +336,8 @@ class DesktopObserverTest(DesktopFiles):
         row, = [r for r in observer.discover() if r['runtime'] == 'zcode']
         self.assertEqual(row['root'], str(worktree))
         self.assertEqual(row['project'], str(main))
+        # 只剩空目录时仍可导入。
+        (worktree / '.git').unlink()
+        self.assertEqual([r['sid'] for r in observer.discover()], ['sess_1'])
+        worktree.rmdir()
+        self.assertEqual(observer.discover(), [])

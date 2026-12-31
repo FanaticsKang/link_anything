@@ -262,6 +262,25 @@ def _read_zcode(home, root, sid, limit, stop):
                     inputs=inputs, replies=len(turns) - inputs, turns=visible)
 
 
+def _removed_worktree(row):
+    # 只检查应用管理的 worktrees/<编号>/<仓库>，保留空目录和在子目录中启动的会话。
+    base = Path(row['home']) / 'worktrees'
+    try:
+        parts = Path(row['root']).relative_to(base).parts
+    except ValueError:
+        return False
+    if len(parts) < 2:
+        return False
+    try:
+        (base / parts[0] / parts[1]).stat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        # 没有读取权限时无法确认已删除。
+        pass
+    return False
+
+
 def discover() -> list[dict]:
     rows = []
     try:
@@ -299,7 +318,7 @@ def discover() -> list[dict]:
         rows.extend(row for _, row in _zcode_sessions(home))
     except (OSError, sqlite3.Error, *_ERRORS):
         pass
-    return sorted(rows, key=lambda row: -row['updated'])
+    return sorted((row for row in rows if not _removed_worktree(row)), key=lambda row: -row['updated'])
 
 
 def read_session(binding: dict, cache: dict, limit: int = 200, *, stop=None) -> dict:
