@@ -1,0 +1,205 @@
+"""跨电脑配对的本地状态。调用方持有监控锁并统一提交事务，本模块不访问网络。"""
+from hashlib import sha256
+from pathlib import PureWindowsPath
+import time
+from uuid import uuid4
+
+HISTORY = 200
+
+
+def setup(db) -> None:
+    db.execute("""CREATE TABLE IF NOT EXISTS device_bindings (
+        agent_id TEXT PRIMARY KEY, center_url TEXT NOT NULL, user_id TEXT NOT NULL, device_id TEXT NOT NULL,
+        key TEXT NOT NULL REFERENCES sessions(key) ON DELETE CASCADE, root TEXT NOT NULL, project TEXT NOT NULL,
+        name_hash BLOB NOT NULL, card_revision TEXT NOT NULL,
+        policy TEXT NOT NULL DEFAULT 'confirm' CHECK(policy IN ('deny', 'confirm', 'allow')),
+        UNIQUE(center_url, user_id, device_id, key))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS device_pairs (
+        agent_id TEXT NOT NULL REFERENCES device_bindings(agent_id) ON DELETE CASCADE,
+        pair_id TEXT NOT NULL, revision TEXT NOT NULL, peer_device_id TEXT NOT NULL, peer_agent_id TEXT NOT NULL,
+        PRIMARY KEY(agent_id, pair_id))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS device_revocations (
+        center_url TEXT NOT NULL, user_id TEXT NOT NULL, device_id TEXT NOT NULL,
+        pair_id TEXT NOT NULL, revision TEXT NOT NULL,
+        PRIMARY KEY(center_url, user_id, device_id, pair_id, revision))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS device_messages (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, created REAL NOT NULL, agent_id TEXT NOT NULL, pair_id TEXT NOT NULL,
+        message_id TEXT NOT NULL, event_id TEXT NOT NULL, incoming INTEGER NOT NULL,
+        kind TEXT NOT NULL, body TEXT NOT NULL, ref TEXT, state TEXT,
+        FOREIGN KEY(agent_id, pair_id) REFERENCES device_pairs ON DELETE CASCADE)""")
+    db.execute('CREATE INDEX IF NOT EXISTS device_history ON device_messages(agent_id, pair_id, seq)')
+    # 去重和原消息的方向、终态独立保留，历史正文裁剪不影响重试判定。
+    db.execute("""CREATE TABLE IF NOT EXISTS device_seen (
+        agent_id TEXT NOT NULL, pair_id TEXT NOT NULL, event_id TEXT NOT NULL,
+        kind TEXT NOT NULL, incoming INTEGER NOT NULL, finished INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(agent_id, pair_id, event_id),
+        FOREIGN KEY(agent_id, pair_id) REFERENCES device_pairs ON DELETE CASCADE)""")
+    stale = db.execute("""SELECT DISTINCT key FROM device_bindings b JOIN sessions s USING(key)
+                       WHERE s.archived=1 OR b.project IS NOT s.project OR b.root IS NOT s.root""").fetchall()
+    for row in stale:
+        retire(db, row['key'])
+
+
+def retire(db, key: str) -> None:
+    """原监控失效。先跨站点保存待撤销的代次，再级联清除绑定、配对与记录。"""
+    db.execute("""INSERT OR IGNORE INTO device_revocations
+               SELECT center_url,user_id,device_id,pair_id,revision FROM device_pairs
+               JOIN device_bindings USING(agent_id) WHERE key=?""", (key,))
+    db.execute('DELETE FROM device_bindings WHERE key=?', (key,))
+
+
+def bindings(db, scope: tuple) -> dict:
+    return {r['key']: dict(r) for r in db.execute("""SELECT key,agent_id,root,project,name_hash,
+            policy,card_revision FROM device_bindings WHERE center_url=? AND user_id=? AND device_id=?""", scope)}
+
+
+def _label(text, row):
+    # 标题可由原应用自动生成，含路径或原生编号时回退到本机显示编号。
+    text = text.strip()
+    if (not text.isprintable() or PureWindowsPath(text).anchor or '/' in text or '\\' in text
+            or row['sid'].removeprefix('session-').lower() in text.lower() or row['key'] in text):
+        return ''
+    return text[:80]
+
+
+def cards(db, scope: tuple, rows: dict) -> list[dict]:
+    current = bindings(db, scope)
+    result = []
+    for key, row in rows.items():
+        if row['runtime'] not in ('codex', 'dsh') or row['archived'] is True:
+            continue
+        # 运行时探测可能在锁外进行。拒绝已解除监控或已更换项目的旧快照。
+        saved = db.execute("""SELECT status,archived FROM sessions WHERE key=? AND runtime=? AND home=? AND sid=?
+                           AND root=? AND project=?""",
+                           (key, row['runtime'], row['home'], row['sid'], row['root'], row['project'])).fetchone()
+        if not saved or saved['archived']:
+            continue
+        binding = current.get(key)
+        if binding and (binding['project'], binding['root']) != (row['project'], row['root']):
+            retire(db, key)
+            binding = None
+        ready = (row['status'] == saved['status'] == 'ready'
+                 and row['archived'] is False and saved['archived'] == 0)
+        if not binding and not ready:
+            continue
+        name = _label(row['custom_name'] or row['native_title'] or '', row) or f"会话 {row['number']}"
+        digest = sha256(name.encode()).digest()
+        if not binding:
+            binding = dict(agent_id=uuid4().hex, policy='confirm', card_revision=uuid4().hex)
+            db.execute("""INSERT INTO device_bindings
+                       (center_url,user_id,device_id,key,root,project,name_hash,agent_id,card_revision)
+                       VALUES (?,?,?,?,?,?,?,?,?)""",
+                       (*scope, key, row['root'], row['project'], digest, binding['agent_id'], binding['card_revision']))
+        elif digest != binding['name_hash']:
+            binding['card_revision'] = uuid4().hex
+            db.execute('UPDATE device_bindings SET name_hash=?,card_revision=? WHERE agent_id=?',
+                       (digest, binding['card_revision'], binding['agent_id']))
+        state = row.get('state')
+        if not ready or state not in ('idle', 'busy', 'closed'):
+            state = 'unavailable'
+        caps = row.get('capabilities', {}) if state != 'unavailable' else {}
+        agent_id = binding['agent_id']
+        result.append(dict(device_id=scope[2], agent_id=agent_id, runtime=row['runtime'], name=name,
+                           project_label=_label(PureWindowsPath(row['project']).name, row),
+                           short_id=agent_id[:8], state=state, policy=binding['policy'],
+                           capabilities={k: caps.get(k) is True for k in ('identify', 'read', 'execute')},
+                           card_revision=binding['card_revision']))
+    return result
+
+
+def set_policy(db, scope: tuple, key: str, expected: str, policy: str) -> str:
+    if policy not in ('deny', 'confirm', 'allow'):
+        raise ValueError('invalid_policy')
+    revision = uuid4().hex
+    changed = db.execute("""UPDATE device_bindings SET policy=?,card_revision=?
+                         WHERE center_url=? AND user_id=? AND device_id=? AND key=? AND card_revision=?""",
+                         (policy, revision, *scope, key, expected))
+    if not changed.rowcount:
+        raise ValueError('stale_card')
+    return revision
+
+
+def connections(db, scope: tuple) -> list[dict]:
+    return [dict(r) for r in db.execute("""SELECT key,agent_id,root,project,policy,card_revision,
+            pair_id,revision,peer_device_id,peer_agent_id FROM device_pairs JOIN device_bindings USING(agent_id)
+            WHERE center_url=? AND user_id=? AND device_id=?""", scope)]
+
+
+def pending(db, scope: tuple) -> list[dict]:
+    return [dict(r) for r in db.execute("""SELECT pair_id,revision FROM device_revocations
+            WHERE center_url=? AND user_id=? AND device_id=?""", scope)]
+
+
+def disconnect(db, scope: tuple, pair_id: str, revision: str) -> bool:
+    for edge in connections(db, scope):
+        if (edge['pair_id'], edge['revision']) != (pair_id, revision):
+            continue
+        db.execute('INSERT OR IGNORE INTO device_revocations VALUES (?,?,?,?,?)', (*scope, pair_id, revision))
+        db.execute('DELETE FROM device_pairs WHERE agent_id=? AND pair_id=?', (edge['agent_id'], pair_id))
+        return True
+    return False
+
+
+def sync(db, scope: tuple, pairs: list) -> None:
+    """应用本机完整配对快照。旧轮询不能恢复本机待撤销或已失去原绑定的连接。"""
+    if len({p['pair_id'] for p in pairs}) != len(pairs):
+        raise ValueError('invalid_pair')
+    agents = {r['agent_id'] for r in bindings(db, scope).values()}
+    blocked = {(r['pair_id'], r['revision']) for r in pending(db, scope)}
+    previous = {(r['agent_id'], r['pair_id'], r['revision'], r['peer_device_id'], r['peer_agent_id'])
+                for r in connections(db, scope)}
+    active = set()
+    for pair in pairs:
+        local, peer = pair['left'], pair['right']
+        if peer['device_id'] == scope[2]:
+            local, peer = peer, local
+        if local['device_id'] != scope[2] or peer['device_id'] == scope[2]:
+            raise ValueError('invalid_pair')
+        pair_id, revision = pair['pair_id'], pair['revision']
+        if (pair_id, revision) in blocked:
+            continue
+        if local['agent_id'] not in agents:
+            db.execute('INSERT OR IGNORE INTO device_revocations VALUES (?,?,?,?,?)', (*scope, pair_id, revision))
+            continue
+        active.add((local['agent_id'], pair_id, revision, peer['device_id'], peer['agent_id']))
+    db.executemany('DELETE FROM device_pairs WHERE agent_id=? AND pair_id=?',
+                   (edge[:2] for edge in previous - active))
+    db.executemany('INSERT INTO device_pairs VALUES (?,?,?,?,?)', active - previous)
+
+
+def record(db, scope: tuple, event: dict) -> bool:
+    """只向当前配对代次追加新事件，断开后拒绝迟到回执。"""
+    edge = next((r for r in connections(db, scope) if r['pair_id'] == event['pair_id']), None)
+    if not edge or edge['revision'] != event['revision']:
+        return False
+    local = dict(device_id=scope[2], agent_id=edge['agent_id'])
+    peer = dict(device_id=edge['peer_device_id'], agent_id=edge['peer_agent_id'])
+    incoming = event['target'] == local
+    if (event['source'], event['target']) != ((peer, local) if incoming else (local, peer)):
+        return False
+    key = edge['agent_id'], edge['pair_id']
+    kind, message_id, event_id = event['kind'], event['message_id'], event['event_id']
+    if kind not in ('message', 'received', 'question', 'supplement', 'status', 'result'):
+        return False
+    if (kind == 'message') != (event_id == message_id):
+        return False
+    if kind != 'message':
+        root = db.execute("""SELECT incoming FROM device_seen WHERE agent_id=? AND pair_id=?
+                          AND event_id=? AND kind='message' AND finished=0""", (*key, message_id)).fetchone()
+        if not root or (root['incoming'] == incoming) != (kind == 'supplement'):
+            return False
+    inserted = db.execute("""INSERT INTO device_seen(agent_id,pair_id,event_id,kind,incoming)
+                          VALUES (?,?,?,?,?) ON CONFLICT DO NOTHING""", (*key, event_id, kind, incoming))
+    if not inserted.rowcount:
+        return False
+    if kind == 'result':
+        db.execute('UPDATE device_seen SET finished=1 WHERE agent_id=? AND pair_id=? AND event_id=?',
+                   (*key, message_id))
+    db.execute("""INSERT INTO device_messages(created,agent_id,pair_id,message_id,event_id,incoming,kind,body,ref,state)
+               VALUES (?,?,?,?,?,?,?,?,?,?)""",
+               (time.time(), *key, message_id, event_id, incoming, kind, event['body'],
+                event.get('ref'), event.get('state')))
+    db.execute("""DELETE FROM device_messages WHERE agent_id=? AND pair_id=? AND seq<=(
+               SELECT seq FROM device_messages WHERE agent_id=? AND pair_id=? ORDER BY seq DESC LIMIT 1 OFFSET ?)""",
+               (*key, *key, HISTORY))
+    return True

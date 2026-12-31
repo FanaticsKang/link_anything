@@ -6,7 +6,7 @@ from threading import Event, Lock, Thread, current_thread
 from time import monotonic
 from uuid import uuid4
 
-from link import desktop_observer, local_pairs
+from link import desktop_observer, device_pairs, local_pairs
 from link.transcript_decoder import native_path
 
 INTERVAL = 1
@@ -73,6 +73,7 @@ class DesktopMonitor:
                                    inputs, replies, number, custom_name, project FROM sessions""").fetchall()
                 local_pairs.setup(db)
                 local_pairs.migrate(db, self.path)
+                device_pairs.setup(db)
                 db.commit()
             except Exception:
                 db.close()
@@ -152,6 +153,7 @@ class DesktopMonitor:
             if key not in self.rows:
                 return False
             with self.db:
+                device_pairs.retire(self.db, key)
                 self.db.execute('DELETE FROM sessions WHERE key=?', (key,))
             self.stops.pop(key).set()
             self.candidates.pop(key, None)
@@ -193,8 +195,19 @@ class DesktopMonitor:
         key = binding['key']
         try:
             while not stop.is_set():
+                project_changed = False
                 try:
                     result = desktop_observer.read_session(binding, cache, stop=stop)
+                    if result['status'] in ('invalid', 'missing'):
+                        with self.lock:
+                            if self.stops.get(key) is not stop:
+                                return
+                            paired = self.db.execute('SELECT 1 FROM device_bindings WHERE key=?', (key,)).fetchone()
+                        # 解析失败本身不能撤权。锁外复核原生索引和记录头，只认唯一匹配的新根目录。
+                        if paired:
+                            matches = [r for r in desktop_observer.discover() if _identity(r) == _identity(binding)]
+                            if len(matches) == 1:
+                                project_changed = native_path(matches[0]['root']) != native_path(binding['root'])
                 except Exception:
                     # 原生异常可能携带正文，禁止把异常详情写入日志或索引。
                     cache.clear()
@@ -207,9 +220,9 @@ class DesktopMonitor:
                     updated = dict(row, task='unknown', version='', archived=None, cursor={})
                     updated.update((field, result[field]) for field in NATIVE_FIELDS if field in result)
                     delay = RETRY_INTERVAL if updated['archived'] or updated['status'] != 'ready' else INTERVAL
-                    if updated != row:
+                    if updated != row or project_changed:
                         try:
-                            self._save(updated)
+                            self._save(updated, project_changed=project_changed)
                         except sqlite3.Error:
                             delay = RETRY_INTERVAL
                             updated.update(status='unavailable', reason='本地索引暂不可写',
@@ -220,9 +233,11 @@ class DesktopMonitor:
             with self.lock:
                 self.workers.discard(current_thread())
 
-    def _save(self, row):
+    def _save(self, row, *, project_changed=False):
         cursor = row['cursor']
         with self.db:
+            if row['archived'] is True or project_changed or row['project'] != self.rows[row['key']]['project']:
+                device_pairs.retire(self.db, row['key'])
             self.db.execute("""UPDATE sessions SET updated=?, archived=?, inputs=?, replies=?,
                             status=?, task=?, file_id=?, offset=?, witness=? WHERE key=?""",
                             (row['updated'], row['archived'], row['inputs'], row['replies'],
