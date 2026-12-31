@@ -238,7 +238,7 @@ function render() {
   by_id('pair_count').textContent = total || '';
   by_id('running').textContent = rows.filter(row => row.task === 'running').length;
   const active = rows.find(row => row.key === current);
-  by_id('empty').hidden = !!active || pairing?.active;
+  by_id('empty').hidden = !!active || pairing?.active || devices?.active;
   by_id('heading').hidden = by_id('summary').hidden = feed.hidden = !active;
   consultation?.render();
   if (!active) return;
@@ -256,6 +256,7 @@ function select(key) {
   details.close();
   generation++;
   pairing?.leave();
+  devices?.leave();
   current = key;
   version = '';
   feed.replaceChildren();
@@ -355,10 +356,11 @@ async function refresh() {
     if (generation !== id) return;
     const changed = JSON.stringify(updated) !== JSON.stringify(rows);
     rows = updated;
-    if (!pairing?.active && (current || rows.length) && !rows.some(row => row.key === current)) {
+    if (!pairing?.active && !devices?.active && (current || rows.length) && !rows.some(row => row.key === current)) {
       select(rows[0]?.key || '');
       id = generation;
     } else if (changed) render();
+    devices?.update(id);
     if (pairing?.active) {
       await pairing.update(id, changed);
     } else if (current) {
@@ -469,6 +471,7 @@ by_id('close').onclick = () => details.close();
 by_id('remove').onclick = () => {
   if (details.dataset.key !== current) return;
   pairing?.warn_on_remove(current);
+  devices?.warn_on_remove(current);
   if (consultation?.remove()) {
     details.close();
     return;
@@ -561,6 +564,7 @@ async function refresh_plan_quota() {
 }
 
 const pairing = token && typeof setup_pairs === 'function' ? setup_pairs() : null;
+const devices = token && typeof setup_device_pairs === 'function' ? setup_device_pairs() : null;
 const consultation = token && typeof setup_consultation === 'function' ? setup_consultation() : null;
 render();
 if (token) {

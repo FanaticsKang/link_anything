@@ -27,6 +27,7 @@ ASSETS = {
     '/static/vendor/highlight.min.js': ('vendor/highlight.min.js', 'text/javascript'),
     '/static/consultation.js': ('consultation.js', 'text/javascript'),
     '/static/local_pairs.js': ('local_pairs.js', 'text/javascript'),
+    '/static/device_pairs.js': ('device_pairs.js', 'text/javascript'),
     '/static/local_pairs.css': ('local_pairs.css', 'text/css'),
 }
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "

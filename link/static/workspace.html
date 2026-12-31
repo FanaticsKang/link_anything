@@ -10,6 +10,7 @@
   <script defer src="/static/consultation.js"></script>
   <link rel="stylesheet" href="/static/local_pairs.css">
   <script defer src="/static/local_pairs.js"></script>
+  <script defer src="/static/device_pairs.js"></script>
   <script defer src="/static/desktop_observer.js"></script>
 </head>
 <body>
@@ -19,6 +20,7 @@
     </div>
     <button id="import" data-icon="plus">导入会话</button>
     <button id="pair_open" data-icon="link" aria-pressed="false">本机配对 <span id="pair_count"></span></button>
+    <button id="device_open" data-icon="link" aria-pressed="false">跨电脑配对 <span id="device_count"></span></button>
     <label class="search" data-icon="search"><input id="search" type="search" placeholder="搜索会话" aria-label="搜索会话" autocomplete="off"></label>
     <nav id="sessions" aria-label="项目与会话"></nav>
     <footer>监控 <b id="count">0</b><span class="live">执行中 <b id="running">0</b></span></footer>
@@ -32,6 +34,7 @@
         <button id="qa_role" aria-haspopup="dialog" hidden>问答设置</button>
         <button id="info" data-icon="info" title="会话详情" aria-label="会话详情"></button>
       </div>
+      <button id="device_pending" aria-haspopup="dialog" hidden></button>
       <button id="qa_pending" aria-haspopup="dialog" hidden></button>
       <button id="qa_center" aria-haspopup="dialog" disabled>在线问答 <span id="qa_status">读取中</span></button>
     </header>
@@ -44,6 +47,31 @@
     <div role="alert" id="error"></div>
     <div id="feed" tabindex="0" aria-label="近期消息" hidden></div>
     <section id="pair_view" hidden aria-label="本机配对"></section>
+    <section id="device_view" hidden aria-label="跨电脑配对">
+      <div class="pair_body">
+        <div id="device_notice" role="status" class="pair_note"></div>
+        <form id="device_login" method="post" autocomplete="off" hidden>
+          <h2>登录 LA 账号</h2>
+          <p>在两台电脑上登录同一个 Center 账号，配对已导入的 Codex 或 DSH 会话。</p>
+          <label>Center 地址<input id="device_url" type="url" placeholder="https://center.example.com" required></label>
+          <div class="fields">
+            <label>账号<input id="device_user" required></label>
+            <label>密码<input id="device_password" type="password" required autocomplete="off"></label>
+          </div>
+          <label>本机设备名<input id="device_name" placeholder="例如，办公室电脑" required></label>
+          <p class="note">同步设备名、会话名、应用类型、项目简称、短编号、在线状态、可用能力和工作权限及版本。不会上传原会话记录、完整路径或模型凭据。</p>
+          <p class="warning">Center 能读取转发的消息和结果。请只登录可信服务。</p>
+          <div role="alert"></div>
+          <div class="actions"><button class="primary" id="device_connect">登录</button></div>
+        </form>
+        <div id="device_dashboard" hidden>
+          <div class="row"><div id="device_status"></div><button id="device_manage">管理设备</button></div>
+          <div class="row"><h2 id="device_total"></h2><button class="primary" id="device_new" data-icon="plus" disabled>新建配对</button></div>
+          <p class="note">从任一原会话发消息，按接收会话的权限处理。两端在线时可转发，离线不留消息。</p>
+          <div id="device_connections"></div>
+        </div>
+      </div>
+    </section>
     <div id="empty">
       <span data-icon="link"></span><h2>还没有监控中的会话</h2>
       <p>导入本机的 ChatGPT 开发会话或 DSH 记录，查看近期输入、公开进度和回复。</p>
@@ -51,6 +79,47 @@
     </div>
     <div id="plan_quota" aria-label="套餐剩余额度" tabindex="0">正在查询额度…</div>
   </main>
+  <dialog id="device_account" aria-labelledby="device_account_title">
+    <h2 id="device_account_title">管理设备</h2>
+    <div id="device_list"></div>
+    <p class="note">退出登录只停止本机协作，保留配对与权限。移除设备会撤销它的登录、配对和会话权限。</p>
+    <div class="actions"><button id="device_logout">退出登录</button><button data-dismiss>关闭</button></div>
+  </dialog>
+  <dialog id="device_editor" aria-labelledby="device_title">
+    <h2 id="device_title">新建跨电脑配对</h2>
+    <div class="pair_form">
+      <section><h3 id="device_origin"></h3><div id="device_sources"></div></section>
+      <section><h3>另一台电脑 · 可多选</h3><select id="device_peer" aria-label="选择另一台电脑"></select><div id="device_targets"></div></section>
+    </div>
+    <div id="device_preview"></div>
+    <p class="note">双方可直接回答和受限只读查询，回答可能含敏感上下文。执行受实际能力、接收权限及原应用审批限制。</p>
+    <div role="alert"></div>
+    <div class="actions"><button id="device_cancel" data-dismiss>取消</button><button id="device_save" class="primary" disabled>确认配对</button></div>
+  </dialog>
+  <dialog id="device_policy" aria-labelledby="device_policy_title">
+    <h2 id="device_policy_title">此会话的工作权限</h2>
+    <div id="device_recipient" class="summary"></div>
+    <p class="note">适用于当前及以后与此会话配对的所有来源。直接回答与受限只读查询无需确认。</p>
+    <div id="device_modes"></div>
+    <p class="warning" id="device_risk" hidden>始终允许会自动放行来自新旧配对的工作，可能修改项目、运行工具并消耗额度。原应用的工具权限、沙箱与审批仍然有效。</p>
+    <div role="alert"></div>
+    <div class="actions"><button data-dismiss>取消</button><button class="primary" id="device_policy_save">保存权限</button></div>
+  </dialog>
+  <dialog id="device_confirm" aria-labelledby="device_confirm_title">
+    <h2 id="device_confirm_title"></h2>
+    <div class="summary" id="device_subject"></div>
+    <p id="device_effect"></p>
+    <p class="note">原会话及原应用记录保留。已开始的操作可能继续，请在原应用中管理。</p>
+    <div role="alert"></div>
+    <div class="actions"><button data-dismiss autofocus>取消</button><button class="danger" id="device_accept"></button></div>
+  </dialog>
+  <dialog id="device_inbox" aria-labelledby="device_inbox_title">
+    <h2 id="device_inbox_title">跨电脑工作待确认</h2>
+    <p class="note">仅决定本次工作，不改变长期权限。关闭后仍可在到期前处理。</p>
+    <div id="device_requests"></div>
+    <div role="alert"></div>
+    <div class="actions"><button id="device_later" data-dismiss autofocus>关闭</button></div>
+  </dialog>
   <dialog id="pair_editor" aria-labelledby="pair_title">
     <div class="line"><h2 id="pair_title">新建配对</h2><button id="pair_close" data-icon="close" aria-label="关闭"></button></div>
     <div class="pair_form">
@@ -93,19 +162,21 @@
       <dt>会话 ID</dt><dd id="sid"></dd>
       <dt>监控状态</dt><dd id="monitor"></dd>
     </dl>
+    <button id="device_access" hidden>此会话的工作权限</button>
     <button class="danger" id="remove">解除监控</button>
   </dialog>
   <dialog id="removal" aria-labelledby="removal_title">
     <h2 id="removal_title">解除此会话的监控？</h2>
     <strong id="target"></strong>
     <p class="pair_warning">相关本机配对和这些连接的 LA 问答记录将一并删除。</p>
+    <p class="device_warning warning" hidden></p>
     <p>将停止跟随并删除这条本地索引和自定义名称。原应用中的记录不受影响。</p>
     <div class="actions"><button id="keep" autofocus>取消</button><button class="danger" id="forget">解除监控</button></div>
   </dialog>
   <dialog id="qa_config" aria-labelledby="qa_config_title">
     <h2 id="qa_config_title">在线问答</h2>
     <strong class="summary" id="qa_account" role="status"></strong>
-    <p>两端用不同账号连接同一个 Center。连接后，在已导入的会话中选择「问答设置」启用提问或答疑。DSH 暂仅支持本机监控。</p>
+    <p>两端用不同账号连接同一个 Center。连接后，在已导入的 Codex 会话中选择「问答设置」启用提问或答疑。同账号协作请使用「跨电脑配对」。</p>
     <form id="qa_settings" autocomplete="off" method="dialog">
       <label>Center 地址<input id="qa_url" type="url" placeholder="https://center.example.com" required></label>
       <label>本机账号凭据<input id="qa_token" type="password" autocomplete="off" maxlength="256" placeholder="输入管理员分配的凭据" required></label>
@@ -160,6 +231,7 @@
     <h2 id="qa_removal_title">断开此会话的连接？</h2>
     <div class="summary" id="qa_removal_target"></div>
     <p class="pair_warning">相关本机配对和这些连接的 LA 问答记录将一并删除。</p>
+    <p class="device_warning warning" hidden></p>
     <p>两种操作都会撤销所有人的授权、停止问答和监控，并移除本地索引。已送达的内容无法撤回。</p>
     <p>仅断开会保留原会话现状。归档会在原应用中执行，可能一并归档子会话。两种操作都不会删除原始对话。</p>
     <div role="alert"></div>
