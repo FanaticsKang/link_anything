@@ -152,10 +152,17 @@ class DevicePairsPageTest(CollaborationFixture, UiChromeCase):
         self.assertFalse(self.js("!!document.querySelector('.device_approve')"))
 
     def test_double_click_cannot_approve_next_request(self):
-        self.page.send('Emulation.setDeviceMetricsOverride', dict(width=1366, height=850, deviceScaleFactor=1, mobile=False))
+        self.check_double_click(1366, 850, initial_count=3)
+
+    def test_double_click_cannot_approve_new_arrival(self):
+        self.check_double_click(2560, 1440, initial_count=1)
+
+    def check_double_click(self, width, height, initial_count):
+        self.page.send('Emulation.setDeviceMetricsOverride', dict(width=width, height=height, deviceScaleFactor=1, mobile=False))
         self.addCleanup(self.page.send, 'Emulation.clearDeviceMetricsOverride', {})
         self.connect()
-        # 合成三个等高待办，只记录页面发送的决定，不把同意交给任何执行端。
+        # 三个等高待办，后两条可在首次决定成功后才到达。只记录决定，不交给任何执行端。
+        self.js(f"const initial_count = {initial_count}")
         self.js("""
             const real_api = api, decisions = [];
             let remaining = [1, 2, 3];
@@ -171,7 +178,8 @@ class DevicePairsPageTest(CollaborationFixture, UiChromeCase):
               if (action !== 'device_state') return result;
               await new Promise(done => setTimeout(done, 10));
               const edge = result.pairs[0];
-              result.pending = remaining.map(i => ({
+              const visible = decisions.length ? remaining : remaining.slice(0, initial_count);
+              result.pending = visible.map(i => ({
                 key: edge.key, message_id: 'm' + i, decision_id: 'dec' + i, pair_id: edge.pair_id,
                 source: {device_id: edge.peer_device_id, agent_id: edge.peer_agent_id},
                 target: {device_id: result.connection.device_id, agent_id: edge.agent_id},
@@ -181,7 +189,7 @@ class DevicePairsPageTest(CollaborationFixture, UiChromeCase):
               return result;
             };
         """)
-        self.wait("by_id('device_pending').innerText.includes('3')")
+        self.wait("by_id('device_pending').innerText.endsWith(String(initial_count))")
         self.click('#device_pending')
         point = self.js("""(() => {
             by_id('device_inbox').scrollTop = 0;
@@ -196,6 +204,11 @@ class DevicePairsPageTest(CollaborationFixture, UiChromeCase):
         self.wait("decisions.length > 0 && !by_id('device_inbox').inert")
         self.assertEqual(self.js("decisions"), [dict(message_id='m1', decision_id='dec1', allow=True)])
         self.assertTrue(self.js("document.elementFromPoint(%s, %s).disabled" % (point['x'], point['y'])))
+        self.assertTrue(self.js("by_id('device_pending').innerText.endsWith('2')"))
+        self.assertEqual(self.js("document.querySelectorAll('.device_approve:enabled').length"), initial_count - 1)
+        if initial_count == 1:
+            self.assertNotIn('更新配置 2', self.js("by_id('device_inbox').innerText"))
+            self.assertIn('重新打开', self.js("by_id('device_inbox').innerText"))
         self.click('#device_later')
         self.click('#device_pending')
         self.assertEqual(self.js("document.querySelectorAll('.device_approve:enabled').length"), 2)

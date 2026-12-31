@@ -143,17 +143,10 @@ function setup_device_pairs() {
     pending.hidden = !items.length;
     pending.textContent = '跨电脑待确认 ' + items.length;
     if (!inbox.open) return;
-    // 本次开窗只追加新行。已处理、到期或在别处失效的待办保留原位，避免连点落到下一项。
-    const list = by_id('device_requests');
+    // 仅在原位禁用已处理或失效的决定。追加新行会使居中的弹窗上移，连点可能落到其他任务。
     const current_ids = new Set(items.map(item => item.decision_id));
     for (const id of approvals.keys()) {
       if (!current_ids.has(id)) finish_pending(id, '已处理或已失效');
-    }
-    for (const item of items) {
-      if (approvals.has(item.decision_id)) continue;
-      const row = request(item);
-      approvals.set(item.decision_id, row);
-      list.append(row);
     }
   }
 
@@ -519,9 +512,11 @@ function setup_device_pairs() {
   pending.onclick = () => {
     // 快速重开时，上次关闭事件可能还未派发。
     clear_pending();
-    if (!waiting().length) return draw_pending();
+    const items = waiting();
+    if (!items.length) return draw_pending();
     show(inbox);
-    draw_pending();
+    for (const item of items) approvals.set(item.decision_id, request(item));
+    by_id('device_requests').replaceChildren(...approvals.values());
   };
   inbox.onclose = clear_pending;
   return {get active() { return active; }, update, leave, warn_on_remove};
