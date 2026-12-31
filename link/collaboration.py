@@ -1,13 +1,14 @@
 """跨设备协作。监控锁保护会话、配对、活动消息和本机历史，原端与网络调用均在锁外。"""
 from copy import deepcopy
 import json
+import secrets
 import sqlite3
-from threading import Event, Thread
+from threading import Condition, Event, Thread
 from time import monotonic, time
 from uuid import uuid4
 
 from link import codex_collaboration, collaboration_guard, desktop_observer, device_pairs
-from link.ported import valid_key
+from link.ported import valid_key, write_json
 from link.transcript_decoder import native_path
 
 RUNNING = '已开始的操作可能继续，请在原应用中管理。'
@@ -92,6 +93,15 @@ PLUGIN_ACTIONS = {'pull': {'state', 'turn_id', 'call_id'}, 'finish': {'id', 'res
                   'command': {'turn_id', 'call_id', 'command'}}
 COMMAND_FIELDS = {'pairs': set(), 'send': {'pair_id', 'body'}, 'respond': {'question_id', 'body'},
                   'result': {'message_id'}}
+MANAGEMENT = {
+    'device_state': set(), 'device_login': {'url', 'username', 'password', 'device_name'},
+    'device_logout': set(), 'device_remove': {'device_id'}, 'device_pair': {'source', 'targets'},
+    'device_unpair': {'pair_id', 'revision'}, 'device_policy': {'key', 'expected', 'policy'},
+    'device_decide': {'message_id', 'decision_id', 'allow'},
+}
+REQUESTS = {'device_logout': 'logout', 'device_remove': 'devices/remove',
+            'device_pair': 'pairs/add', 'device_unpair': 'pairs/remove'}
+AGENT_FILES = {'device_command': 'command.json', 'device_plugin': 'plugin.json'}
 
 
 class CollaborationRuntime:
@@ -184,15 +194,18 @@ class CollaborationRuntime:
         job['done'].set()
         return {}
 
-    def plugin(self, data: dict, command) -> dict:
+    def plugin(self, data: dict, command, *, generation=None) -> dict:
         """只供已验专用凭据的本机插件调用。凭据、对象和原轮次不传给 Center。"""
         op = data.get('op')
         if (not isinstance(op, str) or op not in PLUGIN_ACTIONS or data.keys() != PLUGIN_FIELDS | PLUGIN_ACTIONS[op]
                 or data['version'] != DSH_VERSION or not valid_key(data['host_id'])):
             raise ValueError('unavailable')
         with self.monitor.lock:
+            if generation is not None and generation != self.link.generation:
+                raise ValueError('stale_connection')
             matches = [r for r in self.monitor.rows.values() if r['runtime'] == 'dsh' and r['sid'] == data['dsh']
-                       and r['root'] == data['root'] and r['home'] == data['home']]
+                       and r['root'] == data['root'] and isinstance(data['home'], str)
+                       and native_path(r['home']) == native_path(data['home'])]
             if len(matches) != 1:
                 raise ValueError('unavailable')
             row = matches[0]
@@ -291,6 +304,8 @@ class CollaborationRuntime:
 
 
 class Collaboration:
+    actions = MANAGEMENT.keys() | AGENT_FILES.keys()
+
     def __init__(self, monitor, link, runtime):
         self.monitor = monitor
         self.link = link
@@ -299,6 +314,256 @@ class Collaboration:
         self.workers = {}
         self._expired = {}
         self._pending = {}
+        self.notify = None
+        self._notified = set()
+        self._calls = {}
+        self._tokens = {}
+        self._generation = None
+        self._stop = Event()
+        self._changed = Event()
+        self._idle = Condition(monitor.lock)
+        self._thread = None
+
+    def start(self, port):
+        self._port = port
+        self._refresh()
+
+    def _refresh(self):
+        """实例变化即废止原命令、插件路由和等待中的受限推理。未登录时不启动轮询。"""
+        with self.monitor.lock:
+            enabled = bool(self.link.scope and self.link.error != 'logout_pending' and not self._stop.is_set())
+            # 登录在网络调用之前切换代次。旧轮询可能已见到新代次，尚未见到新登录。
+            if self._generation == self.link.generation and enabled == bool(self._tokens):
+                return
+            self._tokens.clear()
+            for key in list(self.runtime.hosts):
+                self.runtime._detach(key)
+            folder = self.monitor.path.parent / 'collaboration'
+            tokens = {}
+            for action, name in AGENT_FILES.items():
+                path = folder / name
+                try:
+                    if not enabled:
+                        path.unlink(missing_ok=True)
+                        continue
+                    token = secrets.token_urlsafe(32)
+                    write_json(path, dict(port=self._port, token=token))
+                    tokens[action] = token
+                except OSError:
+                    # 路由文件被占用时也必须废止旧凭据，不能妨碍退出或关闭监控库。
+                    continue
+            if tokens.keys() == AGENT_FILES.keys():
+                self._tokens = tokens
+            self._generation = self.link.generation
+            if enabled and not self._thread:
+                self._thread = Thread(target=self._run, daemon=True)
+                self._thread.start()
+
+    def credential(self, action):
+        with self.monitor.lock:
+            if (self._stop.is_set() or self._generation != self.link.generation
+                    or not self.link.scope or self.link.error == 'logout_pending'):
+                return None
+            return self._tokens.get(action)
+
+    def _run(self):
+        while True:
+            self._changed.clear()
+            if self._stop.is_set():
+                return
+            try:
+                for event in self.link.sync_once():
+                    try:
+                        self.receive(event)
+                    except (ValueError, sqlite3.Error):
+                        continue
+                self._refresh()
+                self.tick(time())
+                self._announce()
+            except (OSError, ValueError, RuntimeError, sqlite3.Error):
+                # 网络和存储故障均留待下轮同步。请求或原端异常可能含私密资料，不记录正文。
+                pass
+            with self.monitor.lock:
+                enabled = self.link.scope and self.link.error != 'logout_pending'
+                delay = .1 if self.link.online else 1
+            self._changed.wait(delay if enabled else None)
+
+    def _announce(self):
+        if not self.notify:
+            return
+        with self.monitor.lock:
+            notices = {(mid, rec.get('decision_id')) for mid, rec in self.records.items()
+                       if rec['incoming'] and (rec['state'] == 'waiting_open' or (
+                           rec['state'] == 'waiting_confirmation' and rec.get('decision_id')))
+                       and self._current(rec)}
+        if notices - self._notified:
+            self.notify()
+        self._notified = notices
+
+    def close(self):
+        if self._stop.is_set():
+            return
+        self._stop.set()
+        self._changed.set()
+        self.link.close()
+        self._refresh()
+        if self._thread:
+            self._thread.join()
+        self.tick(time())
+        with self._idle:
+            self._idle.wait_for(lambda: not self.workers)
+
+    def _state(self):
+        """调用者持锁。只投影当前账号与本机配对，排除工作授权、原生标识和调用资料。"""
+        link = self.link
+        url, user_id, device_id = link.scope or ('', '', '')
+        error = link.error or ('credentials_unavailable' if link.scope and not self._tokens else '')
+        connection = dict(url=url, user_id=user_id, device_id=device_id, online=link.online, error=error, revocations=[])
+        state = dict(connection=connection, devices=[], cards=[], pairs=[], pending=[], messages=[])
+        if not link.scope or link.error == 'logout_pending':
+            return state
+        db = self.monitor.db
+        connection['revocations'] = device_pairs.pending(db, link.scope)
+        state['devices'] = [dict(device_id=d['device_id'], name=d['name'], online=link.online and d['online'])
+                            for d in link.devices]
+        # 本机档位、标题和版本以本机库为准，不让上轮名片覆盖刚保存的设置。
+        published = {c['agent_id']: c for c in link.cards if c['device_id'] == device_id}
+        with db:
+            local = device_pairs.cards(db, link.scope, self.monitor.rows)
+        keys = {b['agent_id']: k for k, b in device_pairs.bindings(db, link.scope).items()}
+        for card in local:
+            card['key'] = keys[card['agent_id']]
+            probe = published.get(card['agent_id'])
+            row = self.monitor.rows[card['key']]
+            if probe and link.online and row['status'] == 'ready' and row['archived'] is False:
+                card.update(state=probe['state'], capabilities=probe['capabilities'])
+        state['cards'] = local + [c for c in link.cards if c['device_id'] != device_id and link.online]
+        fields = ('key', 'agent_id', 'peer_device_id', 'peer_agent_id', 'pair_id', 'revision')
+        state['pairs'] = [{k: edge[k] for k in fields} for edge in device_pairs.connections(db, link.scope)]
+        state['messages'] = [dict(m) for m in db.execute("""SELECT seq,created,pair_id,message_id,event_id,
+            incoming,kind,body,ref,state FROM device_messages JOIN device_bindings USING(agent_id)
+            WHERE center_url=? AND user_id=? AND device_id=? ORDER BY seq""", link.scope)]
+        for message in state['messages']:
+            message['incoming'] = bool(message['incoming'])
+        for rec in self.records.values():
+            if (not rec['incoming'] or rec['state'] != 'waiting_confirmation' or not rec.get('decision_id')
+                    or rec['event']['expires_at'] <= time() or not self._current(rec) or self._policy(rec) == 'deny'):
+                continue
+            fields = ('message_id', 'pair_id', 'source', 'target', 'body', 'expires_at')
+            item = {k: rec['event'][k] for k in fields}
+            state['pending'].append(dict(item, key=rec['key'], decision_id=rec['decision_id'],
+                                         operations=deepcopy(rec['operations'])))
+        return state
+
+    def handle(self, action: str, data: dict, *, credential=None) -> dict:
+        if (self._stop.is_set() or action not in self.actions or not isinstance(data, dict)
+                or action in MANAGEMENT and data.keys() != MANAGEMENT[action]):
+            raise ValueError('invalid_request')
+        try:
+            with self.monitor.lock:
+                if action in AGENT_FILES and (not credential or credential != self._tokens.get(action)
+                                              or self._generation != self.link.generation):
+                    raise PermissionError()
+                if action == 'device_state':
+                    return self._state()
+                if self.link.error == 'logout_pending' and action != 'device_logout':
+                    return dict(error='logout_pending')
+                if action != 'device_login' and not self.link.scope:
+                    return dict(error='invalid_credentials')
+                generation = self.link.generation
+                if action == 'device_policy':
+                    if not all(map(valid_key, data.values())):
+                        raise ValueError('invalid_policy')
+                    with self.monitor.db as db:
+                        revision = device_pairs.set_policy(db, self.link.scope, **data)
+                    return dict(card_revision=revision)
+            if action == 'device_login':
+                return self.link.login(**data)
+            if action in REQUESTS:
+                return self.link.request(REQUESTS[action], data)
+            if action == 'device_decide':
+                self.decide(**data)
+                return {}
+            if action == 'device_plugin':
+                return self.runtime.plugin(data, lambda *args: self._command(generation, *args), generation=generation)
+            return self._codex(generation, data)
+        except ValueError as exc:
+            code = str(exc)
+            return dict(error=code if code.isascii() and code.isidentifier() else 'invalid_request')
+        finally:
+            if action != 'device_state':
+                self._refresh()
+                if action in MANAGEMENT:
+                    self._changed.set()
+
+    def _codex(self, generation, data):
+        op = data.get('op')
+        identity = {'op', 'runtime', 'sid', 'home', 'cwd'}
+        if (not isinstance(op, str) or op not in COMMAND_FIELDS or data.keys() != identity | COMMAND_FIELDS[op]
+                or not all(isinstance(data[k], str) for k in identity) or data['runtime'] != 'codex'):
+            raise ValueError('unauthorized')
+        cwd = native_path(data['cwd'])
+        with self.monitor.lock:
+            matches = [dict(row) for row in self.monitor.rows.values() if row['runtime'] == 'codex'
+                       and row['sid'] == data['sid'] and native_path(row['home']) == native_path(data['home'])
+                       and '..' not in cwd.parts and cwd.is_relative_to(native_path(row['root']))
+                       and row['status'] == 'ready' and row['archived'] is False]
+        if len(matches) != 1:
+            raise ValueError('unauthorized')
+        row, = matches
+        target = data.get('pair_id', data.get('question_id', data.get('message_id', '')))
+        invocation = codex_collaboration.invocation(row, op, target, data.get('body'))
+        if not invocation:
+            raise ValueError('unauthorized')
+        turn_id, call_id = invocation
+        with self.monitor.lock:
+            now = monotonic()
+            self._calls = {k: expiry for k, expiry in self._calls.items() if expiry > now}
+            key = row['key']
+            if (key, call_id) in self._calls:
+                raise ValueError('unauthorized')
+            # 原命令只在最近 90 秒内有效。先占用调用号，网络回包丢失也不能重发。
+            self._calls[key, call_id] = now + 100
+        return self._command(generation, key, turn_id, data)
+
+    def _command(self, generation, key, turn_id, args):
+        op = args['op']
+        with self.monitor.lock:
+            row = self.monitor.rows.get(key)
+            if not row or not self.link.scope or generation != self.link.generation:
+                raise ValueError('unavailable')
+            row = dict(row)
+        if not self._turn_active(row, turn_id):
+            raise ValueError('inactive')
+        with self.monitor.lock:
+            link = self.link
+            if not link.scope or generation != link.generation or self._stop.is_set():
+                raise ValueError('unavailable')
+            if op == 'pairs':
+                cards = {(c['device_id'], c['agent_id']): c for c in link.cards}
+                devices = {d['device_id']: d['name'] for d in link.devices}
+                pairs = []
+                for edge in device_pairs.connections(self.monitor.db, link.scope):
+                    if edge['key'] != key or not edge['project_verified']:
+                        continue
+                    device = edge['peer_device_id']
+                    card = cards.get((device, edge['peer_agent_id']), {})
+                    pairs.append(dict(pair_id=edge['pair_id'], device=devices.get(device, device),
+                                      name=card.get('name', ''), runtime=card.get('runtime', ''),
+                                      project_label=card.get('project_label', ''), short_id=edge['peer_agent_id'][:8],
+                                      state=card.get('state', 'unavailable') if link.online else 'offline'))
+                return dict(pairs=pairs)
+            if op == 'respond':
+                mid = next((m for m, rec in self.records.items() if rec['key'] == key and not rec['incoming']
+                            and rec['question_id'] == args['question_id']), None)
+        if op == 'send':
+            return dict(message_id=self.send(key, args['pair_id'], args['body'], turn_id, generation=generation))
+        if op == 'respond':
+            self.respond(key, args['question_id'], args['body'], turn_id)
+            return dict(message_id=mid)
+        if op == 'result':
+            return self.collect(key, args['message_id'], generation=generation)
+        raise ValueError('invalid_request')
 
     def _route(self, pair_id, incoming):
         """锁内从当前作用域重建路由，不能从来件或旧名片选择目标。"""
@@ -390,11 +655,13 @@ class Collaboration:
         except (AttributeError, OSError, ValueError, RuntimeError):
             return False
 
-    def send(self, key: str, pair_id: str, body: str, turn_id: str) -> str:
+    def send(self, key: str, pair_id: str, body: str, turn_id: str, *, generation=None) -> str:
         _body(body)
         if not valid_key(pair_id) or not isinstance(turn_id, str) or not turn_id.strip():
             raise ValueError('invalid_request')
         with self.monitor.lock:
+            if generation is not None and generation != self.link.generation:
+                raise ValueError('stale_connection')
             current = self._route(pair_id, False)
             if not current or current[0]['key'] != key:
                 raise ValueError('unavailable')
@@ -638,9 +905,11 @@ class Collaboration:
             with self.monitor.lock:
                 rec['state'] = 'received'
 
-    def collect(self, key: str, message_id: str) -> dict:
+    def collect(self, key: str, message_id: str, *, generation=None) -> dict:
         """仅发起会话可领取，终态只读本地保留的摘要，不依赖原命令继续运行。"""
         with self.monitor.lock:
+            if generation is not None and generation != self.link.generation:
+                raise ValueError('stale_connection')
             if not self.link.scope or not valid_key(message_id) or not valid_key(key):
                 raise ValueError('unavailable')
             binding = device_pairs.bindings(self.monitor.db, self.link.scope).get(key)
@@ -1112,5 +1381,6 @@ class Collaboration:
                     if self.records.get(rec['event']['message_id']) is rec:
                         del self.records[rec['event']['message_id']]
         finally:
-            with self.monitor.lock:
+            with self._idle:
                 self.workers.pop(rec['key'], None)
+                self._idle.notify_all()

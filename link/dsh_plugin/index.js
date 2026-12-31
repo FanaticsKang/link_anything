@@ -106,6 +106,8 @@ async function routes() {
 }
 
 export function apply(ctx) {
+  // 原本机配对只要求 agents。没有工具、模型或已验证 CLI 的宿主不启用跨机路由。
+  ctx.inject?.(['agents', 'tools', 'llm'], mount_collaboration);
   ctx.effect(() => {
     const active = new Map();
     const controller = new AbortController();
@@ -155,6 +157,53 @@ export function apply(ctx) {
       clearInterval(timer);
       controller.abort();
       dispatch(active, [], run);
+    };
+  });
+}
+
+function mount_collaboration(ctx) {
+  ctx.effect(() => {
+    let active, reading = false, disposed = false;
+    const refresh = async () => {
+      if (reading || disposed) return;
+      reading = true;
+      try {
+        const path = join(folder, '..', 'collaboration', 'plugin.json');
+        const { port, token } = JSON.parse(await readFile(path, 'utf8'));
+        if (!Number.isInteger(port) || port < 1 || port > 65535 || typeof token !== 'string' || !token) {
+          throw new Error();
+        }
+        if (disposed || (active?.token === token && active.port === port)) return;
+        active?.release?.();
+        const route = active = { port, token };
+        // 每次挂载固定端口与凭据，禁止旧工具或旧推理向重启后的工作台回报。
+        const post = async data => {
+          if ((disposed || active !== route) && data.op !== 'detach') throw new Error('unavailable');
+          const response = await fetch('http://127.0.0.1:' + port + '/api/desktop/device_plugin', {
+            method: 'POST', redirect: 'error', signal: AbortSignal.timeout(6000),
+            headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+            body: JSON.stringify(data),
+          });
+          if (!response.ok) throw new Error('unavailable');
+          const result = await response.json();
+          if (disposed || active !== route || result.error) throw new Error('unavailable');
+          return result;
+        };
+        route.release = await apply_collaboration(ctx, post);
+        if (disposed) route.release?.();
+      } catch {
+        active?.release?.();
+        active = undefined;
+      } finally {
+        reading = false;
+      }
+    };
+    refresh();
+    const timer = setInterval(refresh, 750);
+    return () => {
+      disposed = true;
+      clearInterval(timer);
+      active?.release?.();
     };
   });
 }

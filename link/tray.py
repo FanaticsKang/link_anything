@@ -44,6 +44,7 @@ def _show(server):
     )
     icon = pystray.Icon(APP_TITLE, icon=image, title=APP_TITLE, menu=menu)
     server.consultation.notify = lambda: icon.notify('请打开监控页确认是否恢复原会话。', 'LA · 收到远程咨询')
+    server.collaboration.notify = lambda: icon.notify('请打开工作台查看待办或需手动打开的原会话。', 'LA · 跨电脑协作')
     icon.run()
 
 

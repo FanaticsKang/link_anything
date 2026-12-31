@@ -13,6 +13,8 @@ import webbrowser
 
 from link import local_pairs, workspace
 from link.desktop_monitor import DesktopMonitor
+from link import device_link
+from link.collaboration import Collaboration, CollaborationRuntime
 
 HOST = '127.0.0.1'
 STATIC_DIR = Path(__file__).resolve().parent / 'static'
@@ -71,7 +73,7 @@ class _Handler(BaseHTTPRequestHandler):
         lengths = self.headers.get_all('Content-Length', [])
         length = None
         if len(lengths) == 1 and lengths[0].isascii() and lengths[0].isdigit():
-            length = int(lengths[0]) if len(lengths[0]) <= 10 else MAX_BODY + 1
+            length = int(lengths[0]) if len(lengths[0]) <= 10 else 65537
         try:
             self._dispatch(length)
         finally:
@@ -107,26 +109,39 @@ class _Handler(BaseHTTPRequestHandler):
             return self._reply(405)
         action = path.removeprefix('/api/desktop/')
         qa = self.server.consultation
-        if action not in workspace.ACTIONS | qa.actions | local_pairs.ACTIONS or path == action:
+        service = self.server.collaboration
+        device = action in service.actions
+        if path == action or not device and action not in workspace.ACTIONS | qa.actions | local_pairs.ACTIONS:
             return self._reply(404)
         command = action == 'qa_command'
-        if self.headers.get_all('Authorization') != ['Bearer ' + (qa.secret if command else self.server.token)]:
+        token = qa.secret if command else self.server.token
+        if action in ('device_command', 'device_plugin'):
+            token = service.credential(action)
+        if not token or self.headers.get_all('Authorization') != ['Bearer ' + token]:
             return self._reply(403)
         if self.headers.get_all('Origin', []) not in ([], ['http://' + hosts[0]]):
             return self._reply(403)
         if length is None or 'Transfer-Encoding' in self.headers:
             return self._reply(400)
-        if length > (65536 if command else MAX_BODY):
+        if length > (65536 if command or device else MAX_BODY):
             return self._reply(413)
         if len(self.headers.get_all('Content-Type', [])) != 1 or self.headers.get_content_type() != 'application/json':
             return self._reply(415)
         raw = self.rfile.read(length)
         self._consumed = True
         try:
-            data = json.loads(raw.decode('utf-8'))
+            checks = dict(object_pairs_hook=device_link._object, parse_float=device_link._finite,
+                          parse_constant=device_link._finite) if device else {}
+            data = json.loads(raw.decode('utf-8'), **checks)
             if len(raw) != length or not isinstance(data, dict):
                 return self._reply(400)
-            if action in local_pairs.ACTIONS:
+            if device:
+                # 正文可能在旧实例中开始读取，处理前须再次核对凭据。
+                try:
+                    result = service.handle(action, data, credential=token)
+                except PermissionError:
+                    return self._reply(403)
+            elif action in local_pairs.ACTIONS:
                 result = local_pairs.handle(self.server.monitor, action, data)
             elif action in qa.actions:
                 result = qa.handle(action, data)
@@ -146,6 +161,9 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 class UiServer(ThreadingHTTPServer):
+    # 等已接入的请求退出后再关闭监控库。
+    daemon_threads = False
+
     def __init__(self, data_root, token, port=0):
         if not token:
             raise ValueError('Empty token')
@@ -161,6 +179,11 @@ class UiServer(ThreadingHTTPServer):
             self.monitor.start()
             from link.desktop_consultation import DesktopConsultation
             self.consultation = DesktopConsultation(self.monitor, self.server_port)
+            link = device_link.DeviceLink(self.monitor)
+            runtime = CollaborationRuntime(self.monitor, link)
+            link.probe = runtime.probe
+            self.collaboration = Collaboration(self.monitor, link, runtime)
+            self.collaboration.start(self.server_port)
         except BaseException:
             self.server_close()
             raise
@@ -174,8 +197,10 @@ class UiServer(ThreadingHTTPServer):
         return self.url.replace('/#', '/workspace#')
 
     def server_close(self):
-        super().server_close()
         try:
+            if hasattr(self, 'collaboration'):
+                self.collaboration.close()
+            super().server_close()
             if hasattr(self, 'consultation'):
                 self.consultation.close()
             self.monitor.close()
