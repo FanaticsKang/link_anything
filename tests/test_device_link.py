@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+from pathlib import Path
 import secrets
 import shutil
 import ssl
@@ -345,6 +346,33 @@ class DeviceLinkTest(PairFiles):
                 self.link = DeviceLink(self.monitor)
                 self.addCleanup(self.link.close)
                 self.assertIsNone(self.link.scope)
+
+    def test_unreadable_logout_marker_blocks_restore_until_explicit_retry(self):
+        self.login()
+        self.replies['logout'] = 500, dict(v=3, ok=False, error='internal_error')
+        with patch('link.device_link.write_json', side_effect=PermissionError()):
+            with self.assertRaisesRegex(ValueError, 'logout_pending'):
+                self.link.request('logout', {})
+        self.link.close()
+        self.calls.clear()
+        self.replies.clear()
+        original = Path.stat
+
+        def restricted(path, *args, **kwargs):
+            if path.name == 'credentials.logout':
+                raise PermissionError()
+            return original(path, *args, **kwargs)
+
+        with patch.object(Path, 'stat', restricted):
+            self.link = DeviceLink(self.monitor)
+            self.addCleanup(self.link.close)
+        self.link.sync_once()
+        self.assertEqual([name for name, *_ in self.calls], [])
+        self.assertFalse(self.link.online)
+        self.assertEqual(self.link.error, 'logout_pending')
+        self.assertEqual(self.link.request('logout', {}), dict(device_id='desktop'))
+        self.assertEqual([name for name, *_ in self.calls], ['open', 'logout'])
+        self.assertIsNone(self.link.scope)
 
     def test_logout_with_unconfirmed_remote_result_reports_local_only(self):
         self.login()

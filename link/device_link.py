@@ -206,13 +206,24 @@ class DeviceLink:
         self._reset('')
         try:
             encoded = read_json(self._path)
-            if encoded:
-                self._profiles = json.loads(_dpapi(b64decode(encoded, validate=True), protect=False))
-                self._profile = next((p for p in self._profiles if p.get('token')), None)
-                if self._profile and self._logout_marker.exists():
-                    self.error = 'logout_pending'
+            if not encoded:
+                return
+            self._profiles = json.loads(_dpapi(b64decode(encoded, validate=True), protect=False))
+            profile = next((p for p in self._profiles if p.get('token')), None)
         except (ValueError, OSError, TypeError):
             self.error = 'credentials_unavailable'
+            return
+        if not profile:
+            return
+        # 只有确认退出标记不存在才恢复同步。无法读取时仅保留主动重试退出的身份。
+        self.error = 'logout_pending'
+        try:
+            self._logout_marker.stat()
+        except FileNotFoundError:
+            self.error = ''
+        except OSError:
+            pass
+        self._profile = profile
 
     @property
     def scope(self):
